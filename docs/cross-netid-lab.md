@@ -340,7 +340,7 @@ router recovery are recorded in
 `/tmp/snusnu-cross-netid/bob-duplex-reverse.log`.
 
 The reverse session's native teardown sends a normal-flow DFC BIS request
-(`RH 4b9100`, RU `70`). The converter currently expects an FM request and
+(`RH 4b9100`, RU `70`). In this run the converter expected an FM request and
 raises `later native PIU is not an FM request`; Bob's router logs the session
 error, recreates its circuit, and remains available. Alice's dial controller
 briefly reopened an idle native link before it was varied off. The earlier
