@@ -26,15 +26,25 @@ func TestEndsPrintFileMatchesV5R4FileFraming(t *testing.T) {
 
 func TestPrintFileTitleFromListingHeader(t *testing.T) {
 	ebcdic := []byte{0x15} // a blank first line
-	ebcdic = append(ebcdic, []byte{0xe2, 0x40, 0x40, 0xc4, 0x89, 0xa2, 0x97, 0x93, 0x81, 0xa8, 0x40, 0x40, 0xd7, 0x81, 0x87, 0x85, 0x40, 0xf1}...)
+	ebcdic = append(ebcdic, []byte{0xe2, 0x40, 0xc4, 0x89, 0xa2, 0x97, 0x93, 0x81, 0xa8, 0x40, 0xd7, 0x81, 0x87, 0x85, 0x40, 0xf1}...)
 	pages, err := RenderSCS(ebcdic)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := PrintFileTitle(pages); got != "S Display" {
+	if got := PrintFileTitle(pages); got != "S Display Page 1" {
 		t.Fatalf("title = %q", got)
 	}
 	if PrintFileTitle(nil) != "" {
 		t.Fatal("empty file has a title")
+	}
+}
+
+func TestPrintFileTitlePicksCentredListingColumn(t *testing.T) {
+	pages, err := RenderSCS(loadHexFixture(t, "v5r4_dsplib.hex"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := PrintFileTitle(pages); got != "Display Library" {
+		t.Fatalf("title = %q", got)
 	}
 }

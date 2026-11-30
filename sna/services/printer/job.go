@@ -17,19 +17,38 @@ func EndsPrintFile(last LU4PIU) bool {
 		last.RH[0]&3 == 1 && last.RH[1]&0x80 != 0 && last.RH[1]&0x10 == 0
 }
 
-var trailingPageNumber = regexp.MustCompile(`(?i)\s+page\s+\d+$`)
+var columnGap = regexp.MustCompile(`\S+(?: \S+)*`)
 
 // PrintFileTitle derives a display title from the first non-blank line of
-// a rendered file, such as an IBM i listing header. It collapses runs of
-// spaces, drops a trailing page number, and limits the length to 80 runes.
+// a rendered file. IBM i listing headers lay out product, title, date and
+// page number in columns separated by wide gaps; the title is the column
+// whose centre is nearest the centre of the page. Plain lines are used
+// whole after collapsing runs of spaces. The result has at most 80 runes.
 func PrintFileTitle(pages []Page) string {
 	for _, page := range pages {
+		width := page.Width()
 		for _, line := range page.Lines() {
-			title := strings.Join(strings.Fields(line), " ")
-			if title == "" {
+			spans := columnGap.FindAllStringIndex(line, -1)
+			if len(spans) == 0 {
 				continue
 			}
-			title = trailingPageNumber.ReplaceAllString(title, "")
+			best := spans[0]
+			if len(spans) > 2 {
+				centre := width
+				bestDistance := -1
+				for _, span := range spans {
+					distance := span[0] + span[1] - centre
+					if distance < 0 {
+						distance = -distance
+					}
+					if bestDistance < 0 || distance < bestDistance {
+						best, bestDistance = span, distance
+					}
+				}
+			} else {
+				best = []int{spans[0][0], spans[len(spans)-1][1]}
+			}
+			title := strings.Join(strings.Fields(line[best[0]:best[1]]), " ")
 			if runes := []rune(title); len(runes) > 80 {
 				title = string(runes[:80])
 			}
