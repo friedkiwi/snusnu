@@ -17,11 +17,17 @@ import (
 
 var testPrintSCS = []byte{0x2b, 0xc1, 0x02, 80, 0x34, 0xc4, 2, 0xc1, 0xc2, 0xc3, 0x4c, 0x50, 0x0c}
 
+// testPrintJob stores a job without separator metadata and gives it a title
+// so tests can tell jobs apart.
 func testPrintJob(t *testing.T, a *App, owner, title string, age time.Duration) store.PrintJob {
 	t.Helper()
 	source := LocalPeer{RouterID: store.RandomUUID(), OwnerID: owner, NetID: "PEERNET", CP: "HOST", LU: "PRT1"}
-	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", title, testPrintSCS)
+	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", nil, testPrintSCS)
 	if err != nil {
+		t.Fatal(err)
+	}
+	job.Title = title
+	if _, err = a.DB.Exec(context.Background(), "UPDATE print_jobs SET title=? WHERE id=?", title, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if age > 0 {

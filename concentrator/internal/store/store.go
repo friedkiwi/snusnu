@@ -303,7 +303,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	for i, statements := range [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13} {
+	for i, statements := range [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14} {
 		version := i + 1
 		var found int
 		err := s.DB.QueryRowContext(ctx, s.Q("SELECT version FROM schema_migrations WHERE version=?"), version).Scan(&found)
@@ -434,6 +434,24 @@ var schemaV13 = []string{
 	`ALTER TABLE users ADD COLUMN print_retention_days INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE maintenance_runs ADD COLUMN duration_ms BIGINT NOT NULL DEFAULT 0`,
 	`ALTER TABLE maintenance_runs ADD COLUMN error TEXT NOT NULL DEFAULT ''`,
+}
+
+// schemaV14 adds the IBM i job and spool file details printed on a file
+// separator page. They are NULL for jobs that arrived without a separator,
+// and metadata_source ('separator') is then NULL too; separator_fields keeps
+// every printed separator line as a JSON array. Titles derived from print
+// contents are cleared: a title now comes only from separator metadata.
+var schemaV14 = []string{
+	`ALTER TABLE print_jobs ADD COLUMN job_name TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN job_user TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN job_number TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN spool_file_name TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN spool_file_number INTEGER`,
+	`ALTER TABLE print_jobs ADD COLUMN job_system_name TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN spool_created TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN metadata_source TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN separator_fields TEXT`,
+	`UPDATE print_jobs SET title='' WHERE metadata_source IS NULL`,
 }
 
 var ErrNotFound = errors.New("not found")

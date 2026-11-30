@@ -208,7 +208,7 @@ func TestPrinterServiceStoresCapturedSpoolFile(t *testing.T) {
 		}
 	}
 	if len(jobs) != 1 || jobs[0].ByteCount != 571 || jobs[0].DeviceName != "SNUSNU.SVC/01" ||
-		jobs[0].SourceNetID != "SOLNET" || jobs[0].SourceCP != "PRTGUEST" || jobs[0].SourceLU != "S1054504" || jobs[0].Title != "Library List" {
+		jobs[0].SourceNetID != "SOLNET" || jobs[0].SourceCP != "PRTGUEST" || jobs[0].SourceLU != "S1054504" || jobs[0].Title != "" || jobs[0].Spool != nil {
 		t.Fatalf("stored jobs: %+v", jobs)
 	}
 }

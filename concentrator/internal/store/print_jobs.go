@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 )
@@ -12,29 +13,110 @@ const MaxPrintJobBatch = 100
 
 type PrintJob struct {
 	ID, OwnerID, SourceRouterID, SourceNetID, SourceCP, SourceLU string
-	DeviceName, Title                                            string
-	ByteCount, PageCount, CreatedAt                              int64
+	// Title is empty unless Spool supplies one.
+	DeviceName, Title               string
+	ByteCount, PageCount, CreatedAt int64
 	// ViewedAt is when the owner first opened or downloaded the job; 0 is unread.
 	ViewedAt int64
+	// Spool is the IBM i job and spool file metadata, or nil when the file
+	// arrived without a separator page.
+	Spool *PrintSpoolInfo
 }
 
-const printJobColumns = "id,owner_id,source_router_id,source_netid,source_cp,source_lu,device_name,title,byte_count,page_count,created_at,viewed_at"
-const printJobInsertColumns = "id,owner_id,source_router_id,source_netid,source_cp,source_lu,device_name,title,byte_count,page_count,created_at"
+// PrintSpoolSeparator is the metadata source of a job whose details came
+// from the IBM i separator page sent before it.
+const PrintSpoolSeparator = "separator"
+
+// PrintSpoolInfo is what IBM i printed about a spool file on its separator
+// page. Text is kept as printed; an empty field or a FileNumber of 0 was not
+// on the page.
+type PrintSpoolInfo struct {
+	Source                      string
+	JobName, JobUser, JobNumber string
+	FileName                    string
+	FileNumber                  int64
+	JobSystemName               string
+	// Created is the spool file's creation date and time as printed.
+	Created string
+	// Fields is every separator line, in page order.
+	Fields []PrintSpoolField
+}
+
+type PrintSpoolField struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// DisplayTitle is the job's title, or "Untitled print" without one.
+func (j PrintJob) DisplayTitle() string {
+	if j.Title == "" {
+		return "Untitled print"
+	}
+	return j.Title
+}
+
+// QualifiedJob is the IBM i qualified job name, number/user/name, from the
+// parts the separator printed.
+func (i PrintSpoolInfo) QualifiedJob() string {
+	var parts []string
+	for _, part := range []string{i.JobNumber, i.JobUser, i.JobName} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+const printJobColumns = "id,owner_id,source_router_id,source_netid,source_cp,source_lu,device_name,title,byte_count,page_count,created_at,viewed_at," +
+	"metadata_source,job_name,job_user,job_number,spool_file_name,spool_file_number,job_system_name,spool_created,separator_fields"
+const printJobInsertColumns = "id,owner_id,source_router_id,source_netid,source_cp,source_lu,device_name,title,byte_count,page_count,created_at," +
+	"metadata_source,job_name,job_user,job_number,spool_file_name,spool_file_number,job_system_name,spool_created,separator_fields"
 
 func scanPrintJob(row interface{ Scan(...any) error }) (PrintJob, error) {
 	var job PrintJob
-	err := row.Scan(&job.ID, &job.OwnerID, &job.SourceRouterID, &job.SourceNetID, &job.SourceCP, &job.SourceLU, &job.DeviceName, &job.Title, &job.ByteCount, &job.PageCount, &job.CreatedAt, &job.ViewedAt)
+	var source, jobName, jobUser, jobNumber, fileName, systemName, created, fields sql.NullString
+	var fileNumber sql.NullInt64
+	err := row.Scan(&job.ID, &job.OwnerID, &job.SourceRouterID, &job.SourceNetID, &job.SourceCP, &job.SourceLU, &job.DeviceName, &job.Title, &job.ByteCount, &job.PageCount, &job.CreatedAt, &job.ViewedAt,
+		&source, &jobName, &jobUser, &jobNumber, &fileName, &fileNumber, &systemName, &created, &fields)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PrintJob{}, ErrNotFound
 	}
-	return job, err
+	if err != nil || !source.Valid {
+		return job, err
+	}
+	job.Spool = &PrintSpoolInfo{Source: source.String, JobName: jobName.String, JobUser: jobUser.String, JobNumber: jobNumber.String, FileName: fileName.String,
+		FileNumber: fileNumber.Int64, JobSystemName: systemName.String, Created: created.String}
+	if fields.Valid && fields.String != "" {
+		if err = json.Unmarshal([]byte(fields.String), &job.Spool.Fields); err != nil {
+			return PrintJob{}, err
+		}
+	}
+	return job, nil
 }
+
+func nullText(s string) sql.NullString { return sql.NullString{String: s, Valid: s != ""} }
 
 func (s *Store) InsertPrintJob(ctx context.Context, job PrintJob) error {
 	if job.ID == "" || job.OwnerID == "" || job.SourceRouterID == "" || job.SourceNetID == "" || job.SourceCP == "" || job.SourceLU == "" || job.DeviceName == "" || job.ByteCount <= 0 || job.PageCount < 0 || job.CreatedAt <= 0 {
 		return errors.New("invalid print job")
 	}
-	_, err := s.Exec(ctx, "INSERT INTO print_jobs ("+printJobInsertColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?)", job.ID, job.OwnerID, job.SourceRouterID, job.SourceNetID, job.SourceCP, job.SourceLU, job.DeviceName, job.Title, job.ByteCount, job.PageCount, job.CreatedAt)
+	var source, jobName, jobUser, jobNumber, fileName, systemName, created, fields sql.NullString
+	var fileNumber sql.NullInt64
+	if info := job.Spool; info != nil {
+		if info.Source == "" || info.FileNumber < 0 {
+			return errors.New("invalid print job metadata")
+		}
+		source, jobName, jobUser, jobNumber, fileName = nullText(info.Source), nullText(info.JobName), nullText(info.JobUser), nullText(info.JobNumber), nullText(info.FileName)
+		systemName, created = nullText(info.JobSystemName), nullText(info.Created)
+		fileNumber = sql.NullInt64{Int64: info.FileNumber, Valid: info.FileNumber > 0}
+		encoded, err := json.Marshal(info.Fields)
+		if err != nil {
+			return err
+		}
+		fields = sql.NullString{String: string(encoded), Valid: true}
+	}
+	_, err := s.Exec(ctx, "INSERT INTO print_jobs ("+printJobInsertColumns+") VALUES("+placeholders(20)+")", job.ID, job.OwnerID, job.SourceRouterID, job.SourceNetID, job.SourceCP, job.SourceLU, job.DeviceName, job.Title, job.ByteCount, job.PageCount, job.CreatedAt,
+		source, jobName, jobUser, jobNumber, fileName, fileNumber, systemName, created, fields)
 	return err
 }
 
@@ -51,8 +133,12 @@ func (s *Store) ListPrintJobs(ctx context.Context, ownerID, search string, limit
 		return nil, errors.New("print search is too long")
 	}
 	pattern := "%" + strings.ToLower(search) + "%"
-	query := "SELECT " + printJobColumns + " FROM print_jobs WHERE owner_id=? AND (LOWER(title) LIKE ? OR LOWER(source_netid||'.'||source_lu) LIKE ? OR LOWER(device_name) LIKE ?) ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?"
-	rows, err := s.DB.QueryContext(ctx, s.Q(query), ownerID, pattern, pattern, pattern, limit, offset)
+	// The spool file name and the job are searched on their own as well as
+	// through the title; the job matches as number/user/name.
+	query := "SELECT " + printJobColumns + " FROM print_jobs WHERE owner_id=? AND (LOWER(title) LIKE ? OR LOWER(source_netid||'.'||source_lu) LIKE ? OR LOWER(device_name) LIKE ?" +
+		" OR LOWER(COALESCE(spool_file_name,'')) LIKE ? OR LOWER(COALESCE(job_number,'')||'/'||COALESCE(job_user,'')||'/'||COALESCE(job_name,'')) LIKE ?)" +
+		" ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?"
+	rows, err := s.DB.QueryContext(ctx, s.Q(query), ownerID, pattern, pattern, pattern, pattern, pattern, limit, offset)
 	if err != nil {
 		return nil, err
 	}

@@ -184,8 +184,8 @@ func TestReplayCapturedExchanges(t *testing.T) {
 				if len(file) != tc.sizes[i] || err != nil || len(pages) == 0 {
 					t.Fatalf("file %d: %d bytes, %d pages, %v", i, len(file), len(pages), err)
 				}
-				if i == 0 && tc.title != "" && !strings.Contains(printer.PrintFileTitle(pages), tc.title) {
-					t.Fatalf("file title %q lacks %q", printer.PrintFileTitle(pages), tc.title)
+				if i == 0 && tc.title != "" && !strings.Contains(strings.Join(pages[0].Lines(), "\n"), tc.title) {
+					t.Fatalf("file lacks %q", tc.title)
 				}
 			}
 			if c.DeviceName() != "SNUSNU.SVC/01" {
