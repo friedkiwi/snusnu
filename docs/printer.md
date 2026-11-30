@@ -92,10 +92,11 @@ confirm parameters on other releases.
 
 To stop, end the writer (`ENDWTR SVCPRT01`). `ENDMOD RMTLOCNAME(SVC)
 DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)` resets the mode; the concentrator
-accepts the reset (the CNOS IBM i sends was captured live), ends its
-controller session and keeps the link, so a later `STRMOD` should bring the
-printer back; that restart has been tested against the captured records but
-not yet on a live system. Varying `LLCPRT` off and on also works.
+accepts the reset, ends its controller session and keeps the link and the
+printer's device session, so a later `STRMOD` brings the printer back; IBM i
+reuses the existing device session for the next file. (That restart is
+replayed from a live capture in the tests; its corrected form awaits a live
+rerun.) Varying `LLCPRT` off and on also works.
 
 ## Troubleshooting
 

@@ -1596,7 +1596,33 @@ drain bytes `02 10`), captured on circuit
 circuit, after which IBM i reported *Mode QRMTWSC already started* until
 `LLCPRT` was varied off and on. The production controller accepts the reset
 with a positive reply, ends its controller session and waits for the next
-`STRMOD`; this is tested against the captured records but not yet live.
+`STRMOD`.
+
+The first live production run (`qa-prod.log`, `router-prod.log`, circuit
+`52c946de-d42e-473c-88f2-ebef44fcb2c1`) stored a 571-byte and a 9879-byte
+file, then exposed three faults around `ENDMOD`/`STRMOD`:
+
+- Our UNBIND carried three zero bytes before the FQPCID; IBM i's own UNBIND
+  carries four. V5R4 answered every such UNBIND, including the source
+  `SNASVCMG` UNBIND of all earlier successful runs, with a negative
+  response, sense `10020000` (RU length error). The controller now sends
+  IBM i's form and treats any response as ending the session.
+- The reset arrived on a management session at addresses 02/02, because the
+  device session held 01/02. IBM i kept that device session across the
+  reset and, after the new controller session and PSID exchange, sent the
+  next file's inner LU 4 BIND on it (sequence `0014`) without a new device
+  BIND or Attach. The controller had dropped the device state at the reset
+  and ignored the BIND. A CNOS reset only drains the mode, so the controller
+  now keeps each session, and the device session's printer state, until that
+  session is UNBINDed. An inner UNBIND or BIND also clears any inner IPR
+  owed to the previous LU 4 session.
+- The host's `D822` controller status record opens an outer chain whose last
+  element is the Request PSID `D824`; it is now accepted without a reply
+  instead of being logged as unknown.
+
+`sna/services/printer/rws/testdata/v5r4_llc_endmod.txt` replays that run up
+to the new LU 4 BIND, and a test continues it with the BIND and a further
+file. The corrected UNBIND and the post-`STRMOD` printing await a live rerun.
 
 Remaining work: repeat the acceptance over AnyNet, and confirm the
 `ENDMOD`/`STRMOD` restart on a live system.

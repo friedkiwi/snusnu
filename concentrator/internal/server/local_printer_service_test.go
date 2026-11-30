@@ -51,6 +51,11 @@ func loadPrinterFixture(t *testing.T, name string) []printerFixtureStep {
 			}
 			steps = append(steps, printerFixtureStep{at: time.Date(2026, 11, 30, at.Hour(), at.Minute(), at.Second(), 0, time.UTC), in: data})
 		} else {
+			// The probe's UNBIND lacked one zero byte before the FQPCID (V5R4
+			// rejected it); the controller sends IBM i's own form.
+			if len(data) > 15 && data[0] == 0x2f && bytes.Equal(data[6:15], []byte{0x6b, 0x80, 0, 0x32, 1, 0, 0, 0, 0x60}) {
+				data = append(append(append([]byte(nil), data[:14]...), 0), data[14:]...)
+			}
 			steps[len(steps)-1].out = append(steps[len(steps)-1].out, data)
 		}
 	}

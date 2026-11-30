@@ -194,12 +194,14 @@ func (c *Controller) Receive(data []byte) ([][]byte, error) {
 				err = c.hostManagement(data)
 			case p.RH[0]&0xe0 == 0x60 && len(p.RU) > 0 && p.RU[0] == 0x32:
 				err = c.unbind(p)
+			case c.phase == ControllerActive || c.deviceSession(p):
+				// The host's device session outlives a CNOS reset and the
+				// controller session, so its records are served in any phase.
+				err = c.controllerActive(data, p)
 			case c.phase == AwaitHostManagement:
 				c.ignore("record outside a session", data)
-			case c.phase < ControllerActive:
-				err = c.sourceSetup(data)
 			default:
-				err = c.controllerActive(data, p)
+				err = c.sourceSetup(data)
 			}
 		}
 	}
@@ -427,10 +429,11 @@ func (c *Controller) sourceSetup(data []byte) error {
 			c.ignore("record before BIS reply", data)
 			return nil
 		}
-		unbind := []byte{0x2f, 0, sourceDAF, sourceOAF, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0}
-		c.emit(append(unbind, c.fqpcid...))
+		c.emit(unbindRequest(sourceDAF, sourceOAF, c.fqpcid))
 		c.phase = AwaitSourceUnbindResponse
 	case AwaitSourceUnbindResponse:
+		// Any response ends the session; V5R4 answered the earlier,
+		// one-byte-short UNBIND negatively (sense 10020000).
 		if len(data) < 10 || data[6] != 0xeb || data[7]&0xef != 0x80 || data[2] != sourceOAF || data[3] != sourceDAF ||
 			(data[9] != 0x32 && data[len(data)-1] != 0x32) {
 			c.ignore("record before source UNBIND response", data)
@@ -525,6 +528,9 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 	switch {
 	case lu62.IsPacingResponse(data):
 		return nil
+	case controllerSession(p) && c.phase != ControllerActive:
+		c.ignore("controller-session record", data)
+		return nil
 	case p.TH[0]&1 != 0 && p.RH == [3]byte{0x4b, 0x80, 0} && len(p.RU) == 5 && p.RU[0] == 0xc9:
 		// SIGNAL (C9 0001 0001 from the writer): positive response.
 		return c.emitFID2(piu.FID2{TH: [6]byte{p.TH[0], p.TH[1], p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0xcb, 0x80, 0}})
@@ -536,9 +542,15 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		c.ignore("response", data)
 		return nil
 	}
+	if controllerSession(p) && len(p.RU) >= 4 && p.RU[2] == 0xd8 && p.RU[3] == 0x22 &&
+		int(p.RU[0])<<8|int(p.RU[1]) == len(p.RU) {
+		// The host's D822 controller status record (date, time, system
+		// name) opens an outer chain whose last element is the D824 that
+		// follows. It needs no reply of its own.
+		return nil
+	}
 	inner, err := printer.ParseControllerDeviceGDS(p.RU)
 	if err != nil {
-		// The controller session also carries a D822 clock record at setup.
 		c.ignore("non-D824 record", data)
 		return nil
 	}
@@ -576,7 +588,8 @@ func (c *Controller) deviceBind(data []byte, p piu.FID2) error {
 
 // unbind positively answers a host UNBIND for any session other than the
 // management session. Ending the device session drops its printer state;
-// ending the controller session restarts the exchange at the next STRMOD.
+// ending the controller session restarts the exchange at the next STRMOD
+// but keeps the device session.
 func (c *Controller) unbind(p piu.FID2) error {
 	switch {
 	case c.deviceSession(p):
@@ -591,25 +604,34 @@ func (c *Controller) unbind(p piu.FID2) error {
 
 // endMode follows an accepted CNOS reset (ENDMOD): this controller is the
 // source of the QRMTWSC controller session, so it ends that session and
-// its own source management session if one is still bound. The host ends
-// the device session it bound. A later STRMOD restarts the exchange.
+// its own source management session if one is still bound. A reset only
+// drains the mode: V5R4 keeps the device session it bound and, after the
+// next STRMOD and PSID exchange, sends a new LU 4 BIND on it. That session
+// and its printer state therefore survive until the host UNBINDs it.
 func (c *Controller) endMode() {
 	switch {
 	case c.phase >= AwaitControllerBindResponse && c.controllerID != nil:
-		unbind := []byte{0x2f, 0, 1, 2, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0}
-		c.emit(append(unbind, c.controllerID...))
+		c.emit(unbindRequest(1, 2, c.controllerID))
 	case c.phase >= AwaitSourceBindResponse && c.phase < AwaitSourceUnbindResponse:
-		unbind := []byte{0x2f, 0, sourceDAF, sourceOAF, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0}
-		c.emit(append(unbind, c.fqpcid...))
+		c.emit(unbindRequest(sourceDAF, sourceOAF, c.fqpcid))
 	}
 	c.restart()
 }
 
+// unbindRequest builds a normal UNBIND (type 01) for a session this
+// controller bound, in the form IBM i itself sends: four zero bytes, then
+// the session's FQPCID.
+func unbindRequest(daf, oaf byte, fqpcid []byte) []byte {
+	return append([]byte{0x2f, 0, daf, oaf, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0, 0}, fqpcid...)
+}
+
 // restart returns to AwaitHostManagement, keeping any host management
-// session in progress and the pending output.
+// session in progress, the host's device session with its printer state,
+// and the pending output.
 func (c *Controller) restart() {
-	c.resetDevice()
-	*c = Controller{cfg: c.cfg, out: c.out, files: c.files, management: c.management, managementTH: c.managementTH}
+	*c = Controller{cfg: c.cfg, out: c.out, files: c.files, management: c.management, managementTH: c.managementTH,
+		deviceBound: c.deviceBound, deviceTH: c.deviceTH, deviceAttached: c.deviceAttached, device: c.device,
+		inChain: c.inChain, owedIPR: c.owedIPR, fileBytes: c.fileBytes}
 }
 
 func (c *Controller) resetDevice() {
@@ -819,6 +841,9 @@ func (c *Controller) printerControl(p piu.FID2, inner printer.LU4PIU) error {
 		// UNBIND or DACTLU ends the host's file; it is not complete.
 		c.discardFile()
 	}
+	// Session control resets inner pacing: an IPR owed to the old LU 4
+	// session must not be sent on its successor.
+	c.owedIPR = nil
 	responseBytes, err := c.device.Prepare(encoded)
 	if err != nil {
 		return err

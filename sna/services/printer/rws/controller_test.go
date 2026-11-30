@@ -49,7 +49,7 @@ func loadExchange(t *testing.T, name string) []step {
 			at = time.Date(2026, 11, 30, at.Hour(), at.Minute(), at.Second(), 0, time.UTC)
 			steps = append(steps, step{line: n, at: at, in: data})
 		case fields[0] == "C" && len(fields) == 2 && len(steps) != 0:
-			steps[len(steps)-1].out = append(steps[len(steps)-1].out, data)
+			steps[len(steps)-1].out = append(steps[len(steps)-1].out, correctedCapture(data))
 		default:
 			t.Fatalf("%s:%d: malformed fixture line", name, n)
 		}
@@ -60,12 +60,23 @@ func loadExchange(t *testing.T, name string) []step {
 	return steps
 }
 
-// randomFrom returns the random bytes the controller consumed in a capture:
-// the source SNASVCMG BIND instance, four token bytes, and the controller
-// BIND PCID, both recovered from the FQPCIDs of the captured BINDs.
+// correctedCapture applies the one deliberate change from the captured
+// controller output: the QA probe sent its UNBIND with three zero bytes
+// before the FQPCID, which V5R4 rejected with sense 10020000. The
+// controller now sends four, as IBM i does.
+func correctedCapture(data []byte) []byte {
+	if len(data) > 15 && data[0] == 0x2f && bytes.Equal(data[6:15], []byte{0x6b, 0x80, 0, 0x32, 1, 0, 0, 0, 0x60}) {
+		return append(append(append([]byte(nil), data[:14]...), 0), data[14:]...)
+	}
+	return data
+}
+
+// randomFrom returns the random bytes the controller consumed in a capture,
+// in order: for each source SNASVCMG BIND its instance and four token bytes,
+// and for each controller BIND its PCID, recovered from their FQPCIDs.
 func randomFrom(t *testing.T, steps []step) []byte {
 	t.Helper()
-	var instance, pcid []byte
+	var random []byte
 	for _, s := range steps {
 		for _, out := range s.out {
 			if len(out) < 10 || out[0] != 0x2f || out[6] != 0x6b || out[9] != 0x31 {
@@ -75,17 +86,16 @@ func randomFrom(t *testing.T, steps []step) []byte {
 			if err != nil {
 				t.Fatal(err)
 			}
+			random = append(random, fq[2:10]...)
 			if out[2] == sourceDAF {
-				instance = fq[2:10]
-			} else {
-				pcid = fq[2:10]
+				random = append(random, 1, 2, 3, 4)
 			}
 		}
 	}
-	if instance == nil || pcid == nil {
+	if len(random) < 20 {
 		t.Fatal("capture lacks controller BINDs")
 	}
-	return append(append(append([]byte(nil), instance...), 1, 2, 3, 4), pcid...)
+	return random
 }
 
 type testSpool struct {
@@ -350,7 +360,8 @@ func TestCNOSResetEndsModeWithoutFailure(t *testing.T) {
 	runManagement(c, 2)
 
 	// With the printer active (and mid-file), the controller also ends the
-	// controller session it bound and drops the partial file.
+	// controller session it bound. The device session and its partial file
+	// survive the reset until IBM i UNBINDs that session.
 	var cut int
 	for i, s := range steps {
 		if bytes.Contains(s.in, []byte{0xd8, 0x24, 0x3c, 0xc1, 0x02}) {
@@ -367,11 +378,14 @@ func TestCNOSResetEndsModeWithoutFailure(t *testing.T) {
 	if err != nil || len(out) != 3 || out[2][0] != 0x2f || out[2][2] != 1 || out[2][3] != 2 || out[2][9] != 0x32 {
 		t.Fatalf("active reset: %x %v", out, err)
 	}
-	if spool.discards != 1 || c.Phase() != AwaitHostManagement {
+	if spool.discards != 0 || len(spool.current) == 0 || c.Phase() != AwaitHostManagement {
 		t.Fatalf("active reset: discards=%d phase=%s", spool.discards, c.Phase())
 	}
 	// IBM i ends the device session it bound; the controller agrees.
 	expectOut(t, c, mustHex(t, "2d00010200006b80003201"), mustHex(t, "2d0002010000eb800032"))
+	if spool.discards != 1 {
+		t.Fatalf("device UNBIND kept the partial file: discards=%d", spool.discards)
+	}
 	// A later STRMOD starts the exchange again from the source CNOS.
 	ipr := []byte{0x2d, 0, 3, 1, 0, 0, 0x83, 1, 0}
 	expectOut(t, c, []byte{0x2c, 0, 1, 3, 0, 0, 0x83, 1, 0})
@@ -391,5 +405,28 @@ func TestRejectsUnauthenticatedManagementBind(t *testing.T) {
 	steps := loadExchange(t, "v5r4_llc_minimal.txt")
 	if _, err := c.Receive(steps[0].in); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("BIND from another LU: %v", err)
+	}
+}
+
+// After the writer's inner UNBIND, ENDMOD and STRMOD (production run on
+// 2026-11-30), V5R4 kept its device session and sent the next file's LU 4
+// BIND on it, without a new device BIND or Attach.
+func TestEndModKeepsDeviceSessionForNextFile(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_endmod.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "endmod", c, now, steps)
+	if c.Phase() != ControllerActive || len(spool.files) != 2 || len(spool.files[0]) != 571 || len(spool.files[1]) != 9879 {
+		t.Fatalf("after STRMOD: phase=%s files=%d", c.Phase(), len(spool.files))
+	}
+	grant := mustHex(t, "2c0002010000830100")
+	expectOut(t, c, mustHex(t, "2c00010200140391200023d8243dc16b800031000707b0b010810007b7b7000004c000000000000000000000"), grant,
+		mustHex(t, "2c00020100140391200023d8243dc1eb800031000707b0b010810007b7b7000004c000000000000000000000"))
+	expectOut(t, c, mustHex(t, "2d00010280004b8000c900010001"), mustHex(t, "2d0002018000cb8000"))
+	expectOut(t, c, mustHex(t, "2c0001020015039120000bd8243cc1038100c10c"), grant, mustHex(t, "2c00020100150391200009d8243cc1838100"))
+	expectOut(t, c, mustHex(t, "2c0001020016039120000bd8243cc1029000c1c2"), grant, mustHex(t, "2c00020100160391200005d82302"))
+	expectOut(t, c, mustHex(t, "2c0001020017039120000ad8243cc10180000c"), grant, mustHex(t, "2c00020100170391200009d8243cc1838000"))
+	if len(spool.files) != 3 || !bytes.Equal(spool.files[2], []byte{0xc1, 0x0c, 0xc1, 0xc2, 0x0c}) {
+		t.Fatalf("file after ENDMOD/STRMOD: %x", spool.files)
 	}
 }
