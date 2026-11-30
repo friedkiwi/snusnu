@@ -48,7 +48,7 @@ type printerProbeCircuit struct {
 	psidRequestTH           [6]byte
 	nmvtSequence            uint16
 	controllerSequence      uint16
-	spool                   probePrinterSpool
+	spool                   printerSpool
 }
 
 type localPrinterProbe struct {
@@ -1214,7 +1214,7 @@ func (p *localPrinterProbe) printerDeviceInformation(id string, c *printerProbeC
 				return err
 			}
 			if printer.EndsPrintFile(inner) {
-				return c.spool.finish(context.Background(), p.hub.a, c.source)
+				return c.spool.finish(context.Background(), p.hub.a, c.source, "SNUPRT01")
 			}
 			return nil
 		})

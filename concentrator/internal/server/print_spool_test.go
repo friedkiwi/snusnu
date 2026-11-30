@@ -101,7 +101,7 @@ func TestPrinterSpoolPublishesOnlyAfterCompleteTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := LocalPeer{RouterID: store.RandomUUID(), OwnerID: owner, NetID: "PEERNET", CP: "HOST", LU: "PRT1"}
-	var spool probePrinterSpool
+	var spool printerSpool
 	t.Cleanup(spool.close)
 	first := []byte{0x34, 0xc4, 1, 0xc1}
 	last := []byte{0xc2, 0xc3, 0x0c}
@@ -115,7 +115,7 @@ func TestPrinterSpoolPublishesOnlyAfterCompleteTurn(t *testing.T) {
 	if err := spool.append(a.printDir, last); err != nil {
 		t.Fatal(err)
 	}
-	if err := spool.finish(context.Background(), a, source); err != nil {
+	if err := spool.finish(context.Background(), a, source, "SNUPRT01"); err != nil {
 		t.Fatal(err)
 	}
 	jobs, err = a.DB.ListPrintJobs(context.Background(), owner, "", 50, 0)

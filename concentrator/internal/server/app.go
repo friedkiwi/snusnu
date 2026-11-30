@@ -46,6 +46,7 @@ type App struct {
 	client            *http.Client
 	hub               *routerHub
 	printerProbe      *localPrinterProbe
+	printerService    *localPrinterService
 	maintenance       *maintenanceManager
 	circuitHistory    *dynamicQueue[circuitHistoryRecord]
 	routerLogs        *dynamicQueue[store.LogEntry]

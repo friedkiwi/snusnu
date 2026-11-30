@@ -53,14 +53,23 @@ func newLocalSNAService(h *routerHub) *localSNAService {
 }
 
 // StartLocalSNA publishes the concentrator's registered services for the
-// lifetime of ctx. Call it before accepting router connections.
+// lifetime of ctx. Call it before accepting router connections. SVC is the
+// 5494 controller LU that an IBM i remote workstation controller targets;
+// PRINTER is accepted as an alias for its management session.
 func (a *App) StartLocalSNA(ctx context.Context) error {
 	aping := newLocalSNAService(a.hub)
-	return a.hub.registerLocalServices(ctx, localService{
-		LU: "PING", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2},
-		AcceptSource: func(route *wire.RouteExport, _ wire.CircuitProfile) bool { return sourceLUSupports62(route) },
-		Handle:       aping.handle,
-	})
+	printers := newLocalPrinterService(a.hub)
+	a.printerService = printers
+	removeStalePrinterSpools(a.printDir)
+	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
+		return profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC && sourceLUSupports62(route)
+	}
+	return a.hub.registerLocalServices(ctx,
+		localService{LU: "PING", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2},
+			AcceptSource: func(route *wire.RouteExport, _ wire.CircuitProfile) bool { return sourceLUSupports62(route) },
+			Handle:       aping.handle},
+		localService{LU: "PRINTER", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle},
+		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle})
 }
 
 // StartLocalSNAPrinterProbe is for the QA binary's wire investigation. It
