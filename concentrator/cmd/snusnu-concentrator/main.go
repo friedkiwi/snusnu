@@ -83,7 +83,11 @@ func run() (runErr error) {
 	if err != nil || len(key) != 32 {
 		return errors.New("SNUSNU_MFA_KEY must be 64 hex characters")
 	}
-	app, err := server.NewApp(db, server.Config{Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
+	printRetention, printRetentionMax, err := server.ParsePrintRetention(os.Getenv("SNUSNU_PRINT_RETENTION_DAYS"), os.Getenv("SNUSNU_PRINT_RETENTION_MAX_DAYS"))
+	if err != nil {
+		return err
+	}
+	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
 	if err != nil {
 		return err
 	}

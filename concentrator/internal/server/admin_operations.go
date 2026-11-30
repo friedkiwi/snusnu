@@ -57,6 +57,11 @@ func newMaintenanceManager(a *App) *maintenanceManager {
 			return fmt.Sprintf("Deleted %d expired SNA circuit summaries.", n), err
 		},
 	}
+	m.tasks["print-retention"] = maintenanceDefinition{
+		Name: "print-retention", Title: "Print retention", Schedule: "Hourly and at startup",
+		Description: "Delete print jobs older than each owner's retention, with their spool files, and spool files that have no job.",
+		Run:         a.printRetentionTask,
+	}
 	return m
 }
 
@@ -69,6 +74,7 @@ func (a *App) StartMaintenance(ctx context.Context) {
 		a.workerCancel = cancel
 		schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 		a.schedulerCancel = schedulerCancel
+		a.cleanPrintStoreAtStartup(schedulerCtx)
 		a.startCircuitHistoryWriter(workerCtx)
 		a.startRouterLogWriter(workerCtx)
 		a.workersWG.Add(1)

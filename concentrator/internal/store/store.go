@@ -299,7 +299,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	for i, statements := range [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12} {
+	for i, statements := range [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13} {
 		version := i + 1
 		var found int
 		err := s.DB.QueryRowContext(ctx, s.Q("SELECT version FROM schema_migrations WHERE version=?"), version).Scan(&found)
@@ -418,6 +418,15 @@ var schemaV11 = []string{
 var schemaV12 = []string{
 	`CREATE TABLE print_jobs (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, source_router_id TEXT NOT NULL, source_netid TEXT NOT NULL, source_cp TEXT NOT NULL, source_lu TEXT NOT NULL, device_name TEXT NOT NULL, title TEXT NOT NULL, byte_count BIGINT NOT NULL, page_count BIGINT NOT NULL, created_at BIGINT NOT NULL)`,
 	`CREATE INDEX idx_print_jobs_owner_time ON print_jobs(owner_id,created_at DESC,id DESC)`,
+}
+
+// schemaV13 adds print-job read state and each user's print retention
+// choice: 0 follows the concentrator default, -1 keeps jobs until deleted,
+// and a positive value is a number of days.
+var schemaV13 = []string{
+	`ALTER TABLE print_jobs ADD COLUMN viewed_at BIGINT NOT NULL DEFAULT 0`,
+	`CREATE INDEX idx_print_jobs_owner_viewed ON print_jobs(owner_id,viewed_at)`,
+	`ALTER TABLE users ADD COLUMN print_retention_days INTEGER NOT NULL DEFAULT 0`,
 }
 
 var ErrNotFound = errors.New("not found")

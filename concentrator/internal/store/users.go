@@ -86,41 +86,56 @@ func (s *Store) SetUserRole(ctx context.Context, actorID, targetID, role string)
 // DeleteUser retires server-owned address assignments before removing the
 // account. Other account-owned records cascade through their foreign keys.
 func (s *Store) DeleteUser(ctx context.Context, userID string) error {
+	_, err := s.DeleteUserWithPrintJobs(ctx, userID)
+	return err
+}
+
+// DeleteUserWithPrintJobs deletes the account like DeleteUser and returns the
+// IDs of the print jobs its cascade removed, so the caller can delete their
+// spool files.
+func (s *Store) DeleteUserWithPrintJobs(ctx context.Context, userID string) ([]string, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	// Serialize admin deletion checks across both supported databases.
 	if _, err = tx.ExecContext(ctx, "UPDATE users SET role=role WHERE role='admin'"); err != nil {
-		return err
+		return nil, err
 	}
 	var role string
 	if err = tx.QueryRowContext(ctx, s.Q("SELECT role FROM users WHERE id=?"), userID).Scan(&role); err != nil {
-		return err
+		return nil, err
 	}
 	if role == "admin" {
 		var count int
 		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE role='admin'").Scan(&count); err != nil {
-			return err
+			return nil, err
 		}
 		if count <= 1 {
-			return ErrLastAdmin
+			return nil, ErrLastAdmin
 		}
 	}
 	if _, err = tx.ExecContext(ctx, s.Q("UPDATE managed_cp_addresses SET enabled=0,retired_at=? WHERE owner_id=? AND retired_at=0"), Now(), userID); err != nil {
-		return err
+		return nil, err
+	}
+	printJobs, err := printJobIDs(ctx, tx, s.Q("SELECT id FROM print_jobs WHERE owner_id=?"), userID)
+	if err != nil {
+		return nil, err
 	}
 	result, err := tx.ExecContext(ctx, s.Q("DELETE FROM users WHERE id=?"), userID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if n != 1 {
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return printJobs, nil
 }

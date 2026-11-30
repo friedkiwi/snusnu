@@ -94,7 +94,12 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request, u store.User, s s
 			keys = append(keys, id)
 		}
 	}
-	a.render(w, "settings", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys})
+	retention, err := a.printRetentionView(r.Context(), u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	a.render(w, "settings", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "PrintRetention": retention})
 }
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(r.FormValue("current_password"))) != nil {

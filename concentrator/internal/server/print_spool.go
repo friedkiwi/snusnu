@@ -95,6 +95,10 @@ func (a *App) readPrintJob(ctx context.Context, ownerID, id string) (store.Print
 		return store.PrintJob{}, nil, store.ErrNotFound
 	}
 	file, err := os.Open(filepath.Join(a.printDir, job.ID+".scs"))
+	if errors.Is(err, os.ErrNotExist) {
+		// Deleted between the row lookup and the open.
+		return store.PrintJob{}, nil, store.ErrNotFound
+	}
 	if err != nil {
 		return store.PrintJob{}, nil, err
 	}
