@@ -7,3 +7,6 @@
 .env.*
 *.pem
 *.key
+
+# Local research and lab notes (not published)
+/research/
