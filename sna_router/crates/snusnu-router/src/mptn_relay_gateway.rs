@@ -235,13 +235,12 @@ impl<P: RoutePort> RelayGateway<P> {
                         }
                         self.cp.confirm_sent(&reply)?;
                     }
+                    self.complete_local_link()?;
                 }
-                RouterEvent::Ready => {
-                    self.cp.receive_link_ready()?;
-                    self.native.on_peer_ready()?;
-                    self.link_ready = true;
-                    tracing::info!("MPTN relay native link ready");
-                }
+                // The QA probe announces LinkReady itself; the production
+                // printer service waits for the DLC owner's LinkReady.
+                RouterEvent::Ready if self.link_ready => {}
+                RouterEvent::Ready => self.complete_local_link()?,
                 RouterEvent::Unit(RoutedUnit::SnaInformation(piu)) => {
                     self.native_information(listener, &piu)?;
                 }
@@ -255,6 +254,20 @@ impl<P: RoutePort> RelayGateway<P> {
                 RouterEvent::ManagedMac(_) => {}
             }
         }
+        Ok(())
+    }
+
+    /// The router owns this virtual link, as the LLC port owns LLC2 on a
+    /// native route: once XID3 activation completes it reports LinkReady
+    /// to the concentrator itself and releases PIUs held until then.
+    fn complete_local_link(&mut self) -> io::Result<()> {
+        if self.link_ready || !self.cp.xid_ready() {
+            return Ok(());
+        }
+        self.cp.receive_link_ready()?;
+        self.native.on_peer_ready()?;
+        self.link_ready = true;
+        tracing::info!("MPTN relay native link ready");
         Ok(())
     }
 
@@ -572,13 +585,33 @@ mod tests {
         Address, Connect, Direction, OptionalField, TransportRequirements,
     };
 
-    /// Native side of the concentrator printer probe: a passive secondary
-    /// XID3 station that signals LinkReady after answering one XID while
-    /// already ready, exactly like `local_printer_probe.go`.
+    // XID3 responses of the production 5494 service (`rws.XID`, CP
+    // SNUSNU.SVC, node FFF12346) captured by the relay on 2026-11-30
+    // (router-anynet.log): the answer to the null XID, then to an XID3.
+    const RWS_XID_NULL_REPLY: &str = "0405bf3249fff123460000b08800000000000001010b400005d80000000001000e0bf4e2d5e4e2d5e44be2e5c30e04f7e2e5c3101700161101130012f5f4f9f4f0f0f2f0f0f0f0f0f0f0f0f1";
+    const RWS_XID_REPLY: &str = "0405bf3249fff123460000b08400000000000001010b400005d80000000001000e0bf4e2d5e4e2d5e44be2e5c30e04f7e2e5c3101700161101130012f5f4f9f4f0f0f2f0f0f0f0f0f0f0f0f1";
+
+    enum Responder {
+        /// `local_printer_service.go` with `rws.XID`: Ready after answering
+        /// the first XID3, answers one further XID3, ignores the rest and
+        /// never announces LinkReady; it waits for the DLC owner's.
+        Production { xid_replies: usize },
+        /// `local_printer_probe.go`: announces LinkReady itself after
+        /// answering one XID while already ready.
+        Probe {
+            type1: NativeType1,
+            ready_reply_sent: bool,
+        },
+    }
+
+    /// Native side of the concentrator printer service.
     struct FakeConcentrator {
-        probe: NativeType1,
-        ready_reply_sent: bool,
+        responder: Responder,
+        responder_ready: bool,
+        /// The relay reported LinkReady (`on_peer_ready`).
+        router_link_ready: usize,
         ready: bool,
+        xids_received: usize,
         inbox: VecDeque<RouterEvent>,
         received: Vec<Vec<u8>>,
         completed: usize,
@@ -586,7 +619,11 @@ mod tests {
     }
 
     impl FakeConcentrator {
-        fn new() -> Self {
+        fn production() -> Self {
+            Self::with(Responder::Production { xid_replies: 0 })
+        }
+
+        fn probe() -> Self {
             let xid = LocalLlcProfile {
                 cp_name: "SNUSNU.SVC".into(),
                 station_name: "SVC".into(),
@@ -598,10 +635,19 @@ mod tests {
             }
             .build()
             .unwrap();
-            Self {
-                probe: NativeType1::new(xid).unwrap(),
+            Self::with(Responder::Probe {
+                type1: NativeType1::new(xid).unwrap(),
                 ready_reply_sent: false,
+            })
+        }
+
+        fn with(responder: Responder) -> Self {
+            Self {
+                responder,
+                responder_ready: false,
+                router_link_ready: 0,
                 ready: false,
+                xids_received: 0,
                 inbox: VecDeque::new(),
                 received: Vec::new(),
                 completed: 0,
@@ -617,6 +663,53 @@ mod tests {
         fn take_received(&mut self) -> Vec<Vec<u8>> {
             std::mem::take(&mut self.received)
         }
+
+        fn reply(&mut self, pdu: Vec<u8>) {
+            self.inbox
+                .push_back(RouterEvent::Unit(RoutedUnit::DlcType1(pdu)));
+        }
+
+        fn type1(&mut self, pdu: Vec<u8>) -> io::Result<()> {
+            self.xids_received += 1;
+            match &mut self.responder {
+                Responder::Production { xid_replies } => {
+                    if pdu.len() == 3 {
+                        self.reply(hex(RWS_XID_NULL_REPLY));
+                    } else if *xid_replies < 2 {
+                        *xid_replies += 1;
+                        self.responder_ready = true;
+                        self.reply(hex(RWS_XID_REPLY));
+                    }
+                }
+                Responder::Probe {
+                    type1,
+                    ready_reply_sent,
+                } => {
+                    if *ready_reply_sent {
+                        return Ok(());
+                    }
+                    let was_ready =
+                        type1.phase() == router_core::xid3_activation::Phase::ReadyForSabme;
+                    let reply = type1.on_pdu(&pdu)?;
+                    if let Some(reply) = &reply {
+                        type1.confirm_sent(reply)?;
+                    }
+                    if was_ready {
+                        *ready_reply_sent = true;
+                    }
+                    self.responder_ready =
+                        type1.phase() == router_core::xid3_activation::Phase::ReadyForSabme;
+                    if let Some(reply) = reply {
+                        self.reply(reply.pdu);
+                    }
+                    if was_ready {
+                        self.ready = true;
+                        self.inbox.push_back(RouterEvent::Ready);
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     impl RoutePort for FakeConcentrator {
@@ -628,24 +721,12 @@ mod tests {
         }
         fn send(&mut self, unit: RoutedUnit) -> io::Result<bool> {
             match unit {
-                RoutedUnit::DlcType1(pdu) => {
-                    if self.ready_reply_sent {
-                        return Ok(true);
-                    }
-                    let was_ready =
-                        self.probe.phase() == router_core::xid3_activation::Phase::ReadyForSabme;
-                    if let Some(reply) = self.probe.on_pdu(&pdu)? {
-                        self.probe.confirm_sent(&reply)?;
-                        self.inbox
-                            .push_back(RouterEvent::Unit(RoutedUnit::DlcType1(reply.pdu)));
-                    }
-                    if was_ready {
-                        self.ready_reply_sent = true;
-                        self.ready = true;
-                        self.inbox.push_back(RouterEvent::Ready);
-                    }
-                }
+                RoutedUnit::DlcType1(pdu) => self.type1(pdu)?,
                 RoutedUnit::SnaInformation(piu) => {
+                    assert!(
+                        self.responder_ready,
+                        "SNA information before XID3 activation"
+                    );
                     assert!(self.ready, "information before LinkReady");
                     assert!(piu.len() <= 1496);
                     self.received.push(piu);
@@ -669,6 +750,10 @@ mod tests {
             Ok(())
         }
         fn on_peer_ready(&mut self) -> io::Result<()> {
+            // The production service rejects LinkReady before activation.
+            assert!(self.responder_ready, "link ready before XID3 activation");
+            self.router_link_ready += 1;
+            self.ready = true;
             Ok(())
         }
         fn disconnect(&mut self) -> io::Result<()> {
@@ -834,6 +919,10 @@ mod tests {
 
     impl Lab {
         fn new() -> Self {
+            Self::with(FakeConcentrator::production())
+        }
+
+        fn with(native: FakeConcentrator) -> Self {
             let guest_listener = TcpListener::bind("127.0.0.2:0").unwrap();
             let mut listener = MptnGatewayPort::bind(GatewayConfig {
                 local: "127.0.0.1:0".parse().unwrap(),
@@ -874,7 +963,7 @@ mod tests {
             };
             config.validate().unwrap();
             let gateway = RelayGateway::new(
-                FakeConcentrator::new(),
+                native,
                 config.local_xid().unwrap(),
                 &config.local_cp,
                 &config.peer_cp,
@@ -936,6 +1025,7 @@ mod tests {
             lab.pump(1);
         }
         assert!(lab.gateway.link_ready, "relay XID never reached LinkReady");
+        assert_eq!(lab.native().router_link_ready, 1);
         let address = lab.listener.listener_address().unwrap();
 
         // Guest management and device Connects arrive together.
@@ -1063,5 +1153,37 @@ mod tests {
             assert_eq!(abort.unwrap(), [0, 0, 0, 5, 0x10]);
         }
         assert!(lab.native().downstream_completed >= 8);
+    }
+
+    #[test]
+    fn production_controller_xid_reaches_link_ready_and_releases_held_bind() {
+        let mut lab = Lab::new();
+        let address = lab.listener.listener_address().unwrap();
+        // The guest's Connect may arrive before the link is ready.
+        let mut management = Guest::connect(address);
+        management.send(&guest_connect(MGMT_BIND_RU, 0x44).encode().unwrap());
+        for _ in 0..50 {
+            lab.pump(1);
+        }
+        assert!(lab.gateway.link_ready);
+        // Null XID plus two XID3s; the second completes activation, so
+        // no third XID3 is sent (live: the service ignored it).
+        assert_eq!(lab.native().xids_received, 3);
+        assert_eq!(lab.native().router_link_ready, 1);
+        let bind = lab.native_output(1);
+        assert_eq!(bind[0][..9], hex("2d00010200006b8000")[..]);
+    }
+
+    #[test]
+    fn probe_link_ready_after_local_link_ready_is_ignored() {
+        let mut lab = Lab::with(FakeConcentrator::probe());
+        for _ in 0..50 {
+            lab.pump(1);
+        }
+        assert!(lab.gateway.link_ready);
+        assert_eq!(lab.native().router_link_ready, 1);
+        lab.native().inbox.push_back(RouterEvent::Ready);
+        lab.pump(5);
+        assert_eq!(lab.native().router_link_ready, 1);
     }
 }

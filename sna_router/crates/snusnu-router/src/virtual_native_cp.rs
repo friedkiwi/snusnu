@@ -57,7 +57,7 @@ impl VirtualNativeCp {
         self.type1.peer_name()
     }
 
-    #[cfg(test)]
+    /// Both proceeding XID3s were exchanged and no Type1 send is pending.
     pub(crate) fn xid_ready(&self) -> bool {
         self.pending.is_none() && self.type1.phase() == Phase::ReadyForSabme
     }
@@ -246,6 +246,40 @@ mod tests {
             "SNUSNU.SVC",
         )
         .is_err());
+    }
+
+    #[test]
+    fn virtual_primary_completes_against_captured_production_5494_xid() {
+        fn hex(value: &str) -> Vec<u8> {
+            (0..value.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        // `rws.XID` replies of the production printer service (secondary,
+        // SNUSNU.SVC, 5494 product set ID), captured live on 2026-11-30.
+        let null_reply = hex("0405bf3249fff123460000b08800000000000001010b400005d80000000001000e0bf4e2d5e4e2d5e44be2e5c30e04f7e2e5c3101700161101130012f5f4f9f4f0f0f2f0f0f0f0f0f0f0f0f1");
+        let xid_reply = hex("0405bf3249fff123460000b08400000000000001010b400005d80000000001000e0bf4e2d5e4e2d5e44be2e5c30e04f7e2e5c3101700161101130012f5f4f9f4f0f0f2f0f0f0f0f0f0f0f0f1");
+        let mut virtual_cp = VirtualNativeCp::new(
+            xid("SOLNET.PRTGUEST", Role::Primary, [0x05, 0xd0, 0, 1]),
+            "SOLNET.PRTGUEST",
+            "SNUSNU.SVC",
+        )
+        .unwrap();
+        let null = virtual_cp.prepare_active_null_xid().unwrap();
+        virtual_cp.confirm_sent(&null).unwrap();
+        let first = virtual_cp.receive_type1(&null_reply).unwrap().unwrap();
+        assert_eq!(first[..3], [4, 4, 0xbf]);
+        virtual_cp.confirm_sent(&first).unwrap();
+        assert!(!virtual_cp.xid_ready());
+        assert!(virtual_cp.receive_link_ready().is_err());
+        let second = virtual_cp.receive_type1(&xid_reply).unwrap().unwrap();
+        virtual_cp.confirm_sent(&second).unwrap();
+        // The service sends no LinkReady: the relay reports its own now.
+        assert!(virtual_cp.xid_ready());
+        assert_eq!(virtual_cp.peer_cp(), Some("SNUSNU.SVC"));
+        virtual_cp.receive_link_ready().unwrap();
+        assert!(virtual_cp.ready());
     }
 
     #[test]
