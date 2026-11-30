@@ -1624,5 +1624,20 @@ file, then exposed three faults around `ENDMOD`/`STRMOD`:
 to the new LU 4 BIND, and a test continues it with the BIND and a further
 file. The corrected UNBIND and the post-`STRMOD` printing await a live rerun.
 
-Remaining work: repeat the acceptance over AnyNet, and confirm the
+Over AnyNet, the Rust MPTN relay carries the guest's sessions to the
+production controller on one native circuit. A live run
+(`router-anynet3.log`, 2026-11-30T10:44:41Z) reached the inner ACTLU, but
+V5R4 then asked for 1536-byte inner RUs (`C7 C7` instead of the `B7 B7` it
+uses over LLC). The controller answered `B7 B7` and IBM i sent inner
+`UNBIND 06`, the same failure LLC showed before the BIND was echoed. The
+controller now echoes `C7 C7` and accepts inner RUs up to 1536 bytes. Such a
+`D824` record is 1545 bytes, longer than one 1536-byte outer RU; as in any
+LU 6.2 conversation its two-byte length covers the whole record, which
+continues into the next RU of the same outer chain. The controller assembles
+records across outer chain elements (and splits RUs holding several), and
+the concentrator reassembles FID2 segments (TH mapping field) from the
+relay's 1496-byte BTU and segments any longer reply. These paths are tested
+with synthetic records; the AnyNet print awaits a live rerun.
+
+Remaining work: complete the acceptance over AnyNet, and confirm the
 `ENDMOD`/`STRMOD` restart on a live system.

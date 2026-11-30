@@ -5,9 +5,14 @@ import "errors"
 // ErrLU4 means an encapsulated 5494 LU 4 PIU is malformed or unsupported.
 var ErrLU4 = errors.New("invalid 5494 LU 4 PIU")
 
-// MaxFID3PIUBytes admits the 1408-byte device records negotiated by V5R4.
-// Four bytes remain for the D824 GDS header within a 1536-byte outer RU.
-const MaxFID3PIUBytes = 1532
+// MaxFID3PIUBytes admits a 1536-byte inner RU, which V5R4 negotiates over
+// AnyNet (BIND RU sizes C7/C7); over LLC it asks for 1408 bytes (B7/B7).
+// The D824 GDS around such a PIU is 1545 bytes and so spans two outer RUs.
+const MaxFID3PIUBytes = 5 + 1536
+
+// MaxPrinterRUSize is the largest inner LU 4 RU size code accepted in a
+// printer BIND (C7: 12 x 2^7 = 1536 bytes).
+const MaxPrinterRUSize = 0xc7
 
 // LU4PIU is the FID3 PIU carried inside a 5494 LU 6.2 controller session.
 // The enclosing APPC GDS is deliberately outside this type: its private

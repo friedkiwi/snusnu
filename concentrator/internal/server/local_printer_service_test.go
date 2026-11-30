@@ -15,6 +15,7 @@ import (
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/xid3"
 	"github.com/gorilla/websocket"
 )
@@ -271,5 +272,73 @@ func TestPrinterServiceAdvertisesControllerLUs(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "SNUSNU.PING,SNUSNU.PRINTER,SNUSNU.SVC" {
 		t.Fatalf("service LUs: %v", names)
+	}
+}
+
+// Over AnyNet, V5R4 binds the printer with 1536-byte inner RUs (C7/C7). The
+// relay's 1496-byte BTU then FID2-segments the outer PIU that carries the
+// first 1536 bytes of a 1545-byte D824 record; the record itself spans two
+// outer chain elements.
+func TestPrinterServiceReassemblesAnyNetSegments(t *testing.T) {
+	a := testApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := a.StartLocalSNA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	steps := loadPrinterFixture(t, "v5r4_llc_minimal.txt")
+	b7, c7 := []byte{0x07, 0xb7, 0xb7, 0}, []byte{0x07, 0xc7, 0xc7, 0}
+	for i, s := range steps {
+		if bytes.Contains(s.in, []byte{0xd8, 0x24, 0x3d, 0xc1, 0x6b, 0x80, 0, 0x31}) {
+			steps[i].in = bytes.Replace(s.in, b7, c7, 1)
+			for j := range s.out {
+				steps[i].out[j] = bytes.Replace(s.out[j], b7, c7, 1)
+			}
+			steps = steps[:i+1]
+			break
+		}
+	}
+	var clock atomic.Int64
+	a.printerService.rand = bytes.NewReader(printerFixtureRandom(t, steps))
+	a.printerService.now = func() time.Time { return time.Unix(clock.Load(), 0).UTC() }
+	conn, circuit, owner := openTestPrinterCircuit(t, a, "SVC")
+	activateTestPrinterLink(t, conn, circuit)
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: circuit, AllowanceBytes: 1 << 20}})
+	expect := func(want ...[]byte) {
+		t.Helper()
+		for i, w := range want {
+			if got := readTestPIU(t, conn); !bytes.Equal(got, w) {
+				t.Fatalf("PIU %d:\n got %x\nwant %x", i, got, w)
+			}
+		}
+	}
+	for _, s := range steps {
+		clock.Store(s.at.Unix())
+		sendTestPIU(t, conn, circuit, s.in)
+		expect(s.out...)
+	}
+	if !bytes.Contains(steps[len(steps)-1].out[1], c7[1:3]) {
+		t.Fatal("C7/C7 BIND was not echoed")
+	}
+	scs := bytes.Repeat(append(bytes.Repeat([]byte{0xc1}, 63), 0x15), 24) // 24 lines of 63 characters and NL
+	gds := append([]byte{0x06, 0x09, 0xd8, 0x24, 0x3c, 0xc1, 0x02, 0x91, 0}, scs...)
+	first := append([]byte{0x2c, 0, 1, 2, 0, 4, 0x02, 0x91, 0}, gds[:1536]...)
+	segments, err := piu.Segment(first, 1496)
+	if err != nil || len(segments) != 2 {
+		t.Fatalf("segments: %d %v", len(segments), err)
+	}
+	grant, _ := hex.DecodeString("2c0002010000830100")
+	sendTestPIU(t, conn, circuit, segments[0])
+	sendTestPIU(t, conn, circuit, segments[1])
+	expect(grant)
+	sendTestPIU(t, conn, circuit, append([]byte{0x2c, 0, 1, 2, 0, 5, 0x01, 0x91, 0x20}, gds[1536:]...))
+	ipr, _ := hex.DecodeString("2c00020100050391200009d8243cc1830100")
+	expect(grant, ipr)
+	sendTestPIU(t, conn, circuit, []byte{0x2c, 0, 1, 2, 0, 6, 0x03, 0x91, 0x20, 0, 0x0a, 0xd8, 0x24, 0x3c, 0xc1, 0x01, 0x80, 0, 0x0c})
+	response, _ := hex.DecodeString("2c00020100060391200009d8243cc1838000")
+	expect(grant, response)
+	jobs, err := a.DB.ListPrintJobs(ctx, owner, "", 50, 0)
+	if err != nil || len(jobs) != 1 || jobs[0].ByteCount != 1537 {
+		t.Fatalf("stored jobs: %+v %v", jobs, err)
 	}
 }

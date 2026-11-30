@@ -134,10 +134,12 @@ type Controller struct {
 	deviceTH       [3]byte // device session TH byte 0 without EFI, DAF, OAF
 	deviceAttached bool
 	device         *printer.LU4Device
-	inChain        bool
-	owedIPR        *printer.LU4PIU // inner IPR owed until the host passes the outer turn
-	fileBytes      int
-	files          int
+	// Host GDS records continued from earlier RUs of an outer chain.
+	controllerPartial, devicePartial []byte
+	inChain                          bool
+	owedIPR                          *printer.LU4PIU // inner IPR owed until the host passes the outer turn
+	fileBytes                        int
+	files                            int
 }
 
 func New(cfg Config) (*Controller, error) {
@@ -542,16 +544,76 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		c.ignore("response", data)
 		return nil
 	}
-	if controllerSession(p) && len(p.RU) >= 4 && p.RU[2] == 0xd8 && p.RU[3] == 0x22 &&
-		int(p.RU[0])<<8|int(p.RU[1]) == len(p.RU) {
+	if !controllerSession(p) && !c.deviceSession(p) {
+		c.ignore("request", data)
+		return nil
+	}
+	records, err := c.outerRecords(p)
+	if err != nil {
+		return err
+	}
+	for i, record := range records {
+		// Only the RU's final record sees its change direction.
+		q := p
+		if i < len(records)-1 {
+			q.RH[2] &^= 0x20
+		}
+		if err := c.record(q, record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxRecordBytes bounds one host GDS record: a D824 around the largest
+// inner PIU.
+const maxRecordBytes = printer.MaxFID3PIUBytes + 4
+
+// outerRecords returns the GDS records an outer request RU completes. As in
+// any LU 6.2 conversation, a record's two-byte length includes itself and
+// the record may continue in the following RUs of the same outer chain:
+// with 1536-byte inner RUs (AnyNet) a 1545-byte D824 spans two outer RUs.
+// One RU may also carry several records. A record cannot outlive its chain.
+func (c *Controller) outerRecords(p piu.FID2) ([][]byte, error) {
+	pending := &c.controllerPartial
+	if c.deviceSession(p) {
+		pending = &c.devicePartial
+	}
+	buffer := append(*pending, p.RU...)
+	*pending = nil
+	var records [][]byte
+	for len(buffer) >= 2 {
+		n := int(buffer[0])<<8 | int(buffer[1])
+		if n < 4 || n > maxRecordBytes {
+			return nil, fmt.Errorf("%w: GDS record length %d", ErrProtocol, n)
+		}
+		if len(buffer) < n {
+			break
+		}
+		records = append(records, buffer[:n:n])
+		buffer = buffer[n:]
+	}
+	if len(buffer) != 0 {
+		if p.RH[0]&1 != 0 {
+			return nil, fmt.Errorf("%w: GDS record continues past the end of its outer chain", ErrProtocol)
+		}
+		*pending = append([]byte(nil), buffer...)
+	}
+	return records, nil
+}
+
+// record handles one complete host GDS record from an outer request p (the
+// RU that completed it, whose turn and sequence number replies follow).
+func (c *Controller) record(p piu.FID2, record []byte) error {
+	if controllerSession(p) && record[2] == 0xd8 && record[3] == 0x22 {
 		// The host's D822 controller status record (date, time, system
 		// name) opens an outer chain whose last element is the D824 that
 		// follows. It needs no reply of its own.
 		return nil
 	}
-	inner, err := printer.ParseControllerDeviceGDS(p.RU)
+	inner, err := printer.ParseControllerDeviceGDS(record)
 	if err != nil {
-		c.ignore("non-D824 record", data)
+		c.ignore("non-D824 record", record)
 		return nil
 	}
 	switch {
@@ -564,7 +626,7 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 	case controllerSession(p) && inner.Address == displayAddress:
 		return c.displayRecord(p, inner)
 	}
-	c.ignore("D824 record", data)
+	c.ignore("D824 record", record)
 	return nil
 }
 
@@ -630,13 +692,13 @@ func unbindRequest(daf, oaf byte, fqpcid []byte) []byte {
 // and the pending output.
 func (c *Controller) restart() {
 	*c = Controller{cfg: c.cfg, out: c.out, files: c.files, management: c.management, managementTH: c.managementTH,
-		deviceBound: c.deviceBound, deviceTH: c.deviceTH, deviceAttached: c.deviceAttached, device: c.device,
+		deviceBound: c.deviceBound, deviceTH: c.deviceTH, deviceAttached: c.deviceAttached, device: c.device, devicePartial: c.devicePartial,
 		inChain: c.inChain, owedIPR: c.owedIPR, fileBytes: c.fileBytes}
 }
 
 func (c *Controller) resetDevice() {
 	c.discardFile()
-	c.deviceBound, c.deviceAttached, c.device = false, false, nil
+	c.deviceBound, c.deviceAttached, c.device, c.devicePartial = false, false, nil, nil
 }
 
 func (c *Controller) discardFile() {
@@ -654,7 +716,7 @@ func (c *Controller) deviceAttach(p piu.FID2) error {
 	if p.RU[len(p.RU)-1] != PrinterAddress {
 		return fmt.Errorf("%w: device Attach for station %d", ErrProtocol, p.RU[len(p.RU)-1])
 	}
-	device, err := printer.NewLU4Device(PrinterAddress, 0xb7)
+	device, err := printer.NewLU4Device(PrinterAddress, printer.MaxPrinterRUSize)
 	if err != nil {
 		return err
 	}

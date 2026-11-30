@@ -11,6 +11,7 @@ import (
 	"time"
 
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
+	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/services/printer/rws"
 	"github.com/friedkiwi/snusnu/sna/xid3"
 )
@@ -25,6 +26,14 @@ const (
 	maxPrinterCircuits  = 64
 	// maxPrinterBacklog bounds PIUs waiting for router credit per circuit.
 	maxPrinterBacklog = 256 << 10
+	// printerMaxBTU is the native circuit's maximum BTU, matching the 1496
+	// bytes an LLC or AnyNet relay link carries. Longer PIUs are segmented.
+	printerMaxBTU = 1496
+	// printerMaxPIU is the largest whole PIU: TH, RH and a 1536-byte RU.
+	printerMaxPIU = 9 + 1536
+	// printerReceiveAllowance lets the router send a segmented 1545-byte
+	// PIU and the records around it before the first credit returns.
+	printerReceiveAllowance = 8 << 10
 )
 
 var errPrinterCircuit = errors.New("printer circuit protocol error")
@@ -35,6 +44,7 @@ type printerCircuit struct {
 	xid              *xid3.Activation
 	xidReadyReplied  bool
 	controller       *rws.Controller
+	segments         *piu.Reassembler
 	spool            *printerCircuitSpool
 	inboundAllowance uint64
 	outboundLimit    uint64 // cumulative bytes the router allows us to send
@@ -192,8 +202,8 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 		return
 	}
 	spool.device = controller.DeviceName()
-	c := &printerCircuit{id: id, source: source, xid: activation, controller: controller, spool: spool,
-		inboundAllowance: 1500, outboundLimit: open.SourceReceiveAllowanceBytes}
+	c := &printerCircuit{id: id, source: source, xid: activation, controller: controller, spool: spool, segments: piu.NewReassembler(printerMaxPIU),
+		inboundAllowance: printerReceiveAllowance, outboundLimit: open.SourceReceiveAllowanceBytes}
 	s.circuits[id] = c
 	if err := s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: c.inboundAllowance}); err != nil {
 		delete(s.circuits, id)
@@ -248,16 +258,30 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 	if !c.xid.Ready() {
 		return errors.New("SNA information before XID3 activation")
 	}
-	out, err := c.controller.Receive(data)
+	// A relay with a 1496-byte BTU segments the 1545-byte PIUs that carry
+	// 1536-byte RUs; the controller only sees whole PIUs.
+	whole, err := c.segments.Feed(data)
 	if err != nil {
 		return err
 	}
-	for _, piu := range out {
-		if c.backlogBytes+len(piu) > maxPrinterBacklog {
-			return errors.New("printer circuit backlog exceeded")
+	var out [][]byte
+	if whole != nil {
+		if out, err = c.controller.Receive(whole); err != nil {
+			return err
 		}
-		c.backlog = append(c.backlog, piu)
-		c.backlogBytes += len(piu)
+	}
+	for _, reply := range out {
+		segments, err := piu.Segment(reply, printerMaxBTU)
+		if err != nil {
+			return err
+		}
+		for _, segment := range segments {
+			if c.backlogBytes+len(segment) > maxPrinterBacklog {
+				return errors.New("printer circuit backlog exceeded")
+			}
+			c.backlog = append(c.backlog, segment)
+			c.backlogBytes += len(segment)
+		}
 	}
 	if err := s.flush(c); err != nil {
 		return err
@@ -272,19 +296,19 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 // flush sends queued PIUs, in order, within the router's credit.
 func (s *localPrinterService) flush(c *printerCircuit) error {
 	for len(c.backlog) != 0 {
-		piu := c.backlog[0]
-		if c.outboundSent+uint64(len(piu)) > c.outboundLimit {
+		next := c.backlog[0]
+		if c.outboundSent+uint64(len(next)) > c.outboundLimit {
 			return nil
 		}
-		if err := s.hub.event(s.hub.local, &wire.CircuitEvent{CircuitId: uuidBytes(c.id), Event: &wire.CircuitEvent_SnaInformation{SnaInformation: piu}}); err != nil {
+		if err := s.hub.event(s.hub.local, &wire.CircuitEvent{CircuitId: uuidBytes(c.id), Event: &wire.CircuitEvent_SnaInformation{SnaInformation: next}}); err != nil {
 			return err
 		}
 		if _, present := s.hub.circuits.Load(c.id); !present {
 			return errors.New("printer circuit ended while sending")
 		}
-		c.outboundSent += uint64(len(piu))
+		c.outboundSent += uint64(len(next))
 		c.backlog = c.backlog[1:]
-		c.backlogBytes -= len(piu)
+		c.backlogBytes -= len(next)
 	}
 	c.backlog = nil
 	return nil

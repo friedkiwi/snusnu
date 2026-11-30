@@ -430,3 +430,73 @@ func TestEndModKeepsDeviceSessionForNextFile(t *testing.T) {
 		t.Fatalf("file after ENDMOD/STRMOD: %x", spool.files)
 	}
 }
+
+// anynetSteps returns the minimal capture up to and including the inner LU 4
+// BIND, with the BIND's RU sizes changed to C7/C7 as V5R4 asks over AnyNet
+// (router-anynet3.log, 2026-11-30T10:44:41Z):
+//
+//	2c0001020003 039120 0023d8243dc16b800031000707b0b010810007c7c7000004c0...
+func anynetSteps(t *testing.T) []step {
+	t.Helper()
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	b7, c7 := []byte{0x07, 0xb7, 0xb7, 0}, []byte{0x07, 0xc7, 0xc7, 0}
+	for i, s := range steps {
+		if !bytes.Contains(s.in, []byte{0xd8, 0x24, 0x3d, 0xc1, 0x6b, 0x80, 0, 0x31}) {
+			continue
+		}
+		steps[i].in = bytes.Replace(s.in, b7, c7, 1)
+		for j := range s.out {
+			steps[i].out[j] = bytes.Replace(s.out[j], b7, c7, 1)
+		}
+		return steps[:i+1]
+	}
+	t.Fatal("capture lacks the inner LU 4 BIND")
+	return nil
+}
+
+// AnyNet carries 1536-byte inner RUs. Their 1545-byte D824 records span
+// two outer RUs of one outer chain.
+func TestAnyNetC7BindAndSpanningD824Records(t *testing.T) {
+	steps := anynetSteps(t)
+	if !bytes.Contains(steps[len(steps)-1].out[1], []byte{0xeb, 0x80, 0, 0x31, 0, 7, 7, 0xb0, 0xb0, 0x10, 0x81, 0, 7, 0xc7, 0xc7}) {
+		t.Fatalf("expected C7/C7 echo: %x", steps[len(steps)-1].out[1])
+	}
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "anynet", c, now, steps)
+
+	scs := bytes.Repeat([]byte{0x40}, 1536)
+	inner := append([]byte{0x3c, 0xc1, 0x02, 0x91, 0}, scs...) // first in chain, ER, paced
+	gds := append([]byte{0x06, 0x09, 0xd8, 0x24}, inner...)
+	if len(gds) != 1545 {
+		t.Fatalf("GDS length %d", len(gds))
+	}
+	outer := func(seq byte, rh []byte, ru []byte) []byte {
+		return append(append([]byte{0x2c, 0, 1, 2, 0, seq}, rh...), ru...)
+	}
+	grant := mustHex(t, "2c0002010000830100")
+	// First outer element: 1536 bytes of the record, no change direction.
+	expectOut(t, c, outer(4, []byte{0x02, 0x91, 0}, gds[:1536]), grant)
+	if len(spool.current) != 0 {
+		t.Fatal("partial record reached the spool")
+	}
+	// Last element completes it and passes the turn: the owed inner IPR.
+	expectOut(t, c, outer(5, []byte{0x01, 0x91, 0x20}, gds[1536:]), grant,
+		mustHex(t, "2c00020100050391200009d8243cc1830100"))
+	if !bytes.Equal(spool.current, scs) {
+		t.Fatalf("spooled %d bytes", len(spool.current))
+	}
+	// Two records in one RU, the second closing the file.
+	middle := []byte{0, 0x0a, 0xd8, 0x24, 0x3c, 0xc1, 0x00, 0x90, 0, 0xc1}
+	closing := []byte{0, 0x0a, 0xd8, 0x24, 0x3c, 0xc1, 0x01, 0x80, 0, 0x0c}
+	expectOut(t, c, outer(6, []byte{0x03, 0x91, 0x20}, append(middle, closing...)), grant,
+		mustHex(t, "2c00020100060391200009d8243cc1838000"))
+	if len(spool.files) != 1 || !bytes.Equal(spool.files[0], append(append(scs, 0xc1), 0x0c)) {
+		t.Fatalf("file: %d", len(spool.files))
+	}
+
+	// A record may not outlive its outer chain.
+	if _, err := c.Receive(outer(7, []byte{0x03, 0x91, 0x20}, gds[:1536])); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("record past chain end: %v", err)
+	}
+}
