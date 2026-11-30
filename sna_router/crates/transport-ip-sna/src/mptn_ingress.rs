@@ -387,6 +387,89 @@ impl IngressSession {
     }
 }
 
+/// Admission policy for the per-session MPTN relay. The relay carries every
+/// BIND end to end, so it admits SNASVCMG and any named LU 6.2 mode after
+/// checking only the configured LU pair, the FQPCID and its CP.
+pub struct RelayIngressPolicy {
+    pub source_lu: String,
+    pub destination_lu: String,
+    /// CP that must own the FQPCID of an inbound BIND, when known.
+    pub expected_peer_cp: Option<String>,
+    /// Actual transport handlers; a Connect requiring others is refused.
+    pub available_compensations: CompensationSet,
+}
+
+fn relay_offer(connect: Connect, expected_peer_cp: Option<&str>) -> io::Result<IngressOffer> {
+    let source_lu = connect.source.qualified_lu()?;
+    let destination_lu = connect.destination.qualified_lu()?;
+    let data = connect.connection_data();
+    let mut piu = vec![0x2d, 0, 1, 2]; // synthetic FID2 addresses only
+    piu.extend_from_slice(data);
+    let bind = classify_bind(&piu)
+        .map_err(|_| invalid("relay TCP62 BIND is invalid"))?
+        .ok_or_else(|| invalid("relay Connect lacks a BIND request"))?;
+    if bind.plu != source_lu || bind.slu != destination_lu {
+        return Err(invalid("relay BIND LU names disagree with Connect"));
+    }
+    let kind = match bind.class {
+        BindClass::Management { mode } if mode == "SNASVCMG" => IngressKind::Management,
+        BindClass::NamedLu62 { mode } => IngressKind::User { mode },
+        _ => return Err(invalid("relay admits only SNASVCMG and named LU 6.2 modes")),
+    };
+    let fqpcid = crate::mptn_session_relay::bind_fields(&data[5..])?
+        .fqpcid
+        .ok_or_else(|| invalid("relay BIND lacks an FQPCID"))?;
+    let peer_cp = fqpcid_peer_cp(&fqpcid)?;
+    if expected_peer_cp.is_some_and(|expected| expected != peer_cp) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "relay BIND FQPCID names an unexpected CP",
+        ));
+    }
+    Ok(IngressOffer {
+        connect,
+        kind,
+        fqpcid,
+        peer_cp,
+    })
+}
+
+/// Admit one inbound Connect request for the session relay.
+pub fn admit_relay_connect(policy: &RelayIngressPolicy, bytes: &[u8]) -> io::Result<IngressOffer> {
+    let record = TcpRecord::decode(bytes.to_vec())?;
+    if record.kind != TcpKind::Connect {
+        return Err(invalid("inbound TCP62 session must begin with Connect"));
+    }
+    let connect = Connect::decode(bytes)?;
+    if connect.direction != Direction::Request
+        || connect.source.qualified_lu()? != policy.source_lu
+        || connect.destination.qualified_lu()? != policy.destination_lu
+    {
+        return Err(invalid("relay Connect LU pair is not configured"));
+    }
+    let required = required_from_connect(&connect)
+        .map_err(|_| invalid("inbound TCP62 required compensation is malformed"))?;
+    if !required
+        .missing_from(policy.available_compensations)
+        .is_empty()
+    {
+        return Err(invalid("inbound TCP62 compensation handler unavailable"));
+    }
+    relay_offer(connect, policy.expected_peer_cp.as_deref())
+}
+
+impl IngressOffer {
+    /// Offer for a relay Connect request this router sends to the guest
+    /// for a concentrator BIND. It identifies the association for UDP/397
+    /// correlation and teardown exactly like an admitted inbound offer.
+    pub fn relay_outbound(connect: Connect) -> io::Result<Self> {
+        if connect.direction != Direction::Request {
+            return Err(invalid("relay outbound offer needs a Connect request"));
+        }
+        relay_offer(connect, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,5 +829,87 @@ mod tests {
                 destination_lu: "OTHNET.SNAB".into(),
             }
         );
+    }
+
+    // Native V5R4 5494 BIND images from the working LLC trace (2026-11-30).
+    const PRT_MGMT_BIND: &str = "00006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147adc3084580001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047adc308458000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3";
+    const PRT_DEVICE_BIND: &str = "00006b800031001307b0b051330787c7c78707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f430000802d8d9d4e3e6e2c309030147ade7370d00001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047ade7370d0000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba940fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a01087bc3d6d5d5c5c3e3";
+    const PRT_CONTROLLER_BIND: &str = "00006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f46013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3";
+
+    fn relay_connect(source: &str, destination: &str, data: &str) -> Connect {
+        let mut request = connect(hex(data));
+        request.source.node = name(source).unwrap();
+        request.destination.node = name(destination).unwrap();
+        request
+    }
+
+    fn relay_policy() -> RelayIngressPolicy {
+        RelayIngressPolicy {
+            source_lu: "SOLNET.S1054504".into(),
+            destination_lu: "SNUSNU.SVC".into(),
+            expected_peer_cp: Some("SOLNET.PRTGUEST".into()),
+            available_compensations: CompensationSet::from_codes(&[0, 1, 3, 0x10, 0x20, 0x83])
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn relay_policy_admits_snasvcmg_and_named_modes_end_to_end() {
+        let policy = relay_policy();
+        let management = relay_connect("SOLNET.S1054504", "SNUSNU.SVC", PRT_MGMT_BIND);
+        let offer = admit_relay_connect(&policy, &management.encode().unwrap()).unwrap();
+        assert_eq!(offer.kind(), &IngressKind::Management);
+        assert_eq!(offer.peer_cp(), "SOLNET.PRTGUEST");
+        assert_eq!(offer.fqpcid()[..2], [0x60, 0x18]);
+        let device = relay_connect("SOLNET.S1054504", "SNUSNU.SVC", PRT_DEVICE_BIND);
+        let offer = admit_relay_connect(&policy, &device.encode().unwrap()).unwrap();
+        assert_eq!(
+            offer.kind(),
+            &IngressKind::User {
+                mode: "QRMTWSC".into()
+            }
+        );
+        // The strict V5R4 gateway policy rejects the same images.
+        let mut strict = IngressSession::new(IngressPolicy {
+            source_lu: "SOLNET.S1054504".into(),
+            destination_lu: "SNUSNU.SVC".into(),
+            user_mode: None,
+            allow_blank_user_mode: true,
+            available_compensations: policy.available_compensations,
+            forbidden_fqpcid: None,
+        })
+        .unwrap();
+        assert!(strict.receive(&device.encode().unwrap()).is_err());
+    }
+
+    #[test]
+    fn relay_policy_checks_lus_fqpcid_cp_and_handlers() {
+        let policy = relay_policy();
+        let wrong_lu = relay_connect("SOLNET.OTHER", "SNUSNU.SVC", PRT_DEVICE_BIND);
+        assert!(admit_relay_connect(&policy, &wrong_lu.encode().unwrap()).is_err());
+        let mut wrong_cp = relay_policy();
+        wrong_cp.expected_peer_cp = Some("SOLNET.OTHER".into());
+        let device = relay_connect("SOLNET.S1054504", "SNUSNU.SVC", PRT_DEVICE_BIND);
+        assert_eq!(
+            admit_relay_connect(&wrong_cp, &device.encode().unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let mut no_fqpcid = hex(PRT_DEVICE_BIND);
+        let at = no_fqpcid.len() - 38;
+        assert_eq!(no_fqpcid[at], 0x60);
+        no_fqpcid.truncate(at);
+        let mut stripped = connect(no_fqpcid);
+        stripped.source.node = name("SOLNET.S1054504").unwrap();
+        stripped.destination.node = name("SNUSNU.SVC").unwrap();
+        assert!(admit_relay_connect(&policy, &stripped.encode().unwrap()).is_err());
+        let mut limited = relay_policy();
+        limited.available_compensations = CompensationSet::from_codes(&[0, 1, 3]).unwrap();
+        assert!(admit_relay_connect(&limited, &device.encode().unwrap()).is_err());
+        // An outbound concentrator BIND yields an offer for UDP correlation.
+        let outbound = relay_connect("SNUSNU.SVC", "SOLNET.S1054504", PRT_CONTROLLER_BIND);
+        let offer = IngressOffer::relay_outbound(outbound).unwrap();
+        assert_eq!(offer.peer_cp(), "SNUSNU.SVC");
     }
 }
