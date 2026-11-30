@@ -22,7 +22,8 @@ func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
 		}
 	}
 	source := LocalPeer{RouterID: store.RandomUUID(), OwnerID: owner, NetID: "PEERNET", CP: "HOST", LU: "PRT1"}
-	raw := []byte{0x34, 0xc4, 1, 0xc1, 0xc2, 0xc3, 0x0c}
+	// SHF selects 80 print positions; "<&" checks the preview escapes text.
+	raw := []byte{0x2b, 0xc1, 0x02, 80, 0x34, 0xc4, 2, 0xc1, 0xc2, 0xc3, 0x4c, 0x50, 0x0c}
 	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", "Guest report", raw)
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +66,21 @@ func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
 	preview := uiGet(t, a, "/prints/"+job.ID, ownerCookie)
 	if preview.Code != 200 || !strings.Contains(preview.Body.String(), "ABC") || !strings.Contains(preview.Body.String(), "Download greenbar PDF") {
 		t.Fatalf("print preview: %d %s", preview.Code, preview.Body.String())
+	}
+	body := preview.Body.String()
+	for _, want := range []string{
+		`<link href="/assets/print.css" rel="stylesheet">`,
+		`<figure class="greenbar">`,
+		`<div class="greenbar-scroll" tabindex="0" role="region" aria-label="Page 1 of the print job">`,
+		`<pre style="--cols:80;--rows:66">` + "\nABC&lt;&amp;\n</pre>",
+		`(80 × 66)`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("print preview lacks %q: %s", want, body)
+		}
+	}
+	if strings.Count(body, `class="greenbar-strip"`) != 2 || strings.Contains(body, "<script>") {
+		t.Fatalf("print preview sheet markup: %s", body)
 	}
 	pdf := uiGet(t, a, "/prints/"+job.ID+"/pdf", ownerCookie)
 	if pdf.Code != 200 || !bytes.HasPrefix(pdf.Body.Bytes(), []byte("%PDF-1.4")) {

@@ -132,7 +132,7 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 }
 func TestAssetsAreEmbedded(t *testing.T) {
 	a := testApp(t)
-	for _, path := range []string{"/assets/bootstrap.min.css", "/assets/bootstrap.bundle.min.js", "/assets/passkeys.js"} {
+	for _, path := range []string{"/assets/bootstrap.min.css", "/assets/bootstrap.bundle.min.js", "/assets/passkeys.js", "/assets/print.css"} {
 		w := httptest.NewRecorder()
 		a.Handler().ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 200 || w.Body.Len() < 100 {

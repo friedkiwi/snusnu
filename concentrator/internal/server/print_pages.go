@@ -47,11 +47,7 @@ func (a *App) printJob(w http.ResponseWriter, r *http.Request, u store.User, s s
 		http.Error(w, "print data cannot be rendered", http.StatusInternalServerError)
 		return
 	}
-	lines := make([][]string, len(pages))
-	for i, page := range pages {
-		lines[i] = page.Lines()
-	}
-	a.render(w, "print_job", map[string]any{"User": u, "CSRF": s.CSRF, "Job": job, "Pages": lines})
+	a.render(w, "print_job", map[string]any{"User": u, "CSRF": s.CSRF, "Job": job, "Pages": previewPages(pages)})
 }
 
 func (a *App) printJobPDF(w http.ResponseWriter, r *http.Request, u store.User, _ store.Session) {
@@ -81,4 +77,18 @@ func printReadError(w http.ResponseWriter, err error) {
 		return
 	}
 	http.Error(w, "print data unavailable", http.StatusInternalServerError)
+}
+
+// printPreviewPage is one page of the greenbar HTML preview.
+type printPreviewPage struct {
+	Lines         []string
+	Width, Height int
+}
+
+func previewPages(pages []printer.Page) []printPreviewPage {
+	out := make([]printPreviewPage, len(pages))
+	for i, page := range pages {
+		out[i] = printPreviewPage{Lines: page.Lines(), Width: page.Width(), Height: page.Height()}
+	}
+	return out
 }
