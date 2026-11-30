@@ -25,6 +25,34 @@ TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
   the partial data is discarded and IBM i prints the file again from the
   start once the writer restarts.
 
+## Managing prints
+
+- **Read and unread.** A new job is unread: it is shown in bold with an
+  "unread" badge, and the **Prints** menu link shows how many unread jobs
+  you have. Opening the preview or downloading the PDF or the raw SCS marks
+  a job read. Select jobs with their checkboxes and use **Mark selected
+  read** or **Mark selected unread** to change it yourself.
+- **Deleting.** **Delete…** on a job's page, **Delete selected…** on the
+  list, or **Delete all read prints…** removes the jobs and their print data
+  after a confirmation page. You can only delete your own jobs.
+- **Retention.** Jobs are deleted automatically after a number of days. The
+  concentrator sets the default and the maximum
+  (`SNUSNU_PRINT_RETENTION_DAYS`, default 30, and
+  `SNUSNU_PRINT_RETENTION_MAX_DAYS`, default 365); choose your own in
+  **Settings → Print retention**. The **Prints** page states what applies
+  ("Prints are deleted after N days" or "Prints are kept until you delete
+  them").
+  - `SNUSNU_PRINT_RETENTION_DAYS=-1`: no automatic purge for users who have
+    not chosen a retention. It requires `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1`.
+  - `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1`: no upper limit; users may also
+    choose to keep prints until they delete them.
+  - If the administrator lowers the maximum, saved choices above it,
+    including "keep until deleted", are clamped to the new maximum when jobs
+    are purged; the saved choice itself is not changed.
+
+  The purge runs at startup and hourly. See the
+  [concentrator README](../concentrator/README.md#print-retention).
+
 ## IBM i configuration
 
 The names `LLCPRT`, `SNUPRT` and `ETHLINE` are examples. The commands
