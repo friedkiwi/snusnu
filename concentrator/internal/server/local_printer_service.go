@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
@@ -54,8 +55,10 @@ type printerCircuit struct {
 }
 
 // localPrinterService is invoked by the hub's single local-delivery
-// goroutine, like localSNAService, so it needs no locking.
+// goroutine, like localSNAService, and by its own timer goroutine; mu
+// serializes the two.
 type localPrinterService struct {
+	mu       sync.Mutex
 	hub      *routerHub
 	circuits map[string]*printerCircuit
 	// Tests replace these to reproduce captured exchanges byte for byte.
@@ -101,6 +104,8 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	if envelope == nil {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if open := envelope.GetIncomingOpen(); open != nil {
 		s.open(open, source)
 		return
@@ -270,6 +275,19 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 			return err
 		}
 	}
+	if err := s.send(c, out); err != nil {
+		return err
+	}
+	if c.inboundAllowance+uint64(len(data)) > 1<<32 {
+		return errors.New("printer circuit inbound credit overflow")
+	}
+	c.inboundAllowance += uint64(len(data))
+	return s.hub.credit(s.hub.local, &wire.CircuitCredit{CircuitId: uuidBytes(c.id), AllowanceBytes: c.inboundAllowance})
+}
+
+// send queues controller output, segmented to the circuit BTU, and sends
+// what the router's credit allows.
+func (s *localPrinterService) send(c *printerCircuit, out [][]byte) error {
 	for _, reply := range out {
 		segments, err := piu.Segment(reply, printerMaxBTU)
 		if err != nil {
@@ -283,14 +301,38 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 			c.backlogBytes += len(segment)
 		}
 	}
-	if err := s.flush(c); err != nil {
-		return err
+	return s.flush(c)
+}
+
+// run drives the controllers' timers (the controller-session retry after
+// the 5494 controller description is varied off and on) until ctx ends.
+func (s *localPrinterService) run(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.tick()
+		}
 	}
-	if c.inboundAllowance+uint64(len(data)) > 1<<32 {
-		return errors.New("printer circuit inbound credit overflow")
+}
+
+func (s *localPrinterService) tick() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, c := range s.circuits {
+		out, err := c.controller.Tick()
+		if err == nil {
+			err = s.send(c, out)
+		}
+		if err != nil {
+			log.Printf("printer circuit %s reset: %v (timer, phase=%s)", id, err, c.controller.Phase())
+			s.end(c, "reset")
+			s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
+		}
 	}
-	c.inboundAllowance += uint64(len(data))
-	return s.hub.credit(s.hub.local, &wire.CircuitCredit{CircuitId: uuidBytes(c.id), AllowanceBytes: c.inboundAllowance})
 }
 
 // flush sends queued PIUs, in order, within the router's credit.

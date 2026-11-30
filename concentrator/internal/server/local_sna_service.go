@@ -60,6 +60,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	aping := newLocalSNAService(a.hub)
 	printers := newLocalPrinterService(a.hub)
 	a.printerService = printers
+	go printers.run(ctx)
 	removeStalePrinterSpools(a.printDir)
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
 		return profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC && sourceLUSupports62(route)

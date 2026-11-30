@@ -92,12 +92,22 @@ const (
 	AwaitControllerBindResponse
 	ControllerActive // controller conversation and device session
 	Failed
+	// AwaitControllerRetry: the controller session ended while the mode
+	// stays started (VRYCFG of the 5494 controller description). Tick
+	// re-binds it after a backoff, as a 5494 retries its controller.
+	AwaitControllerRetry
+)
+
+// Controller-session retry backoff: 5 s doubling to at most 60 s.
+const (
+	firstRetryDelay = 5 * time.Second
+	maxRetryDelay   = 60 * time.Second
 )
 
 func (p Phase) String() string {
 	names := [...]string{"await-host-management", "await-source-bind-response",
 		"await-cnos-reply", "await-bis-reply", "await-source-unbind-response",
-		"await-controller-bind-response", "controller-active", "failed"}
+		"await-controller-bind-response", "controller-active", "failed", "await-controller-retry"}
 	if int(p) < len(names) {
 		return names[p]
 	}
@@ -126,6 +136,9 @@ type Controller struct {
 	controllerID []byte // FQPCID of the controller BIND
 
 	controllerSequence uint16 // controller-session send sequence
+	controllerTurn     bool   // the controller holds the controller-session turn
+	retryAt            time.Time
+	retryDelay         time.Duration
 	psid               psidStep
 	psidProcedure      uint16
 	displayWSFBytes    int
@@ -441,23 +454,15 @@ func (c *Controller) sourceSetup(data []byte) error {
 			c.ignore("record before source UNBIND response", data)
 			return nil
 		}
-		var pcid [8]byte
-		if _, err := io.ReadFull(c.cfg.Rand, pcid[:]); err != nil {
-			return err
-		}
-		if pcid == [8]byte{} {
-			pcid[7] = 1
-		}
-		bind, err := lu62.Candidate5494ControllerBind(c.cfg.ControllerLU, c.cfg.HostLU, c.cfg.ControllerLU, 1, 2, 0x86, pcid)
-		if err != nil {
-			return err
-		}
-		if c.controllerID, err = lu62.RequestFQPCID(bind); err != nil {
-			return err
-		}
-		c.emit(bind)
-		c.phase = AwaitControllerBindResponse
+		return c.bindController()
 	case AwaitControllerBindResponse:
+		if len(data) >= 10 && data[0]&^1 == 0x2e && data[2] == 2 && data[3] == 1 && data[6] == 0xeb && data[7]&0x10 != 0 {
+			// IBM i refuses the controller session while the 5494
+			// controller description is varied off.
+			c.cfg.Logf("5494 controller BIND rejected: %x", data[9:])
+			c.scheduleRetry()
+			return nil
+		}
 		if len(data) < 36 || data[6] != 0xeb || data[9] != 0x31 || data[2] != 2 || data[3] != 1 {
 			c.ignore("record before controller BIND response", data)
 			return nil
@@ -476,6 +481,65 @@ func (c *Controller) sourceSetup(data []byte) error {
 	return nil
 }
 
+// bindController sends the 5494 controller BIND with a fresh PCID.
+func (c *Controller) bindController() error {
+	var pcid [8]byte
+	if _, err := io.ReadFull(c.cfg.Rand, pcid[:]); err != nil {
+		return err
+	}
+	if pcid == [8]byte{} {
+		pcid[7] = 1
+	}
+	bind, err := lu62.Candidate5494ControllerBind(c.cfg.ControllerLU, c.cfg.HostLU, c.cfg.ControllerLU, 1, 2, 0x86, pcid)
+	if err != nil {
+		return err
+	}
+	if c.controllerID, err = lu62.RequestFQPCID(bind); err != nil {
+		return err
+	}
+	c.emit(bind)
+	c.phase = AwaitControllerBindResponse
+	return nil
+}
+
+// endController forgets the controller session's conversation state and
+// schedules its re-BIND. The host's device session is unaffected.
+func (c *Controller) endController() {
+	c.controllerSequence, c.controllerTurn, c.controllerPartial = 0, false, nil
+	c.psid, c.psidProcedure, c.displayWSFBytes = psidIdle, 0, 0
+	c.scheduleRetry()
+}
+
+func (c *Controller) scheduleRetry() {
+	switch {
+	case c.retryDelay == 0:
+		c.retryDelay = firstRetryDelay
+	case c.retryDelay < maxRetryDelay:
+		c.retryDelay = min(2*c.retryDelay, maxRetryDelay)
+	}
+	c.retryAt = c.cfg.Now().Add(c.retryDelay)
+	c.phase = AwaitControllerRetry
+	c.cfg.Logf("5494 controller session retry in %s", c.retryDelay)
+}
+
+// Tick runs timers; the caller invokes it periodically (about once a
+// second) and transmits the returned PIUs like those from Receive. It
+// re-binds an ended controller session once its retry delay has passed.
+func (c *Controller) Tick() ([][]byte, error) {
+	if c.phase != AwaitControllerRetry || c.cfg.Now().Before(c.retryAt) {
+		return nil, nil
+	}
+	c.out = nil
+	err := c.bindController()
+	out := c.out
+	c.out = nil
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return out, nil
+}
+
 // Session addressing after the controller BIND. Both LU 6.2 sessions use
 // local addresses 01/02; the ODAI bit separates the controller session
 // (bound by this controller, TH 2E) from the host-bound device session (2C).
@@ -491,6 +555,9 @@ func (c *Controller) deviceSession(p piu.FID2) bool {
 // sendController sends one normal-flow request on the controller session
 // with the controller's own send sequence number.
 func (c *Controller) sendController(rh [3]byte, ru []byte) error {
+	if rh[2]&0x20 != 0 {
+		c.controllerTurn = false
+	}
 	c.controllerSequence++
 	return c.emitFID2(piu.FID2{TH: [6]byte{0x2e, 0, 1, 2, byte(c.controllerSequence >> 8), byte(c.controllerSequence)}, RH: rh, RU: ru})
 }
@@ -534,8 +601,16 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		c.ignore("controller-session record", data)
 		return nil
 	case p.TH[0]&1 != 0 && p.RH == [3]byte{0x4b, 0x80, 0} && len(p.RU) == 5 && p.RU[0] == 0xc9:
-		// SIGNAL (C9 0001 0001 from the writer): positive response.
-		return c.emitFID2(piu.FID2{TH: [6]byte{p.TH[0], p.TH[1], p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0xcb, 0x80, 0}})
+		// SIGNAL C9 0001 0001 asks for the turn: positive response, and on
+		// the controller session (vary-off) the controller then gives the
+		// turn it holds with an empty change-direction request.
+		if err := c.emitFID2(piu.FID2{TH: [6]byte{p.TH[0], p.TH[1], p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0xcb, 0x80, 0}}); err != nil {
+			return err
+		}
+		if controllerSession(p) && c.controllerTurn {
+			return c.sendController([3]byte{0x03, 0x90, 0x20}, nil)
+		}
+		return nil
 	case p.RH[0]&0xe0 == 0x60 && len(p.RU) > 0 && p.RU[0] == 0x31:
 		return c.deviceBind(data, p)
 	case c.deviceSession(p) && !c.deviceAttached && p.RH == [3]byte{0x0b, 0x91, 0x20}:
@@ -551,6 +626,30 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 	if p.RH[0]&0x60 != 0 {
 		return c.outerControlRequest(data, p)
 	}
+	if controllerSession(p) && p.RH[2]&0x20 != 0 {
+		c.controllerTurn = true
+	}
+	if p.RH[0]&0x08 != 0 && len(p.RU) >= 2 {
+		// A function management header precedes the records. FMH-7
+		// reports an error: on the controller session IBM i rejects the
+		// controller conversation (sense 08640000 while the 5494 controller
+		// description is not usable).
+		n := int(p.RU[0])
+		if n < 2 || n > len(p.RU) {
+			return fmt.Errorf("%w: FMH length %d", ErrProtocol, n)
+		}
+		if p.RU[1]&0x7f == 7 && controllerSession(p) {
+			c.cfg.Logf("5494 controller conversation rejected: FMH-7 %x", p.RU[2:n])
+			return c.rejectController()
+		}
+		if p.RU[1]&0x7f != 7 {
+			c.ignore("FMH", p.RU[:n])
+		}
+		p.RU = p.RU[n:]
+		if len(p.RU) == 0 {
+			return nil
+		}
+	}
 	records, err := c.outerRecords(p)
 	if err != nil {
 		return err
@@ -563,6 +662,9 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		}
 		if err := c.record(q, record); err != nil {
 			return err
+		}
+		if controllerSession(p) && c.phase != ControllerActive {
+			return nil // the conversation was refused; drop the rest
 		}
 	}
 	return nil
@@ -577,6 +679,15 @@ func (c *Controller) outerControlRequest(data []byte, p piu.FID2) error {
 	if p.RH[0]&0x60 != 0x40 || len(p.RU) == 0 {
 		c.ignore("session-control request", data)
 		return nil
+	}
+	if p.RU[0] == 0x70 {
+		// BIS: the host will start no more brackets and is about to end
+		// the session. Agree with BIS of our own, in the form IBM i uses
+		// (DR1, DR2, exception response), so it can send UNBIND.
+		if controllerSession(p) {
+			return c.sendController([3]byte{0x4b, 0xb0, 0}, []byte{0x70})
+		}
+		return c.sendDevice(p, [3]byte{0x4b, 0xb0, 0}, []byte{0x70})
 	}
 	if p.RH[1]&0x80 == 0 || p.RH[1]&0x10 != 0 {
 		return nil
@@ -627,7 +738,14 @@ func (c *Controller) record(p piu.FID2, record []byte) error {
 	if controllerSession(p) && record[2] == 0xd8 && record[3] == 0x22 {
 		// The host's D822 controller status record (date, time, system
 		// name) opens an outer chain whose last element is the D824 that
-		// follows. It needs no reply of its own.
+		// follows. It needs no reply of its own. VG0F (image 0x1D2A)
+		// requires its status word at offset 4 to be zero; otherwise
+		// IBM i has refused the controller conversation.
+		if len(record) >= 6 && (record[4] != 0 || record[5] != 0) {
+			c.cfg.Logf("5494 controller conversation rejected: D822 status %x", record[4:6])
+			return c.rejectController()
+		}
+		c.retryDelay = 0
 		return nil
 	}
 	inner, err := printer.ParseControllerDeviceGDS(record)
@@ -669,14 +787,15 @@ func (c *Controller) deviceBind(data []byte, p piu.FID2) error {
 
 // unbind positively answers a host UNBIND for any session other than the
 // management session. Ending the device session drops its printer state;
-// ending the controller session restarts the exchange at the next STRMOD
-// but keeps the device session.
+// ending the controller session (VRYCFG of the 5494 controller) schedules
+// its re-BIND and keeps the device session.
 func (c *Controller) unbind(p piu.FID2) error {
 	switch {
 	case c.deviceSession(p):
 		c.resetDevice()
-	case controllerSession(p) && c.phase == ControllerActive:
-		c.restart()
+	case controllerSession(p) && (c.phase == ControllerActive || c.phase == AwaitControllerBindResponse):
+		// The mode is still started: retry the controller session.
+		c.endController()
 	default:
 		c.ignore("UNBIND", p.RU)
 	}
@@ -691,12 +810,20 @@ func (c *Controller) unbind(p piu.FID2) error {
 // and its printer state therefore survive until the host UNBINDs it.
 func (c *Controller) endMode() {
 	switch {
-	case c.phase >= AwaitControllerBindResponse && c.controllerID != nil:
+	case (c.phase == AwaitControllerBindResponse || c.phase == ControllerActive) && c.controllerID != nil:
 		c.emit(unbindRequest(1, 2, c.controllerID))
 	case c.phase >= AwaitSourceBindResponse && c.phase < AwaitSourceUnbindResponse:
 		c.emit(unbindRequest(sourceDAF, sourceOAF, c.fqpcid))
 	}
 	c.restart()
+}
+
+// rejectController ends a controller conversation IBM i refused: the
+// controller UNBINDs its session and retries later.
+func (c *Controller) rejectController() error {
+	c.emit(unbindRequest(1, 2, c.controllerID))
+	c.endController()
+	return nil
 }
 
 // unbindRequest builds a normal UNBIND (type 01) for a session this

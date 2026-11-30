@@ -1656,3 +1656,28 @@ LLC), 571 bytes and 454 bytes. The trace (`router-anynet4.log`) shows the
 inner LU 4 BIND echoed with `C7 C7`, and five 1545-byte records carried as
 FID2 first/last segment pairs and reassembled. **The acceptance target is
 reached over both LLC and AnyNet.**
+
+### Varying the 5494 controller off and on
+
+`VRYCFG SNUPRT *OFF` with `LLCPRT` and the mode left alone (V5R4 and V4R4
+over LLC, `router-llc-final2.log` and `router-v4r4-final.log`) produced: the
+writer's inner UNBIND and DACTLU, DFC `LUSTAT 0006` and then `BIS` on the
+device session, and an expedited `SIGNAL C9 0001 0001` on the controller
+session. The controller answered the SIGNAL but neither the BIS nor the
+request for the turn, so IBM i never ended the sessions, and after
+`*ON` the controller stayed *VARY ON PENDING*; `STRMOD` was a no-op.
+
+The controller now answers a host `BIS` with its own (`4B B0 00 70`, the
+form IBM i uses) on either session, and after a SIGNAL on the controller
+session gives up the turn it holds with an empty change-direction request
+(`03 90 20`). It tracks that turn: the host's last PSID acknowledgement
+passes it to the controller. A host UNBIND of the controller session no
+longer waits for `STRMOD`: while the mode stays started, the controller
+re-binds the session after 5 s, doubling to 60 s, and redoes the Attach and
+PIP. A negative BIND response, an FMH-7 (such as `08640000` while `SNUPRT`
+is varied off) or a `D822` with a nonzero status word (VG0F image `0x1D2A`)
+counts as a refusal: the controller UNBINDs and retries. A `D822` with
+status zero resets the backoff. A CNOS reset still waits for `STRMOD`. The
+retry is tested with the captured vary-off records and a simulated refusal;
+it awaits a live rerun on both guests.
+

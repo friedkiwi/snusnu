@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -518,4 +519,104 @@ func TestDeviceSessionLUSTATIsNotGDSData(t *testing.T) {
 	// The device session still carries GDS records afterwards.
 	expectOut(t, c, mustHex(t, "2c000102001a039120000cd8243d416b80000d0101"), grant,
 		mustHex(t, "2c000201001a0391200011d8243d41eb80000d01010084000000"))
+}
+
+// VRYCFG SNUPRT *OFF / *ON with the mode left started (V5R4 and V4R4 over
+// LLC, 2026-11-30). On vary-off the host ends the printer, sends BIS on the
+// device session and SIGNALs for the controller-session turn; it then ends
+// both sessions. The controller re-binds its session with backoff until
+// IBM i accepts it again after vary-on, and the bring-up repeats.
+func TestVaryOffEndsSessionsAndControllerRetries(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	c.cfg.Rand = io.MultiReader(bytes.NewReader(randomFrom(t, steps)), bytes.NewReader(bytes.Repeat([]byte{0x5a}, 64)))
+	replay(t, "minimal", c, now, steps)
+	if !c.controllerTurn {
+		t.Fatal("the host's last PSID acknowledgement passed the turn to the controller")
+	}
+	grant := mustHex(t, "2c0002010000830100")
+	// Captured vary-off sequence (router-llc-final2.log), renumbered to
+	// continue the minimal capture's device session.
+	expectOut(t, c, mustHex(t, "2c0001020008039120000bd8243dc16b80003201"), grant,
+		mustHex(t, "2c0002010008039120000ad8243dc1eb800032"))
+	expectOut(t, c, mustHex(t, "2c0001020009039120000ad8243d416b80000e"), grant,
+		mustHex(t, "2c0002010009039120000ad8243d41eb80000e"))
+	expectOut(t, c, mustHex(t, "2c000102000a4b91010400060000"), grant)
+	expectOut(t, c, mustHex(t, "2c000102000b4b910070"), grant, mustHex(t, "2c000201000b4bb00070"))
+	sequence := c.controllerSequence + 1
+	expectOut(t, c, mustHex(t, "2f00020180004b8000c900010001"), mustHex(t, "2f0001028000cb8000"),
+		[]byte{0x2e, 0, 1, 2, byte(sequence >> 8), byte(sequence), 0x03, 0x90, 0x20})
+	if c.controllerTurn {
+		t.Fatal("turn kept after SIGNAL")
+	}
+	expectOut(t, c, mustHex(t, "2e00020100054b910070"), mustHex(t, "2e0001020000830100"), []byte{0x2e, 0, 1, 2, 0, byte(sequence + 1), 0x4b, 0xb0, 0, 0x70})
+	expectOut(t, c, mustHex(t, "2d00010200006b80003201"), mustHex(t, "2d0002010000eb800032"))
+	expectOut(t, c, mustHex(t, "2f00020100006b80003201"), mustHex(t, "2f0001020000eb800032"))
+	if c.Phase() != AwaitControllerRetry || c.deviceBound || len(spool.files) != 1 {
+		t.Fatalf("after vary-off: phase=%s device=%t files=%d", c.Phase(), c.deviceBound, len(spool.files))
+	}
+
+	start := *now
+	tick := func(after time.Duration) [][]byte {
+		t.Helper()
+		*now = start.Add(after)
+		out, err := c.Tick()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	isBind := func(out [][]byte) bool {
+		return len(out) == 1 && bytes.HasPrefix(out[0], mustHex(t, "2f00010200006b800031"))
+	}
+	if out := tick(4 * time.Second); out != nil {
+		t.Fatalf("early retry: %x", out)
+	}
+	if out := tick(5 * time.Second); !isBind(out) {
+		t.Fatalf("first retry: %x", out)
+	}
+	// Still varied off: IBM i refuses the BIND.
+	expectOut(t, c, mustHex(t, "2f0002010000eb900008640000"))
+	if out := tick(14 * time.Second); out != nil || c.retryDelay != 10*time.Second {
+		t.Fatalf("retry before the doubled delay: %x %s", out, c.retryDelay)
+	}
+	if out := tick(15 * time.Second); !isBind(out) {
+		t.Fatalf("second retry: %x", out)
+	}
+	var bindResponse, attach []byte
+	var restart int
+	for i, s := range steps {
+		if len(s.in) > 10 && bytes.HasPrefix(s.in, mustHex(t, "2f0002010000eb800031")) {
+			bindResponse, attach = s.in, s.out[0]
+		}
+		if bytes.Contains(s.in, []byte{0xd8, 0x22, 0, 0}) && s.in[0] == 0x2e {
+			restart = i
+			break
+		}
+	}
+	expectOut(t, c, bindResponse, attach)
+	// IBM i refuses the conversation itself: D822 with a nonzero status.
+	refused, err := c.Receive(mustHex(t, "2e0002010001039020"+"0008d8228908f800"))
+	if err != nil || len(refused) != 1 || !bytes.HasPrefix(refused[0], mustHex(t, "2f00010200006b8000320100000000")) ||
+		c.Phase() != AwaitControllerRetry || c.retryDelay != 20*time.Second {
+		t.Fatalf("refused Attach: %x %v phase=%s delay=%s", refused, err, c.Phase(), c.retryDelay)
+	}
+	if out := tick(35 * time.Second); !isBind(out) {
+		t.Fatalf("third retry: %x", out)
+	}
+	expectOut(t, c, bindResponse, attach)
+	// After vary-on the bring-up repeats as captured: D822, the address-56
+	// setup, PSID, the host's new device session and the printer ACTLU.
+	var end int
+	for i, s := range steps {
+		if bytes.Contains(s.in, []byte{0xd8, 0x24, 0x3d, 0x41, 0x6b, 0x80, 0, 0x0d}) {
+			end = i + 1
+			break
+		}
+	}
+	replay(t, "minimal after vary-on", c, now, steps[restart:end])
+	if c.Phase() != ControllerActive || !c.deviceAttached || c.retryDelay != 0 {
+		t.Fatalf("after vary-on: phase=%s attached=%t delay=%s", c.Phase(), c.deviceAttached, c.retryDelay)
+	}
 }

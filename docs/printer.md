@@ -169,6 +169,10 @@ uses over LLC; the concentrator handles both.
 
 - `SNUPRT`/`SVCPRT01` stay **VARY ON PENDING**: the link is up but
   `STRMOD` (step 5) has not run, or ran without `RMTNETID(SNUSNU)`.
+- Varying `SNUPRT` off and on (mode left started): the concentrator ends
+  the controller session with IBM i and retries it after 5 s, then 10 s,
+  20 s, 40 s and every 60 s. The printer returns within that interval
+  after the vary-on; no `STRMOD` is needed.
 - `STRMOD` reports *Mode QRMTWSC already started* after an earlier failure:
   vary `LLCPRT` off and on, then repeat step 5.
 - A writer started before `SVCPRT01` became active waits on *Device
