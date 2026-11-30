@@ -6,16 +6,18 @@ it can print to that printer; each spool file appears in the print queue of
 the account that owns the router (**Prints** in the web UI, `/prints`), with
 a greenbar preview and a PDF download. Print data is stored as raw SCS.
 
-Verified with IBM i V5R4 over native LLC (2026-11-30). AnyNet (TCP62) and
-Enterprise Extender carriers are not supported yet.
+Verified with IBM i V5R4 over native LLC and over AnyNet (SNA over TCP/IP,
+TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
 
 ## How it fits together
 
 - The concentrator advertises the CP `SNUSNU.SVC` and, under it, the LU
   `SNUSNU.SVC` (the 5494 controller) and `SNUSNU.PRINTER` (an alias).
-- Your router is LLC-facing on the IBM i LAN and presents a managed virtual
-  MAC for `SNUSNU.SVC` (see [managed virtual MACs](virtual-llc-mac.md)). The
-  IBM i APPC controller dials that MAC.
+- Over LLC, your router is LLC-facing on the IBM i LAN and presents a managed
+  virtual MAC for `SNUSNU.SVC` (see [managed virtual MACs](virtual-llc-mac.md)).
+  The IBM i APPC controller dials that MAC.
+- Over AnyNet, the router listens on TCP/UDP port 397 and relays each of
+  IBM i's LU 6.2 sessions onto one circuit (see [AnyNet](#anynet) below).
 - Jobs belong to the authenticated router owner. Nothing in the print data
   selects the account. The device name shown with each job is
   `SNUSNU.SVC/01`; the IBM i device description name is not sent on the wire.
@@ -98,6 +100,70 @@ accepts the reset, ends its controller session and keeps the link and the
 printer's device session, so a later `STRMOD` brings the printer back; IBM i
 reuses the existing device session for the next file (verified live on
 V5R4, 2026-11-30). Varying `LLCPRT` off and on also works.
+
+## AnyNet
+
+Use this instead of the LLC APPC controller when IBM i reaches the router
+over IP. Only one APPC path to `SNUSNU.SVC` may be active, so vary any LLC
+controller for it off first.
+
+1. On IBM i, allow AnyNet and create an AnyNet APPC controller. AnyNet finds
+   the partner through the TCP/IP host table name `LU.NETID.SNA.IBM.COM`;
+   use the router's address:
+
+   ```text
+   CHGNETA ALWANYNET(*YES)
+   CRTCTLAPPC CTLD(ANYSVC) LINKTYPE(*ANYNW) RMTNETID(SNUSNU) RMTCPNAME(SVC)
+   ADDTCPHTE INTNETADR('10.99.4.11') HOSTNAME((SVC.SNUSNU.SNA.IBM.COM))
+   VRYCFG CFGOBJ(ANYSVC) CFGTYPE(*CTL) STATUS(*ON)
+   ```
+
+   `QAPPCTCP` (APPC over TCP/IP) must be running in `QSYSWRK`; it starts
+   when AnyNet is allowed and TCP/IP is active. The 5494 controller
+   (step 3 above) is unchanged.
+
+2. Run the router with a per-session MPTN relay route. `local_*` names the
+   IBM i system the router stands in for, `peer_*` the concentrator's
+   controller; `local_ip` must be assigned to a host interface that reaches
+   IBM i, and binding port 397 needs root or `CAP_NET_BIND_SERVICE`. The
+   lab file is `sna_router/examples/prtguest-anynet-relay.toml`:
+
+   ```toml
+   [[mptn]]
+   profile = "gateway"
+   id = "prtguest-anynet"
+   local_ip = "10.99.4.11"
+   peer_ip = "10.99.4.2"
+   local_cp = "SOLNET.PRTGUEST"
+   peer_cp = "SNUSNU.SVC"
+   source_lu = "SOLNET.S1054504"
+   destination_lu = "SNUSNU.SVC"
+   local_station = "PRTGUEST"
+   local_node_id = "05D00001"
+   tg_number = 1
+
+   [[concentrator]]
+   id = "upstream"
+   url = "wss://concentrator.example/router/v1/ws"
+   token = "your-router-token"
+   target_cp = "SNUSNU.SVC"
+   target_lu = "SNUSNU.SVC"
+
+   [[route]]
+   from = "prtguest-anynet"
+   to = "upstream"
+   converter = "mptn_lu62_relay"
+   ```
+
+3. Start the mode as over LLC; the APPC device is the one AnyNet created
+   (`SVC00` in the lab), so name only the remote location:
+
+   ```text
+   STRMOD RMTLOCNAME(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)
+   ```
+
+Over AnyNet IBM i negotiates 1536-byte printer RUs instead of the 1408 it
+uses over LLC; the concentrator handles both.
 
 ## Troubleshooting
 

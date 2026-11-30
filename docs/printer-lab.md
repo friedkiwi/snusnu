@@ -3,12 +3,12 @@
 The acceptance target is a spool from an IBM i system, carried over
 both AnyNet and LLC through a router to the embedded concentrator printer,
 then visible as fixed-pitch text and downloadable as a greenbar PDF.
-**Acceptance was reached over LLC on 2026-11-30**: complete V5R4 spool files
-reached the concentrator over native LLC and were stored, previewed and
-rendered as PDF. The production service and its setup are described in
-[Printing from IBM i](printer.md). **AnyNet is still pending.** The
-sections below record the lab history in order; the last section describes
-the accepted exchange.
+**Acceptance was reached on 2026-11-30 over both LLC and AnyNet**: complete
+V5R4 spool files reached the production concentrator service and were
+stored, previewed and rendered as PDF. The service and its setup are
+described in [Printing from IBM i](printer.md). The sections below record
+the lab history in order; the last sections describe the accepted exchange
+and the AnyNet run.
 
 ## Printer protocol
 
@@ -1622,7 +1622,9 @@ file, then exposed three faults around `ENDMOD`/`STRMOD`:
 
 `sna/services/printer/rws/testdata/v5r4_llc_endmod.txt` replays that run up
 to the new LU 4 BIND, and a test continues it with the BIND and a further
-file. The corrected UNBIND and the post-`STRMOD` printing await a live rerun.
+file. A live rerun (`qa-prod2.log`) confirmed both: IBM i answered the
+corrected UNBINDs positively, and after `ENDMOD`/`STRMOD` with the device
+session still bound the next file was stored.
 
 Over AnyNet, the Rust MPTN relay carries the guest's sessions to the
 production controller on one native circuit. A live run
@@ -1637,7 +1639,20 @@ continues into the next RU of the same outer chain. The controller assembles
 records across outer chain elements (and splits RUs holding several), and
 the concentrator reassembles FID2 segments (TH mapping field) from the
 relay's 1496-byte BTU and segments any longer reply. These paths are tested
-with synthetic records; the AnyNet print awaits a live rerun.
+with synthetic records and were then exercised live.
 
-Remaining work: complete the acceptance over AnyNet, and confirm the
-`ENDMOD`/`STRMOD` restart on a live system.
+AnyNet also needed `sna/lu62` to accept BIND byte 25 without the adaptive
+pacing indicator: V5R4 sets `40` there on LLC, while its AnyNet node sends
+`00` in the BIND it carries over TCP62. Responses echo the request's value.
+
+### AnyNet acceptance, 2026-11-30
+
+With the guest's `ANYSVC` AnyNet controller (`LLCPRT` varied off), the
+release router running `sna_router/examples/prtguest-anynet-relay.toml` on
+`10.99.4.11` (TAP `sol10`), and the production concentrator service, IBM i
+completed management, controller and device sessions and printed three
+spool files: 9879 bytes/3 pages (the same `DSPLIB QGPL` listing as over
+LLC), 571 bytes and 454 bytes. The trace (`router-anynet4.log`) shows the
+inner LU 4 BIND echoed with `C7 C7`, and five 1545-byte records carried as
+FID2 first/last segment pairs and reassembled. **The acceptance target is
+reached over both LLC and AnyNet.**
