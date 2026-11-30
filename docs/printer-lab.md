@@ -2,9 +2,13 @@
 
 The acceptance target is a spool from an IBM i system, carried over
 both AnyNet and LLC through a router to the embedded concentrator printer,
-then visible as fixed-pitch text and downloadable as a greenbar PDF. **This
-target has not been reached.** The observations below are setup and protocol
-probes, not a successful print test.
+then visible as fixed-pitch text and downloadable as a greenbar PDF.
+**Acceptance was reached over LLC on 2026-11-30**: complete V5R4 spool files
+reached the concentrator over native LLC and were stored, previewed and
+rendered as PDF. The production service and its setup are described in
+[Printing from IBM i](printer.md). **AnyNet is still pending.** The
+sections below record the lab history in order; the last section describes
+the accepted exchange.
 
 ## Printer protocol
 
@@ -1520,3 +1524,79 @@ The QA and router processes were stopped after the snapshot. The local lab
 `RESUME.md` records the exact restart commands and current blocker. The
 remaining acceptance work is completing the IBM i spool over LLC, verifying
 its UI preview and PDF, then repeating the end-to-end spool over AnyNet.
+
+### LLC acceptance and the production service, 30 November
+
+With the B7/B7 BIND echo, outer pacing grants, owed inner IPRs and the
+`D823/02` continuation at an outer change-direction, V5R4 delivered complete
+spool files over native LLC. The run in `qa-1130-ipr.log` (circuit
+`f7497a29-c078-4f6b-8c4b-fa5851501090`) received three files totalling 11202
+bytes (`live-2026-11-30-three-files.scs`). The next run, `qa-1130.log`
+(circuit `4b786115-415f-4184-b16d-7eda54ad94c8`), ended each job at
+`printer.EndsPrintFile` and stored three separate jobs: `DSPLIBL` (571
+bytes, one page), `DSPLIB` (9879 bytes, three pages) and `DSPOBJD` (635
+bytes, one page). Each file is framed as two only-in-chain definite-response
+setup chains, a body chain whose paced first element owes an inner IPR at
+the outer turn (a SIGNAL `C9 0001 0001` follows that first element), and a
+closing last-in-chain definite-response record. When the writer ended, the
+host sent an inner LU 4 `UNBIND 32 01` and then `DACTLU`.
+
+A further run without the independent FID2 NMVT and without the direct
+ACTLU reply still printed (`qa-no-nmvt.log`, one 571-byte file). Every PIU
+in that exchange belongs to an LU 6.2 session (`SNASVCMG` on 00/02 and
+`QRMTWSC` on 01/02), so the same exchange can later run over a carrier that
+conveys only session traffic, such as AnyNet.
+
+The accepted exchange now runs in the production concentrator. The
+transport-independent state machine is `sna/services/printer/rws`; its tests
+replay the captured host records from all three runs
+(`sna/services/printer/rws/testdata`) and require every controller PIU to
+match the capture byte for byte, sequence numbers included:
+
+1. XID3 with the 5494 model 002 Product Set ID.
+2. Host `SNASVCMG` BIND, `QRMTWSC` CNOS (57 sessions), BIS and UNBIND,
+   started by `STRMOD`.
+3. The controller's own `SNASVCMG` BIND on LFSID 0200, source CNOS (one
+   source and 56 target winners), BIS and UNBIND.
+4. Controller `QRMTWSC` BIND and the `30F0F6F6` Attach with the VG0F PIP;
+   the controller session then uses its own send sequence numbers.
+5. Address-56 LU 7 setup: ACTLU, BIND echo, Query and `D821/10` replies,
+   the `D823/02` first-fragment notice and `D822/10` replies, UNBIND and
+   DACTLU.
+6. Host Request PSID on address 00: positive response (outer RH `02 91 00`)
+   followed by the nested node Reply PSID (`01 91 20`); after the host
+   accepts it, the solicited address-01 3812 Reply PSID (`03 90 20`).
+7. Host device BIND (accepted response in `sna/lu62/printer_bind.go`),
+   `30F0F6F3` Attach with PIP address 01, answered with grant and
+   `D822 0000`. Device-session replies reuse the request's sequence number.
+8. Inner address-01 ACTLU, LU 4 BIND echo (B7/B7), SCS chains, SIGNAL
+   responses, inner UNBIND and DACTLU.
+
+Each chain element is appended and synced before any response, IPR or
+continuation that acknowledges it; the file is committed with `savePrintJob`
+for the circuit's authenticated owner before the closing definite response.
+A partial file is discarded when the circuit, the device session or the
+printer's LU 4 session ends.
+
+The QA probe's other options were experiments that this exchange does not
+use: `SOURCE_AFTER_ACTLU`, `DIRECT_ACTLU_REPLY` and `PSID_NODE` were enabled
+in the successful runs but never exercised, and
+`NMVT_AFTER_CONTROLLER_POWER_ACK` (the independent NMVT) proved unnecessary.
+The rest (`BIND_AFTER_ACTLU`, `SOURCE_UNQUALIFIED`, `PASSIVE_SOURCE_BIND`,
+`NMVT`, `NMVT_AFTER_ATTACH`, `NMVT_AFTER_LU7`, `PSID_DIRECT`,
+`PSID_DIRECT_CONTROLLER`, `PSID_SS_LU`, `PSID_FID2_NESTED`,
+`PSID_POWER_NESTED`, `PSID_POWER_AFTER_REPLY`, `PSID_ACK_ONLY`,
+`KEEP_PSID_DIRECTION`, `NO_PACING_INDICATOR`, `PIP_BYTE`,
+`DEVICE_RETURN_TURN` and `DEVICE_RETURN_TURN_RQE`) were off. The probe
+remains available for experiments with `-printer-probe`.
+
+`ENDMOD` of `QRMTWSC` makes IBM i send a CNOS reset (all limits zero,
+drain bytes `02 10`), captured on circuit
+`404663a8-ff04-4e0c-9cda-dbbc5666d998`. The probe rejected it and reset the
+circuit, after which IBM i reported *Mode QRMTWSC already started* until
+`LLCPRT` was varied off and on. The production controller accepts the reset
+with a positive reply, ends its controller session and waits for the next
+`STRMOD`; this is tested against the captured records but not yet live.
+
+Remaining work: repeat the acceptance over AnyNet, and confirm the
+`ENDMOD`/`STRMOD` restart on a live system.
