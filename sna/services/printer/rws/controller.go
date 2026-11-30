@@ -548,6 +548,9 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		c.ignore("request", data)
 		return nil
 	}
+	if p.RH[0]&0x60 != 0 {
+		return c.outerControlRequest(data, p)
+	}
 	records, err := c.outerRecords(p)
 	if err != nil {
 		return err
@@ -563,6 +566,22 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		}
 	}
 	return nil
+}
+
+// outerControlRequest handles a non-FMD request on the controller or device
+// session that the cases above did not claim. It carries no GDS data. V5R4
+// sends DFC LUSTAT 0006 (RH 4B 90 01) on the device session when the 5494
+// controller is varied off; a definite-response DFC request gets a positive
+// response naming its request code, and an exception-response one gets none.
+func (c *Controller) outerControlRequest(data []byte, p piu.FID2) error {
+	if p.RH[0]&0x60 != 0x40 || len(p.RU) == 0 {
+		c.ignore("session-control request", data)
+		return nil
+	}
+	if p.RH[1]&0x80 == 0 || p.RH[1]&0x10 != 0 {
+		return nil
+	}
+	return c.emitFID2(piu.FID2{TH: [6]byte{p.TH[0], p.TH[1], p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0xcb, p.RH[1] &^ 0x11, 0}, RU: p.RU[:1]})
 }
 
 // maxRecordBytes bounds one host GDS record: a D824 around the largest

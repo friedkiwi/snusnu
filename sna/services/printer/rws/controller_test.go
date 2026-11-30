@@ -500,3 +500,22 @@ func TestAnyNetC7BindAndSpanningD824Records(t *testing.T) {
 		t.Fatalf("record past chain end: %v", err)
 	}
 }
+
+// Varying the 5494 controller off on V5R4 (AnyNet, 2026-11-30) sent DFC
+// LUSTAT 0006 on the device session after the inner DACTLU. It carries no
+// GDS record and must not reset the circuit.
+func TestDeviceSessionLUSTATIsNotGDSData(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_three_files.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "three files", c, now, steps)
+	grant := mustHex(t, "2c0002010000830100")
+	expectOut(t, c, mustHex(t, "2c0001020017039120000ad8243d416b80000e"), grant,
+		mustHex(t, "2c0002010017039120000ad8243d41eb80000e"))
+	expectOut(t, c, mustHex(t, "2c00010200184b90010400060000"))
+	expectOut(t, c, mustHex(t, "2c00010200194b80000400060000"),
+		mustHex(t, "2c0002010019cb800004"))
+	// The device session still carries GDS records afterwards.
+	expectOut(t, c, mustHex(t, "2c000102001a039120000cd8243d416b80000d0101"), grant,
+		mustHex(t, "2c000201001a0391200011d8243d41eb80000d01010084000000"))
+}
