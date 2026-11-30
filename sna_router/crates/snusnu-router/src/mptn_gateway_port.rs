@@ -15,13 +15,16 @@ use crate::local_status::{now_ms, LocalPeerStatus};
 use router_core::session::{
     QualifiedName, SessionContract, SessionEvent, SessionIdentity, SessionUnit,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use transport_ip_sna::{
     anynet::{bind_udp, listen_tcp, TcpKind, TcpRecord, TcpSession, MAX_RECORD},
     mptn_bind_negotiation::validate_positive_response,
     mptn_compensations::CompensationSet,
     mptn_connect::{Connect, Direction},
-    mptn_ingress::{inspect_connect, IngressKind, IngressOffer, IngressPolicy, IngressSession},
+    mptn_ingress::{
+        admit_relay_connect, inspect_connect, IngressKind, IngressOffer, IngressPolicy,
+        IngressSession, RelayIngressPolicy,
+    },
     mptn_keepalive::{Keepalive, Kind as KeepaliveKind},
     mptn_management_responder::{ManagementResponder, Phase as ManagementPhase, V5Options},
     mptn_oob::{
@@ -59,10 +62,19 @@ pub(crate) enum GatewayEvent {
     UserBind(IngressOffer),
     UserNormal(TcpRecord),
     UserExpedited(TcpRecord),
-    UserUdpExpedited { sequence: u16, reduced: Vec<u8> },
-    UserUdpAbort { sequence: u16, reduced: Vec<u8> },
+    UserUdpExpedited {
+        sequence: u16,
+        reduced: Vec<u8>,
+    },
+    UserUdpAbort {
+        sequence: u16,
+        reduced: Vec<u8>,
+    },
     OutboundUdpAbortAcknowledged,
     UserAbort(TcpRecord),
+    /// Relay mode: the guest answered an outbound Connect request. A
+    /// negative response also ends the association.
+    OutboundResponse(Connect),
     Closed,
     Rejected(String),
 }
@@ -73,6 +85,8 @@ enum SessionState {
     UserAwaitResponse(IngressOffer),
     UserResponseQueued(IngressOffer),
     UserActive(IngressOffer),
+    /// Relay mode: this router sent the Connect request.
+    OutboundAwaitResponse(IngressOffer),
 }
 
 enum Completion {
@@ -82,6 +96,8 @@ enum Completion {
     UserConnect(SessionUnit),
     UserRecord,
     TcpExpeditedAck,
+    /// Relay mode Connect request or response, or a final Abort.
+    Relay,
 }
 
 struct PendingOob {
@@ -119,6 +135,8 @@ struct Association {
     late_tcp_acks_owed: u16,
     deferred_logical_ack: Option<TcpRecord>,
     outbound_abort_pending: bool,
+    /// Relay mode: close once every queued record has been written.
+    close_after_flush: bool,
 }
 
 /// A validated user Connect removed from the shared listener before a
@@ -145,6 +163,8 @@ pub(crate) struct MptnGatewayPort {
     management_ready: bool,
     completed_management_lus: Option<(String, String, String)>,
     completed_user_records: usize,
+    relay: bool,
+    outbound_peer_port: u16,
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -302,6 +322,8 @@ impl MptnGatewayPort {
             management_ready: false,
             completed_management_lus: None,
             completed_user_records: 0,
+            relay: false,
+            outbound_peer_port: 397,
         })
     }
 
@@ -462,6 +484,7 @@ impl MptnGatewayPort {
                     late_tcp_acks_owed: 0,
                     deferred_logical_ack: None,
                     outbound_abort_pending: false,
+                    close_after_flush: false,
                 };
                 if !self.first_association_used
                     && self.active.is_none()
@@ -874,8 +897,18 @@ impl MptnGatewayPort {
                     self.completed_user_records += 1;
                 }
                 (SessionState::UserActive(_), Completion::TcpExpeditedAck) => {}
+                (SessionState::UserResponseQueued(offer), Completion::Relay) => {
+                    association.state = SessionState::UserActive(offer.clone());
+                }
+                (_, Completion::Relay) => {}
                 _ => return Err(invalid("TCP62 write completed in wrong gateway phase")),
             }
+        }
+        if association.close_after_flush {
+            if association.writes.is_empty() {
+                return Ok((Some(GatewayEvent::Closed), false));
+            }
+            return Ok((None, true));
         }
         if !association.user_inflight && !association.outbound_abort_pending {
             if let Some(ack) = association.deferred_logical_ack.take() {
@@ -935,6 +968,37 @@ impl MptnGatewayPort {
         let record = association.incoming.pop_front().unwrap();
         association.incoming_bytes -= record.bytes.len();
         match &mut association.state {
+            SessionState::AwaitConnect if self.relay => {
+                let offer = admit_relay_connect(
+                    &RelayIngressPolicy {
+                        source_lu: self.config.source_lu.clone(),
+                        destination_lu: self.config.destination_lu.clone(),
+                        expected_peer_cp: self.expected_peer_cp.clone(),
+                        available_compensations: self.config.available_compensations,
+                    },
+                    &record.bytes,
+                )?;
+                // Management is relayed like any session; the native peer
+                // answers it, not a local ManagementResponder.
+                association.state = SessionState::UserAwaitResponse(offer.clone());
+                Ok((Some(GatewayEvent::UserBind(offer)), true))
+            }
+            SessionState::OutboundAwaitResponse(offer) => match record.kind {
+                TcpKind::Connect => {
+                    let response = Connect::decode(&record.bytes)?;
+                    if !offer.connect().matches_response(&response) {
+                        return Err(invalid("TCP62 Connect response identity mismatch"));
+                    }
+                    if response.direction == Direction::PositiveResponse {
+                        association.state = SessionState::UserActive(offer.clone());
+                        Ok((Some(GatewayEvent::OutboundResponse(response)), true))
+                    } else {
+                        Ok((Some(GatewayEvent::OutboundResponse(response)), false))
+                    }
+                }
+                TcpKind::Abort => Ok((Some(GatewayEvent::UserAbort(record)), false)),
+                _ => Err(invalid("TCP62 data before outbound Connect response")),
+            },
             SessionState::AwaitConnect => {
                 let route = if self.dynamic_lus {
                     Some(inspect_connect(&record.bytes)?)
@@ -1393,6 +1457,15 @@ impl MptnGatewayPort {
         self.association_ids()
     }
 
+    #[cfg(test)]
+    pub(crate) fn listener_address(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub(crate) fn has_association(&self, id: u64) -> bool {
+        self.association(id).is_some()
+    }
+
     pub(crate) fn has_pending_offer(&self, id: u64, offer: &IngressOffer) -> bool {
         self.association(id).is_some_and(|association| {
             matches!(&association.state, SessionState::UserAwaitResponse(admitted) if admitted == offer)
@@ -1493,6 +1566,146 @@ impl MptnGatewayPort {
                 .remove(&id)
                 .unwrap_or_default()
         }
+    }
+
+    /// Relay mode: every admitted Connect, SNASVCMG included, becomes a
+    /// `UserBind` offer for the session relay. No local management
+    /// responder runs and BIND responses are relayed, not validated
+    /// against the V4R4 profiles.
+    pub(crate) fn enable_relay(&mut self) {
+        self.relay = true;
+    }
+
+    /// Guest TCP62 port for outbound associations. Tests use a free port.
+    #[cfg(test)]
+    pub(crate) fn set_outbound_peer_port(&mut self, port: u16) {
+        self.outbound_peer_port = port;
+    }
+
+    fn new_association(tcp: TcpSession, state: SessionState) -> Association {
+        Association {
+            tcp,
+            state,
+            selected_lus: None,
+            session: None,
+            incoming: VecDeque::new(),
+            incoming_bytes: 0,
+            writes: VecDeque::new(),
+            user_inflight: false,
+            oob: SequenceWindow::default(),
+            pending_oob: None,
+            pending_tcp_expedited: None,
+            outbound_sequence: 0,
+            outbound_oob: None,
+            recent_outbound_completed: VecDeque::new(),
+            late_tcp_acks_owed: 0,
+            deferred_logical_ack: None,
+            outbound_abort_pending: false,
+            close_after_flush: false,
+        }
+    }
+
+    /// Relay mode: open a TCP62 association to the guest from the local
+    /// address and queue `connect`. UDP/397 X'83' traffic for it is
+    /// demultiplexed by the Connect correlator like inbound sessions.
+    pub(crate) fn open_outbound(&mut self, connect: Connect, timeout: Duration) -> io::Result<u64> {
+        if !self.relay {
+            return Err(invalid("outbound TCP62 Connect requires relay mode"));
+        }
+        if self.association_ids().len() >= MAX_ASSOCIATIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "TCP62 association capacity reached",
+            ));
+        }
+        let offer = IngressOffer::relay_outbound(connect)?;
+        let bytes = offer.connect().encode()?;
+        let domain = if self.config.local.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        socket.bind(&SocketAddr::new(self.config.local.ip(), 0).into())?;
+        socket.connect_timeout(
+            &SocketAddr::new(self.config.peer_ip, self.outbound_peer_port).into(),
+            timeout,
+        )?;
+        let mut association = Self::new_association(
+            TcpSession::new(socket.into())?,
+            SessionState::OutboundAwaitResponse(offer),
+        );
+        Self::queue(&mut association, bytes, Completion::Relay)?;
+        let id = self.next_association_id;
+        if id == UNOWNED_ASSOCIATION_ID {
+            return Err(invalid("TCP62 association ID exhausted"));
+        }
+        self.next_association_id = id
+            .checked_add(1)
+            .ok_or_else(|| invalid("TCP62 association ID exhausted"))?;
+        self.associations.insert(id, association);
+        Ok(id)
+    }
+
+    /// Relay mode: queue the positive or negative Connect response built
+    /// from the native BIND response. A negative response closes the
+    /// association once written. `false` is bounded backpressure.
+    pub(crate) fn queue_relay_connect_response_for(
+        &mut self,
+        id: u64,
+        bytes: &[u8],
+    ) -> io::Result<bool> {
+        let relay = self.relay;
+        self.with_association(id, |port| {
+            let association = port
+                .active
+                .as_mut()
+                .ok_or_else(|| invalid("no TCP62 user association"))?;
+            let SessionState::UserAwaitResponse(offer) = &association.state else {
+                return Err(invalid("no pending TCP62 relay BIND"));
+            };
+            let response = Connect::decode(bytes)?;
+            if !relay
+                || response.direction == Direction::Request
+                || !offer.connect().matches_response(&response)
+            {
+                return Err(invalid("TCP62 relay Connect response is stale or invalid"));
+            }
+            if association.writes.len() >= MAX_WRITES || !association.tcp.has_capacity() {
+                return Ok(false);
+            }
+            let offer = offer.clone();
+            Self::queue(association, bytes.to_vec(), Completion::Relay)?;
+            if response.direction == Direction::PositiveResponse {
+                association.state = SessionState::UserResponseQueued(offer);
+            } else {
+                association.close_after_flush = true;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Relay mode: queue a TCP62 Abort carrying the native UNBIND and close
+    /// the association once it is written. `false` is backpressure.
+    pub(crate) fn queue_tcp_abort_for(&mut self, id: u64, record: &TcpRecord) -> io::Result<bool> {
+        if !self.relay || record.kind != TcpKind::Abort {
+            return Err(invalid(
+                "TCP62 Abort requires relay mode and an Abort record",
+            ));
+        }
+        self.with_association(id, |port| {
+            let association = port
+                .active
+                .as_mut()
+                .ok_or_else(|| invalid("no TCP62 user association"))?;
+            if association.writes.len() >= MAX_WRITES || !association.tcp.has_capacity() {
+                return Ok(false);
+            }
+            Self::queue(association, record.bytes.clone(), Completion::Relay)?;
+            association.close_after_flush = true;
+            Ok(true)
+        })
     }
 }
 
@@ -1870,6 +2083,7 @@ mod tests {
                 late_tcp_acks_owed: 0,
                 deferred_logical_ack: None,
                 outbound_abort_pending: false,
+                close_after_flush: false,
             }
         };
         let (first_stream, _) = port.listener.accept().unwrap();
@@ -2005,6 +2219,7 @@ mod tests {
             late_tcp_acks_owed: 0,
             deferred_logical_ack: None,
             outbound_abort_pending: false,
+            close_after_flush: false,
         });
         let peer = UdpSocket::bind("127.0.0.2:0").unwrap();
         peer.set_nonblocking(true).unwrap();
@@ -2368,6 +2583,7 @@ mod tests {
             late_tcp_acks_owed: 0,
             deferred_logical_ack: None,
             outbound_abort_pending: false,
+            close_after_flush: false,
         });
         let record = TcpRecord::decode(vec![0, 0, 0, 8, 0, 0, 1, 2]).unwrap();
         assert!(port.queue_user_record(&record).unwrap());
@@ -2481,6 +2697,7 @@ mod tests {
             late_tcp_acks_owed: 0,
             deferred_logical_ack: None,
             outbound_abort_pending: false,
+            close_after_flush: false,
         });
         let expedited = TcpRecord::decode(vec![0, 0, 0, 10, 1, 0, 0x83, 1, 0, 0]).unwrap();
         assert!(port.queue_user_record(&expedited).unwrap());
@@ -2562,5 +2779,267 @@ mod tests {
         peer.send_to(&abort_response, port.udp.local_addr().unwrap())
             .unwrap();
         assert!(port.poll_once(true).unwrap().is_none());
+    }
+
+    // Native V5R4 5494 BIND images from the working LLC printer trace.
+    const PRT_MGMT_BIND: &str = "00006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147adc3084580001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047adc308458000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3";
+    const PRT_DEVICE_BIND: &str = "00006b800031001307b0b051330787c7c78707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f430000802d8d9d4e3e6e2c309030147ade7370d00001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047ade7370d0000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba940fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a01087bc3d6d5d5c5c3e3";
+    const PRT_MGMT_RSP: &str = "0000eb800031001307b0b0513307018686810706020000000000000000234000001a000902e2d5c1e2e5c3d4c70203020b05e2d5e4e2d5e44be2e5c300006018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3";
+    const PRT_CONTROLLER_BIND: &str = "2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f46013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3";
+    const PRT_CONTROLLER_RSP: &str = "0000eb800031001307b0b050b300078686870006020000000000000090234000001b000802d8d9d4e3e6e2c31005e2d6d3d5c5e34be2f1f0f5f4f5f0f400006013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3";
+
+    fn lu(value: &str) -> Vec<u8> {
+        value
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'I' => 0xc1 + (byte - b'A'),
+                b'J'..=b'R' => 0xd1 + (byte - b'J'),
+                b'S'..=b'Z' => 0xe2 + (byte - b'S'),
+                b'0'..=b'9' => 0xf0 + (byte - b'0'),
+                b'.' => 0x4b,
+                _ => panic!("bad test LU"),
+            })
+            .collect()
+    }
+
+    fn relay_guest_connect(data: &str, correlator: u8) -> Connect {
+        use transport_ip_sna::mptn_connect::{Address, OptionalField, TransportRequirements};
+        Connect {
+            direction: Direction::Request,
+            processing: 0x0a,
+            ttl: 42,
+            destination: Address {
+                node: lu("SNUSNU.SVC"),
+            },
+            source: Address {
+                node: lu("SOLNET.S1054504"),
+            },
+            correlator: vec![correlator; 8],
+            requirements: TransportRequirements {
+                max_record: 0x8005,
+                max_expedited: 0x76,
+                max_termination: 0x76,
+            },
+            options: vec![
+                OptionalField {
+                    kind: 5,
+                    processing: 8,
+                    value: vec![1, 1],
+                },
+                OptionalField {
+                    kind: 10,
+                    processing: 2,
+                    value: hex(data),
+                },
+                OptionalField {
+                    kind: 0x18,
+                    processing: 0,
+                    value: vec![1],
+                },
+                OptionalField {
+                    kind: 0x19,
+                    processing: 10,
+                    value: vec![0, 0x20, 1, 3, 0x10, 0x83],
+                },
+                OptionalField {
+                    kind: 0x1a,
+                    processing: 0,
+                    value: vec![0x84],
+                },
+            ],
+        }
+    }
+
+    fn relay_port() -> MptnGatewayPort {
+        let mut port = MptnGatewayPort::bind(GatewayConfig {
+            local: "127.0.0.1:0".parse().unwrap(),
+            peer_ip: Ipv4Addr::new(127, 0, 0, 2).into(),
+            source_lu: "SOLNET.S1054504".into(),
+            destination_lu: "SNUSNU.SVC".into(),
+            available_compensations: CompensationSet::from_codes(&[0, 1, 3, 0x10, 0x20, 0x83])
+                .unwrap(),
+            options: V5Options {
+                son_handler: false,
+                keepalive_handler: false,
+            },
+            cnos_mode: String::new(),
+            cnos_limit: 8,
+            allow_resumed_user: true,
+        })
+        .unwrap();
+        port.enable_relay();
+        port.set_expected_peer_cp("SOLNET.PRTGUEST".into());
+        port
+    }
+
+    fn read_tcp_record(peer: &mut TcpStream) -> Vec<u8> {
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut header = [0; 4];
+        peer.read_exact(&mut header).unwrap();
+        let mut bytes = header.to_vec();
+        bytes.resize(u32::from_be_bytes(header) as usize, 0);
+        peer.read_exact(&mut bytes[4..]).unwrap();
+        bytes
+    }
+
+    fn poll_event(port: &mut MptnGatewayPort) -> (u64, GatewayEvent) {
+        for _ in 0..2000 {
+            if let Some(event) = port.poll_association_once(true).unwrap() {
+                return event;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no gateway event");
+    }
+
+    fn flush_writes(port: &mut MptnGatewayPort) {
+        for _ in 0..20 {
+            assert!(port.poll_association_once(true).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn relay_mode_admits_snasvcmg_and_named_modes_as_session_offers() {
+        let mut port = relay_port();
+        let address = port.listener.local_addr().unwrap();
+        let mut management = peer_socket(address);
+        let request = relay_guest_connect(PRT_MGMT_BIND, 0x11);
+        management.write_all(&request.encode().unwrap()).unwrap();
+        let (id, event) = poll_event(&mut port);
+        let GatewayEvent::UserBind(offer) = event else {
+            panic!("SNASVCMG must be relayed as a session offer");
+        };
+        assert_eq!(offer.kind(), &IngressKind::Management);
+        assert!(!port.user_active_for(id));
+        let mut response = request.clone();
+        response.direction = Direction::PositiveResponse;
+        response.processing = 0x8a;
+        response.options[1].value = hex(PRT_MGMT_RSP);
+        response.options[2].value = vec![0];
+        response.options[4].value = vec![0];
+        let bytes = response.encode().unwrap();
+        assert!(port.queue_relay_connect_response_for(id, &bytes).unwrap());
+        flush_writes(&mut port);
+        assert_eq!(read_tcp_record(&mut management), bytes);
+        assert!(port.user_active_for(id));
+        management
+            .write_all(&hex("0000000c0000010b9020aaaa"))
+            .unwrap();
+        let (data_id, event) = poll_event(&mut port);
+        assert_eq!(data_id, id);
+        assert!(matches!(event, GatewayEvent::UserNormal(_)));
+
+        // A named mode with a negative response closes after the write.
+        let mut device = peer_socket(address);
+        let request = relay_guest_connect(PRT_DEVICE_BIND, 0x22);
+        device.write_all(&request.encode().unwrap()).unwrap();
+        let (device_id, event) = poll_event(&mut port);
+        let GatewayEvent::UserBind(offer) = event else {
+            panic!("named mode must be relayed");
+        };
+        assert_eq!(
+            offer.kind(),
+            &IngressKind::User {
+                mode: "QRMTWSC".into()
+            }
+        );
+        let mut negative = request.clone();
+        negative.direction = Direction::NegativeResponse;
+        negative.processing = 0xca;
+        negative.options[1].value = hex("0000ef90000805000031");
+        let bytes = negative.encode().unwrap();
+        assert!(port
+            .queue_relay_connect_response_for(device_id, &bytes)
+            .unwrap());
+        let (closed, event) = poll_event(&mut port);
+        assert_eq!(closed, device_id);
+        assert!(matches!(event, GatewayEvent::Closed));
+        assert_eq!(read_tcp_record(&mut device), bytes);
+        assert!(!port.has_association(device_id));
+        // A second response for an active session is refused.
+        assert!(port.queue_relay_connect_response_for(id, &bytes).is_err());
+    }
+
+    #[test]
+    fn relay_outbound_sessions_share_udp_demux_and_close_after_abort() {
+        let guest = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let mut port = relay_port();
+        port.set_outbound_peer_port(guest.local_addr().unwrap().port());
+        let native = hex(PRT_CONTROLLER_BIND);
+        let connect =
+            transport_ip_sna::mptn_session_relay::connect_from_native_bind(&native, [0x5a; 8])
+                .unwrap();
+        let id = port
+            .open_outbound(connect.clone(), Duration::from_secs(2))
+            .unwrap();
+        let (mut guest_socket, from) = guest.accept().unwrap();
+        assert_eq!(from.ip(), Ipv4Addr::new(127, 0, 0, 1));
+        flush_writes(&mut port);
+        assert_eq!(
+            read_tcp_record(&mut guest_socket),
+            connect.encode().unwrap()
+        );
+        let mut response = connect.clone();
+        response.direction = Direction::PositiveResponse;
+        response.processing = 0x8a;
+        response.options[1].value = hex(PRT_CONTROLLER_RSP);
+        guest_socket.write_all(&response.encode().unwrap()).unwrap();
+        let (event_id, event) = poll_event(&mut port);
+        assert_eq!(event_id, id);
+        let GatewayEvent::OutboundResponse(received) = event else {
+            panic!("expected outbound Connect response");
+        };
+        assert_eq!(received, response);
+        assert!(port.user_active_for(id));
+
+        // A guest-started association shares the listener and UDP/397.
+        let mut inbound = peer_socket(port.listener.local_addr().unwrap());
+        let inbound_request = relay_guest_connect(PRT_DEVICE_BIND, 0x33);
+        inbound
+            .write_all(&inbound_request.encode().unwrap())
+            .unwrap();
+        let (inbound_id, _) = poll_event(&mut port);
+        let mut accepted = inbound_request.clone();
+        accepted.direction = Direction::PositiveResponse;
+        accepted.processing = 0x8a;
+        accepted.options[1].value = hex(PRT_MGMT_RSP);
+        accepted.options[2].value = vec![0];
+        accepted.options[4].value = vec![0];
+        assert!(port
+            .queue_relay_connect_response_for(inbound_id, &accepted.encode().unwrap())
+            .unwrap());
+        flush_writes(&mut port);
+        read_tcp_record(&mut inbound);
+        let udp = UdpSocket::bind("127.0.0.2:0").unwrap();
+        udp.send_to(&oob_request(&connect, 0), port.udp.local_addr().unwrap())
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+        assert!(matches!(
+            port.poll_association_once(true).unwrap(),
+            Some((routed, GatewayEvent::UserUdpExpedited { sequence: 0, .. })) if routed == id
+        ));
+        udp.send_to(
+            &oob_request(&inbound_request, 0),
+            port.udp.local_addr().unwrap(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(5));
+        assert!(matches!(
+            port.poll_association_once(true).unwrap(),
+            Some((routed, GatewayEvent::UserUdpExpedited { sequence: 0, .. })) if routed == inbound_id
+        ));
+        port.complete_udp_expedited_for(id, 0).unwrap();
+        port.complete_udp_expedited_for(inbound_id, 0).unwrap();
+
+        // Concentrator UNBIND: TCP62 Abort written, then the socket closes.
+        let abort = TcpRecord::decode(hex("0000000c1000006b80003201")).unwrap();
+        assert!(port.queue_tcp_abort_for(id, &abort).unwrap());
+        let (closed, event) = poll_event(&mut port);
+        assert_eq!(closed, id);
+        assert!(matches!(event, GatewayEvent::Closed));
+        assert_eq!(read_tcp_record(&mut guest_socket), abort.bytes);
+        let mut rest = Vec::new();
+        assert_eq!(guest_socket.read_to_end(&mut rest).unwrap(), 0);
+        assert!(port.has_association(inbound_id));
     }
 }

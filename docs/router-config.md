@@ -416,3 +416,79 @@ timeout_seconds = 300
 This is one isolated reverse circuit at a time. The [cross-NETID lab](cross-netid-lab.md)
 records Alice V4R4 reaching Bob V5R4 Sign On through this route. Normal
 return-home teardown is still being validated.
+
+### Per-session MPTN relay (`mptn_lu62_relay`)
+
+The `mptn_lu62` converters above end SNASVCMG locally and rewrite user
+BINDs to the V4R4 or default-mode profiles they were validated against.
+An IBM i V5R4 AnyNet APPC controller that drives a 5494 printer needs more:
+its SNASVCMG, `QRMTWSC` controller and device sessions must reach the
+concentrator concurrently, as they do over native LLC. The
+`mptn_lu62_relay` converter carries every TCP62 association of one guest on
+**one** native WebSocket circuit (NativeDlc profile):
+
+- The router stands in for the guest on the circuit. It sends the guest's
+  CP name (`local_cp`) in an XID3 with a fixed **primary** role; the
+  concentrator answers as secondary. `local_node_id` is presented as-is, so
+  it may be the guest's IBM-assigned node ID.
+- Each TCP62 association gets its own FID2 address. Guest-started sessions
+  use ODAI=0, OAF X'02' and the lowest free DAF from X'01'; sessions the
+  concentrator starts keep the addresses in its BIND and get an outbound
+  TCP62 association from `local_ip` to `peer_ip:397`. Sessions are keyed by
+  (ODAI, DAF, OAF), so a controller and a device session at the same DAF/OAF
+  with different ODAI are distinct.
+- BINDs, SNASVCMG included, are relayed end to end. Only the native maximum
+  RU size is clamped to X'C7' when the TCP62 image offers more. Positive and
+  negative BIND responses become MPTN_Connect responses and back.
+- Pacing is hop-local: the router paces its native sends with the windows
+  negotiated in the BIND response, consumes the concentrator's IPRs and sends
+  IPRs for inbound PI once the record is queued to TCP. IPRs never cross to
+  TCP62.
+- TCP62 and UDP X'83' expedited data (for example SIGNAL `C9000100 01`)
+  become native EFI PIUs; the TCP62 X'03' acknowledgement is sent only after
+  the circuit reports native delivery. Native EFI responses return as TCP62
+  expedited records.
+- A native UNBIND becomes a TCP62 Abort carrying the UNBIND image, and a
+  TCP62 Abort becomes a native UNBIND. A TCP62 association that closes
+  without Abort gets a cleanup UNBIND. Losing the circuit aborts every
+  association; the router then reconnects with fresh state.
+
+The route needs no `user_tp_hex` (it is rejected), and the loader requires
+exactly one gateway, one concentrator and one bidirectional gateway →
+concentrator route. The concentrator `target_cp`/`target_lu` must equal the
+gateway's `peer_cp`/`destination_lu`. The printer lab target is
+[`sna_router/examples/prtguest-anynet-relay.toml`](../sna_router/examples/prtguest-anynet-relay.toml):
+
+```toml
+[[mptn]]
+profile = "gateway"
+id = "prtguest-anynet"
+local_ip = "10.99.4.11"
+peer_ip = "10.99.4.2"
+local_cp = "SOLNET.PRTGUEST"
+peer_cp = "SNUSNU.SVC"
+source_lu = "SOLNET.S1054504"
+destination_lu = "SNUSNU.SVC"
+local_station = "PRTGUEST"
+local_node_id = "05D00001"
+tg_number = 1
+
+[[concentrator]]
+id = "upstream"
+url = "ws://127.0.0.1:8085/router/v1/ws"
+token = "qa-alice-router-token-1234567890"
+target_cp = "SNUSNU.SVC"
+target_lu = "SNUSNU.SVC"
+
+[[route]]
+from = "prtguest-anynet"
+to = "upstream"
+converter = "mptn_lu62_relay"
+```
+
+The guest's real address is `10.99.4.2`; add the router address on the
+guest TAP first (`ip addr add 10.99.4.11/32 dev sol10`) and run with root or
+`CAP_NET_BIND_SERVICE` for TCP/UDP 397. The guest's AnyNet controller must
+resolve `SNUSNU.SVC` to `10.99.4.11`. The guest's TCP62 images of the 5494
+BINDs have not been captured yet; the relay's unit tests use the native
+images from the working LLC trace with the V5R4 TCP62 Connect profile.
