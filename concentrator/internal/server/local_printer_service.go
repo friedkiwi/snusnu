@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -88,17 +86,6 @@ func (s *printerCircuitSpool) Commit() error {
 }
 
 func (s *printerCircuitSpool) Discard() { s.spool.close() }
-
-// removeStalePrinterSpools deletes partial files left by an earlier process;
-// their circuits ended with it, so the host must resend those files.
-func removeStalePrinterSpools(dir string) {
-	for _, pattern := range []string{"printer-*.partial", "printer-probe-*.partial"} {
-		matches, _ := filepath.Glob(filepath.Join(dir, pattern))
-		for _, path := range matches {
-			os.Remove(path)
-		}
-	}
-}
 
 func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer) {
 	if envelope == nil {

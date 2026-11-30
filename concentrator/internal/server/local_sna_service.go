@@ -60,8 +60,13 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	aping := newLocalSNAService(a.hub)
 	printers := newLocalPrinterService(a.hub)
 	a.printerService = printers
+	// No circuit exists yet, so every partial file is from an earlier process.
+	if removed, err := a.removeStalePrinterSpools(0); err != nil {
+		log.Printf("remove stale printer spools: %v", err)
+	} else if removed > 0 {
+		log.Printf("removed %d stale printer spool files", removed)
+	}
 	go printers.run(ctx)
-	removeStalePrinterSpools(a.printDir)
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
 		return profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC && sourceLUSupports62(route)
 	}

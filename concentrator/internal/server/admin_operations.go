@@ -69,6 +69,12 @@ func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenan
 		{Name: "print-orphan-files", Title: "Print orphan files",
 			Description: "Delete print spool files that have no print job and leftover temporary files, once they are ten minutes old.",
 			Run:         a.printOrphanFilesTask},
+		{Name: "printer-stale-spools", Title: "Stale printer spools",
+			Description: "Delete partial printer files that no connected printer circuit owns, once they are an hour old. The host must resend those files.",
+			Run:         a.printerStaleSpoolsTask},
+		{Name: "revoked-router-credentials", Title: "Revoked router credentials",
+			Description: "Delete router credentials that were revoked or expired more than the grace period (SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS) ago. Current credentials are never deleted.",
+			Run:         a.revokedRouterCredentialsTask},
 	} {
 		def.Settings = defaultTaskSettings[def.Name]
 		if configured, ok := settings[def.Name]; ok {

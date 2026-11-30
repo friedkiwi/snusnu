@@ -79,6 +79,13 @@ func run() (runErr error) {
 	if err := db.ResetLiveState(ctx); err != nil {
 		return err
 	}
+	// With the lease held and the scheduler not yet started, a run still
+	// marked as running was interrupted by an earlier process.
+	if n, err := db.FailInterruptedMaintenanceRuns(ctx); err != nil {
+		return err
+	} else if n > 0 {
+		log.Printf("marked %d interrupted maintenance runs as failed", n)
+	}
 	key, err := hex.DecodeString(os.Getenv("SNUSNU_MFA_KEY"))
 	if err != nil || len(key) != 32 {
 		return errors.New("SNUSNU_MFA_KEY must be 64 hex characters")
@@ -91,7 +98,11 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, Tasks: tasks, Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
+	credentialGrace, err := server.ParseRouterCredentialGrace(os.Getenv("SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS"))
+	if err != nil {
+		return err
+	}
+	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, RouterCredentialGraceDays: credentialGrace, Tasks: tasks, Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
 	if err != nil {
 		return err
 	}

@@ -42,6 +42,10 @@ type Config struct {
 	// largest per-user print retention in days; -1 means keep and unlimited
 	// respectively (see ParsePrintRetention). Zero selects the default.
 	PrintRetentionDays, PrintRetentionMaxDays int
+	// RouterCredentialGraceDays is how long revoked or expired router
+	// credentials are kept (see ParseRouterCredentialGrace). Zero selects
+	// the default.
+	RouterCredentialGraceDays int
 	// Tasks overrides scheduled task settings by task name (see
 	// TaskSettingsFromEnv); tasks not named keep their defaults.
 	Tasks map[string]TaskSettings
@@ -110,6 +114,12 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 	}
 	if err := validatePrintRetention(cfg.PrintRetentionDays, cfg.PrintRetentionMaxDays); err != nil {
 		return nil, err
+	}
+	if cfg.RouterCredentialGraceDays == 0 {
+		cfg.RouterCredentialGraceDays = DefaultRouterCredentialGraceDays
+	}
+	if cfg.RouterCredentialGraceDays < 1 {
+		return nil, errors.New("router credential grace period must be at least one day")
 	}
 	w, err := webauthn.New(&webauthn.Config{RPID: u.Hostname(), RPDisplayName: "snusnu", RPOrigins: []string{cfg.Origin}})
 	if err != nil {

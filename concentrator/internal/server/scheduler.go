@@ -27,6 +27,9 @@ var defaultTaskSettings = map[string]TaskSettings{
 	"sna-circuit-history":  {Schedule: "@every 1h", Enabled: true},
 	"purge-expired-prints": {Schedule: "@every 1h", Enabled: true, RunAtStart: true},
 	"print-orphan-files":   {Schedule: "@every 1h", Enabled: true, RunAtStart: true},
+	"printer-stale-spools": {Schedule: "@every 1h", Enabled: true},
+	// revoked-router-credentials keeps rows for SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS.
+	"revoked-router-credentials": {Schedule: "@daily", Enabled: true},
 }
 
 // TaskEnvPrefix returns the environment variable prefix for a task, for

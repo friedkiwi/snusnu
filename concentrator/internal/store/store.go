@@ -121,15 +121,6 @@ func RandomUUID() string       { return uuid.NewString() }
 func Hash(token string) string { h := sha256.Sum256([]byte(token)); return hex.EncodeToString(h[:]) }
 func Now() int64               { return time.Now().UTC().Unix() }
 
-func (s *Store) Prune(ctx context.Context) error {
-	_, err := s.CleanupExpired(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = s.CleanupRouterLogs(ctx)
-	return err
-}
-
 // CleanupExpired removes short-lived authentication and ceremony records.
 // It returns the number of deleted rows so scheduled and manual runs can be
 // inspected through the operations UI.
@@ -161,6 +152,19 @@ func (s *Store) CleanupRouterLogs(ctx context.Context) (int64, error) {
 // CleanupCircuitHistory applies the ninety-day SNA circuit summary retention policy.
 func (s *Store) CleanupCircuitHistory(ctx context.Context) (int64, error) {
 	result, err := s.Exec(ctx, "DELETE FROM sna_circuit_history WHERE closed_at<?", Now()-90*24*3600)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// FailInterruptedMaintenanceRuns marks maintenance runs that a previous
+// process left as running as failed. Call it only while holding the
+// single-instance lease, before the scheduler starts, when no run can be
+// in progress.
+func (s *Store) FailInterruptedMaintenanceRuns(ctx context.Context) (int64, error) {
+	result, err := s.Exec(ctx, "UPDATE maintenance_runs SET status='failed',finished_at=?,error=? WHERE status='running'",
+		Now(), "The concentrator stopped before this run finished.")
 	if err != nil {
 		return 0, err
 	}

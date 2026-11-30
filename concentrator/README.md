@@ -47,6 +47,7 @@ If a user loses every MFA factor, an operator with database access can run `go r
 | `SNUSNU_DATA_DIR` | Directory for stored data, default `snusnu-data`; print spool files are kept in its `prints` subdirectory |
 | `SNUSNU_PRINT_RETENTION_DAYS` | Days a print job is kept for users who have not chosen their own retention, default `30`; `-1` means no automatic purge unless a user chooses one |
 | `SNUSNU_PRINT_RETENTION_MAX_DAYS` | Largest retention in days a user may choose, default `365`; `-1` means no upper limit, including "keep until deleted" |
+| `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` | Days a revoked or expired router credential is kept before the `revoked-router-credentials` task deletes it, default `7`; a number of days from 1 to 36500 |
 
 ### Print retention
 
@@ -63,6 +64,8 @@ Each user can choose in **Settings → Print retention** to follow the concentra
 Lowering `SNUSNU_PRINT_RETENTION_MAX_DAYS` does not rewrite users' saved choices. The purge clamps them instead: a saved choice longer than the new maximum, including "keep until deleted", is treated as the maximum, and Settings tells the user so. If the maximum is raised again, the saved choice applies again (prints purged in the meantime are gone).
 
 Two scheduled tasks (below) apply retention. **Purge expired prints** (`purge-expired-prints`) deletes each expired job's database row and then its spool file, tolerating a file that is already missing. **Print orphan files** (`print-orphan-files`) removes spool files (`<uuid>.scs` and leftover `<uuid>.tmp`) that have no job, once they are ten minutes old so that a print being saved is never touched. Both run at startup and hourly by default. Deleting an account deletes its print jobs and their spool files immediately.
+
+A printer file that is still arriving is kept in a `printer-*.partial` file in the same directory until the host ends it. At startup, before any printer can connect, the concentrator deletes every such file left by an earlier process; the host must resend those files. **Stale printer spools** (`printer-stale-spools`, hourly) deletes any later leftover, for example after a failed removal, but never a file that a connected printer circuit is writing and never one modified within the last hour.
 
 ### Scheduled tasks
 
@@ -83,8 +86,14 @@ Each task is configured with three optional variables, where `<TASK>` is the tas
 | `expired-records` | `@every 1h` | no |
 | `router-log-retention` | `@every 1h` | no |
 | `sna-circuit-history` | `@every 1h` | no |
+| `printer-stale-spools` | `@every 1h` | no |
+| `revoked-router-credentials` | `@daily` | no |
 
 For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints once a day. The task schedule decides when the purge runs; the retention variables above decide what it deletes. With `SNUSNU_PRINT_RETENTION_DAYS=-1` and `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1` the purge task still runs, but deletes only the prints of users who chose a number of days. Disabling `purge-expired-prints` stops automatic purging for everyone, whatever the retention settings, and the **Prints** page still states the configured retention. An invalid schedule, flag value or retention value stops the concentrator at startup.
+
+**Revoked router credentials** (`revoked-router-credentials`) deletes router credential rows that were revoked (for example by token rotation) or expired more than `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` days ago. Authentication already ignores those rows; a router's current credential is never deleted. No page lists past credentials, so the grace period only keeps recently replaced rows for diagnosis.
+
+A run that a stopped process left marked as running is recorded as failed at the next startup, once the instance lease (below) is held and before the scheduler starts.
 
 The default listener binds all network interfaces on port 8080. Use `-listen 127.0.0.1:8080` for loopback only, `-listen 192.0.2.10:8443` for one interface, or set `SNUSNU_LISTEN` to either value. Use TLS at the reverse proxy and set `SNUSNU_ORIGIN` to its HTTPS origin. The app checks the configured origin for passkeys and sets Secure session cookies on HTTPS origins. SQLite is intentionally supported for development, testing, evaluation, and small deployments; its single-writer bottleneck is accepted in exchange for simple operation. PostgreSQL is the production database option and uses the same versioned migrations through pgx.
 
