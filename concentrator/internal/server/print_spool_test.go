@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
+	"github.com/friedkiwi/snusnu/sna/services/printer"
 )
 
 func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
@@ -24,7 +25,9 @@ func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
 	source := LocalPeer{RouterID: store.RandomUUID(), OwnerID: owner, NetID: "PEERNET", CP: "HOST", LU: "PRT1"}
 	// SHF selects 80 print positions; "<&" checks the preview escapes text.
 	raw := []byte{0x2b, 0xc1, 0x02, 80, 0x34, 0xc4, 2, 0xc1, 0xc2, 0xc3, 0x4c, 0x50, 0x0c}
-	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", "Guest report", raw)
+	separator := &printer.SeparatorInfo{JobName: "REPORTS", User: "GUEST", JobNumber: "000123", FileName: "QPRTRPT", FileNumber: "000002",
+		Fields: []printer.SeparatorField{{Label: "Job name", Value: "REPORTS"}, {Label: "File name", Value: "QPRTRPT"}}}
+	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", separator, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +44,7 @@ func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.printDir, job.ID+".scs")); err != nil {
 		t.Fatal(err)
 	}
-	jobs, err := a.DB.ListPrintJobs(context.Background(), owner, "report", 50, 0)
+	jobs, err := a.DB.ListPrintJobs(context.Background(), owner, "rpt", 50, 0)
 	if err != nil || len(jobs) != 1 || jobs[0].ID != job.ID {
 		t.Fatalf("owner search: %+v %v", jobs, err)
 	}
@@ -59,8 +62,8 @@ func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
 	}
 	ownerCookie := &http.Cookie{Name: "snusnu_session", Value: ownerToken}
 	otherCookie := &http.Cookie{Name: "snusnu_session", Value: otherToken}
-	list := uiGet(t, a, "/prints?q=report", ownerCookie)
-	if list.Code != 200 || !strings.Contains(list.Body.String(), "Guest report") || !strings.Contains(list.Body.String(), "PEERNET.HOST / PRT1") {
+	list := uiGet(t, a, "/prints?q=rpt", ownerCookie)
+	if list.Code != 200 || !strings.Contains(list.Body.String(), "QPRTRPT (job 000123/GUEST/REPORTS, file 2)") || !strings.Contains(list.Body.String(), "PEERNET.HOST / PRT1") {
 		t.Fatalf("print list: %d %s", list.Code, list.Body.String())
 	}
 	preview := uiGet(t, a, "/prints/"+job.ID, ownerCookie)
@@ -88,7 +91,7 @@ func TestPrintJobStorageUsesAuthenticatedOwner(t *testing.T) {
 	}
 	for _, path := range []string{"/prints", "/prints/" + job.ID, "/prints/" + job.ID + "/pdf"} {
 		response := uiGet(t, a, path, otherCookie)
-		if strings.Contains(response.Body.String(), "Guest report") || strings.Contains(response.Body.String(), "ABC") || (path != "/prints" && response.Code != 404) {
+		if strings.Contains(response.Body.String(), "QPRTRPT") || strings.Contains(response.Body.String(), "ABC") || (path != "/prints" && response.Code != 404) {
 			t.Fatalf("other owner path %s: %d %s", path, response.Code, response.Body.String())
 		}
 	}
@@ -141,11 +144,11 @@ func TestPrintJobWithoutPreviewIsStoredAndDownloadable(t *testing.T) {
 	// A truncated multibyte control: the host accepted the file, but the
 	// preview renderer cannot interpret it.
 	raw := []byte{0xc1, 0x2b, 0xd2, 0x09}
-	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", "", raw)
+	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", nil, raw)
 	if err != nil {
 		t.Fatalf("unrenderable file rejected: %v", err)
 	}
-	if job.PageCount != 0 || job.Title != "Print job (no preview)" {
+	if job.PageCount != 0 || job.Title != "" || job.Spool != nil {
 		t.Fatalf("job metadata: %+v", job)
 	}
 	token, _, err := a.DB.NewSession(context.Background(), owner, "full")

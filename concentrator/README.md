@@ -67,6 +67,8 @@ Two scheduled tasks (below) apply retention. **Purge expired prints** (`purge-ex
 
 A printer file that is still arriving is kept in a `printer-*.partial` file in the same directory until the host ends it. At startup, before any printer can connect, the concentrator deletes every such file left by an earlier process; the host must resend those files. **Stale printer spools** (`printer-stale-spools`, hourly) deletes any later leftover, for example after a failed removal, but never a file that a connected printer circuit is writing and never one modified within the last hour.
 
+A print's title and its IBM i job and spool file details come only from the file separator page IBM i sends before each spool file, so start the IBM i writer with `FILESEP(1)` (see [Printing from IBM i](../docs/printer.md#job-and-spool-file-details)). The separator page is not stored as a job or in the spool file. Prints without one are shown as *Untitled print* with instructions. Schema version 14 adds the nullable metadata columns to `print_jobs` and clears the titles that earlier versions derived from print contents.
+
 ### Scheduled tasks
 
 Periodic work runs as named background tasks, in the manner of Gitea's cron tasks. The scheduler runs under the process lifecycle and stops on shutdown. It never runs two instances of the same task at once: a run that is still going when the task falls due again is skipped. A task's error or panic is logged and recorded as a failed run; it does not stop the process or other tasks. **Admin → Operations → Scheduled tasks** shows each task's schedule, next run, and its last run's time, trigger, duration, result and error, and has a **Run now** button (administrators only).

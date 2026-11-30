@@ -7,7 +7,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	"github.com/friedkiwi/snusnu/sna/services/printer"
@@ -16,8 +18,10 @@ import (
 
 // savePrintJob is called only after a printer conversation has accepted a
 // complete job. The authenticated circuit source supplies the owner and SNA
-// names; printer bytes never supply account ownership.
-func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device, title string, scs []byte) (store.PrintJob, error) {
+// names; printer bytes never supply account ownership. separator is the IBM
+// i separator page sent just before the file, or nil; it alone supplies the
+// job's title and spool metadata.
+func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device string, separator *printer.SeparatorInfo, scs []byte) (store.PrintJob, error) {
 	if !peer.SNAPeer().Valid() || peer.RouterID == "" || len(scs) == 0 || len(scs) > printer.MaxJobBytes || !validRouterName(device) || len(device) > 32 {
 		return store.PrintJob{}, errors.New("invalid print job source or data")
 	}
@@ -28,17 +32,11 @@ func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device, title st
 		log.Printf("print job stored without preview: render SCS: %v", err)
 		pages = nil
 	}
-	title = strings.TrimSpace(title)
-	if title == "" {
-		title = printer.PrintFileTitle(pages)
-	}
-	if title == "" && len(pages) == 0 {
-		title = "Print job (no preview)"
-	} else if title == "" {
-		title = "Print job"
-	}
-	if !validRouterName(title) {
-		return store.PrintJob{}, errors.New("invalid print job title")
+	var spool *store.PrintSpoolInfo
+	var title string
+	if separator != nil {
+		spool = printSpoolInfo(*separator)
+		title = printJobTitle(spool, separator.CopyNumber)
 	}
 	id := uuid.NewString()
 	finalPath := filepath.Join(a.printDir, id+".scs")
@@ -78,7 +76,7 @@ func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device, title st
 		os.Remove(finalPath)
 		return store.PrintJob{}, err
 	}
-	job := store.PrintJob{ID: id, OwnerID: peer.OwnerID, SourceRouterID: peer.RouterID, SourceNetID: peer.NetID, SourceCP: peer.CP, SourceLU: peer.LU, DeviceName: device, Title: title, ByteCount: int64(len(scs)), PageCount: int64(len(pages)), CreatedAt: store.Now()}
+	job := store.PrintJob{ID: id, OwnerID: peer.OwnerID, SourceRouterID: peer.RouterID, SourceNetID: peer.NetID, SourceCP: peer.CP, SourceLU: peer.LU, DeviceName: device, Title: title, ByteCount: int64(len(scs)), PageCount: int64(len(pages)), CreatedAt: store.Now(), Spool: spool}
 	if err = a.DB.InsertPrintJob(ctx, job); err != nil {
 		os.Remove(finalPath)
 		return store.PrintJob{}, err
@@ -108,4 +106,69 @@ func (a *App) readPrintJob(ctx context.Context, ownerID, id string) (store.Print
 		return store.PrintJob{}, nil, errors.New("stored print data is incomplete")
 	}
 	return job, data, nil
+}
+
+// maxSeparatorText bounds each stored separator label and value, in runes.
+const maxSeparatorText = 64
+
+// printSpoolInfo converts separator metadata for storage. Printed text is
+// trimmed to bounded, printable strings; it is shown but never trusted.
+func printSpoolInfo(info printer.SeparatorInfo) *store.PrintSpoolInfo {
+	spool := &store.PrintSpoolInfo{Source: store.PrintSpoolSeparator, JobName: separatorText(info.JobName), JobUser: separatorText(info.User),
+		JobNumber: separatorText(info.JobNumber), FileName: separatorText(info.FileName), JobSystemName: separatorText(info.JobSystemName),
+		Created: separatorText(strings.TrimSpace(info.CreationDate + " " + info.CreationTime))}
+	if n, err := strconv.ParseInt(info.FileNumber, 10, 32); err == nil && n > 0 {
+		spool.FileNumber = n
+	}
+	for i, field := range info.Fields {
+		if i == 32 {
+			break
+		}
+		spool.Fields = append(spool.Fields, store.PrintSpoolField{Label: separatorText(field.Label), Value: separatorText(field.Value)})
+	}
+	return spool
+}
+
+func separatorText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == unicode.ReplacementChar {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if runes := []rune(s); len(runes) > maxSeparatorText {
+		s = string(runes[:maxSeparatorText])
+	}
+	return s
+}
+
+// printJobTitle names a job by its spool file and IBM i qualified job, as
+// in "QPRTLIBL (job 003207/QSECOFR/DSP04, file 6)". A copy after the first
+// adds ", copy 2". Without a spool file or job name the title is empty.
+func printJobTitle(spool *store.PrintSpoolInfo, copyNumber string) string {
+	var details []string
+	if job := spool.QualifiedJob(); job != "" {
+		details = append(details, "job "+job)
+	}
+	if spool.FileNumber > 0 {
+		details = append(details, "file "+strconv.FormatInt(spool.FileNumber, 10))
+	}
+	if n, err := strconv.Atoi(copyNumber); err == nil && n > 1 {
+		details = append(details, "copy "+strconv.Itoa(n))
+	}
+	if spool.FileName == "" && spool.JobName == "" && spool.JobNumber == "" {
+		return ""
+	}
+	title := spool.FileName
+	if title == "" {
+		title = "Spool file"
+	}
+	if len(details) != 0 {
+		title += " (" + strings.Join(details, ", ") + ")"
+	}
+	if runes := []rune(title); len(runes) > 80 {
+		title = string(runes[:80])
+	}
+	return title
 }

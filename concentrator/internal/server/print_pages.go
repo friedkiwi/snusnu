@@ -42,7 +42,11 @@ func (a *App) printJobs(w http.ResponseWriter, r *http.Request, u store.User, s 
 		dbError(w, err)
 		return
 	}
-	a.render(w, "print_jobs", map[string]any{"User": u, "CSRF": s.CSRF, "Items": items, "Search": q, "Page": page, "HasPrev": page > 1, "PrevPage": page - 1, "HasNext": hasNext, "NextPage": page + 1, "Retention": retention})
+	missingMetadata := false
+	for _, item := range items {
+		missingMetadata = missingMetadata || item.Spool == nil
+	}
+	a.render(w, "print_jobs", map[string]any{"User": u, "CSRF": s.CSRF, "Items": items, "Search": q, "MissingMetadata": missingMetadata, "Page": page, "HasPrev": page > 1, "PrevPage": page - 1, "HasNext": hasNext, "NextPage": page + 1, "Retention": retention})
 }
 
 func (a *App) printJob(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {

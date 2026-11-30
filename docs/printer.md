@@ -56,6 +56,43 @@ TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
   [concentrator README](../concentrator/README.md#print-retention) for the
   task settings.
 
+## Job and spool file details
+
+The concentrator names a print and records its IBM i job and spool file from
+the file separator page that IBM i prints before each spool file. IBM i
+sends that page as a print file of its own, immediately before the spool
+file; the concentrator does not store it as a job, attaches its details to
+the next file on the same printer circuit, and stores only the spool file's
+SCS. The job page shows the spool file name and number, the qualified job
+(number/user/name), the user, the job's system and the spool file's creation
+date and time (V5R1 and later print the last two), plus every separator line
+as printed. The list shows the spool file and job, and search matches the
+spool file name and the qualified job, for example `003207/QSECOFR`.
+
+A print is titled `QPRTLIBL (job 003207/QSECOFR/DSP04, file 6)`; a second or
+later copy adds `, copy 2`.
+
+Separator pages are off unless you turn them on. Either start the writer
+with `STRPRTWTR DEV(SVCPRT01) FILESEP(1)` and reply `G` to the inquiry
+`Print 1 separator pages for writer SVCPRT01. (G C 0-9)`, or set
+`FILESEP(1)` on the printer file (`CHGPRTF` or `OVRPRTF`) and start the
+writer with its default `FILESEP(*FILE)`. Separator pages for files are set
+on the printer file or the writer; the output queue's `JOBSEP` job
+separators and a device's `SEPPGM` separator program are different pages
+and are not read.
+
+Without a separator page a print has no title: it is listed as *Untitled
+print*, and its page and the list explain how to turn separators on. The
+concentrator does not derive a title from the print contents. Details are
+dropped if another separator page arrives first (the later one is used) or
+if the circuit, device session or file ends before the next file is
+complete. Each separator applies to one file; when IBM i prints several
+copies with a separator before each, every copy gets its own. The
+separator is recognised by its layout (`*.label . . . : value` lines);
+English labels are mapped to the fields above, and lines with other labels,
+such as those of other national languages, are kept and shown as printed.
+Jobs stored before this feature have no details and are shown as untitled.
+
 ## IBM i configuration
 
 The names `LLCPRT`, `SNUPRT` and `ETHLINE` are examples. The commands
@@ -112,18 +149,20 @@ confirm parameters on other releases.
    address 01) under `SNUPRT` and varies it on. `WRKCFGSTS CFGTYPE(*CTL)
    CFGD(SNUPRT)` shows the controller and `SVCPRT01` active.
 
-6. Start a writer and print:
+6. Start a writer with file separator pages and print:
 
    ```text
-   STRPRTWTR DEV(SVCPRT01)
+   STRPRTWTR DEV(SVCPRT01) FILESEP(1)
    DSPLIB LIB(QGPL) OUTPUT(*PRINT)
    ```
 
    The writer first asks to load form type `*STD`; reply `G`, or start it
-   with `STRPRTWTR DEV(SVCPRT01) FORMTYPE(*ALL *NOMSG)` to skip that
-   inquiry. Spool files on the `SVCPRT01` output queue then print one after
-   another; each becomes a separate job in **Prints**, titled from its
-   listing header.
+   with `STRPRTWTR DEV(SVCPRT01) FORMTYPE(*ALL *NOMSG) FILESEP(1)` to skip
+   that inquiry. It then asks `Print 1 separator pages for writer SVCPRT01.
+   (G C 0-9)`; reply `G`. Spool files on the `SVCPRT01` output queue then
+   print one after another; each becomes a separate job in **Prints**,
+   named from its separator page (see [Job and spool file
+   details](#job-and-spool-file-details)).
 
 To stop, end the writer (`ENDWTR SVCPRT01`). `ENDMOD RMTLOCNAME(SVC)
 DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)` resets the mode; the concentrator
