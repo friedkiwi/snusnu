@@ -188,6 +188,9 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 		Logf: func(format string, args ...any) {
 			s.hub.a.debugSNA("printer circuit=%s "+format, append([]any{id}, args...)...)
 		},
+		Notef: func(format string, args ...any) {
+			log.Printf("printer circuit %s: "+format, append([]any{id}, args...)...)
+		},
 	})
 	if err != nil {
 		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)

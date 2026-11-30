@@ -596,14 +596,39 @@ func TestVaryOffEndsSessionsAndControllerRetries(t *testing.T) {
 		}
 	}
 	expectOut(t, c, bindResponse, attach)
-	// IBM i refuses the conversation itself: D822 with a nonzero status.
-	refused, err := c.Receive(mustHex(t, "2e0002010001039020"+"0008d8228908f800"))
-	if err != nil || len(refused) != 1 || !bytes.HasPrefix(refused[0], mustHex(t, "2f00010200006b8000320100000000")) ||
-		c.Phase() != AwaitControllerRetry || c.retryDelay != 20*time.Second {
-		t.Fatalf("refused Attach: %x %v phase=%s delay=%s", refused, err, c.Phase(), c.retryDelay)
+	// IBM i refuses the conversation itself: D822 with a nonzero status and
+	// a trailer naming the failing QND5MAIN job, then FMH-7 08640000 with a
+	// conditional end bracket (RH 09 80 01). The controller waits for the
+	// FMH-7, answers it and keeps the session for a new Attach.
+	expectOut(t, c, mustHex(t, "2e0002010001029000"+"0016d8228908"+"e2e5c361d8e4e2c5d961f1f2f3f4f5f6"))
+	if !c.refusalPending || !strings.Contains(c.refusalReason, "SVC/QUSER/123456") {
+		t.Fatalf("D822 refusal: pending=%t reason=%q", c.refusalPending, c.refusalReason)
 	}
-	if out := tick(35 * time.Second); !isBind(out) {
-		t.Fatalf("third retry: %x", out)
+	expectOut(t, c, mustHex(t, "2e0002010002098001"+"07070864000000"), mustHex(t, "2e0001020002838000"))
+	if c.Phase() != AwaitControllerRetry || c.retryDelay != 20*time.Second || !c.controllerBound || c.refusals != 2 {
+		t.Fatalf("after FMH-7: phase=%s delay=%s bound=%t refusals=%d", c.Phase(), c.retryDelay, c.controllerBound, c.refusals)
+	}
+	// The retry is a new Attach on the same session, continuing its
+	// sequence numbers.
+	reattach := append([]byte(nil), attach...)
+	reattach[5] = 2
+	if out := tick(35 * time.Second); len(out) != 1 || !bytes.Equal(out[0], reattach) {
+		t.Fatalf("re-Attach: %x", out)
+	}
+	// Refused again, but the FMH-7 never arrives: after fmh7Wait the
+	// controller UNBINDs the session and later re-BINDs it. The delay stays
+	// at the 20 s cap, inside IBM i's 30 s idle-disconnect window.
+	expectOut(t, c, mustHex(t, "2e0002010003029000"+"0008d8228912f800"))
+	if out := tick(35*time.Second + fmh7Wait - time.Second); out != nil {
+		t.Fatalf("UNBIND before fmh7Wait: %x", out)
+	}
+	unbind := tick(35*time.Second + fmh7Wait)
+	if len(unbind) != 1 || !bytes.HasPrefix(unbind[0], mustHex(t, "2f00010200006b8000320100000000")) ||
+		c.controllerBound || c.retryDelay != maxRetryDelay || c.refusals != 3 {
+		t.Fatalf("no FMH-7: %x bound=%t delay=%s refusals=%d", unbind, c.controllerBound, c.retryDelay, c.refusals)
+	}
+	if out := tick(35*time.Second + fmh7Wait + maxRetryDelay); !isBind(out) {
+		t.Fatalf("re-BIND: %x", out)
 	}
 	expectOut(t, c, bindResponse, attach)
 	// After vary-on the bring-up repeats as captured: D822, the address-56
@@ -616,7 +641,51 @@ func TestVaryOffEndsSessionsAndControllerRetries(t *testing.T) {
 		}
 	}
 	replay(t, "minimal after vary-on", c, now, steps[restart:end])
-	if c.Phase() != ControllerActive || !c.deviceAttached || c.retryDelay != 0 {
+	if c.Phase() != ControllerActive || !c.deviceAttached || c.retryDelay != 0 || c.refusals != 0 {
 		t.Fatalf("after vary-on: phase=%s attached=%t delay=%s", c.Phase(), c.deviceAttached, c.retryDelay)
+	}
+}
+
+// Each refused attempt costs IBM i a QND5MAIN job and job log, so the
+// controller stops after maxRefusals and waits for a fresh host BIND.
+func TestControllerStopsAfterRefusalsAndResumesOnHostBind(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	c.cfg.Rand = io.MultiReader(bytes.NewReader(randomFrom(t, steps)), bytes.NewReader(bytes.Repeat([]byte{0x5a}, 256)))
+	replay(t, "minimal", c, now, steps)
+	expectOut(t, c, mustHex(t, "2f00020100006b80003201"), mustHex(t, "2f0001020000eb800032"))
+	at := *now
+	var delays []time.Duration
+	for i := 0; i < maxRefusals; i++ {
+		delays = append(delays, c.retryDelay)
+		at = at.Add(c.retryDelay)
+		*now = at
+		out, err := c.Tick()
+		if err != nil || len(out) != 1 || !bytes.HasPrefix(out[0], mustHex(t, "2f00010200006b800031")) {
+			t.Fatalf("attempt %d: %x %v", i+1, out, err)
+		}
+		expectOut(t, c, mustHex(t, "2f0002010000eb900008640000"))
+	}
+	want := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 20 * time.Second, 20 * time.Second, 20 * time.Second}
+	for i := range want {
+		if delays[i] != want[i] {
+			t.Fatalf("retry delays %v, want %v", delays, want)
+		}
+	}
+	if c.Phase() != ControllerStopped || c.refusals != maxRefusals {
+		t.Fatalf("after %d refusals: phase=%s", maxRefusals, c.Phase())
+	}
+	*now = at.Add(time.Hour)
+	if out, err := c.Tick(); out != nil || err != nil {
+		t.Fatalf("stopped controller retried: %x %v", out, err)
+	}
+	// STRMOD starts a host management session: the controller resumes.
+	expectOut(t, c, steps[0].in, steps[0].out...)
+	if c.Phase() != AwaitControllerRetry || c.refusals != 0 {
+		t.Fatalf("after host BIND: phase=%s refusals=%d", c.Phase(), c.refusals)
+	}
+	if out, err := c.Tick(); err != nil || len(out) != 1 || !bytes.HasPrefix(out[0], mustHex(t, "2f00010200006b800031")) {
+		t.Fatalf("resumed: %x %v", out, err)
 	}
 }

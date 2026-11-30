@@ -200,10 +200,28 @@ uses over LLC; the concentrator handles both.
 
 - `SNUPRT`/`SVCPRT01` stay **VARY ON PENDING**: the link is up but
   `STRMOD` (step 5) has not run, or ran without `RMTNETID(SNUSNU)`.
-- Varying `SNUPRT` off and on (mode left started): the concentrator ends
-  the controller session with IBM i and retries it after 5 s, then 10 s,
-  20 s, 40 s and every 60 s. The printer returns within that interval
-  after the vary-on; no `STRMOD` is needed.
+- Varying `SNUPRT` off and on (mode left started): when IBM i ends the
+  controller session, the concentrator retries it after 5 s, 10 s and then
+  every 20 s, so the printer returns soon after the vary-on without
+  `STRMOD`. Each refused attempt makes IBM i start a `QND5MAIN` job that
+  ends with `CPF9357` reason 1 and a job log, so after 6 refusals in a row
+  the concentrator stops and logs *5494 controller stopped*, with the
+  `D822` status and the failing job. Vary `SNUPRT` on, then run `ENDMOD`
+  and `STRMOD` for `QRMTWSC` (a new host BIND resumes the retries).
+- IBM i drops an LLC link that has carried no sessions for a while: the
+  APPC controller's `DSCTMR(170 30)` default disconnects about 30 s after
+  the last session ends once the link has been up for 170 s. The retry
+  delays stay below 30 s for that reason, and the concentrator keeps the
+  controller session bound while IBM i refuses its conversation.
+- Never restart the router or the concentrator, or end the LLC link, while
+  `SNUPRT` has active sessions. Vary `SNUPRT` off first; otherwise IBM i
+  keeps controller state for sessions that no longer exist.
+- IBM i's controller state is wedged when `VRYCFG SNUPRT *OFF` takes a
+  minute or more, or `QSYSOPR` keeps receiving `CPF9357` reason 1 (the
+  concentrator logs `D822 status 8912`). Recover in this order, stopping
+  when the printer returns: answer outstanding inquiries; end any
+  `QND5MAIN` jobs (`WRKACTJOB`); vary `SNUPRT` off and on; vary `LLCPRT`
+  off and on; run `STRMOD` again; IPL as a last resort.
 - `STRMOD` reports *Mode QRMTWSC already started* after an earlier failure:
   vary `LLCPRT` off and on, then repeat step 5.
 - A writer started before `SVCPRT01` became active waits on *Device

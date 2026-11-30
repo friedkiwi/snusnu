@@ -1681,3 +1681,25 @@ status zero resets the backoff. A CNOS reset still waits for `STRMOD`. The
 retry is tested with the captured vary-off records and a simulated refusal;
 it awaits a live rerun on both guests.
 
+Live triage of that retry found two further constraints. IBM i drops an
+idle LLC link about 30 s after its last session ends (`CRTCTLAPPC` default
+`DSCTMR(170 30)`), so retry delays of 40 s and 60 s outlived the link
+(circuit `1023c1df`: guest DISC 30 s after our UNBIND). And each refused
+controller Attach starts a `QND5MAIN` job that polls for 5 s, sends
+`CPF9357` reason 1, ends abnormally with a job log, and only then returns
+`D822` status `8912` (trailer: the failing job's qualified name) followed by
+FMH-7 `08640000` with RH `09 80 01` (conditional end bracket). `8908`
+corresponds to `CPF9360`/`CPF9355`/`CPF9369`. An UNBIND sent on the `D822`
+could cross that FMH-7.
+
+The controller therefore keeps the controller session bound on a refusal:
+it waits for the FMH-7 (at most 10 s), answers it positively, and retries
+with a new Attach on the same session, continuing its sequence numbers. An
+FMH-7 with conditional end bracket ends the conversation's bracket, not the
+session, and a bound session also keeps the link from idling out. Only when
+no FMH-7 arrives, or the host ends the session, does it UNBIND and re-BIND.
+Delays are 5 s, 10 s, then 20 s. After 6 consecutive refusals it UNBINDs,
+stops and logs the last `D822` status and job name; a new host management
+BIND (`STRMOD`) or device BIND resumes it. A re-Attach on a session whose
+previous conversation IBM i refused has not yet been observed live.
+

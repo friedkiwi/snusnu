@@ -34,11 +34,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/friedkiwi/snusnu/sna/lu62"
 	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/services/printer"
+	"golang.org/x/text/encoding/charmap"
 )
 
 // ErrProtocol means the host sent a record that is invalid in the current
@@ -79,6 +81,9 @@ type Config struct {
 	Rand         io.Reader        // nil selects crypto/rand
 	Now          func() time.Time // nil selects time.Now
 	Logf         func(format string, args ...any)
+	// Notef reports events an operator should see: refused controller
+	// attempts, retries and stops. Nil selects Logf.
+	Notef func(format string, args ...any)
 }
 
 type Phase uint8
@@ -92,22 +97,40 @@ const (
 	AwaitControllerBindResponse
 	ControllerActive // controller conversation and device session
 	Failed
-	// AwaitControllerRetry: the controller session ended while the mode
-	// stays started (VRYCFG of the 5494 controller description). Tick
-	// re-binds it after a backoff, as a 5494 retries its controller.
+	// AwaitControllerRetry: the controller conversation ended or was
+	// refused while the mode stays started (VRYCFG of the 5494 controller
+	// description). Tick retries it after a backoff, as a 5494 does.
 	AwaitControllerRetry
+	// ControllerStopped: IBM i refused maxRefusals attempts in a row. The
+	// controller waits for a host management or device BIND (STRMOD, or a
+	// new device session) before it tries again.
+	ControllerStopped
 )
 
-// Controller-session retry backoff: 5 s doubling to at most 60 s.
+// Controller retry policy.
 const (
+	// Retry delays start at firstRetryDelay and double up to
+	// maxRetryDelay. The cap stays below the ~30 s IBM i APPC controllers
+	// wait (CRTCTLAPPC DSCTMR(170 30) default) before dropping an LLC link
+	// with no sessions, so a re-BIND after a session ended still finds
+	// the link up.
 	firstRetryDelay = 5 * time.Second
-	maxRetryDelay   = 60 * time.Second
+	maxRetryDelay   = 20 * time.Second
+	// maxRefusals bounds consecutive refused attempts. Each refused Attach
+	// starts a QND5MAIN job on IBM i that ends with CPF9357, a QSYSOPR
+	// message and a job log, so endless retries would flood the host.
+	maxRefusals = 6
+	// fmh7Wait is how long a nonzero D822 status may go without the FMH-7
+	// that ends the refused conversation before the controller gives up
+	// on that session and UNBINDs it.
+	fmh7Wait = 10 * time.Second
 )
 
 func (p Phase) String() string {
 	names := [...]string{"await-host-management", "await-source-bind-response",
 		"await-cnos-reply", "await-bis-reply", "await-source-unbind-response",
-		"await-controller-bind-response", "controller-active", "failed", "await-controller-retry"}
+		"await-controller-bind-response", "controller-active", "failed", "await-controller-retry",
+		"controller-stopped"}
 	if int(p) < len(names) {
 		return names[p]
 	}
@@ -137,8 +160,13 @@ type Controller struct {
 
 	controllerSequence uint16 // controller-session send sequence
 	controllerTurn     bool   // the controller holds the controller-session turn
+	controllerBound    bool   // the controller session is bound
 	retryAt            time.Time
 	retryDelay         time.Duration
+	refusals           int       // consecutive refused attempts
+	refusalPending     bool      // a nonzero D822 awaits its FMH-7
+	refusalDeadline    time.Time // when to stop waiting for that FMH-7
+	refusalReason      string
 	psid               psidStep
 	psidProcedure      uint16
 	displayWSFBytes    int
@@ -170,6 +198,9 @@ func New(cfg Config) (*Controller, error) {
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
+	}
+	if cfg.Notef == nil {
+		cfg.Notef = cfg.Logf
 	}
 	return &Controller{cfg: cfg}, nil
 }
@@ -300,6 +331,7 @@ func (c *Controller) hostManagement(data []byte) error {
 			return err
 		}
 		c.management = management
+		c.resume() // a stopped controller retries after a new STRMOD
 		c.managementTH = [3]byte{data[0] &^ 1, data[2], data[3]}
 		return nil
 	}
@@ -459,25 +491,34 @@ func (c *Controller) sourceSetup(data []byte) error {
 		if len(data) >= 10 && data[0]&^1 == 0x2e && data[2] == 2 && data[3] == 1 && data[6] == 0xeb && data[7]&0x10 != 0 {
 			// IBM i refuses the controller session while the 5494
 			// controller description is varied off.
-			c.cfg.Logf("5494 controller BIND rejected: %x", data[9:])
-			c.scheduleRetry()
+			c.refused(fmt.Sprintf("BIND negative response %x", data[9:]))
 			return nil
 		}
 		if len(data) < 36 || data[6] != 0xeb || data[9] != 0x31 || data[2] != 2 || data[3] != 1 {
 			c.ignore("record before controller BIND response", data)
 			return nil
 		}
-		// VG10's controller Attach: fixed QND5MAIN TPN and one PIP GDS.
-		ru, err := lu62.Candidate5494ControllerAttachRU(lu62.Encode5494ControllerPIP(0))
-		if err != nil {
-			return err
-		}
-		c.controllerSequence = 0
-		if err := c.sendController([3]byte{0x0b, 0x91, 0x20}, ru); err != nil {
-			return err
-		}
-		c.phase = ControllerActive
+		c.controllerBound, c.controllerSequence = true, 0
+		return c.attachController()
 	}
+	return nil
+}
+
+// attachController starts the controller conversation on the bound
+// controller session. A re-Attach after a refusal continues the session's
+// send sequence numbers.
+func (c *Controller) attachController() error {
+	// VG10's controller Attach: fixed QND5MAIN TPN and one PIP GDS.
+	ru, err := lu62.Candidate5494ControllerAttachRU(lu62.Encode5494ControllerPIP(0))
+	if err != nil {
+		return err
+	}
+	c.controllerTurn, c.controllerPartial = false, nil
+	c.psid, c.psidProcedure, c.displayWSFBytes = psidIdle, 0, 0
+	if err := c.sendController([3]byte{0x0b, 0x91, 0x20}, ru); err != nil {
+		return err
+	}
+	c.phase = ControllerActive
 	return nil
 }
 
@@ -502,12 +543,46 @@ func (c *Controller) bindController() error {
 	return nil
 }
 
-// endController forgets the controller session's conversation state and
-// schedules its re-BIND. The host's device session is unaffected.
+// endController forgets the ended controller session and schedules its
+// re-BIND. The host's device session is unaffected.
 func (c *Controller) endController() {
-	c.controllerSequence, c.controllerTurn, c.controllerPartial = 0, false, nil
-	c.psid, c.psidProcedure, c.displayWSFBytes = psidIdle, 0, 0
-	c.scheduleRetry()
+	c.controllerBound, c.controllerSequence, c.controllerTurn, c.controllerPartial = false, 0, false, nil
+	c.psid, c.psidProcedure, c.displayWSFBytes, c.refusalPending = psidIdle, 0, 0, false
+	if c.phase != ControllerStopped {
+		c.scheduleRetry()
+	}
+}
+
+// refused records one refused attempt and schedules the next, or stops
+// after maxRefusals. While the controller session stays bound, the next
+// attempt is a new Attach on it: IBM i ends a refused conversation with an
+// FMH-7 and a conditional end bracket, which ends the bracket, not the
+// session, and a bound session also keeps the LLC link from idling out.
+func (c *Controller) refused(reason string) {
+	c.refusalPending = false
+	c.refusals++
+	c.refusalReason = reason
+	c.cfg.Notef("5494 controller refused by IBM i (%d of %d): %s", c.refusals, maxRefusals, reason)
+	if c.refusals < maxRefusals {
+		c.scheduleRetry()
+		return
+	}
+	c.cfg.Notef("5494 controller stopped after %d refusals (last: %s); vary the 5494 controller on, then ENDMOD and STRMOD QRMTWSC to retry", c.refusals, reason)
+	if c.controllerBound {
+		c.emit(unbindRequest(1, 2, c.controllerID))
+	}
+	c.phase = ControllerStopped
+	c.endController()
+}
+
+// resume restarts a stopped controller on a fresh host trigger.
+func (c *Controller) resume() {
+	if c.phase != ControllerStopped {
+		return
+	}
+	c.cfg.Notef("5494 controller retrying after a new host BIND")
+	c.refusals, c.retryDelay = 0, 0
+	c.phase, c.retryAt = AwaitControllerRetry, c.cfg.Now()
 }
 
 func (c *Controller) scheduleRetry() {
@@ -519,18 +594,31 @@ func (c *Controller) scheduleRetry() {
 	}
 	c.retryAt = c.cfg.Now().Add(c.retryDelay)
 	c.phase = AwaitControllerRetry
-	c.cfg.Logf("5494 controller session retry in %s", c.retryDelay)
+	c.cfg.Notef("5494 controller session retry in %s", c.retryDelay)
 }
 
 // Tick runs timers; the caller invokes it periodically (about once a
 // second) and transmits the returned PIUs like those from Receive. It
-// re-binds an ended controller session once its retry delay has passed.
+// retries the controller conversation once its delay has passed: a new
+// Attach on a bound controller session, otherwise a new BIND.
 func (c *Controller) Tick() ([][]byte, error) {
-	if c.phase != AwaitControllerRetry || c.cfg.Now().Before(c.retryAt) {
+	if c.phase == Failed {
 		return nil, nil
 	}
+	now := c.cfg.Now()
 	c.out = nil
-	err := c.bindController()
+	var err error
+	switch {
+	case c.refusalPending && !now.Before(c.refusalDeadline):
+		// The FMH-7 never came: end the session and re-BIND later.
+		c.emit(unbindRequest(1, 2, c.controllerID))
+		c.controllerBound = false
+		c.refused(c.refusalReason + ", no FMH-7")
+	case c.phase == AwaitControllerRetry && !now.Before(c.retryAt) && c.controllerBound:
+		err = c.attachController()
+	case c.phase == AwaitControllerRetry && !now.Before(c.retryAt):
+		err = c.bindController()
+	}
 	out := c.out
 	c.out = nil
 	if err != nil {
@@ -615,6 +703,9 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		return c.deviceBind(data, p)
 	case c.deviceSession(p) && !c.deviceAttached && p.RH == [3]byte{0x0b, 0x91, 0x20}:
 		return c.deviceAttach(p)
+	case !request && controllerSession(p) && c.phase == ControllerActive && p.RH[1]&0x10 != 0:
+		c.refused(fmt.Sprintf("negative response %x", p.RU))
+		return nil
 	case !request:
 		c.ignore("response", data)
 		return nil
@@ -639,8 +730,19 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 			return fmt.Errorf("%w: FMH length %d", ErrProtocol, n)
 		}
 		if p.RU[1]&0x7f == 7 && controllerSession(p) {
-			c.cfg.Logf("5494 controller conversation rejected: FMH-7 %x", p.RU[2:n])
-			return c.rejectController()
+			// IBM i ends the refused conversation (sense 08640000; RH
+			// 09 80 01, conditional end bracket). Answer it and retry.
+			if p.RH[1]&0x80 != 0 && p.RH[1]&0x10 == 0 {
+				if err := c.emitFID2(piu.FID2{TH: [6]byte{0x2e, 0, p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0x83, p.RH[1] &^ 0x11, 0}}); err != nil {
+					return err
+				}
+			}
+			reason := fmt.Sprintf("FMH-7 %x", p.RU[2:n])
+			if c.refusalPending {
+				reason = c.refusalReason + ", " + reason
+			}
+			c.refused(reason)
+			return nil
 		}
 		if p.RU[1]&0x7f != 7 {
 			c.ignore("FMH", p.RU[:n])
@@ -663,7 +765,7 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		if err := c.record(q, record); err != nil {
 			return err
 		}
-		if controllerSession(p) && c.phase != ControllerActive {
+		if controllerSession(p) && (c.phase != ControllerActive || c.refusalPending) {
 			return nil // the conversation was refused; drop the rest
 		}
 	}
@@ -742,10 +844,14 @@ func (c *Controller) record(p piu.FID2, record []byte) error {
 		// requires its status word at offset 4 to be zero; otherwise
 		// IBM i has refused the controller conversation.
 		if len(record) >= 6 && (record[4] != 0 || record[5] != 0) {
-			c.cfg.Logf("5494 controller conversation rejected: D822 status %x", record[4:6])
-			return c.rejectController()
+			// The trailer names the failing QND5MAIN job. Wait for the
+			// FMH-7 that ends the conversation before retrying.
+			c.refusalPending, c.refusalDeadline = true, c.cfg.Now().Add(fmh7Wait)
+			c.refusalReason = fmt.Sprintf("D822 status %x %q", record[4:6], ebcdicText(record[6:]))
+			c.cfg.Notef("5494 controller conversation refused: %s", c.refusalReason)
+			return nil
 		}
-		c.retryDelay = 0
+		c.refusals, c.retryDelay = 0, 0
 		return nil
 	}
 	inner, err := printer.ParseControllerDeviceGDS(record)
@@ -781,6 +887,7 @@ func (c *Controller) deviceBind(data []byte, p piu.FID2) error {
 	// A new device session replaces any earlier one and its partial file.
 	c.resetDevice()
 	c.deviceBound, c.deviceTH = true, [3]byte{p.TH[0] &^ 1, p.TH[2], p.TH[3]}
+	c.resume()
 	c.emit(response)
 	return nil
 }
@@ -793,7 +900,8 @@ func (c *Controller) unbind(p piu.FID2) error {
 	switch {
 	case c.deviceSession(p):
 		c.resetDevice()
-	case controllerSession(p) && (c.phase == ControllerActive || c.phase == AwaitControllerBindResponse):
+	case controllerSession(p) && (c.phase == ControllerActive || c.phase == AwaitControllerBindResponse ||
+		c.phase == AwaitControllerRetry || c.phase == ControllerStopped):
 		// The mode is still started: retry the controller session.
 		c.endController()
 	default:
@@ -818,12 +926,21 @@ func (c *Controller) endMode() {
 	c.restart()
 }
 
-// rejectController ends a controller conversation IBM i refused: the
-// controller UNBINDs its session and retries later.
-func (c *Controller) rejectController() error {
-	c.emit(unbindRequest(1, 2, c.controllerID))
-	c.endController()
-	return nil
+// ebcdicText returns the printable EBCDIC text of b, with runs of other
+// bytes and blanks collapsed to single spaces.
+func ebcdicText(b []byte) string {
+	var text []rune
+	for _, x := range b {
+		r := charmap.CodePage037.DecodeByte(x)
+		if r <= ' ' || r > '~' {
+			r = ' '
+		}
+		if r == ' ' && (len(text) == 0 || text[len(text)-1] == ' ') {
+			continue
+		}
+		text = append(text, r)
+	}
+	return strings.TrimSpace(string(text))
 }
 
 // unbindRequest builds a normal UNBIND (type 01) for a session this
