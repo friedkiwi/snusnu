@@ -420,13 +420,16 @@ var schemaV12 = []string{
 	`CREATE INDEX idx_print_jobs_owner_time ON print_jobs(owner_id,created_at DESC,id DESC)`,
 }
 
-// schemaV13 adds print-job read state and each user's print retention
-// choice: 0 follows the concentrator default, -1 keeps jobs until deleted,
-// and a positive value is a number of days.
+// schemaV13 adds print-job read state, each user's print retention choice
+// (0 follows the concentrator default, -1 keeps jobs until deleted, and a
+// positive value is a number of days), and the duration and error of each
+// scheduled task's last run.
 var schemaV13 = []string{
 	`ALTER TABLE print_jobs ADD COLUMN viewed_at BIGINT NOT NULL DEFAULT 0`,
 	`CREATE INDEX idx_print_jobs_owner_viewed ON print_jobs(owner_id,viewed_at)`,
 	`ALTER TABLE users ADD COLUMN print_retention_days INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE maintenance_runs ADD COLUMN duration_ms BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE maintenance_runs ADD COLUMN error TEXT NOT NULL DEFAULT ''`,
 }
 
 var ErrNotFound = errors.New("not found")

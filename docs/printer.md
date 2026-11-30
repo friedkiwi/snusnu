@@ -50,8 +50,11 @@ TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
     including "keep until deleted", are clamped to the new maximum when jobs
     are purged; the saved choice itself is not changed.
 
-  The purge runs at startup and hourly. See the
-  [concentrator README](../concentrator/README.md#print-retention).
+  The purge is the `purge-expired-prints` scheduled task, which runs at
+  startup and hourly by default; administrators can see it and run it from
+  **Admin → Operations → Scheduled tasks**. See the
+  [concentrator README](../concentrator/README.md#print-retention) for the
+  task settings.
 
 ## IBM i configuration
 

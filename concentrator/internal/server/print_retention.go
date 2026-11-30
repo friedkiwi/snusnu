@@ -24,9 +24,10 @@ const (
 	PrintRetentionKeep = -1
 	// printRetentionLimitDays is a sanity bound of about 100 years.
 	printRetentionLimitDays = 36500
-	// printOrphanMinAge keeps the periodic orphan sweep away from a file that
-	// savePrintJob has written but not yet recorded.
-	printOrphanMinAge = time.Hour
+	// printOrphanMinAge keeps the orphan sweep, which may run while printers
+	// are connected (also at startup), away from a file that savePrintJob has
+	// written but not yet recorded; that window is normally milliseconds.
+	printOrphanMinAge = 10 * time.Minute
 	printPurgeBatch   = 500
 )
 
@@ -229,8 +230,7 @@ func (a *App) removePrintFile(id string) {
 
 // removeOrphanPrintFiles deletes <uuid>.scs files that have no job row and
 // leftover <uuid>.tmp files. Files modified within minAge are skipped, so a
-// sweep while the service runs cannot race savePrintJob; at startup, before
-// any printer connection, minAge is 0.
+// sweep while the service runs cannot race savePrintJob.
 func (a *App) removeOrphanPrintFiles(ctx context.Context, minAge time.Duration) (int, error) {
 	entries, err := os.ReadDir(a.printDir)
 	if err != nil {
@@ -273,27 +273,16 @@ func (a *App) removeOrphanPrintFiles(ctx context.Context, minAge time.Duration) 
 	return removed, nil
 }
 
-// printRetentionTask is the hourly maintenance run.
-func (a *App) printRetentionTask(ctx context.Context) (string, error) {
+// purgeExpiredPrintsTask is the purge-expired-prints scheduled task.
+func (a *App) purgeExpiredPrintsTask(ctx context.Context) (string, error) {
 	purged, err := a.purgeExpiredPrintJobs(ctx, time.Now())
-	if err != nil {
-		return fmt.Sprintf("Deleted %d expired print jobs before an error.", purged), err
-	}
-	orphans, err := a.removeOrphanPrintFiles(ctx, printOrphanMinAge)
-	return fmt.Sprintf("Deleted %d expired print jobs and %d orphaned print files.", purged, orphans), err
+	return fmt.Sprintf("Deleted %d expired print jobs.", purged), err
 }
 
-// cleanPrintStoreAtStartup removes every orphaned spool file and purges
-// expired jobs. Call it before the service accepts printer connections.
-func (a *App) cleanPrintStoreAtStartup(ctx context.Context) {
-	if n, err := a.removeOrphanPrintFiles(ctx, 0); err != nil {
-		log.Printf("print orphan cleanup: %v", err)
-	} else if n > 0 {
-		log.Printf("removed %d orphaned print files", n)
-	}
-	if _, err := a.maintenance.run(ctx, "print-retention", "scheduled", ""); err != nil && !errors.Is(err, errMaintenanceRunning) {
-		log.Printf("print retention: %v", err)
-	}
+// printOrphanFilesTask is the print-orphan-files scheduled task.
+func (a *App) printOrphanFilesTask(ctx context.Context) (string, error) {
+	removed, err := a.removeOrphanPrintFiles(ctx, printOrphanMinAge)
+	return fmt.Sprintf("Deleted %d orphaned print files.", removed), err
 }
 
 // deleteUserAccount deletes the account and the spool files of the print jobs

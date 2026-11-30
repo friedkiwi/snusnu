@@ -62,7 +62,29 @@ Each user can choose in **Settings → Print retention** to follow the concentra
 
 Lowering `SNUSNU_PRINT_RETENTION_MAX_DAYS` does not rewrite users' saved choices. The purge clamps them instead: a saved choice longer than the new maximum, including "keep until deleted", is treated as the maximum, and Settings tells the user so. If the maximum is raised again, the saved choice applies again (prints purged in the meantime are gone).
 
-The **Print retention** maintenance task runs at startup and hourly (also on demand from **Admin → Operations**). It deletes each expired job's database row and then its spool file, tolerating a file that is already missing. It also removes spool files (`<uuid>.scs` and leftover `<uuid>.tmp`) that have no job: at startup all of them, and in the hourly run those older than an hour. Deleting an account deletes its print jobs and their spool files.
+Two scheduled tasks (below) apply retention. **Purge expired prints** (`purge-expired-prints`) deletes each expired job's database row and then its spool file, tolerating a file that is already missing. **Print orphan files** (`print-orphan-files`) removes spool files (`<uuid>.scs` and leftover `<uuid>.tmp`) that have no job, once they are ten minutes old so that a print being saved is never touched. Both run at startup and hourly by default. Deleting an account deletes its print jobs and their spool files immediately.
+
+### Scheduled tasks
+
+Periodic work runs as named background tasks, in the manner of Gitea's cron tasks. The scheduler runs under the process lifecycle and stops on shutdown. It never runs two instances of the same task at once: a run that is still going when the task falls due again is skipped. A task's error or panic is logged and recorded as a failed run; it does not stop the process or other tasks. **Admin → Operations → Scheduled tasks** shows each task's schedule, next run, and its last run's time, trigger, duration, result and error, and has a **Run now** button (administrators only).
+
+Each task is configured with three optional variables, where `<TASK>` is the task name in upper case with `-` replaced by `_`:
+
+| Variable | Purpose |
+| --- | --- |
+| `SNUSNU_TASK_<TASK>_SCHEDULE` | `@every <duration>` (Go duration, at least `1m`, for example `@every 30m` or `@every 6h`), `@hourly`, `@daily` (or `@midnight`) or `@weekly`; times are UTC |
+| `SNUSNU_TASK_<TASK>_ENABLED` | `true` or `false`; a disabled task runs only through **Run now** |
+| `SNUSNU_TASK_<TASK>_RUN_AT_START` | `true` to also run the task when the concentrator starts |
+
+| Task | Default schedule | Run at start |
+| --- | --- | --- |
+| `purge-expired-prints` | `@every 1h` | yes |
+| `print-orphan-files` | `@every 1h` | yes |
+| `expired-records` | `@every 1h` | no |
+| `router-log-retention` | `@every 1h` | no |
+| `sna-circuit-history` | `@every 1h` | no |
+
+For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints once a day. The task schedule decides when the purge runs; the retention variables above decide what it deletes. With `SNUSNU_PRINT_RETENTION_DAYS=-1` and `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1` the purge task still runs, but deletes only the prints of users who chose a number of days. Disabling `purge-expired-prints` stops automatic purging for everyone, whatever the retention settings, and the **Prints** page still states the configured retention. An invalid schedule, flag value or retention value stops the concentrator at startup.
 
 The default listener binds all network interfaces on port 8080. Use `-listen 127.0.0.1:8080` for loopback only, `-listen 192.0.2.10:8443` for one interface, or set `SNUSNU_LISTEN` to either value. Use TLS at the reverse proxy and set `SNUSNU_ORIGIN` to its HTTPS origin. The app checks the configured origin for passkeys and sets Secure session cookies on HTTPS origins. SQLite is intentionally supported for development, testing, evaluation, and small deployments; its single-writer bottleneck is accepted in exchange for simple operation. PostgreSQL is the production database option and uses the same versioned migrations through pgx.
 

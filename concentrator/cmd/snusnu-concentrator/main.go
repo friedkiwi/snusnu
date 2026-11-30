@@ -87,7 +87,11 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
+	tasks, err := server.TaskSettingsFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
+	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, Tasks: tasks, Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
 	if err != nil {
 		return err
 	}

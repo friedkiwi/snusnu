@@ -232,8 +232,8 @@ func TestPrintRetentionPurge(t *testing.T) {
 	// The maintenance task runs the same purge. With a 30-day default and a
 	// 365-day maximum restored, both 5000-day-old jobs expire.
 	a.Config.PrintRetentionDays, a.Config.PrintRetentionMaxDays = 30, 365
-	result, err := a.maintenance.run(ctx, "print-retention", "manual", "test")
-	if err != nil || !strings.Contains(result, "Deleted 2 expired print jobs") {
+	result, err := a.maintenance.run(ctx, "purge-expired-prints", "manual", "test")
+	if err != nil || result != "Deleted 2 expired print jobs." {
 		t.Fatalf("maintenance task: %q %v", result, err)
 	}
 	for _, job := range []store.PrintJob{ancientDefault, ancientKeep} {
@@ -278,9 +278,17 @@ func TestOrphanPrintFilesAreRemoved(t *testing.T) {
 		t.Fatalf("recorded job removed: row %v file %v", row, file)
 	}
 
-	// Startup removes orphans and purges expired jobs before printers connect.
+	// Both print tasks run at startup: an orphan older than the guard and an
+	// expired job go; a fresh orphan stays until a later run.
 	startupOrphan := filepath.Join(a.printDir, store.RandomUUID()+".tmp")
-	if err := os.WriteFile(startupOrphan, []byte("x"), 0600); err != nil {
+	freshOrphan := filepath.Join(a.printDir, store.RandomUUID()+".scs")
+	for _, path := range []string{startupOrphan, freshOrphan} {
+		if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-printOrphanMinAge - time.Minute)
+	if err := os.Chtimes(startupOrphan, old, old); err != nil {
 		t.Fatal(err)
 	}
 	expired := testPrintJob(t, a, owner, "Expired at startup", 31*24*time.Hour)
@@ -290,8 +298,13 @@ func TestOrphanPrintFilesAreRemoved(t *testing.T) {
 		defer stop()
 		_ = a.ShutdownBackground(shutdownCtx)
 	}()
+	waitTaskStatus(t, a, "print-orphan-files", "success")
+	waitTaskStatus(t, a, "purge-expired-prints", "success")
 	if _, err := os.Stat(startupOrphan); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("startup kept orphan: %v", err)
+	}
+	if _, err := os.Stat(freshOrphan); err != nil {
+		t.Fatalf("startup removed a fresh file: %v", err)
 	}
 	if row, file := printJobStored(t, a, expired.ID); row || file {
 		t.Fatalf("startup kept expired job: row %v file %v", row, file)

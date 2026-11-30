@@ -42,6 +42,9 @@ type Config struct {
 	// largest per-user print retention in days; -1 means keep and unlimited
 	// respectively (see ParsePrintRetention). Zero selects the default.
 	PrintRetentionDays, PrintRetentionMaxDays int
+	// Tasks overrides scheduled task settings by task name (see
+	// TaskSettingsFromEnv); tasks not named keep their defaults.
+	Tasks map[string]TaskSettings
 }
 type App struct {
 	DB                *store.Store
@@ -114,7 +117,9 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 	}
 	a := &App{DB: db, Config: cfg, webauthn: w, client: &http.Client{Timeout: 5 * time.Second}, circuitHistory: newDynamicQueue[circuitHistoryRecord](4096, 0, nil), routerLogs: newDynamicQueue[store.LogEntry](65536, 64<<20, func(x store.LogEntry) int { return len(x.Summary) + len(x.DetailsJSON) + 256 }), fatal: make(chan error, 1), historyPending: make(map[string]pendingCircuitHistory), printDir: printDir}
 	a.hub = newRouterHub(a)
-	a.maintenance = newMaintenanceManager(a)
+	if a.maintenance, err = newMaintenanceManager(a, cfg.Tasks); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 
