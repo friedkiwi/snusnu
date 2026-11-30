@@ -130,3 +130,38 @@ func TestPrinterSpoolPublishesOnlyAfterCompleteTurn(t *testing.T) {
 		t.Fatalf("partial spool retained: %+v", spool)
 	}
 }
+
+func TestPrintJobWithoutPreviewIsStoredAndDownloadable(t *testing.T) {
+	a := testApp(t)
+	owner := store.RandomUUID()
+	if _, err := a.DB.Exec(context.Background(), "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, owner+"@example.test", "unused", store.Now(), ""); err != nil {
+		t.Fatal(err)
+	}
+	source := LocalPeer{RouterID: store.RandomUUID(), OwnerID: owner, NetID: "PEERNET", CP: "HOST", LU: "PRT1"}
+	// A truncated multibyte control: the host accepted the file, but the
+	// preview renderer cannot interpret it.
+	raw := []byte{0xc1, 0x2b, 0xd2, 0x09}
+	job, err := a.savePrintJob(context.Background(), source, "SNUPRT01", "", raw)
+	if err != nil {
+		t.Fatalf("unrenderable file rejected: %v", err)
+	}
+	if job.PageCount != 0 || job.Title != "Print job (no preview)" {
+		t.Fatalf("job metadata: %+v", job)
+	}
+	token, _, err := a.DB.NewSession(context.Background(), owner, "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "snusnu_session", Value: token}
+	page := uiGet(t, a, "/prints/"+job.ID, cookie)
+	if page.Code != 200 || !strings.Contains(page.Body.String(), "No preview is available") || strings.Contains(page.Body.String(), "Download greenbar PDF") {
+		t.Fatalf("no-preview page: %d %s", page.Code, page.Body.String())
+	}
+	if pdf := uiGet(t, a, "/prints/"+job.ID+"/pdf", cookie); pdf.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("PDF of unrenderable file: %d", pdf.Code)
+	}
+	scs := uiGet(t, a, "/prints/"+job.ID+"/scs", cookie)
+	if scs.Code != 200 || !bytes.Equal(scs.Body.Bytes(), raw) {
+		t.Fatalf("raw download: %d %x", scs.Code, scs.Body.Bytes())
+	}
+}

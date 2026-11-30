@@ -42,12 +42,11 @@ func (a *App) printJob(w http.ResponseWriter, r *http.Request, u store.User, s s
 		printReadError(w, err)
 		return
 	}
-	pages, err := printer.RenderSCS(raw)
-	if err != nil {
-		http.Error(w, "print data cannot be rendered", http.StatusInternalServerError)
-		return
+	var preview []printPreviewPage
+	if pages, err := printer.RenderSCS(raw); err == nil {
+		preview = previewPages(pages)
 	}
-	a.render(w, "print_job", map[string]any{"User": u, "CSRF": s.CSRF, "Job": job, "Pages": previewPages(pages)})
+	a.render(w, "print_job", map[string]any{"User": u, "CSRF": s.CSRF, "Job": job, "Pages": preview})
 }
 
 func (a *App) printJobPDF(w http.ResponseWriter, r *http.Request, u store.User, _ store.Session) {
@@ -57,8 +56,8 @@ func (a *App) printJobPDF(w http.ResponseWriter, r *http.Request, u store.User, 
 		return
 	}
 	pages, err := printer.RenderSCS(raw)
-	if err != nil {
-		http.Error(w, "print data cannot be rendered", http.StatusInternalServerError)
+	if err != nil || len(pages) == 0 {
+		http.Error(w, "this print file has no preview; download the raw SCS instead", http.StatusUnprocessableEntity)
 		return
 	}
 	pdf, err := renderGreenbarPDF(pages)
@@ -69,6 +68,19 @@ func (a *App) printJobPDF(w http.ResponseWriter, r *http.Request, u store.User, 
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+job.ID+".pdf\"")
 	w.Write(pdf)
+}
+
+// printJobSCS returns the stored print data unchanged, including files the
+// preview renderer cannot interpret.
+func (a *App) printJobSCS(w http.ResponseWriter, r *http.Request, u store.User, _ store.Session) {
+	job, raw, err := a.readPrintJob(r.Context(), u.ID, r.PathValue("id"))
+	if err != nil {
+		printReadError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", "attachment; filename=\""+job.ID+".scs\"")
+	w.Write(raw)
 }
 
 func printReadError(w http.ResponseWriter, err error) {

@@ -3,8 +3,8 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,18 +21,20 @@ func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device, title st
 	if !peer.SNAPeer().Valid() || peer.RouterID == "" || len(scs) == 0 || len(scs) > printer.MaxJobBytes || !validRouterName(device) || len(device) > 32 {
 		return store.PrintJob{}, errors.New("invalid print job source or data")
 	}
+	// The host has already handed this file over; a stream the preview
+	// renderer cannot interpret is still stored, without a page count.
 	pages, err := printer.RenderSCS(scs)
 	if err != nil {
-		return store.PrintJob{}, fmt.Errorf("render SCS preview: %w", err)
-	}
-	if len(pages) == 0 {
-		return store.PrintJob{}, errors.New("empty SCS preview")
+		log.Printf("print job stored without preview: render SCS: %v", err)
+		pages = nil
 	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = printer.PrintFileTitle(pages)
 	}
-	if title == "" {
+	if title == "" && len(pages) == 0 {
+		title = "Print job (no preview)"
+	} else if title == "" {
 		title = "Print job"
 	}
 	if !validRouterName(title) {

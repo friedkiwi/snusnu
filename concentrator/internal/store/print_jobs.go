@@ -25,7 +25,7 @@ func scanPrintJob(row interface{ Scan(...any) error }) (PrintJob, error) {
 }
 
 func (s *Store) InsertPrintJob(ctx context.Context, job PrintJob) error {
-	if job.ID == "" || job.OwnerID == "" || job.SourceRouterID == "" || job.SourceNetID == "" || job.SourceCP == "" || job.SourceLU == "" || job.DeviceName == "" || job.ByteCount <= 0 || job.PageCount <= 0 || job.CreatedAt <= 0 {
+	if job.ID == "" || job.OwnerID == "" || job.SourceRouterID == "" || job.SourceNetID == "" || job.SourceCP == "" || job.SourceLU == "" || job.DeviceName == "" || job.ByteCount <= 0 || job.PageCount < 0 || job.CreatedAt <= 0 {
 		return errors.New("invalid print job")
 	}
 	_, err := s.Exec(ctx, "INSERT INTO print_jobs ("+printJobColumns+") VALUES(?,?,?,?,?,?,?,?,?,?,?)", job.ID, job.OwnerID, job.SourceRouterID, job.SourceNetID, job.SourceCP, job.SourceLU, job.DeviceName, job.Title, job.ByteCount, job.PageCount, job.CreatedAt)

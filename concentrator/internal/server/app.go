@@ -153,6 +153,7 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("GET /prints", a.full(a.printJobs))
 	m.HandleFunc("GET /prints/{id}", a.full(a.printJob))
 	m.HandleFunc("GET /prints/{id}/pdf", a.full(a.printJobPDF))
+	m.HandleFunc("GET /prints/{id}/scs", a.full(a.printJobSCS))
 	m.HandleFunc("GET /circuits", a.full(a.snaCircuits))
 	m.HandleFunc("POST /circuits/{id}/reset", a.full(a.resetSNACircuit))
 	m.HandleFunc("GET /blocks", a.full(a.blocks))
