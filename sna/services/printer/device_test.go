@@ -83,6 +83,22 @@ func TestLU4DeviceV5R4PrinterBind(t *testing.T) {
 	if err := d.MarkSent(unbind); err != nil || d.Phase() != DeviceAwaitBind {
 		t.Fatalf("UNBIND send: %v", err)
 	}
+	// A rebind after UNBIND reuses the same ACTLU; DACTLU then requires a
+	// fresh ACTLU before any further BIND.
+	response, err = d.Prepare(bind)
+	if err != nil || d.MarkSent(response) != nil || d.Phase() != DeviceBound {
+		t.Fatalf("rebind: %x %v", response, err)
+	}
+	dactlu, err := d.Prepare([]byte{0x3d, 0x41, 0x6b, 0x80, 0, 0x0e})
+	if err != nil || !bytes.Equal(dactlu, []byte{0x3d, 0x41, 0xeb, 0x80, 0, 0x0e}) || d.Phase() != DeviceAwaitDACTLUAck {
+		t.Fatalf("DACTLU response: %x %v", dactlu, err)
+	}
+	if err := d.MarkSent(dactlu); err != nil || d.Phase() != DeviceAwaitACTLU {
+		t.Fatalf("DACTLU send: %v", err)
+	}
+	if _, err := d.Prepare(bind); err == nil {
+		t.Fatal("BIND accepted after DACTLU")
+	}
 }
 
 func TestLU4DeviceMultiPIUPrintChainWaitsForDurableWrite(t *testing.T) {

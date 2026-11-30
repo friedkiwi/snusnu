@@ -1,0 +1,395 @@
+package rws
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/services/printer"
+)
+
+type step struct {
+	line int
+	at   time.Time
+	in   []byte
+	out  [][]byte
+}
+
+func loadExchange(t *testing.T, name string) []step {
+	t.Helper()
+	file, err := os.Open("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	var steps []step
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(nil, 1<<16)
+	for n := 1; scanner.Scan(); n++ {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		data, err := hex.DecodeString(fields[len(fields)-1])
+		if err != nil {
+			t.Fatalf("%s:%d: %v", name, n, err)
+		}
+		switch {
+		case fields[0] == "H" && len(fields) == 3:
+			at, err := time.Parse("15:04:05", fields[1])
+			if err != nil {
+				t.Fatalf("%s:%d: %v", name, n, err)
+			}
+			at = time.Date(2026, 11, 30, at.Hour(), at.Minute(), at.Second(), 0, time.UTC)
+			steps = append(steps, step{line: n, at: at, in: data})
+		case fields[0] == "C" && len(fields) == 2 && len(steps) != 0:
+			steps[len(steps)-1].out = append(steps[len(steps)-1].out, data)
+		default:
+			t.Fatalf("%s:%d: malformed fixture line", name, n)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return steps
+}
+
+// randomFrom returns the random bytes the controller consumed in a capture:
+// the source SNASVCMG BIND instance, four token bytes, and the controller
+// BIND PCID, both recovered from the FQPCIDs of the captured BINDs.
+func randomFrom(t *testing.T, steps []step) []byte {
+	t.Helper()
+	var instance, pcid []byte
+	for _, s := range steps {
+		for _, out := range s.out {
+			if len(out) < 10 || out[0] != 0x2f || out[6] != 0x6b || out[9] != 0x31 {
+				continue
+			}
+			fq, err := lu62.RequestFQPCID(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out[2] == sourceDAF {
+				instance = fq[2:10]
+			} else {
+				pcid = fq[2:10]
+			}
+		}
+	}
+	if instance == nil || pcid == nil {
+		t.Fatal("capture lacks controller BINDs")
+	}
+	return append(append(append([]byte(nil), instance...), 1, 2, 3, 4), pcid...)
+}
+
+type testSpool struct {
+	current   []byte
+	files     [][]byte
+	discards  int
+	appendErr error
+}
+
+func (s *testSpool) Append(data []byte) error {
+	if s.appendErr != nil {
+		return s.appendErr
+	}
+	s.current = append(s.current, data...)
+	return nil
+}
+
+func (s *testSpool) Commit() error {
+	s.files = append(s.files, s.current)
+	s.current = nil
+	return nil
+}
+
+func (s *testSpool) Discard() {
+	if len(s.current) != 0 {
+		s.discards++
+	}
+	s.current = nil
+}
+
+func newReplay(t *testing.T, steps []step, spool *testSpool) (*Controller, *time.Time) {
+	t.Helper()
+	now := new(time.Time)
+	c, err := New(Config{ControllerLU: "SNUSNU.SVC", ManagementLUs: []string{"SNUSNU.PRINTER"}, HostLU: "SOLNET.S1054504",
+		Spool: spool, Rand: bytes.NewReader(randomFrom(t, steps)), Now: func() time.Time { return *now }, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, now
+}
+
+func replay(t *testing.T, name string, c *Controller, now *time.Time, steps []step) {
+	t.Helper()
+	for _, s := range steps {
+		*now = s.at
+		out, err := c.Receive(s.in)
+		if err != nil {
+			t.Fatalf("%s:%d: %x: %v", name, s.line, s.in, err)
+		}
+		if len(out) != len(s.out) {
+			t.Fatalf("%s:%d: sent %d PIUs, captured %d:\n got %x\nwant %x", name, s.line, len(out), len(s.out), out, s.out)
+		}
+		for i := range out {
+			if !bytes.Equal(out[i], s.out[i]) {
+				t.Fatalf("%s:%d: PIU %d\n got %x\nwant %x", name, s.line, i, out[i], s.out[i])
+			}
+		}
+	}
+}
+
+func TestReplayCapturedExchanges(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+		title string
+	}{
+		{"v5r4_llc_minimal.txt", []int{571}, "Library List"},
+		{"v5r4_llc_three_files.txt", []int{571, 9879, 635}, ""},
+		// The three files of this run total the 11202 bytes saved by the lab.
+		{"v5r4_llc_ipr.txt", []int{9879, 571, 752}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps := loadExchange(t, tc.name)
+			spool := &testSpool{}
+			c, now := newReplay(t, steps, spool)
+			replay(t, tc.name, c, now, steps)
+			if c.Phase() != ControllerActive || spool.discards != 0 || len(spool.current) != 0 {
+				t.Fatalf("after replay: phase=%s discards=%d partial=%d", c.Phase(), spool.discards, len(spool.current))
+			}
+			if len(spool.files) != len(tc.sizes) || c.Files() != len(tc.sizes) {
+				t.Fatalf("committed %d files, want %d", len(spool.files), len(tc.sizes))
+			}
+			for i, file := range spool.files {
+				pages, err := printer.RenderSCS(file)
+				if len(file) != tc.sizes[i] || err != nil || len(pages) == 0 {
+					t.Fatalf("file %d: %d bytes, %d pages, %v", i, len(file), len(pages), err)
+				}
+				if i == 0 && tc.title != "" && !strings.Contains(printer.PrintFileTitle(pages), tc.title) {
+					t.Fatalf("file title %q lacks %q", printer.PrintFileTitle(pages), tc.title)
+				}
+			}
+			if c.DeviceName() != "SNUSNU.SVC/01" {
+				t.Fatalf("device name %q", c.DeviceName())
+			}
+		})
+	}
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	data, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func expectOut(t *testing.T, c *Controller, in []byte, want ...[]byte) {
+	t.Helper()
+	out, err := c.Receive(in)
+	if err != nil {
+		t.Fatalf("%x: %v", in, err)
+	}
+	if len(out) != len(want) {
+		t.Fatalf("%x: sent %x, want %x", in, out, want)
+	}
+	for i := range out {
+		if !bytes.Equal(out[i], want[i]) {
+			t.Fatalf("%x: PIU %d\n got %x\nwant %x", in, i, out[i], want[i])
+		}
+	}
+}
+
+// After the writer's inner UNBIND, V5R4 deactivates the printer with DACTLU
+// and may later activate and bind it again.
+func TestPrinterDACTLUAndRebind(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_three_files.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "three files", c, now, steps)
+	grant := mustHex(t, "2c0002010000830100")
+	expectOut(t, c, mustHex(t, "2c0001020017039120000ad8243d416b80000e"), grant,
+		mustHex(t, "2c0002010017039120000ad8243d41eb80000e"))
+	if _, err := c.Receive(mustHex(t, "2c00010200180391200023d8243dc16b800031000707b0b010810007b7b7000004c000000000000000000000")); err == nil {
+		t.Fatal("LU 4 BIND accepted after DACTLU")
+	}
+
+	steps = loadExchange(t, "v5r4_llc_three_files.txt")
+	spool = &testSpool{}
+	c, now = newReplay(t, steps, spool)
+	replay(t, "three files", c, now, steps)
+	expectOut(t, c, mustHex(t, "2c00010200180391200023d8243dc16b800031000707b0b010810007b7b7000004c000000000000000000000"), grant,
+		mustHex(t, "2c00020100180391200023d8243dc1eb800031000707b0b010810007b7b7000004c000000000000000000000"))
+	expectOut(t, c, mustHex(t, "2c0001020019039120000bd8243cc1038000c10c"), grant,
+		mustHex(t, "2c00020100190391200009d8243cc1838000"))
+	if len(spool.current) != 2 {
+		t.Fatalf("rebound printer data: %x", spool.current)
+	}
+}
+
+// A circuit lost mid-file, or an inner UNBIND mid-file, never publishes it.
+func TestPartialFileIsDiscarded(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	var cut int
+	for i, s := range steps {
+		if bytes.Contains(s.in, []byte{0xd8, 0x24, 0x3c, 0xc1, 0x02}) { // first body element
+			cut = i + 1
+			break
+		}
+	}
+	if cut == 0 {
+		t.Fatal("fixture lacks a chained body")
+	}
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "minimal", c, now, steps[:cut])
+	if len(spool.current) == 0 || len(spool.files) != 0 {
+		t.Fatalf("partial file state: %d bytes, %d files", len(spool.current), len(spool.files))
+	}
+	c.Close()
+	if spool.discards != 1 || len(spool.files) != 0 {
+		t.Fatalf("circuit loss: discards=%d files=%d", spool.discards, len(spool.files))
+	}
+	if _, err := c.Receive(steps[cut].in); err == nil {
+		t.Fatal("closed controller accepted data")
+	}
+
+	spool = &testSpool{}
+	c, now = newReplay(t, steps, spool)
+	replay(t, "minimal", c, now, steps[:cut])
+	expectOut(t, c, mustHex(t, "2c00010200f0039120000bd8243dc16b80003201"), mustHex(t, "2c0002010000830100"),
+		mustHex(t, "2c00020100f0039120000ad8243dc1eb800032"))
+	if spool.discards != 1 || len(spool.files) != 0 {
+		t.Fatalf("inner UNBIND: discards=%d files=%d", spool.discards, len(spool.files))
+	}
+}
+
+func TestFileSizeAndDurabilityFailures(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	c.cfg.MaxFileBytes = 200
+	var err error
+	for _, s := range steps {
+		*now = s.at
+		if _, err = c.Receive(s.in); err != nil {
+			break
+		}
+	}
+	if !errors.Is(err, ErrProtocol) || c.Phase() != Failed || len(spool.files) != 0 || spool.current != nil {
+		t.Fatalf("oversized file: err=%v phase=%s files=%d", err, c.Phase(), len(spool.files))
+	}
+
+	spool = &testSpool{appendErr: errors.New("disk full")}
+	c, now = newReplay(t, steps, spool)
+	for _, s := range steps {
+		*now = s.at
+		out, err := c.Receive(s.in)
+		if err != nil {
+			if out != nil || !errors.Is(err, spool.appendErr) {
+				t.Fatalf("failed append: out=%x err=%v", out, err)
+			}
+			return
+		}
+	}
+	t.Fatal("append failure was acknowledged")
+}
+
+// ENDMOD QRMTWSC makes IBM i send a CNOS reset (captured 2026-11-30 on a
+// fresh link, circuit 404663a8). The controller accepts it, ends its own
+// sessions and waits for the next STRMOD, keeping the link up.
+func TestCNOSResetEndsModeWithoutFailure(t *testing.T) {
+	bind := mustHex(t, "2d00010200006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147abbd93e780001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047abbd93e78000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba8f0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3")
+	bindResponse := mustHex(t, "2d0002010000eb800031001307b0b0513307018686810706020000000000000000234000001a000902e2d5c1e2e5c3d4c70203020b05e2d5e4e2d5e44be2e5c300006018d35b3e4ae184ba8f0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3")
+	reset := mustHex(t, "2c00010200010b91200c0502ff0003d000000206f10018121002000210000000000000000007d8d9d4e3e6e2c3")
+	resetReply := mustHex(t, "2c0002010001039101001812100a000210000000000000000007d8d9d4e3e6e2c3")
+	fq, err := lu62.RequestFQPCID(bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managementUnbind := append(mustHex(t, "2d00010200006b8000320100000000"), fq...)
+	withAddress := func(data []byte, oaf byte) []byte {
+		out := append([]byte(nil), data...)
+		out[3] = oaf
+		return out
+	}
+	runManagement := func(c *Controller, oaf byte) {
+		t.Helper()
+		ipr := []byte{0x2d, 0, oaf, 1, 0, 0, 0x83, 1, 0}
+		response := append([]byte(nil), bindResponse...)
+		response[2] = oaf
+		expectOut(t, c, withAddress(bind, oaf), response)
+		reply := append([]byte(nil), resetReply...)
+		reply[2] = oaf
+		out, err := c.Receive(withAddress(reset, oaf))
+		if err != nil || len(out) != 2 || !bytes.Equal(out[0], ipr) || !bytes.Equal(out[1], reply) {
+			t.Fatalf("reset CNOS: %x %v", out, err)
+		}
+		expectOut(t, c, []byte{0x2c, 0, 1, oaf, 0, 0, 0x83, 1, 0})
+		bisReply := []byte{0x2c, 0, oaf, 1, 0, 2, 0x4b, 0xb0, 0, 0x70}
+		expectOut(t, c, []byte{0x2c, 0, 1, oaf, 0, 2, 0x4b, 0x91, 0, 0x70}, ipr, bisReply)
+		expectOut(t, c, withAddress(managementUnbind, oaf), []byte{0x2d, 0, oaf, 1, 0, 0, 0xeb, 0x80, 0, 0x32})
+		if c.Phase() != AwaitHostManagement {
+			t.Fatalf("phase after reset %s", c.Phase())
+		}
+	}
+
+	// On a link without active sessions only the management conversation flows.
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	runManagement(c, 2)
+
+	// With the printer active (and mid-file), the controller also ends the
+	// controller session it bound and drops the partial file.
+	var cut int
+	for i, s := range steps {
+		if bytes.Contains(s.in, []byte{0xd8, 0x24, 0x3c, 0xc1, 0x02}) {
+			cut = i + 1
+			break
+		}
+	}
+	c, now = newReplay(t, steps, spool)
+	replay(t, "minimal", c, now, steps[:cut])
+	response := append([]byte(nil), bindResponse...)
+	response[2] = 3
+	expectOut(t, c, withAddress(bind, 3), response)
+	out, err := c.Receive(withAddress(reset, 3))
+	if err != nil || len(out) != 3 || out[2][0] != 0x2f || out[2][2] != 1 || out[2][3] != 2 || out[2][9] != 0x32 {
+		t.Fatalf("active reset: %x %v", out, err)
+	}
+	if spool.discards != 1 || c.Phase() != AwaitHostManagement {
+		t.Fatalf("active reset: discards=%d phase=%s", spool.discards, c.Phase())
+	}
+	// IBM i ends the device session it bound; the controller agrees.
+	expectOut(t, c, mustHex(t, "2d00010200006b80003201"), mustHex(t, "2d0002010000eb800032"))
+	// A later STRMOD starts the exchange again from the source CNOS.
+	ipr := []byte{0x2d, 0, 3, 1, 0, 0, 0x83, 1, 0}
+	expectOut(t, c, []byte{0x2c, 0, 1, 3, 0, 0, 0x83, 1, 0})
+	expectOut(t, c, []byte{0x2c, 0, 1, 3, 0, 2, 0x4b, 0x91, 0, 0x70}, ipr, []byte{0x2c, 0, 3, 1, 0, 2, 0x4b, 0xb0, 0, 0x70})
+	expectOut(t, c, withAddress(managementUnbind, 3), []byte{0x2d, 0, 3, 1, 0, 0, 0xeb, 0x80, 0, 0x32})
+	expectOut(t, c, steps[0].in, steps[0].out...)
+	if c.Phase() != AwaitHostManagement {
+		t.Fatalf("phase %s", c.Phase())
+	}
+}
+
+func TestRejectsUnauthenticatedManagementBind(t *testing.T) {
+	c, err := New(Config{ControllerLU: "SNUSNU.SVC", HostLU: "OTHER.LU", Spool: &testSpool{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	if _, err := c.Receive(steps[0].in); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("BIND from another LU: %v", err)
+	}
+}

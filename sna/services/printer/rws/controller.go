@@ -1,0 +1,899 @@
+// Package rws emulates the IBM 5494 remote workstation controller exchange
+// that lets IBM i print to one LU 4 printer.
+//
+// Every PIU it receives or sends belongs to an LU 6.2 session (SNASVCMG or
+// QRMTWSC), so the same machine can serve a native FID2 (LLC) link today and
+// a carrier that only conveys session traffic, such as AnyNet, later.
+//
+// The Controller is a transport-independent state machine. Its caller
+// delivers each complete inbound FID2 PIU to Receive and transmits the
+// returned PIUs in order. It follows the exchange that delivered complete
+// V5R4 spool files over LLC on 2026-11-30; records outside that exchange
+// are ignored (and reported through Config.Logf) rather than guessed at.
+//
+// The exchange, in order:
+//
+//  1. Host SNASVCMG BIND, CNOS (mode QRMTWSC), BIS and UNBIND on the
+//     host-initiated management session. IBM i sends these after
+//     STRMOD ... MODE(QRMTWSC).
+//  2. The controller's own source SNASVCMG BIND, QRMTWSC CNOS, BIS and
+//     UNBIND, as a 5494 does at power on.
+//  3. The controller QRMTWSC BIND and the 30F0F6F6 Attach with its PIP.
+//  4. Controller-session D824 records: the address-56 LU 7 setup exchange,
+//     then the host Request PSID on address 00, answered with a node and a
+//     printer Reply PSID.
+//  5. The host-initiated QRMTWSC device BIND and its 30F0F6F3 Attach,
+//     answered with D822 status zero.
+//  6. Device-session D824 records for the printer address: ACTLU, LU 4
+//     BIND, SCS chains, UNBIND and DACTLU.
+package rws
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/piu"
+	"github.com/friedkiwi/snusnu/sna/services/printer"
+)
+
+// ErrProtocol means the host sent a record that is invalid in the current
+// state. The caller should end the circuit; Close discards any partial file.
+var ErrProtocol = errors.New("5494 controller protocol error")
+
+// PrinterAddress is the single printer station this controller announces.
+const PrinterAddress = 1
+
+// displayAddress is the LU 7 station IBM i configures during controller setup.
+const displayAddress = 56
+
+// maxPIUBytes bounds one inbound FID2 PIU: a 1536-byte RU plus TH and RH.
+const maxPIUBytes = 1536 + 9
+
+// Spool receives the raw SCS of one printer file. Append must make data
+// durable before it returns, because the controller acknowledges it next.
+// Commit publishes the appended data as one complete file. Discard drops any
+// uncommitted data and may be called at any time, including repeatedly.
+type Spool interface {
+	Append(scs []byte) error
+	Commit() error
+	Discard()
+}
+
+type Config struct {
+	// ControllerLU is the fully qualified LU and CP name of the controller
+	// (the IBM i remote location of the 5494 controller), e.g. SNUSNU.SVC.
+	ControllerLU string
+	// ManagementLUs lists further local LU names IBM i may address its
+	// SNASVCMG BIND to. ControllerLU is always accepted.
+	ManagementLUs []string
+	// HostLU is the authenticated fully qualified IBM i LU on this link.
+	HostLU string
+	Spool  Spool
+	// MaxFileBytes bounds one printer file; zero selects printer.MaxJobBytes.
+	MaxFileBytes int
+	Rand         io.Reader        // nil selects crypto/rand
+	Now          func() time.Time // nil selects time.Now
+	Logf         func(format string, args ...any)
+}
+
+type Phase uint8
+
+const (
+	AwaitHostManagement Phase = iota // host SNASVCMG session with a QRMTWSC CNOS
+	AwaitSourceBindResponse
+	AwaitCNOSReply
+	AwaitBISReply
+	AwaitSourceUnbindResponse
+	AwaitControllerBindResponse
+	ControllerActive // controller conversation and device session
+	Failed
+)
+
+func (p Phase) String() string {
+	names := [...]string{"await-host-management", "await-source-bind-response",
+		"await-cnos-reply", "await-bis-reply", "await-source-unbind-response",
+		"await-controller-bind-response", "controller-active", "failed"}
+	if int(p) < len(names) {
+		return names[p]
+	}
+	return fmt.Sprintf("phase-%d", p)
+}
+
+type psidStep uint8
+
+const (
+	psidIdle psidStep = iota
+	psidAwaitNodeAck
+	psidAwaitPrinterAck
+	psidDone
+)
+
+// Controller is not safe for concurrent use.
+type Controller struct {
+	cfg   Config
+	phase Phase
+	out   [][]byte
+
+	management   *lu62.ManagementSession // host-initiated SNASVCMG session
+	managementTH [3]byte                 // its TH byte 0 without EFI, DAF, OAF
+	fqpcid       []byte                  // of the source SNASVCMG BIND
+	peerIPR      bool
+	controllerID []byte // FQPCID of the controller BIND
+
+	controllerSequence uint16 // controller-session send sequence
+	psid               psidStep
+	psidProcedure      uint16
+	displayWSFBytes    int
+
+	deviceBound    bool
+	deviceTH       [3]byte // device session TH byte 0 without EFI, DAF, OAF
+	deviceAttached bool
+	device         *printer.LU4Device
+	inChain        bool
+	owedIPR        *printer.LU4PIU // inner IPR owed until the host passes the outer turn
+	fileBytes      int
+	files          int
+}
+
+func New(cfg Config) (*Controller, error) {
+	if cfg.Spool == nil || cfg.ControllerLU == "" || cfg.HostLU == "" || cfg.ControllerLU == cfg.HostLU {
+		return nil, ErrProtocol
+	}
+	if cfg.MaxFileBytes <= 0 || cfg.MaxFileBytes > printer.MaxJobBytes {
+		cfg.MaxFileBytes = printer.MaxJobBytes
+	}
+	if cfg.Rand == nil {
+		cfg.Rand = rand.Reader
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	return &Controller{cfg: cfg}, nil
+}
+
+func (c *Controller) Phase() Phase { return c.phase }
+
+// DeviceName names the printer for spool metadata. IBM i's device
+// description name is not carried on the wire.
+func (c *Controller) DeviceName() string {
+	return fmt.Sprintf("%s/%02d", c.cfg.ControllerLU, PrinterAddress)
+}
+
+// Files reports how many printer files have been committed.
+func (c *Controller) Files() int { return c.files }
+
+// Close discards a partial file. Call it when the circuit ends.
+func (c *Controller) Close() {
+	c.discardFile()
+	c.phase = Failed
+}
+
+// Receive handles one inbound FID2 PIU and returns the PIUs to transmit, in
+// order. A non-nil error leaves the controller Failed with no partial file.
+func (c *Controller) Receive(data []byte) ([][]byte, error) {
+	if c.phase == Failed {
+		return nil, ErrProtocol
+	}
+	c.out = nil
+	var err error
+	if len(data) < 9 || len(data) > maxPIUBytes {
+		err = ErrProtocol
+	} else {
+		var p piu.FID2
+		if p, err = piu.ParseFID2(data); err == nil {
+			switch {
+			case c.managementRecord(p):
+				err = c.hostManagement(data)
+			case p.RH[0]&0xe0 == 0x60 && len(p.RU) > 0 && p.RU[0] == 0x32:
+				err = c.unbind(p)
+			case c.phase == AwaitHostManagement:
+				c.ignore("record outside a session", data)
+			case c.phase < ControllerActive:
+				err = c.sourceSetup(data)
+			default:
+				err = c.controllerActive(data, p)
+			}
+		}
+	}
+	out := c.out
+	c.out = nil
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Controller) emit(data []byte) { c.out = append(c.out, data) }
+
+func (c *Controller) emitFID2(p piu.FID2) error {
+	data, err := p.Bytes()
+	if err != nil {
+		return err
+	}
+	c.emit(data)
+	return nil
+}
+
+func (c *Controller) ignore(what string, data []byte) {
+	if len(data) > 32 {
+		data = data[:32]
+	}
+	c.cfg.Logf("5494 controller ignored %s in %s: %x", what, c.phase, data)
+}
+
+func (c *Controller) acceptsManagementLU(name string) bool {
+	if name == c.cfg.ControllerLU {
+		return true
+	}
+	for _, lu := range c.cfg.ManagementLUs {
+		if name == lu {
+			return true
+		}
+	}
+	return false
+}
+
+// managementRecord selects the host's SNASVCMG BIND and the records of the
+// management session it starts.
+func (c *Controller) managementRecord(p piu.FID2) bool {
+	if c.management != nil {
+		return [3]byte{p.TH[0] &^ 1, p.TH[2], p.TH[3]} == c.managementTH
+	}
+	data, err := p.Bytes()
+	if err != nil {
+		return false
+	}
+	bind, err := lu62.ParseBind(data)
+	return err == nil && bind != nil && bind.Management
+}
+
+// hostManagement answers the SNASVCMG session that IBM i starts for STRMOD
+// (a QRMTWSC CNOS) and ENDMOD (a CNOS reset), in any phase.
+func (c *Controller) hostManagement(data []byte) error {
+	if c.management == nil {
+		bind, err := lu62.ParseBind(data)
+		if err != nil {
+			return err
+		}
+		if bind.PLU != c.cfg.HostLU || !c.acceptsManagementLU(bind.SLU) {
+			return fmt.Errorf("%w: management BIND from %s to %s", ErrProtocol, bind.PLU, bind.SLU)
+		}
+		management, err := lu62.NewManagementSessionWithMode(bind.PLU, bind.SLU, "QRMTWSC", 57)
+		if err != nil {
+			return err
+		}
+		response, err := management.PrepareBind(data)
+		if err != nil {
+			return err
+		}
+		c.emit(response)
+		if err := management.MarkBindSent(response); err != nil {
+			return err
+		}
+		if err := management.AckBind(); err != nil {
+			return err
+		}
+		c.management = management
+		c.managementTH = [3]byte{data[0] &^ 1, data[2], data[3]}
+		return nil
+	}
+	if lu62.IsPacingResponse(data) {
+		return c.management.ReceiveIPR(data)
+	}
+	switch c.management.Phase() {
+	case lu62.ManagementAwaitCNOS:
+		if len(data) < 10 || data[6] != 0x0b {
+			c.ignore("record before CNOS", data)
+			return nil
+		}
+		ipr, reply, err := c.management.PrepareCNOS(data)
+		if err != nil {
+			return err
+		}
+		c.emit(ipr)
+		c.emit(reply)
+		if err := c.management.MarkCNOSSent(ipr, reply); err != nil {
+			return err
+		}
+		if err := c.management.AckCNOS(); err != nil {
+			return err
+		}
+		if err := c.management.AckCNOS(); err != nil {
+			return err
+		}
+		if c.management.CNOSReset() {
+			c.endMode()
+		}
+		return nil
+	case lu62.ManagementCNOSComplete:
+		if len(data) != 10 || data[6] != 0x4b {
+			c.ignore("record before BIS", data)
+			return nil
+		}
+		ipr, reply, err := c.management.PrepareBIS(data, 2, true)
+		if err != nil {
+			return err
+		}
+		c.emit(ipr)
+		c.emit(reply)
+		if err := c.management.MarkBISSent(ipr, reply); err != nil {
+			return err
+		}
+		if err := c.management.AckBIS(); err != nil {
+			return err
+		}
+		return c.management.AckBIS()
+	case lu62.ManagementBISComplete:
+		if len(data) < 10 || data[6] != 0x6b || data[9] != 0x32 {
+			c.ignore("record before management UNBIND", data)
+			return nil
+		}
+		reply, err := c.management.PrepareUnbind(data)
+		if err != nil {
+			return err
+		}
+		c.emit(reply)
+		if err := c.management.MarkUnbindSent(reply); err != nil {
+			return err
+		}
+		if err := c.management.AckUnbind(); err != nil {
+			return err
+		}
+		reset := c.management.CNOSReset()
+		c.management = nil
+		if reset || c.phase != AwaitHostManagement {
+			return nil
+		}
+		return c.beginSource()
+	}
+	c.ignore("management record", data)
+	return nil
+}
+
+// The 5494's first source-assigned LFSID is 0200: requests carry DAF=00
+// (SIDL) and OAF=02 (SIDH); host responses reverse the pair.
+const sourceDAF, sourceOAF = 0, 2
+
+func (c *Controller) beginSource() error {
+	var random [12]byte
+	if _, err := io.ReadFull(c.cfg.Rand, random[:]); err != nil {
+		return err
+	}
+	var instance [8]byte
+	copy(instance[:], random[:8])
+	if instance == [8]byte{} {
+		instance[7] = 1
+	}
+	token := [7]byte{0x23, random[8], random[9], random[10], random[11] | 1, 0x80, 0}
+	bind, err := lu62.CandidateManagementBind(c.cfg.ControllerLU, c.cfg.HostLU, sourceDAF, sourceOAF, instance, token)
+	if err != nil {
+		return err
+	}
+	if c.fqpcid, err = lu62.RequestFQPCID(bind); err != nil {
+		return err
+	}
+	c.emit(bind)
+	c.phase = AwaitSourceBindResponse
+	return nil
+}
+
+// sourceSetup runs the controller's source CNOS and its controller BIND.
+func (c *Controller) sourceSetup(data []byte) error {
+	switch c.phase {
+	case AwaitSourceBindResponse:
+		if len(data) < 37 || data[6] != 0xeb || data[9] != 0x31 || data[2] != sourceOAF || data[3] != sourceDAF {
+			c.ignore("record before source BIND response", data)
+			return nil
+		}
+		cnos, err := lu62.New5494ControllerCNOS(56)
+		if err != nil {
+			return err
+		}
+		gds, err := lu62.EncodeCNOS(cnos)
+		if err != nil {
+			return err
+		}
+		// The 12-byte control-operator Attach accepted by V5R4.
+		attach := []byte{0x2e, 0, sourceDAF, sourceOAF, 0, 1, 0x0b, 0x91, 0x20,
+			12, 5, 2, 0xff, 0, 3, 0xd0, 0, 0, 2, 6, 0xf1}
+		c.emit(append(attach, gds...))
+		c.phase = AwaitCNOSReply
+	case AwaitCNOSReply:
+		if len(data) < 13 || data[6] != 3 || data[7]&0xfe != 0x90 || data[8] != 1 {
+			c.ignore("record before CNOS reply", data)
+			return nil
+		}
+		if _, err := lu62.ParseCNOS(data[9:]); err != nil {
+			return err
+		}
+		c.emit([]byte{0x2e, 0, sourceDAF, sourceOAF, 0, 0, 0x83, 1, 0})
+		c.emit([]byte{0x2e, 0, sourceDAF, sourceOAF, 0, 2, 0x4b, 0x91, 0, 0x70})
+		c.phase = AwaitBISReply
+	case AwaitBISReply:
+		if len(data) == 9 && data[6] == 0x83 {
+			c.peerIPR = true
+			return nil
+		}
+		if len(data) != 10 || data[6] != 0x4b || data[9] != 0x70 || !c.peerIPR {
+			c.ignore("record before BIS reply", data)
+			return nil
+		}
+		unbind := []byte{0x2f, 0, sourceDAF, sourceOAF, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0}
+		c.emit(append(unbind, c.fqpcid...))
+		c.phase = AwaitSourceUnbindResponse
+	case AwaitSourceUnbindResponse:
+		if len(data) < 10 || data[6] != 0xeb || data[7]&0xef != 0x80 || data[2] != sourceOAF || data[3] != sourceDAF ||
+			(data[9] != 0x32 && data[len(data)-1] != 0x32) {
+			c.ignore("record before source UNBIND response", data)
+			return nil
+		}
+		var pcid [8]byte
+		if _, err := io.ReadFull(c.cfg.Rand, pcid[:]); err != nil {
+			return err
+		}
+		if pcid == [8]byte{} {
+			pcid[7] = 1
+		}
+		bind, err := lu62.Candidate5494ControllerBind(c.cfg.ControllerLU, c.cfg.HostLU, c.cfg.ControllerLU, 1, 2, 0x86, pcid)
+		if err != nil {
+			return err
+		}
+		if c.controllerID, err = lu62.RequestFQPCID(bind); err != nil {
+			return err
+		}
+		c.emit(bind)
+		c.phase = AwaitControllerBindResponse
+	case AwaitControllerBindResponse:
+		if len(data) < 36 || data[6] != 0xeb || data[9] != 0x31 || data[2] != 2 || data[3] != 1 {
+			c.ignore("record before controller BIND response", data)
+			return nil
+		}
+		// VG10's controller Attach: fixed QND5MAIN TPN and one PIP GDS.
+		ru, err := lu62.Candidate5494ControllerAttachRU(lu62.Encode5494ControllerPIP(0))
+		if err != nil {
+			return err
+		}
+		c.controllerSequence = 0
+		if err := c.sendController([3]byte{0x0b, 0x91, 0x20}, ru); err != nil {
+			return err
+		}
+		c.phase = ControllerActive
+	}
+	return nil
+}
+
+// Session addressing after the controller BIND. Both LU 6.2 sessions use
+// local addresses 01/02; the ODAI bit separates the controller session
+// (bound by this controller, TH 2E) from the host-bound device session (2C).
+func controllerSession(p piu.FID2) bool {
+	return p.TH[0]&^1 == 0x2e && p.TH[2] == 2 && p.TH[3] == 1
+}
+
+// deviceSession selects records on the bound host-initiated device session.
+func (c *Controller) deviceSession(p piu.FID2) bool {
+	return c.deviceBound && [3]byte{p.TH[0] &^ 1, p.TH[2], p.TH[3]} == c.deviceTH
+}
+
+// sendController sends one normal-flow request on the controller session
+// with the controller's own send sequence number.
+func (c *Controller) sendController(rh [3]byte, ru []byte) error {
+	c.controllerSequence++
+	return c.emitFID2(piu.FID2{TH: [6]byte{0x2e, 0, 1, 2, byte(c.controllerSequence >> 8), byte(c.controllerSequence)}, RH: rh, RU: ru})
+}
+
+func (c *Controller) sendControllerGDS(rh [3]byte, inner printer.LU4PIU) error {
+	gds, err := printer.EncodeControllerDeviceGDS(inner)
+	if err != nil {
+		return err
+	}
+	return c.sendController(rh, gds)
+}
+
+// sendDevice answers a device-session request; V5R4 accepted replies that
+// reuse the request's sequence number on this session.
+func (c *Controller) sendDevice(request piu.FID2, rh [3]byte, ru []byte) error {
+	return c.emitFID2(piu.FID2{TH: [6]byte{request.TH[0], 0, request.TH[3], request.TH[2], request.TH[4], request.TH[5]}, RH: rh, RU: ru})
+}
+
+func (c *Controller) sendDeviceGDS(request piu.FID2, inner printer.LU4PIU) error {
+	gds, err := printer.EncodeControllerDeviceGDS(inner)
+	if err != nil {
+		return err
+	}
+	return c.sendDevice(request, [3]byte{0x03, 0x91, 0x20}, gds)
+}
+
+// outerIPR grants the host's next LU 6.2 pacing window on its session.
+func (c *Controller) outerIPR(request piu.FID2) {
+	c.emit([]byte{request.TH[0], 0, request.TH[3], request.TH[2], 0, 0, 0x83, 1, 0})
+}
+
+func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
+	request := p.RH[0]&0x80 == 0
+	if request && p.RH[1]&0x01 != 0 && (controllerSession(p) || c.deviceSession(p)) {
+		c.outerIPR(p)
+	}
+	switch {
+	case lu62.IsPacingResponse(data):
+		return nil
+	case p.TH[0]&1 != 0 && p.RH == [3]byte{0x4b, 0x80, 0} && len(p.RU) == 5 && p.RU[0] == 0xc9:
+		// SIGNAL (C9 0001 0001 from the writer): positive response.
+		return c.emitFID2(piu.FID2{TH: [6]byte{p.TH[0], p.TH[1], p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0xcb, 0x80, 0}})
+	case p.RH[0]&0xe0 == 0x60 && len(p.RU) > 0 && p.RU[0] == 0x31:
+		return c.deviceBind(data, p)
+	case c.deviceSession(p) && !c.deviceAttached && p.RH == [3]byte{0x0b, 0x91, 0x20}:
+		return c.deviceAttach(p)
+	case !request:
+		c.ignore("response", data)
+		return nil
+	}
+	inner, err := printer.ParseControllerDeviceGDS(p.RU)
+	if err != nil {
+		// The controller session also carries a D822 clock record at setup.
+		c.ignore("non-D824 record", data)
+		return nil
+	}
+	switch {
+	case c.deviceSession(p) && c.deviceAttached:
+		return c.printerRecord(p, inner)
+	case c.deviceSession(p):
+		return fmt.Errorf("%w: device record before Attach", ErrProtocol)
+	case controllerSession(p) && inner.Address == 0:
+		return c.psidRecord(inner)
+	case controllerSession(p) && inner.Address == displayAddress:
+		return c.displayRecord(p, inner)
+	}
+	c.ignore("D824 record", data)
+	return nil
+}
+
+func (c *Controller) deviceBind(data []byte, p piu.FID2) error {
+	bind, err := lu62.ParseBind(data)
+	if err != nil || bind == nil || p.TH[0]&^1 != 0x2c || bind.Mode != "QRMTWSC" ||
+		bind.PLU != c.cfg.HostLU || bind.SLU != c.cfg.ControllerLU {
+		c.ignore("BIND", data)
+		return nil
+	}
+	response, err := lu62.Candidate5494DeviceResponse(data, bind.PLU, bind.SLU, 1)
+	if err != nil {
+		return err
+	}
+	// A new device session replaces any earlier one and its partial file.
+	c.resetDevice()
+	c.deviceBound, c.deviceTH = true, [3]byte{p.TH[0] &^ 1, p.TH[2], p.TH[3]}
+	c.emit(response)
+	return nil
+}
+
+// unbind positively answers a host UNBIND for any session other than the
+// management session. Ending the device session drops its printer state;
+// ending the controller session restarts the exchange at the next STRMOD.
+func (c *Controller) unbind(p piu.FID2) error {
+	switch {
+	case c.deviceSession(p):
+		c.resetDevice()
+	case controllerSession(p) && c.phase == ControllerActive:
+		c.restart()
+	default:
+		c.ignore("UNBIND", p.RU)
+	}
+	return c.emitFID2(piu.FID2{TH: [6]byte{p.TH[0], 0, p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0xeb, 0x80, 0}, RU: []byte{0x32}})
+}
+
+// endMode follows an accepted CNOS reset (ENDMOD): this controller is the
+// source of the QRMTWSC controller session, so it ends that session and
+// its own source management session if one is still bound. The host ends
+// the device session it bound. A later STRMOD restarts the exchange.
+func (c *Controller) endMode() {
+	switch {
+	case c.phase >= AwaitControllerBindResponse && c.controllerID != nil:
+		unbind := []byte{0x2f, 0, 1, 2, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0}
+		c.emit(append(unbind, c.controllerID...))
+	case c.phase >= AwaitSourceBindResponse && c.phase < AwaitSourceUnbindResponse:
+		unbind := []byte{0x2f, 0, sourceDAF, sourceOAF, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0}
+		c.emit(append(unbind, c.fqpcid...))
+	}
+	c.restart()
+}
+
+// restart returns to AwaitHostManagement, keeping any host management
+// session in progress and the pending output.
+func (c *Controller) restart() {
+	c.resetDevice()
+	*c = Controller{cfg: c.cfg, out: c.out, files: c.files, management: c.management, managementTH: c.managementTH}
+}
+
+func (c *Controller) resetDevice() {
+	c.discardFile()
+	c.deviceBound, c.deviceAttached, c.device = false, false, nil
+}
+
+func (c *Controller) discardFile() {
+	c.cfg.Spool.Discard()
+	c.inChain, c.owedIPR, c.fileBytes = false, nil, 0
+}
+
+// deviceAttach accepts the host's Attach to the 5494 device TP 30F0F6F3.
+// Its PIP ends with the station address of the announced printer.
+func (c *Controller) deviceAttach(p piu.FID2) error {
+	if len(p.RU) < 15 || !bytes.Equal(p.RU[10:14], []byte{0x30, 0xf0, 0xf6, 0xf3}) {
+		c.ignore("device-session request before Attach", p.RU)
+		return nil
+	}
+	if p.RU[len(p.RU)-1] != PrinterAddress {
+		return fmt.Errorf("%w: device Attach for station %d", ErrProtocol, p.RU[len(p.RU)-1])
+	}
+	device, err := printer.NewLU4Device(PrinterAddress, 0xb7)
+	if err != nil {
+		return err
+	}
+	c.device, c.deviceAttached = device, true
+	// VG0F 0x22ED: D822 with status zero accepts the device conversation.
+	return c.sendDevice(p, [3]byte{0x03, 0x91, 0x20}, []byte{0, 6, 0xd8, 0x22, 0, 0})
+}
+
+// psidRecord answers the host Request PSID on the controller's SS-PU
+// address with a node record and then, once that is accepted, a solicited
+// printer record. Every record stays on an LU 6.2 session, so the exchange
+// needs no SSCP-PU (non-session) NMVT.
+func (c *Controller) psidRecord(inner printer.LU4PIU) error {
+	ack := inner.Response && inner.RH == [3]byte{0x8b, 0x80, 0} && bytes.Equal(inner.RU, []byte{0x41, 3, 0x8d})
+	switch {
+	case ack && c.psid == psidAwaitNodeAck:
+		c.psid = psidAwaitPrinterAck
+		psid := c.printerPSID(c.psidProcedure)
+		ru, err := psid.EncodeNMVT()
+		if err != nil {
+			return err
+		}
+		return c.sendControllerGDS([3]byte{0x03, 0x90, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
+	case ack && c.psid == psidAwaitPrinterAck:
+		// IBM i now binds the device session; nothing else is needed.
+		c.psid = psidDone
+		return nil
+	case inner.Response:
+		c.ignore("SS-PU response", inner.RU)
+		return nil
+	}
+	if inner.Session != printer.LU4PhysicalSession || len(inner.RU) != 17 ||
+		!bytes.Equal(inner.RU[:5], []byte{0x41, 3, 0x8d, 0, 0}) ||
+		!bytes.Equal(inner.RU[7:], []byte{0, 0, 9, 0x80, 0x90, 2, 0x83, 3, 0x85, 1}) {
+		c.ignore("SS-PU request", inner.RU)
+		return nil
+	}
+	c.psidProcedure = uint16(inner.RU[5])<<8 | uint16(inner.RU[6])
+	response, err := printer.PositiveLU4Response(inner, []byte{0x41, 3, 0x8d})
+	if err != nil {
+		return err
+	}
+	// Keep the turn: the positive response opens an outer chain and the node
+	// record closes it with change direction.
+	if err := c.sendControllerGDS([3]byte{0x02, 0x91, 0}, response); err != nil {
+		return err
+	}
+	ru := c.nodePSIDRU(c.psidProcedure)
+	c.psid = psidAwaitNodeAck
+	return c.sendControllerGDS([3]byte{0x01, 0x91, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
+}
+
+func (c *Controller) dateTime() [6]byte {
+	now := c.cfg.Now()
+	return [6]byte{byte(now.Year() % 100), byte(now.Month()), byte(now.Day()),
+		byte(now.Hour()), byte(now.Minute()), byte(now.Second())}
+}
+
+// printerPSID describes an IBM 3812 model 001, which IBM i auto-configures
+// as a *RMT 3812-1 printer at address 01 under the 5494 controller.
+func (c *Controller) printerPSID(procedure uint16) printer.ReplyPSID {
+	return printer.ReplyPSID{
+		ProcedureID: procedure, Solicited: procedure != 0,
+		Address: PrinterAddress, Station: PrinterAddress % 7, Port: PrinterAddress / 7,
+		VPD: printer.HardwarePSID{
+			MachineType: [4]byte{0xf3, 0xf8, 0xf1, 0xf2},
+			Model:       [3]byte{0xf0, 0xf0, 0xf1},
+			Plant:       [2]byte{0xf0, 0xf0},
+			Serial:      [7]byte{0xf0, 0xf0, 0xf0, 0xf0, 0xf0, 0xf0, 0xf1},
+		},
+		DateTime: c.dateTime(),
+	}
+}
+
+// nodePSIDRU is the VG15 node Reply PSID: hardware 5494 model 002, the
+// fixed 03 20 node status, and a ten-byte date/time subvector.
+func (c *Controller) nodePSIDRU(procedure uint16) []byte {
+	ru := []byte{0x41, 3, 0x8d,
+		0, 0, byte(procedure >> 8), byte(procedure), 0x80,
+		0, 0x31, 0, 0x90, 0x23, 0x10, 0, 0x20, 0x11, 1, 0x13,
+		0, 0x12, 0xf5, 0xf4, 0xf9, 0xf4,
+		0xf0, 0xf0, 0xf2, 0xf0, 0xf0, 0xf0, 0xf0, 0xf0,
+		0xf0, 0xf0, 0xf0, 0xf1, 0x0a, 0x0b, 3, 0x20, 0, 0, 0xf0,
+		0xf0, 0, 0,
+		0x0a, 0x01, 0x08, 0x10}
+	dt := c.dateTime()
+	return append(ru, dt[:]...)
+}
+
+// LU 7 station 56 setup replies, copied from the 5494 VG03 templates.
+var (
+	displayQuery       = []byte{4, 0xf3, 0, 5, 0xd8, 0x20, 2}
+	displayQueryReply  = []byte{0, 0, 0x88, 0, 0x17, 0xd8, 0x21, 2, 0, 0x12, 1, 1, 0, 0x0e, 2, 1, 0, 0x0a, 3, 3, 3, 0x10, 0, 4, 0x40, 0xff}
+	displayState       = []byte{4, 0xf3, 0, 0x17, 0xd8, 0x21, 0x10, 0, 0x12, 1, 1, 0, 0x0e, 2, 1, 0, 0x0a, 3, 3, 3, 0x10, 0, 4, 0x40, 0xff}
+	displayStateReply  = []byte{0, 0, 0x88, 0, 5, 0xd8, 0x20, 0x10}
+	displayWSFPrefix   = []byte{4, 0xf3, 3, 0x18, 0xd8, 0x22, 2}
+	displayWSFReply    = []byte{0, 0, 0x88, 0, 5, 0xd8, 0x22, 0x10}
+	continuationNotice = []byte{0, 5, 0xd8, 0x23, 2}
+)
+
+// displayWSFChainBytes is the length of the chained D822/02 structured
+// field V5R4 sends to station 56.
+const displayWSFChainBytes = 794
+
+func (c *Controller) displayRecord(p piu.FID2, inner printer.LU4PIU) error {
+	if inner.Response || len(inner.RU) == 0 {
+		c.ignore("station 56 record", inner.RU)
+		return nil
+	}
+	chain := inner.RH[0] & 3
+	var ru []byte
+	query := false
+	switch {
+	case inner.Session == printer.LU4PrintSession && c.displayWSFBytes != 0:
+		if c.displayWSFBytes += len(inner.RU); c.displayWSFBytes > displayWSFChainBytes {
+			return fmt.Errorf("%w: station 56 structured field exceeds %d bytes", ErrProtocol, displayWSFChainBytes)
+		}
+		if chain != 1 {
+			return nil
+		}
+		if c.displayWSFBytes != displayWSFChainBytes {
+			return fmt.Errorf("%w: station 56 structured field length %d", ErrProtocol, c.displayWSFBytes)
+		}
+		c.displayWSFBytes = 0
+		ru, query = displayWSFReply, true
+	case inner.Session == printer.LU4PrintSession && chain == 2 && bytes.HasPrefix(inner.RU, displayWSFPrefix):
+		// VG0F notices the first fragment with a D823/02 record.
+		c.displayWSFBytes = len(inner.RU)
+		return c.sendController([3]byte{0x03, 0x91, 0x20}, continuationNotice)
+	case inner.Session == printer.LU4PrintSession && chain == 3 && len(inner.RU) >= 7 &&
+		bytes.Equal(inner.RU[4:7], []byte{0xd8, 0x22, 2}) && int(inner.RU[2])<<8|int(inner.RU[3]) == len(inner.RU)-2:
+		ru, query = displayWSFReply, true
+	case inner.Session == printer.LU4SystemSession && inner.RU[0] == 0x0d:
+		var err error
+		if ru, err = printer.ACTLUResponseRU(inner.RU); err != nil {
+			return err
+		}
+		ru[5] = 0x80 // LU 7 display: type bits 10 in the ACTLU status byte
+	case inner.Session == printer.LU4SystemSession && bytes.Equal(inner.RU, []byte{0x0e}):
+		ru = []byte{0x0e}
+	case inner.Session == printer.LU4PrintSession && inner.RU[0] == 0x31 && len(inner.RU) == 26 && inner.RU[14] == 7:
+		ru = inner.RU
+	case inner.Session == printer.LU4PrintSession && inner.RU[0] == 0x32 && len(inner.RU) == 2:
+		ru = inner.RU
+	case inner.Session == printer.LU4PrintSession && bytes.Equal(inner.RU, displayQuery):
+		ru, query = displayQueryReply, true
+	case inner.Session == printer.LU4PrintSession && bytes.Equal(inner.RU, displayState):
+		ru, query = displayStateReply, true
+	default:
+		c.ignore("station 56 request", inner.RU)
+		return nil
+	}
+	var reply printer.LU4PIU
+	if query {
+		// Query replies are new requests that return the turn to the host.
+		reply = printer.LU4PIU{Address: inner.Address, Session: inner.Session, RH: [3]byte{0x03, 0x80, 0x20}, RU: ru}
+	} else {
+		var err error
+		if reply, err = printer.PositiveLU4Response(inner, ru); err != nil {
+			return err
+		}
+	}
+	return c.sendControllerGDS([3]byte{0x03, 0x91, 0x20}, reply)
+}
+
+// printerRecord handles one inner FID3 PIU for the printer station.
+func (c *Controller) printerRecord(p piu.FID2, inner printer.LU4PIU) error {
+	if inner.Address != PrinterAddress || inner.Response {
+		return fmt.Errorf("%w: printer record for station %d", ErrProtocol, inner.Address)
+	}
+	if c.device.Phase() != printer.DeviceBound || inner.Expedited {
+		return c.printerControl(p, inner)
+	}
+	return c.printerData(p, inner)
+}
+
+// printerControl answers ACTLU, the LU 4 BIND, UNBIND and DACTLU.
+func (c *Controller) printerControl(p piu.FID2, inner printer.LU4PIU) error {
+	encoded, err := inner.Encode()
+	if err != nil {
+		return err
+	}
+	if c.inChain || c.fileBytes != 0 {
+		// UNBIND or DACTLU ends the host's file; it is not complete.
+		c.discardFile()
+	}
+	responseBytes, err := c.device.Prepare(encoded)
+	if err != nil {
+		return err
+	}
+	response, err := printer.ParseLU4PIU(responseBytes)
+	if err != nil {
+		return err
+	}
+	if err := c.sendDeviceGDS(p, response); err != nil {
+		return err
+	}
+	return c.device.MarkSent(responseBytes)
+}
+
+// printerData appends one SCS chain element to the current file. Each
+// element is durable before any response, pacing response, or continuation
+// can acknowledge it. The host closes a file with a last-in-chain request
+// for definite response; its positive response follows the commit.
+func (c *Controller) printerData(p piu.FID2, inner printer.LU4PIU) error {
+	chain := inner.RH[0] & 3
+	first, last := chain&2 != 0, chain&1 != 0
+	if inner.Session != printer.LU4PrintSession || inner.RH[0]&0xe0 != 0 || len(inner.RU) == 0 ||
+		first == c.inChain || (last && inner.RH[1]&0xa0 == 0) {
+		return fmt.Errorf("%w: printer chain RH %x", ErrProtocol, inner.RH)
+	}
+	if len(inner.RU) > c.cfg.MaxFileBytes-c.fileBytes {
+		return fmt.Errorf("%w: printer file exceeds %d bytes", ErrProtocol, c.cfg.MaxFileBytes)
+	}
+	if err := c.cfg.Spool.Append(inner.RU); err != nil {
+		return err
+	}
+	c.fileBytes += len(inner.RU)
+	c.inChain = !last
+	// The host paces the inner LU 4 session separately from the outer
+	// session. A definite response piggybacks the pacing indicator; any
+	// other paced request needs a FID3 IPR, which waits for the host to
+	// pass the outer turn (change direction).
+	if printer.NeedsIsolatedPacingResponse(inner) {
+		owed := inner
+		c.owedIPR = &owed
+	}
+	turn := p.RH[2]&0x20 != 0
+	if c.owedIPR != nil && turn && (!last || inner.RH[1]&0x10 != 0) {
+		ipr, err := printer.IsolatedPacingResponse(*c.owedIPR)
+		if err != nil {
+			return err
+		}
+		c.owedIPR = nil
+		if err := c.sendDeviceGDS(p, ipr); err != nil {
+			return err
+		}
+		if !last {
+			return nil
+		}
+	}
+	if !last {
+		if turn {
+			// Hand the turn back mid-chain so the host keeps sending.
+			return c.sendDevice(p, [3]byte{0x03, 0x91, 0x20}, continuationNotice)
+		}
+		return nil
+	}
+	if printer.EndsPrintFile(inner) {
+		if err := c.cfg.Spool.Commit(); err != nil {
+			return err
+		}
+		c.fileBytes = 0
+		c.files++
+	}
+	if inner.RH[1]&0x10 != 0 {
+		return nil // exception response only
+	}
+	response, err := printer.PositiveLU4Response(inner, nil)
+	if err != nil {
+		return err
+	}
+	return c.sendDeviceGDS(p, response)
+}

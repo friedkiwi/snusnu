@@ -201,6 +201,12 @@ func (s *ManagementSession) AckCNOS() error {
 	return nil
 }
 
+// CNOSReset reports that the accepted CNOS set every limit of the mode to
+// zero. The caller must drain and end that mode's sessions.
+func (s *ManagementSession) CNOSReset() bool {
+	return s.cnos != nil && s.cnos.Negotiated.IsReset()
+}
+
 func (s *ManagementSession) ReceiveIPR(data []byte) error {
 	if s.phase != ManagementAwaitCNOSAck && s.phase != ManagementCNOSComplete {
 		return ErrManagementState

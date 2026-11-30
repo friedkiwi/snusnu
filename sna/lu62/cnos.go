@@ -15,6 +15,15 @@ type CNOS struct {
 	SessionLimit, SourceWinners, TargetWinners uint16
 	Mode                                       string
 	ModeWidth                                  byte
+	// Control holds GDS bytes 6 and 7, the drain and responsibility
+	// indicators of a reset (all limits zero). A reply echoes them.
+	Control [2]byte
+}
+
+// IsReset reports a CNOS that sets every session limit to zero, as IBM i
+// sends for ENDMOD. The sessions of the mode are then drained and ended.
+func (c CNOS) IsReset() bool {
+	return c.SessionLimit == 0 && c.SourceWinners == 0 && c.TargetWinners == 0
 }
 
 // New5494ControllerCNOS requests one 5494-controlled controller session and
@@ -33,7 +42,7 @@ func New5494ControllerCNOS(deviceSessions uint16) (CNOS, error) {
 func ParseCNOS(data []byte) (CNOS, error) {
 	var c CNOS
 	if len(data) < 17 || len(data) > 25 || int(binary.BigEndian.Uint16(data[:2])) != len(data) ||
-		data[2] != 0x12 || data[3] != 0x10 || data[6] != 0 || data[7] != 0 || data[8]&^byte(1) != 0 ||
+		data[2] != 0x12 || data[3] != 0x10 || data[8]&^byte(1) != 0 ||
 		data[15] != 0 || data[16] > 8 || len(data) != 17+int(data[16]) {
 		return c, ErrCNOS
 	}
@@ -48,6 +57,10 @@ func ParseCNOS(data []byte) (CNOS, error) {
 	c.TargetWinners = binary.BigEndian.Uint16(data[13:15])
 	if c.SessionLimit&0x8000 != 0 || c.SourceWinners&0x8000 != 0 || c.TargetWinners&0x8000 != 0 ||
 		uint32(c.SourceWinners)+uint32(c.TargetWinners) > uint32(c.SessionLimit) {
+		return CNOS{}, ErrCNOS
+	}
+	c.Control = [2]byte{data[6], data[7]}
+	if c.Control != [2]byte{} && !c.IsReset() {
 		return CNOS{}, ErrCNOS
 	}
 	c.ModeWidth = data[16]
@@ -200,7 +213,7 @@ func (r *CNOSResponder) AcceptAttach(data []byte) ([]byte, error) {
 		return nil, ErrCNOS
 	}
 	c, err := ParseCNOS(p.RU[attachLength:])
-	if err != nil || c.Service != 2 || c.Mode != r.mode || c.SessionLimit == 0 || c.SessionLimit > r.maxSessions {
+	if err != nil || c.Service != 2 || c.Mode != r.mode || (c.SessionLimit == 0 && !c.IsReset()) || c.SessionLimit > r.maxSessions {
 		return nil, ErrCNOS
 	}
 	r.Negotiated = c
