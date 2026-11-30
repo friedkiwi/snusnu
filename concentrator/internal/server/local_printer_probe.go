@@ -37,6 +37,7 @@ type printerProbeCircuit struct {
 	device                  *printer.LU4Device
 	deviceSessionBound      bool
 	chain                   *printer.ChainAssembler
+	innerIPR                *printer.LU4PIU // owed until the host passes the outer turn
 	lu7WSFBytes             int
 	lu7UnbindAwaitAck       bool
 	psidRequestPending      bool
@@ -1119,6 +1120,24 @@ func (p *localPrinterProbe) managementInformation(id string, c *printerProbeCirc
 	return nil
 }
 
+func (p *localPrinterProbe) sendInnerPacingResponse(id string, outer piu.FID2, inner printer.LU4PIU) error {
+	ipr, err := printer.IsolatedPacingResponse(inner)
+	if err != nil {
+		return err
+	}
+	gds, err := printer.EncodeControllerDeviceGDS(ipr)
+	if err != nil {
+		return err
+	}
+	reply := piu.FID2{TH: [6]byte{outer.TH[0], 0, outer.TH[3], outer.TH[2], outer.TH[4], outer.TH[5]}, RH: [3]byte{0x03, 0x91, 0x20}, RU: gds}
+	packet, err := reply.Bytes()
+	if err != nil {
+		return err
+	}
+	log.Printf("printer probe LU4 inner pacing response: circuit=%s piu=%x", id, packet)
+	return p.sendInformation(id, packet)
+}
+
 func (p *localPrinterProbe) printerDeviceInformation(id string, c *printerProbeCircuit, outer piu.FID2, inner printer.LU4PIU) error {
 	if c.device == nil {
 		device, err := printer.NewLU4Device(1, 0xb7)
@@ -1154,6 +1173,26 @@ func (p *localPrinterProbe) printerDeviceInformation(id string, c *printerProbeC
 		if err != nil {
 			return err
 		}
+		// The host paces the inner LU4 session separately from the outer
+		// LU 6.2 session: with the BIND's window of seven it stops after
+		// seven records unless the printer returns a FID3 IPR. Definite
+		// responses piggyback the indicator; other requests need an IPR.
+		// The outer conversation is half duplex, so the IPR waits for the
+		// host's change-direction and then hands the turn back.
+		if printer.NeedsIsolatedPacingResponse(inner) {
+			owed := inner
+			c.innerIPR = &owed
+		}
+		if c.innerIPR != nil && outer.RH[2]&0x20 != 0 && (!complete || inner.RH[1]&0x10 != 0) {
+			owed := *c.innerIPR
+			c.innerIPR = nil
+			if err := p.sendInnerPacingResponse(id, outer, owed); err != nil {
+				return err
+			}
+			if !complete {
+				return nil
+			}
+		}
 		if !complete {
 			if outer.RH[2]&0x20 == 0 {
 				return nil
@@ -1174,7 +1213,7 @@ func (p *localPrinterProbe) printerDeviceInformation(id string, c *printerProbeC
 			if err := c.spool.append(p.hub.a.printDir, data); err != nil {
 				return err
 			}
-			if inner.RH[2]&0x20 != 0 {
+			if printer.EndsPrintFile(inner) {
 				return c.spool.finish(context.Background(), p.hub.a, c.source)
 			}
 			return nil

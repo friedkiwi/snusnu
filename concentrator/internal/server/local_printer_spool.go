@@ -12,8 +12,8 @@ import (
 
 // probePrinterSpool holds uncommitted printer output while the host still owns
 // the printer turn. Each accepted chain is synced before its SNA response is
-// sent. The probe treats CD as a candidate job boundary; a real 5494 writer
-// trace must establish how consecutive spool files are separated.
+// sent. A job ends at the host's closing definite-response chain
+// (printer.EndsPrintFile), as observed between consecutive V5R4 spool files.
 type probePrinterSpool struct {
 	file *os.File
 	path string
@@ -81,7 +81,7 @@ func (s *probePrinterSpool) finish(ctx context.Context, a *App, source LocalPeer
 	if len(data) != s.size {
 		return errors.New("printer spool size changed")
 	}
-	job, err := a.savePrintJob(ctx, source, "SNUPRT01", "Print job", data)
+	job, err := a.savePrintJob(ctx, source, "SNUPRT01", "", data)
 	if err != nil {
 		return err
 	}

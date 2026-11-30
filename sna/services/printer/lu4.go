@@ -101,6 +101,27 @@ func PositiveLU4Response(request LU4PIU, responseRU []byte) (LU4PIU, error) {
 	return response, nil
 }
 
+// NeedsIsolatedPacingResponse reports whether request carries a session-level
+// pacing indicator that no positive response will piggyback. A definite
+// response to a complete chain preserves the indicator and paces the sender;
+// exception-response requests and non-final chain elements get no response.
+func NeedsIsolatedPacingResponse(request LU4PIU) bool {
+	if request.Response || request.Expedited || request.RH[1]&0x01 == 0 {
+		return false
+	}
+	chainEnd := request.RH[0]&1 != 0
+	return !chainEnd || request.RH[1]&0x10 != 0 || request.RH[1]&0xa0 == 0
+}
+
+// IsolatedPacingResponse builds the FID3 IPR (RH 83 01 00, no RU) that lets
+// the host send its next pacing window on the inner LU-LU session.
+func IsolatedPacingResponse(request LU4PIU) (LU4PIU, error) {
+	if !NeedsIsolatedPacingResponse(request) {
+		return LU4PIU{}, ErrLU4
+	}
+	return LU4PIU{Address: request.Address, Session: request.Session, Response: true, RH: [3]byte{0x83, 0x01, 0}}, nil
+}
+
 // CandidatePrinterBindResponseRU negotiates the IBM-defined base 3812 LU 4
 // profile. It is a candidate only: the enclosing LU 6.2 session must have
 // completed its own BIND, and the controller must have announced this device.

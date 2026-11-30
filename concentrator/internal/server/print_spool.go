@@ -30,6 +30,9 @@ func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device, title st
 	}
 	title = strings.TrimSpace(title)
 	if title == "" {
+		title = printer.PrintFileTitle(pages)
+	}
+	if title == "" {
 		title = "Print job"
 	}
 	if !validRouterName(title) {

@@ -74,3 +74,41 @@ func TestLU4PrinterBindClassification(t *testing.T) {
 		t.Fatal("display BIND classified as printer")
 	}
 }
+
+func TestIsolatedPacingResponseForV5R4PrintChain(t *testing.T) {
+	// The first 1408-byte V5R4 SCS record (qa-bind-chain-continue.log) asks
+	// for pacing on a first-in-chain, exception-response request.
+	first, err := ParseLU4PIU([]byte{0x3c, 0xc1, 0x02, 0x91, 0x00, 0x2b, 0xd1, 0x03, 0x81, 0xff, 0x00})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !NeedsIsolatedPacingResponse(first) {
+		t.Fatal("first chain element with PI needs an IPR")
+	}
+	ipr, err := IsolatedPacingResponse(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := ipr.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded, []byte{0x3c, 0xc1, 0x83, 0x01, 0x00}) {
+		t.Fatalf("IPR = %x", encoded)
+	}
+	if _, err := ParseLU4PIU(encoded); err != nil {
+		t.Fatalf("IPR does not parse: %v", err)
+	}
+	// A definite-response only-in-chain request is paced by its response.
+	definite, _ := ParseLU4PIU([]byte{0x3c, 0xc1, 0x03, 0x81, 0x00, 0x34})
+	if NeedsIsolatedPacingResponse(definite) {
+		t.Fatal("definite response carries the pacing indicator")
+	}
+	middle, _ := ParseLU4PIU([]byte{0x3c, 0xc1, 0x00, 0x90, 0x00, 0x40})
+	if NeedsIsolatedPacingResponse(middle) {
+		t.Fatal("request without PI needs no IPR")
+	}
+	if _, err := IsolatedPacingResponse(middle); err == nil {
+		t.Fatal("IPR built for request without PI")
+	}
+}
