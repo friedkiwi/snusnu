@@ -575,6 +575,21 @@ func (c *Controller) refused(reason string) {
 	c.endController()
 }
 
+// conversationEnded follows a host end of bracket on the controller
+// session while the controller conversation was active: IBM i ended it
+// (VRYCFG *ON after a vary-off that left the session bound). That is a
+// fresh host trigger, so the refusal count restarts, and the new Attach on
+// the still-bound session follows after the first retry delay.
+func (c *Controller) conversationEnded() {
+	if c.phase != ControllerActive || c.refusalPending || !c.controllerBound {
+		return
+	}
+	c.cfg.Notef("5494 controller conversation ended by IBM i; starting a new one")
+	c.refusals, c.retryDelay = 0, 0
+	c.controllerTurn, c.controllerPartial = false, nil
+	c.scheduleRetry()
+}
+
 // resume restarts a stopped controller on a fresh host trigger.
 func (c *Controller) resume() {
 	if c.phase != ControllerStopped {
@@ -714,6 +729,14 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		c.ignore("request", data)
 		return nil
 	}
+	if controllerSession(p) && p.RH[2]&0x01 != 0 {
+		// A conditional end bracket ends the controller conversation; one
+		// carried by an FMH-7 is a refusal (below), handled there. IBM i sends it on
+		// VRYCFG *ON when the controller session stayed bound across
+		// the vary-off: SIGNAL for the turn, then DFC LUSTAT 0006 with CEB
+		// (RH 4B 90 01). The 5494 then starts a new conversation.
+		defer c.conversationEnded()
+	}
 	if p.RH[0]&0x60 != 0 {
 		return c.outerControlRequest(data, p)
 	}
@@ -731,12 +754,11 @@ func (c *Controller) controllerActive(data []byte, p piu.FID2) error {
 		}
 		if p.RU[1]&0x7f == 7 && controllerSession(p) {
 			// IBM i ends the refused conversation (sense 08640000; RH
-			// 09 80 01, conditional end bracket). Answer it and retry.
-			if p.RH[1]&0x80 != 0 && p.RH[1]&0x10 == 0 {
-				if err := c.emitFID2(piu.FID2{TH: [6]byte{0x2e, 0, p.TH[3], p.TH[2], p.TH[4], p.TH[5]}, RH: [3]byte{0x83, p.RH[1] &^ 0x11, 0}}); err != nil {
-					return err
-				}
-			}
+			// 09 80 01, conditional end bracket) and retries with a new
+			// Attach. The FMH-7 asks for a definite response, but IBM i
+			// answered every positive response to it with UNBIND FE,
+			// sense 200E0000 (response correlation error; V4R4,
+			// qa-final5.log 14:46-14:48), so none is sent.
 			reason := fmt.Sprintf("FMH-7 %x", p.RU[2:n])
 			if c.refusalPending {
 				reason = c.refusalReason + ", " + reason
@@ -864,6 +886,9 @@ func (c *Controller) record(p piu.FID2, record []byte) error {
 		return c.printerRecord(p, inner)
 	case c.deviceSession(p):
 		return fmt.Errorf("%w: device record before Attach", ErrProtocol)
+	case controllerSession(p) && inner.Address == 0 && !inner.Response && len(inner.RU) >= 8 &&
+		bytes.Equal(inner.RU[:3], []byte{0x41, 3, 4}):
+		return c.maintenanceStatistics(inner)
 	case controllerSession(p) && inner.Address == 0:
 		return c.psidRecord(inner)
 	case controllerSession(p) && inner.Address == displayAddress:
@@ -1030,6 +1055,40 @@ func (c *Controller) psidRecord(inner printer.LU4PIU) error {
 	ru := c.nodePSIDRU(c.psidProcedure)
 	c.psid = psidAwaitNodeAck
 	return c.sendControllerGDS([3]byte{0x01, 0x91, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
+}
+
+// maintenanceStatistics answers REQMS (X'410304'), which IBM i sends on
+// the controller's SS-PU address when the 5494 controller description is
+// varied off. The 5494 Functions Reference (SC30-3533, "REQMS" and
+// "RECFMS") documents the reply: a positive response, then RECFMS
+// (X'410384') echoing the CNM header with the solicitation bit set, the 5494
+// node identification (block number X'073') and, for type 4, X'FF'
+// followed by the nonzero statistical counters and the error log. This
+// controller has neither counters nor log entries. Type 1 (test frames)
+// reports zero counts. Other types are not 5494 functions.
+func (c *Controller) maintenanceStatistics(inner printer.LU4PIU) error {
+	kind := inner.RU[7] & 0x3f
+	if inner.Session != printer.LU4PhysicalSession || (kind != 1 && kind != 4) {
+		c.ignore("REQMS", inner.RU)
+		return nil
+	}
+	response, err := printer.PositiveLU4Response(inner, inner.RU[:3])
+	if err != nil {
+		return err
+	}
+	recfms := append([]byte{0x41, 3, 0x84}, inner.RU[3:7]...)
+	recfms = append(recfms, 0x80|kind, 0x07, 0x30, 0, 0, 0, 0)
+	if kind == 4 {
+		recfms = append(recfms, 0xff)
+	} else {
+		recfms = append(recfms, 0, 0, 0, 0)
+	}
+	// As with the PSID reply: the response opens an outer chain and the
+	// RECFMS closes it, giving the turn back.
+	if err := c.sendControllerGDS([3]byte{0x02, 0x91, 0}, response); err != nil {
+		return err
+	}
+	return c.sendControllerGDS([3]byte{0x01, 0x91, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: recfms})
 }
 
 func (c *Controller) dateTime() [6]byte {

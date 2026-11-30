@@ -200,8 +200,12 @@ uses over LLC; the concentrator handles both.
 
 - `SNUPRT`/`SVCPRT01` stay **VARY ON PENDING**: the link is up but
   `STRMOD` (step 5) has not run, or ran without `RMTNETID(SNUSNU)`.
-- Varying `SNUPRT` off and on (mode left started): when IBM i ends the
-  controller session, the concentrator retries it after 5 s, 10 s and then
+- Varying `SNUPRT` off and on (mode left started): on vary-off IBM i asks
+  the controller for its maintenance statistics (REQMS), which the
+  concentrator answers, and keeps the controller session; on vary-on it
+  ends the old controller conversation and the concentrator starts a new
+  one 5 s later. When IBM i instead ends the controller session, the
+  concentrator retries it after 5 s, 10 s and then
   every 20 s, so the printer returns soon after the vary-on without
   `STRMOD`. Each refused attempt makes IBM i start a `QND5MAIN` job that
   ends with `CPF9357` reason 1 and a job log, so after 6 refusals in a row

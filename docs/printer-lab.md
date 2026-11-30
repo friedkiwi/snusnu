@@ -1693,7 +1693,7 @@ corresponds to `CPF9360`/`CPF9355`/`CPF9369`. An UNBIND sent on the `D822`
 could cross that FMH-7.
 
 The controller therefore keeps the controller session bound on a refusal:
-it waits for the FMH-7 (at most 10 s), answers it positively, and retries
+it waits for the FMH-7 (at most 10 s) and retries
 with a new Attach on the same session, continuing its sequence numbers. An
 FMH-7 with conditional end bracket ends the conversation's bracket, not the
 session, and a bound session also keeps the link from idling out. Only when
@@ -1701,5 +1701,46 @@ no FMH-7 arrives, or the host ends the session, does it UNBIND and re-BIND.
 Delays are 5 s, 10 s, then 20 s. After 6 consecutive refusals it UNBINDs,
 stops and logs the last `D822` status and job name; a new host management
 BIND (`STRMOD`) or device BIND resumes it. A re-Attach on a session whose
-previous conversation IBM i refused has not yet been observed live.
+previous conversation IBM i refused has now been observed live: see below.
+
+### REQMS at vary-off and the new conversation at vary-on
+
+After a clean IPL, the 2723cda build ended the writer and varied `SNUPRT`
+off; the vary-off now returned promptly on both guests. The vary-on did not
+bring the printer back (`qa-final5.log`, `router-llc-final5.log`,
+`router-v4r4-final5.log`). On vary-off IBM i ended the printer (inner
+DACTLU), sent DFC `LUSTAT 0006` with CEB and BIS on the device session,
+UNBOUND it, SIGNALled for the controller-session turn and then sent, on the
+controller's SS-PU address:
+
+```text
+2e000201000f 039020 0011d824 3c00 0b8000 410304 0000 0000 84
+```
+
+This is REQMS (Request Maintenance Statistics, `X'410304'`): CNM header
+zero, byte 7 `84` = reset indicator and type 4 (PU-dependent data). The
+5494 Functions Reference (SC30-3533, "REQMS" and "RECFMS") says the 5494
+answers REQMS with RECFMS (`X'410384'`) carrying the formatted error log and
+counters: the CNM header echoed, byte 7 with the solicitation bit and the
+type, node identification block number `X'073'`, two reserved bytes, and
+for type 4 `X'FF'` followed by only the nonzero counters and then the error
+log. The controller ignored the request, and IBM i kept the controller
+session bound. On vary-on it SIGNALled again and sent `LUSTAT 0006` with
+RH `4B 90 01` (conditional end bracket) on the controller session, ending
+the old conversation; it then waited for the 5494 to start a new one.
+
+The controller now answers REQMS types 1 and 4 with a positive response and
+a RECFMS with no counters or log entries, in one outer chain that returns
+the turn. A conditional end bracket on the controller session, other than
+one carried by an FMH-7, ends the controller conversation: the controller
+restarts its refusal count and sends a new Attach on the still-bound
+session after 5 s.
+
+The same capture shows that after `ENDMOD` and `STRMOD`, IBM i refused each
+new Attach (`D822` `8908`, FMH-7 `08640000`) and answered our positive
+response to that FMH-7 with `UNBIND FE`, sense `200E0000` (response
+correlation error). The controller no longer responds to that FMH-7.
+`TestVaryOffREQMSAndVaryOnReattach` replays the captured V5R4 circuit
+(`testdata/v5r4_llc_vary_off.txt`) through the vary-off SIGNAL and continues
+with the captured REQMS and vary-on records.
 

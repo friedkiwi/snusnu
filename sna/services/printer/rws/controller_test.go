@@ -599,12 +599,14 @@ func TestVaryOffEndsSessionsAndControllerRetries(t *testing.T) {
 	// IBM i refuses the conversation itself: D822 with a nonzero status and
 	// a trailer naming the failing QND5MAIN job, then FMH-7 08640000 with a
 	// conditional end bracket (RH 09 80 01). The controller waits for the
-	// FMH-7, answers it and keeps the session for a new Attach.
+	// FMH-7 and keeps the session for a new Attach. It does not answer the
+	// FMH-7: IBM i ends the session (UNBIND FE, sense 200E0000) when it
+	// receives a positive response to it.
 	expectOut(t, c, mustHex(t, "2e0002010001029000"+"0016d8228908"+"e2e5c361d8e4e2c5d961f1f2f3f4f5f6"))
 	if !c.refusalPending || !strings.Contains(c.refusalReason, "SVC/QUSER/123456") {
 		t.Fatalf("D822 refusal: pending=%t reason=%q", c.refusalPending, c.refusalReason)
 	}
-	expectOut(t, c, mustHex(t, "2e0002010002098001"+"07070864000000"), mustHex(t, "2e0001020002838000"))
+	expectOut(t, c, mustHex(t, "2e0002010002098001"+"07070864000000"))
 	if c.Phase() != AwaitControllerRetry || c.retryDelay != 20*time.Second || !c.controllerBound || c.refusals != 2 {
 		t.Fatalf("after FMH-7: phase=%s delay=%s bound=%t refusals=%d", c.Phase(), c.retryDelay, c.controllerBound, c.refusals)
 	}
@@ -687,5 +689,57 @@ func TestControllerStopsAfterRefusalsAndResumesOnHostBind(t *testing.T) {
 	}
 	if out, err := c.Tick(); err != nil || len(out) != 1 || !bytes.HasPrefix(out[0], mustHex(t, "2f00010200006b800031")) {
 		t.Fatalf("resumed: %x %v", out, err)
+	}
+}
+
+// VRYCFG SNUPRT *OFF and *ON with the 2723cda build (V5R4 over LLC,
+// qa-final5.log and router-llc-final5.log, 2026-11-30). After ending the
+// printer and the device session, IBM i SIGNALs for the controller-session
+// turn and sends REQMS (X'410304', type 4 with reset) on the controller's
+// SS-PU address. It kept the controller session bound; on vary-on it
+// SIGNALled again and ended the conversation with LUSTAT 0006 and a
+// conditional end bracket. That build ignored the REQMS and never started a
+// new conversation, so SNUPRT stayed VARY ON PENDING.
+func TestVaryOffREQMSAndVaryOnReattach(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_vary_off.txt")
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "vary off", c, now, steps)
+	if len(spool.files) != 1 || c.deviceBound || c.Phase() != ControllerActive || c.controllerSequence != 0x0e {
+		t.Fatalf("after capture: files=%d device=%t phase=%s sequence=%x", len(spool.files), c.deviceBound, c.Phase(), c.controllerSequence)
+	}
+	// REQMS, as captured: a positive response opens an outer chain, and the
+	// RECFMS type 4 reply (5494 Functions Reference) closes it with change
+	// direction: CNM header echoed, solicited type 4, node identification
+	// block X'073', reserved bytes, X'FF' and no counters or log entries.
+	expectOut(t, c, mustHex(t, "2e000201000f039020"+"0011d824"+"3c000b8000"+"4103040000000084"),
+		mustHex(t, "2e000102000f029100"+"000cd824"+"3c008b8000"+"410304"),
+		mustHex(t, "2e0001020010019120"+"0018d824"+"3c000b8000"+"41038400000000"+"84"+"07300000"+"0000"+"ff"))
+	if c.controllerTurn {
+		t.Fatal("turn kept after RECFMS")
+	}
+	// The host's positive response to RECFMS (not captured: this record is
+	// modelled on its PSID acknowledgements) needs nothing further.
+	expectOut(t, c, mustHex(t, "2e0002010010039020"+"000cd824"+"3c008b8000"+"410384"))
+	// Vary-on, as captured: SIGNAL, then LUSTAT 0006 with CEB.
+	expectOut(t, c, mustHex(t, "2f00020180004b8000c900010001"), mustHex(t, "2f0001028000cb8000"), mustHex(t, "2e0001020011039020"))
+	expectOut(t, c, mustHex(t, "2e00020100104b90010400060000"))
+	if c.Phase() != AwaitControllerRetry || !c.controllerBound || c.refusals != 0 || c.retryDelay != firstRetryDelay {
+		t.Fatalf("after vary-on: phase=%s bound=%t refusals=%d delay=%s", c.Phase(), c.controllerBound, c.refusals, c.retryDelay)
+	}
+	start := *now
+	*now = start.Add(firstRetryDelay - time.Second)
+	if out, err := c.Tick(); out != nil || err != nil {
+		t.Fatalf("early Attach: %x %v", out, err)
+	}
+	// A new Attach on the still-bound session, continuing its sequence.
+	*now = start.Add(firstRetryDelay)
+	out, err := c.Tick()
+	attach := mustHex(t, "2e0001020012"+"0b9120"+"110502ff0803d000000430f0f6f6000000001212f5000e12e203200100380404d40730")
+	if err != nil || len(out) != 1 || !bytes.Equal(out[0], attach) {
+		t.Fatalf("re-Attach: %x %v\nwant %x", out, err, attach)
+	}
+	if c.Phase() != ControllerActive {
+		t.Fatalf("after re-Attach: phase=%s", c.Phase())
 	}
 }
