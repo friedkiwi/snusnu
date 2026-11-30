@@ -86,17 +86,18 @@ confirm parameters on other releases.
    DSPLIB LIB(QGPL) OUTPUT(*PRINT)
    ```
 
-   The writer first asks to load form type `*STD`; reply `G`. Spool files
-   on the `SVCPRT01` output queue then print one after another; each becomes
-   a separate job in **Prints**, titled from its listing header.
+   The writer first asks to load form type `*STD`; reply `G`, or start it
+   with `STRPRTWTR DEV(SVCPRT01) FORMTYPE(*ALL *NOMSG)` to skip that
+   inquiry. Spool files on the `SVCPRT01` output queue then print one after
+   another; each becomes a separate job in **Prints**, titled from its
+   listing header.
 
 To stop, end the writer (`ENDWTR SVCPRT01`). `ENDMOD RMTLOCNAME(SVC)
 DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)` resets the mode; the concentrator
 accepts the reset, ends its controller session and keeps the link and the
 printer's device session, so a later `STRMOD` brings the printer back; IBM i
-reuses the existing device session for the next file. (That restart is
-replayed from a live capture in the tests; its corrected form awaits a live
-rerun.) Varying `LLCPRT` off and on also works.
+reuses the existing device session for the next file (verified live on
+V5R4, 2026-11-30). Varying `LLCPRT` off and on also works.
 
 ## Troubleshooting
 
@@ -104,6 +105,8 @@ rerun.) Varying `LLCPRT` off and on also works.
   `STRMOD` (step 5) has not run, or ran without `RMTNETID(SNUSNU)`.
 - `STRMOD` reports *Mode QRMTWSC already started* after an earlier failure:
   vary `LLCPRT` off and on, then repeat step 5.
+- A writer started before `SVCPRT01` became active waits on *Device
+  SVCPRT01 not available (C R)*; once the device is active, reply `R`.
 - The writer reports `CPA3387` (device not available): check that the
   router is connected and that `SVCPRT01` is active, then reply `R`.
 - The concentrator logs `printer circuit open` when the link reaches it and
