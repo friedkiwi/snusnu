@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/qa"
+	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -18,7 +20,7 @@ func TestQAStoreIsFreshAndIgnoresProductionDSN(t *testing.T) {
 	t.Setenv("SNUSNU_DB_DRIVER", "postgres")
 	t.Setenv("SNUSNU_DB_DSN", production)
 	ctx := context.Background()
-	first, firstPath, err := createQAStore(ctx)
+	first, firstPath, err := createQAStore(ctx, store.RandomUUID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +43,7 @@ func TestQAStoreIsFreshAndIgnoresProductionDSN(t *testing.T) {
 			t.Fatalf("QA router: %+v %v", client, err)
 		}
 	}
-	second, secondPath, err := createQAStore(ctx)
+	second, secondPath, err := createQAStore(ctx, store.RandomUUID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +63,8 @@ func TestQAStoreIsFreshAndIgnoresProductionDSN(t *testing.T) {
 
 func TestQAStoreExplicitReusePreservesTokensAndManagedMAC(t *testing.T) {
 	ctx := context.Background()
-	first, path, err := createQAStore(ctx)
+	firstInstance := store.RandomUUID()
+	first, path, err := createQAStore(ctx, firstInstance)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,10 +79,17 @@ func TestQAStoreExplicitReusePreservesTokensAndManagedMAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A second QA process is refused while the first holds the lease.
+	if _, _, _, err = openQAStore(ctx, path, store.RandomUUID()); !errors.Is(err, store.ErrInstanceActive) {
+		t.Fatalf("second QA process on a held database: %v", err)
+	}
+	if err = first.ReleaseInstance(ctx, firstInstance); err != nil {
+		t.Fatal(err)
+	}
 	if err = first.DB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	second, reused, fresh, err := openQAStore(ctx, path)
+	second, reused, fresh, err := openQAStore(ctx, path, store.RandomUUID())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +107,7 @@ func TestQAStoreExplicitReusePreservesTokensAndManagedMAC(t *testing.T) {
 	if err != nil || retained.Suffix != address.Suffix {
 		t.Fatalf("managed MAC lost: %+v %v", retained, err)
 	}
-	if _, _, _, err = openQAStore(ctx, filepath.Join(t.TempDir(), "missing.sqlite")); err == nil {
+	if _, _, _, err = openQAStore(ctx, filepath.Join(t.TempDir(), "missing.sqlite"), store.RandomUUID()); err == nil {
 		t.Fatal("missing reuse database was created")
 	}
 }

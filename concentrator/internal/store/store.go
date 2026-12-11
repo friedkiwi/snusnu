@@ -21,7 +21,25 @@ type Store struct {
 	postgres bool
 }
 
+// Open connects to the database and migrates its schema. It suits tests and
+// tools that have the database to themselves; a concentrator that serves
+// the database uses OpenInstance, which takes the instance lease first.
 func Open(ctx context.Context, driver, dsn string) (*Store, error) {
+	s, err := Connect(ctx, driver, dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err = s.Migrate(ctx); err != nil {
+		s.DB.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Connect opens the database without migrating it. The only schema change
+// it makes is the bootstrap of the tables needed to take the instance lease,
+// which is safe while another process serves the database.
+func Connect(ctx context.Context, driver, dsn string) (*Store, error) {
 	var name string
 	switch driver {
 	case "sqlite":
@@ -59,28 +77,33 @@ func Open(ctx context.Context, driver, dsn string) (*Store, error) {
 			return nil, err
 		}
 	}
-	if err = s.migrate(ctx); err != nil {
+	if err = s.bootstrapLease(ctx); err != nil {
 		db.Close()
 		return nil, err
-	}
-	var reservedCount int
-	if err = s.Row(ctx, "SELECT COUNT(*) FROM users WHERE netid='SNUSNU'").Scan(&reservedCount); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if reservedCount != 0 {
-		db.Close()
-		return nil, errors.New("NETID SNUSNU is reserved for concentrator services; reassign the existing user before starting")
-	}
-	if err = s.Row(ctx, "SELECT COUNT(*) FROM managed_cp_addresses WHERE mac_suffix=16777215").Scan(&reservedCount); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if reservedCount != 0 {
-		db.Close()
-		return nil, errors.New("managed MAC 02:53:4e:ff:ff:ff is reserved for SNUSNU.SVC; retire the existing allocation before starting")
 	}
 	return s, nil
+}
+
+// Migrate brings the schema up to date and checks that no account or
+// allocation holds an identity reserved for the concentrator's services.
+func (s *Store) Migrate(ctx context.Context) error {
+	if err := s.migrate(ctx); err != nil {
+		return err
+	}
+	var reservedCount int
+	if err := s.Row(ctx, "SELECT COUNT(*) FROM users WHERE netid='SNUSNU'").Scan(&reservedCount); err != nil {
+		return err
+	}
+	if reservedCount != 0 {
+		return errors.New("NETID SNUSNU is reserved for concentrator services; reassign the existing user before starting")
+	}
+	if err := s.Row(ctx, "SELECT COUNT(*) FROM managed_cp_addresses WHERE mac_suffix=16777215").Scan(&reservedCount); err != nil {
+		return err
+	}
+	if reservedCount != 0 {
+		return errors.New("managed MAC 02:53:4e:ff:ff:ff is reserved for SNUSNU.SVC; retire the existing allocation before starting")
+	}
+	return nil
 }
 
 func (s *Store) Q(query string) string {
@@ -459,8 +482,10 @@ var schemaV9 = []string{
 	`CREATE INDEX idx_sna_circuit_history_closed ON sna_circuit_history(closed_at)`,
 }
 
+// Connect bootstraps concentrator_instance before taking the lease, so this
+// version must tolerate the table already existing (see leaseTables).
 var schemaV10 = []string{
-	`CREATE TABLE concentrator_instance (id INTEGER PRIMARY KEY CHECK(id=1),instance_id TEXT NOT NULL,heartbeat_at BIGINT NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS concentrator_instance (id INTEGER PRIMARY KEY CHECK(id=1),instance_id TEXT NOT NULL,heartbeat_at BIGINT NOT NULL)`,
 }
 
 var schemaV11 = []string{

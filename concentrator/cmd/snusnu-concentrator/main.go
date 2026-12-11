@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,7 +36,13 @@ func run() (runErr error) {
 	defer stop()
 	driver := env("SNUSNU_DB_DRIVER", "sqlite")
 	dsn := env("SNUSNU_DB_DSN", "snusnu.db")
-	db, err := store.Open(ctx, driver, dsn)
+	if *promote != "" || *resetMFA != "" {
+		return runAdmin(ctx, driver, dsn, *promote, *resetMFA)
+	}
+	// The lease comes before any migration, so a second process started
+	// against a served database exits without touching its schema.
+	instanceID := store.RandomUUID()
+	db, err := store.OpenInstance(ctx, driver, dsn, instanceID)
 	if err != nil {
 		return err
 	}
@@ -44,29 +51,6 @@ func run() (runErr error) {
 			runErr = fmt.Errorf("close database: %w", err)
 		}
 	}()
-	if *promote != "" {
-		res, err := db.Exec(ctx, "UPDATE users SET role='admin' WHERE email=? AND verified_at>0", *promote)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
-			return errors.New("verified user not found")
-		}
-		log.Printf("promoted %s to admin", *promote)
-		return nil
-	}
-	if *resetMFA != "" {
-		if err := db.ResetMFA(ctx, *resetMFA); err != nil {
-			return err
-		}
-		log.Printf("reset MFA and sessions for %s", *resetMFA)
-		return nil
-	}
-	instanceID := store.RandomUUID()
-	if err := db.AcquireInstance(ctx, instanceID); err != nil {
-		return err
-	}
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -186,6 +170,51 @@ func run() (runErr error) {
 		}
 	}
 	return cause
+}
+
+// runAdmin runs -promote-email or -reset-mfa-email. These may run while a
+// concentrator serves the database, so they take no instance lease and
+// migrate only when the lease is free (see store.OpenAdmin).
+func runAdmin(ctx context.Context, driver, dsn, promote, resetMFA string) (runErr error) {
+	if promote != "" && resetMFA != "" {
+		return errors.New("use one of -promote-email and -reset-mfa-email at a time")
+	}
+	db, err := store.OpenAdmin(ctx, driver, dsn)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := db.DB.Close(); err != nil && runErr == nil {
+			runErr = fmt.Errorf("close database: %w", err)
+		}
+	}()
+	if promote != "" {
+		email := normalizeEmail(promote)
+		res, err := db.Exec(ctx, "UPDATE users SET role='admin' WHERE email=? AND verified_at>0", email)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.New("verified user not found")
+		}
+		log.Printf("promoted %s to admin", email)
+		return nil
+	}
+	email := normalizeEmail(resetMFA)
+	if err := db.ResetMFA(ctx, email); err != nil {
+		return err
+	}
+	log.Printf("reset MFA and sessions for %s", email)
+	return nil
+}
+
+// normalizeEmail matches the form registration stores addresses in.
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
 }
 
 func logListeners(addr string, tlsSettings webtls.Settings, web *webtls.Server, trustedProxies server.TrustedProxies) {
