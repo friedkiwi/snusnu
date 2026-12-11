@@ -112,6 +112,7 @@ mod llc_local_mptn_session;
 #[allow(dead_code)] // Activated when the automatic runtime adopts association-scoped proofs.
 mod llc_proof_registry;
 #[cfg(target_os = "linux")]
+mod llc_session_carrier;
 mod llc_session_ws;
 mod llc_source_ws;
 #[cfg(target_os = "linux")]
@@ -162,9 +163,12 @@ mod remote;
 mod routing;
 #[cfg(target_os = "linux")]
 mod runtime;
+mod session_relay;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // Some switch operations are reserved for adapter withdrawal.
 mod session_switch;
+#[cfg(test)]
+mod test_concentrator;
 mod virtual_native_cp;
 #[cfg(target_os = "linux")]
 mod virtual_ws_management_lab;

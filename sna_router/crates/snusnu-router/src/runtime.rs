@@ -342,6 +342,9 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
     if config.automatic() {
         return crate::auto_runtime::run(config);
     }
+    if let Some(sessions) = config.llc_session_config()? {
+        return crate::llc_session_carrier::run(sessions);
+    }
     if let Some(relay) = config.relay_gateway_config()? {
         return run_relay_gateway(relay);
     }
@@ -874,7 +877,11 @@ fn remote_error_class(error: &io::Error) -> Option<RetryClass> {
 /// Delay before reconnecting after a concentrator failure, or `None` when
 /// the error must end the router (local configuration, non-transport error).
 /// Rejected connections wait 5-10 minutes and log at error level.
-fn remote_retry(backoff: &mut Backoff, error: &io::Error, url: &str) -> Option<Duration> {
+pub(crate) fn remote_retry(
+    backoff: &mut Backoff,
+    error: &io::Error,
+    url: &str,
+) -> Option<Duration> {
     let class = remote_error_class(error).filter(|class| *class != RetryClass::Fatal)?;
     let delay = backoff.next_delay(class);
     if class == RetryClass::Rejected {
@@ -903,7 +910,7 @@ fn upstream_authority(url: &str) -> &str {
     authority.rsplit('@').next().unwrap_or("")
 }
 
-fn wait_or_stop(delay: Duration) {
+pub(crate) fn wait_or_stop(delay: Duration) {
     let mut remaining = delay;
     while !remaining.is_zero() && !crate::STOP.load(Ordering::Relaxed) {
         let step = remaining.min(Duration::from_millis(100));

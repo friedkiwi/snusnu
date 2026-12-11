@@ -6,7 +6,7 @@ use crate::{
     mptn_relay_gateway::RelayGatewayConfig, mptn_ws_reverse::ReverseWsConfig,
     native_probe::parse_tp, remote::Config as WsConfig,
 };
-use router_core::xid3::Role;
+use router_core::{session::QualifiedName, xid3::Role};
 use serde::{Deserialize, Deserializer};
 use std::{
     collections::{HashMap, HashSet},
@@ -213,6 +213,11 @@ pub(crate) struct RouteConfig {
     pub(crate) user_mode: Option<String>,
     /// Bounded lifetime for one native LLC initiated MPTN circuit.
     pub(crate) timeout_seconds: Option<u64>,
+    /// Debug only, `session_v1` routes: hold new sessions of this mode for
+    /// `debug_delay_ms` before relaying them, to force cross-session
+    /// overtakes in a lab.
+    pub(crate) debug_delay_mode: Option<String>,
+    pub(crate) debug_delay_ms: Option<u64>,
 }
 
 /// One configured gateway and concentrator share a route whose MPTN and
@@ -234,6 +239,9 @@ pub(crate) enum RouteConverter {
     /// Per-session relay of every TCP62 association onto one native
     /// circuit. BINDs, SNASVCMG included, are relayed end to end.
     MptnLu62Relay,
+    /// Carrier adapter: every LU-LU session of the local peer on its own
+    /// SessionV1 circuit, SNASVCMG relayed end to end.
+    SessionV1,
 }
 
 pub(crate) const DEFAULT_CONCENTRATOR_URL: &str = "wss://snusnu.crusty.computer/router/v1/ws";
@@ -518,6 +526,92 @@ impl RouterConfig {
             return Ok(None);
         };
         self.reverse_ws_for_route(route).map(Some)
+    }
+
+    /// Resolve the LLC session carrier: one `[[llc]]` peer and one
+    /// concentrator joined by a `session_v1` route, nothing else.
+    pub(crate) fn llc_session_config(
+        &self,
+    ) -> io::Result<Option<crate::llc_session_carrier::LlcSessionConfig>> {
+        let Some(route) = self.route.iter().find(|route| {
+            matches!(route.converter, Some(RouteConverter::SessionV1))
+                && self.llc.iter().any(|peer| peer.id == route.from)
+        }) else {
+            return Ok(None);
+        };
+        if self.llc.len() != 1
+            || !self.ee.is_empty()
+            || !self.anynet.is_empty()
+            || !self.hpr_lan.is_empty()
+            || !self.mptn_gateway.is_empty()
+            || self.remote.len() != 1
+            || self.route.len() != 1
+            || route.to != self.remote[0].id
+            || route.destination_lu.is_some()
+            || route.user_tp_hex.is_some()
+            || route.user_mode.is_some()
+            || route.timeout_seconds.is_some()
+        {
+            return Err(invalid(
+                "session_v1 on LLC requires one [[llc]] -> [[concentrator]] route without destination_lu, user_tp_hex, user_mode or timeout_seconds, and no other peers",
+            ));
+        }
+        let peer = &self.llc[0];
+        let remote = &self.remote[0];
+        let guest_cp: QualifiedName = peer
+            .local_cp
+            .as_deref()
+            .ok_or_else(|| invalid("session_v1 on LLC requires the peer's local_cp"))?
+            .parse()
+            .map_err(|_| invalid("invalid LLC local_cp"))?;
+        if peer.lus.is_empty() {
+            return Err(invalid("session_v1 on LLC requires the peer's lus"));
+        }
+        let mut guest_lus = Vec::new();
+        for lu in &peer.lus {
+            let name: QualifiedName = lu.parse().map_err(|_| invalid("invalid LLC LU"))?;
+            let types: Vec<i32> = match peer.lu_types.get(lu) {
+                Some(types) => types.iter().map(|t| t.wire_value()).collect(),
+                None => vec![wire::LuType::LuType62 as i32],
+            };
+            guest_lus.push((name, types));
+        }
+        let presented_cp: QualifiedName = remote
+            .target_cp
+            .as_deref()
+            .ok_or_else(|| invalid("session_v1 on LLC requires the concentrator target_cp"))?
+            .parse()
+            .map_err(|_| invalid("invalid concentrator target_cp"))?;
+        let default_target_lu = remote
+            .target_lu
+            .as_deref()
+            .map(|lu| lu.parse::<QualifiedName>())
+            .transpose()
+            .map_err(|_| invalid("invalid concentrator target_lu"))?;
+        let debug_delay = match (&route.debug_delay_mode, route.debug_delay_ms) {
+            (Some(mode), Some(ms)) if ms <= 10_000 => {
+                Some((mode.clone(), Duration::from_millis(ms)))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(invalid(
+                    "debug_delay_mode and debug_delay_ms (at most 10000) go together",
+                ))
+            }
+        };
+        Ok(Some(crate::llc_session_carrier::LlcSessionConfig {
+            id: peer.id.clone(),
+            interface: peer.interface.clone(),
+            guest_mac: parse_mac(&peer.guest_mac)?,
+            proxy_mac: route.proxy_mac.as_deref().map(parse_mac).transpose()?,
+            guest_cp,
+            guest_lus,
+            presented_cp,
+            default_target_lu,
+            url: remote.url.clone(),
+            bearer: remote.bearer_token()?,
+            debug_delay,
+        }))
     }
 
     /// Resolve the per-session MPTN relay: one TCP62 gateway and one
@@ -1102,7 +1196,33 @@ impl RouterConfig {
                     )));
                 }
             }
+            if (route.debug_delay_mode.is_some() || route.debug_delay_ms.is_some())
+                && !matches!(route.converter, Some(RouteConverter::SessionV1))
+            {
+                return Err(invalid(format!(
+                    "route {} -> {} debug_delay_mode and debug_delay_ms require converter session_v1",
+                    route.from, route.to
+                )));
+            }
             if let Some(converter) = route.converter {
+                if matches!(converter, RouteConverter::SessionV1) {
+                    match (source_kind, target_kind) {
+                        ("llc", "remote") => {
+                            self.llc_session_config()?;
+                        }
+                        _ => {
+                            return Err(invalid(format!(
+                                "converter session_v1 requires an LLC -> concentrator route, not {} -> {}",
+                                route.from, route.to
+                            )))
+                        }
+                    }
+                    add_directed(&mut directed, &route.from, &route.to)?;
+                    if route.bidirectional {
+                        add_directed(&mut directed, &route.to, &route.from)?;
+                    }
+                    continue;
+                }
                 if matches!(converter, RouteConverter::MptnLu62Relay) {
                     if (source_kind, target_kind) != ("mptn_gateway", "remote") {
                         return Err(invalid(format!(
@@ -2243,6 +2363,65 @@ to = "ip"
             .is_err());
         assert!(
             parse(&mixed.replace("[[hpr_ip]]", "[[mptn]]\nprofile = \"relay\""))
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn llc_session_v1_route_selects_the_session_carrier() {
+        let text = r#"
+[[llc]]
+id = "printer-v5-llc"
+interface = "sol10"
+guest_mac = "02:04:ac:05:45:04"
+local_cp = "SOLNET.PRTGUEST"
+lus = ["SOLNET.S1054504"]
+[[concentrator]]
+id = "upstream"
+url = "ws://127.0.0.1:8085/router/v1/ws"
+target_cp = "SNUSNU.SVC"
+target_lu = "SNUSNU.SVC"
+[[route]]
+from = "printer-v5-llc"
+to = "upstream"
+converter = "session_v1"
+"#;
+        let config = parse(text);
+        config.validate().unwrap();
+        let sessions = config.llc_session_config().unwrap().unwrap();
+        assert_eq!(sessions.guest_cp.to_string(), "SOLNET.PRTGUEST");
+        assert_eq!(sessions.presented_cp.to_string(), "SNUSNU.SVC");
+        assert_eq!(sessions.proxy_mac, None);
+        assert_eq!(
+            sessions.guest_lus,
+            vec![(
+                "SOLNET.S1054504".parse().unwrap(),
+                vec![wire::LuType::LuType62 as i32]
+            )]
+        );
+        assert_eq!(sessions.debug_delay, None);
+        // Without the converter the native DLC path stays selected.
+        let native = parse(&text.replace("converter = \"session_v1\"\n", ""));
+        native.validate().unwrap();
+        assert!(native.llc_session_config().unwrap().is_none());
+        let delayed = parse(&format!(
+            "{text}debug_delay_mode = \"QRMTWSC\"\ndebug_delay_ms = 1500\n"
+        ));
+        assert_eq!(
+            delayed.llc_session_config().unwrap().unwrap().debug_delay,
+            Some(("QRMTWSC".into(), Duration::from_millis(1500)))
+        );
+        assert!(parse(&text.replace("local_cp = \"SOLNET.PRTGUEST\"\n", ""))
+            .validate()
+            .is_err());
+        assert!(parse(&format!(
+            "{text}\n[[hpr_ip]]\nid = \"ee\"\nlocal_ip = \"127.0.0.2\"\npeer_ip = \"127.0.0.3\"\n"
+        ))
+        .validate()
+        .is_err());
+        assert!(
+            parse(&text.replace("converter = \"session_v1\"", "debug_delay_ms = 5"))
                 .validate()
                 .is_err()
         );

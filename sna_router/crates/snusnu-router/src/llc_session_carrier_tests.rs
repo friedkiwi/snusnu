@@ -1,0 +1,748 @@
+//! LLC session carrier tests: a scripted IBM i guest on a fake LLC link and
+//! the fake concentrator playing the Go printer service.
+
+use std::collections::{HashMap, VecDeque};
+
+use router_core::{
+    xid3::{ExchangeState, Role},
+    xid3_local::LocalLlcProfile,
+};
+use transport_ws::wire::{self, session_event::Event as SessionEvent};
+
+use super::*;
+use crate::test_concentrator::{name, Command, FakeConcentrator, Seen};
+
+const GUEST_CP: &str = "SOLNET.PRTGUEST";
+const GUEST_LU: &str = "SOLNET.S1054504";
+
+/// The IBM i side of the LLC link.
+#[derive(Default)]
+pub(crate) struct FakeGuest {
+    inbox: VecDeque<Event>,
+    type1_out: Vec<Vec<u8>>,
+    btus_out: Vec<Vec<u8>>,
+    connected: bool,
+    connect_allowed: bool,
+    connect_requested: bool,
+}
+
+impl LlcLink for FakeGuest {
+    fn poll(&mut self, _can_accept: bool) -> io::Result<Option<Vec<Event>>> {
+        if self.connect_requested && self.connect_allowed && !self.connected {
+            self.connect_requested = false;
+            self.connected = true;
+            return Ok(Some(vec![Event::Connected]));
+        }
+        Ok(self.inbox.pop_front().map(|event| vec![event]))
+    }
+    fn tick(&mut self) -> io::Result<Vec<Event>> {
+        Ok(Vec::new())
+    }
+    fn send_type1(&mut self, pdu: &[u8]) -> io::Result<()> {
+        self.type1_out.push(pdu.to_vec());
+        Ok(())
+    }
+    fn queue_information(&mut self, information: Vec<u8>) -> io::Result<bool> {
+        assert!(information.len() <= MAX_BTU, "BTU above the link maximum");
+        self.btus_out.push(information);
+        Ok(true)
+    }
+    fn queued_information(&self) -> usize {
+        0
+    }
+    fn state(&self) -> State {
+        if self.connected {
+            State::Connected
+        } else {
+            State::Disconnected
+        }
+    }
+    fn set_connect_allowed(&mut self, allowed: bool) -> io::Result<()> {
+        self.connect_allowed = allowed;
+        Ok(())
+    }
+    fn begin_connect_after(&mut self, _delay: Duration) {
+        self.connect_requested = true;
+    }
+    fn disconnect(&mut self) -> io::Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+}
+
+pub(crate) fn unhex(value: &str) -> Vec<u8> {
+    hex(value)
+}
+
+fn guest_xid3() -> Vec<u8> {
+    let mut xid = LocalLlcProfile {
+        cp_name: GUEST_CP.into(),
+        station_name: "SVC".into(),
+        node_id: [0x00, 0x0a, 0xbc, 0xde],
+        tg_number: 1,
+        max_receive_btu: 1496,
+        max_iframes_before_ack: 7,
+        role: Role::Primary,
+    }
+    .build()
+    .unwrap();
+    xid.set_exchange_state(ExchangeState::NegotiationProceeding);
+    xid.encode().unwrap()
+}
+
+struct Harness {
+    carrier: LlcSessionCarrier<FakeGuest>,
+    server: FakeConcentrator,
+    backlog: VecDeque<Seen>,
+    reassembly: Reassembler,
+    delivered: VecDeque<Vec<u8>>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_delay(None)
+    }
+
+    fn with_delay(debug_delay: Option<(String, Duration)>) -> Self {
+        let server = FakeConcentrator::start("SOLNET");
+        let guest_lu: QualifiedName = GUEST_LU.parse().unwrap();
+        let config = LlcSessionConfig {
+            id: "printer-v5-llc".into(),
+            interface: "test0".into(),
+            guest_mac: [2, 4, 0xac, 5, 0x45, 4],
+            proxy_mac: Some([2, 0x53, 0x4e, 0xff, 0xff, 0xff]),
+            guest_cp: GUEST_CP.parse().unwrap(),
+            guest_lus: vec![(guest_lu, vec![wire::LuType::LuType62 as i32])],
+            presented_cp: "SNUSNU.SVC".parse().unwrap(),
+            default_target_lu: Some("SNUSNU.SVC".parse().unwrap()),
+            url: server.url.clone(),
+            bearer: String::new(),
+            debug_delay,
+        };
+        let mut hub = AutoWsHub::connect(
+            &server.url,
+            "",
+            &[name(GUEST_CP)],
+            &[wire::LuReachability {
+                lu: Some(name(GUEST_LU)),
+                hosting_cp: Some(name(GUEST_CP)),
+                supported_types: vec![wire::LuType::LuType62 as i32],
+            }],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.resolve_lu(&name("SNUSNU.SVC")).unwrap().is_none() {
+            hub.poll_incoming().unwrap();
+            assert!(Instant::now() < deadline, "service routes not received");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let carrier = LlcSessionCarrier::new(config, FakeGuest::default(), hub).unwrap();
+        let mut harness = Self {
+            carrier,
+            server,
+            backlog: VecDeque::new(),
+            reassembly: Reassembler::default(),
+            delivered: VecDeque::new(),
+        };
+        harness.bring_up();
+        harness
+    }
+
+    fn step(&mut self) {
+        self.carrier.step().unwrap();
+        while let Ok(seen) = self.server.seen.try_recv() {
+            if !matches!(seen, Seen::Routes) {
+                self.backlog.push_back(seen);
+            }
+        }
+        let btus: Vec<Vec<u8>> = self.carrier.link_mut().btus_out.drain(..).collect();
+        for btu in btus {
+            if let Some(whole) = self.reassembly.feed(&btu).unwrap() {
+                self.delivered.push_back(whole);
+            }
+        }
+    }
+
+    fn bring_up(&mut self) {
+        // IBM i's null XID, then its XID3; the router answers both.
+        self.type1(vec![4, 4, 0xbf]);
+        let mut xid = vec![4, 4, 0xbf];
+        xid.extend_from_slice(&guest_xid3());
+        self.type1(xid);
+        for _ in 0..100 {
+            self.step();
+        }
+        let sent = &self.carrier.link_mut().type1_out;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0][..3], [4, 5, 0xbf]);
+        assert_eq!(sent[0][3..], unhex(PRINTER_XID3));
+        assert!(self.carrier.link_mut().connected, "LLC2 contact after XID3");
+    }
+
+    fn type1(&mut self, pdu: Vec<u8>) {
+        self.carrier.link_mut().inbox.push_back(Event::Type1(pdu));
+    }
+
+    fn guest_sends(&mut self, piu: Vec<u8>) {
+        for btu in segment(piu, MAX_BTU) {
+            self.carrier
+                .link_mut()
+                .inbox
+                .push_back(Event::Information(btu));
+        }
+    }
+
+    fn wait_seen(&mut self, what: &str, mut accept: impl FnMut(&Seen) -> bool) -> Seen {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(index) = self.backlog.iter().position(&mut accept) {
+                return self.backlog.remove(index).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                self.backlog
+            );
+            self.step();
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    fn wait_event(&mut self, circuit: &[u8]) -> SessionEvent {
+        let Seen::Event { event, .. } = self.wait_seen(
+            "session event",
+            |seen| matches!(seen, Seen::Event { circuit: c, .. } if c == circuit),
+        ) else {
+            unreachable!()
+        };
+        event
+    }
+
+    fn wait_delivered(&mut self) -> Vec<u8> {
+        self.wait_delivered_for("a guest PIU")
+    }
+
+    fn wait_delivered_for(&mut self, what: &str) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(piu) = self.delivered.pop_front() {
+                return piu;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guest received nothing for {what}"
+            );
+            self.step();
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..50 {
+            self.step();
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Open a concentrator session toward the guest LU and return its circuit.
+    fn concentrator_open(&mut self, circuit: Vec<u8>) -> Vec<u8> {
+        self.server.send(Command::Open {
+            circuit: circuit.clone(),
+            target_lu: GUEST_LU.into(),
+        });
+        let Seen::Decision { accept, .. } = self.wait_seen(
+            "open decision",
+            |seen| matches!(seen, Seen::Decision { circuit: c, .. } if *c == circuit),
+        ) else {
+            unreachable!()
+        };
+        assert!(accept, "router refused the concentrator session");
+        // Let OpenReady arrive before the first event.
+        self.settle();
+        circuit
+    }
+}
+
+fn reduced_of(piu: &[u8]) -> Vec<u8> {
+    let mut reduced = piu[4..6].to_vec();
+    reduced.extend_from_slice(&piu[6..]);
+    reduced
+}
+
+/// The event the router must produce for a guest unit, as the Go service
+/// expects it (docs/websocket-protocol.md).
+fn expected_event(piu: &[u8]) -> SessionEvent {
+    let reduced = reduced_of(piu);
+    if router_core::session_pacing::isolated_pacing(&reduced).is_some() {
+        return SessionEvent::PacingCredit(wire::SessionPacingCredit {
+            normal: 1,
+            expedited: 0,
+        });
+    }
+    match classify(&reduced) {
+        UnitKind::BindRequest => SessionEvent::BindRequest(reduced),
+        UnitKind::BindResponse { positive } => SessionEvent::BindResult(wire::SessionBindResult {
+            accepted: positive,
+            reduced_unit: reduced,
+        }),
+        UnitKind::UnbindRequest | UnitKind::UnbindResponse => SessionEvent::Unbind(reduced),
+        UnitKind::Other => SessionEvent::Information(wire::SessionInformation {
+            expedited: piu[0] & 1 != 0,
+            reduced_unit: reduced,
+        }),
+    }
+}
+
+/// The key a router-sent PIU belongs to, as the guest's sends carry it.
+fn guest_key(piu: &[u8], from_guest: bool) -> Fid2Key {
+    if from_guest {
+        Fid2Key::of(piu)
+    } else {
+        Fid2Key {
+            odai: piu[0] & 2 != 0,
+            daf: piu[3],
+            oaf: piu[2],
+        }
+    }
+}
+
+fn mask_ipr_flow(piu: &[u8]) -> Vec<u8> {
+    let mut piu = piu.to_vec();
+    if piu.len() == 9 && piu[6..] == [0x83, 0x01, 0x00] {
+        piu[0] &= !1;
+    }
+    piu
+}
+
+/// Replay a V5R4 LLC capture from the Go rws testdata: every host PIU is
+/// sent by the guest and must reach the concentrator as the exact session
+/// event on the right circuit; every controller PIU is sent by the fake
+/// concentrator on its session circuit and must reach the guest byte for
+/// byte, including the LFSIDs of the controller's own sessions.
+fn replay(capture: &str) {
+    let mut h = Harness::new();
+    let mut circuits: HashMap<Fid2Key, Vec<u8>> = HashMap::new();
+    let mut next = 0x5000u32;
+    let mut units = 0;
+    for line in capture.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (from_guest, piu) = match fields.first() {
+            Some(&"H") => (true, unhex(fields[2])),
+            Some(&"C") => (false, unhex(fields[1])),
+            _ => continue,
+        };
+        units += 1;
+        let key = guest_key(&piu, from_guest);
+        let expected = expected_event(&piu);
+        let unbind_response = classify(&reduced_of(&piu)) == UnitKind::UnbindResponse;
+        if from_guest {
+            h.guest_sends(piu.clone());
+            if matches!(expected, SessionEvent::BindRequest(_)) {
+                let Seen::Opened {
+                    circuit,
+                    accepted,
+                    target_lu,
+                } = h.wait_seen("open", |seen| matches!(seen, Seen::Opened { .. }))
+                else {
+                    unreachable!()
+                };
+                assert!(accepted);
+                assert_eq!(target_lu.as_deref(), Some("SNUSNU.SVC"));
+                circuits.insert(key, circuit);
+            }
+            let circuit = circuits
+                .get(&key)
+                .unwrap_or_else(|| panic!("host unit outside a session: {line}"))
+                .clone();
+            let event = h.wait_event(&circuit);
+            assert_eq!(event, expected, "host unit {line}");
+        } else {
+            let circuit = match circuits.get(&key) {
+                Some(circuit) if !matches!(expected, SessionEvent::BindRequest(_)) => {
+                    circuit.clone()
+                }
+                _ => {
+                    assert!(matches!(expected, SessionEvent::BindRequest(_)), "{line}");
+                    next += 1;
+                    let mut id = vec![0xa0; 16];
+                    id[12..].copy_from_slice(&next.to_be_bytes());
+                    let circuit = h.concentrator_open(id);
+                    circuits.insert(key, circuit.clone());
+                    circuit
+                }
+            };
+            h.server.event(&circuit, expected);
+            let got = h.wait_delivered_for(line);
+            assert_eq!(
+                mask_ipr_flow(&got),
+                mask_ipr_flow(&piu),
+                "controller unit {line}"
+            );
+        }
+        if unbind_response {
+            // The exchange is complete: the Go service closes the circuit.
+            let circuit = circuits.remove(&key).unwrap();
+            h.server.send(Command::Close(circuit));
+            h.settle();
+        }
+    }
+    assert!(units > 20);
+    h.settle();
+    assert!(
+        h.delivered.is_empty(),
+        "unexpected guest PIUs: {:?}",
+        h.delivered
+    );
+}
+
+const CAPTURES: [(&str, &str); 5] = [
+    (
+        "minimal",
+        include_str!("../../../../sna/services/printer/rws/testdata/v5r4_llc_minimal.txt"),
+    ),
+    (
+        "three_files",
+        include_str!("../../../../sna/services/printer/rws/testdata/v5r4_llc_three_files.txt"),
+    ),
+    (
+        "ipr",
+        include_str!("../../../../sna/services/printer/rws/testdata/v5r4_llc_ipr.txt"),
+    ),
+    (
+        "endmod",
+        include_str!("../../../../sna/services/printer/rws/testdata/v5r4_llc_endmod.txt"),
+    ),
+    (
+        "vary_off",
+        include_str!("../../../../sna/services/printer/rws/testdata/v5r4_llc_vary_off.txt"),
+    ),
+];
+
+#[test]
+fn replays_v5r4_minimal_capture() {
+    replay(CAPTURES[0].1);
+}
+
+#[test]
+fn replays_v5r4_three_files_capture() {
+    replay(CAPTURES[1].1);
+}
+
+#[test]
+fn replays_v5r4_ipr_capture() {
+    replay(CAPTURES[2].1);
+}
+
+#[test]
+fn replays_v5r4_endmod_capture() {
+    replay(CAPTURES[3].1);
+}
+
+#[test]
+fn replays_v5r4_vary_off_capture() {
+    replay(CAPTURES[4].1);
+}
+
+#[test]
+fn presents_the_captured_5494_xid3() {
+    let xid = controller_xid3(&"SNUSNU.SVC".parse().unwrap()).unwrap();
+    assert_eq!(xid.encode().unwrap(), unhex(PRINTER_XID3));
+    assert_eq!(xid.cp_name().unwrap(), "SNUSNU.SVC");
+}
+
+#[test]
+fn segments_and_reassembles_1545_byte_pius() {
+    let mut piu = vec![0x2c, 0, 1, 2, 0, 9, 0x03, 0x90, 0x20];
+    piu.extend((0..1536).map(|i| i as u8));
+    let segments = segment(piu.clone(), MAX_BTU);
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].len(), MAX_BTU);
+    assert_eq!(segments[0][0], 0x28);
+    assert_eq!(segments[1][0], 0x24);
+    assert_eq!(segments[1][4..6], [0, 9]);
+    let mut reassembly = Reassembler::default();
+    assert_eq!(reassembly.feed(&segments[0]).unwrap(), None);
+    assert_eq!(reassembly.feed(&segments[1]).unwrap(), Some(piu));
+}
+
+// The V5R4 SNASVCMG BIND from the guest (rws minimal capture, first line).
+const HOST_SNASVCMG_BIND: &str = "2d00010200006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147adc3084580001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047adc308458000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3";
+const CONTROLLER_RESPONSE: &str = "2d0002010000eb800031001307b0b0513307018686810706020000000000000000234000001a000902e2d5c1e2e5c3d4c70203020b05e2d5e4e2d5e44be2e5c300006018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3";
+
+/// Bind a guest session on `daf`/`oaf` and return its circuit.
+fn guest_session(h: &mut Harness, daf: u8, response_adaptive: bool) -> Vec<u8> {
+    let mut bind = unhex(HOST_SNASVCMG_BIND);
+    bind[2] = daf;
+    h.guest_sends(bind.clone());
+    let Seen::Opened { circuit, .. } = h.wait_seen("open", |s| matches!(s, Seen::Opened { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::BindRequest(reduced_of(&bind))
+    );
+    let mut response = reduced_of(&unhex(CONTROLLER_RESPONSE));
+    if response_adaptive {
+        response[5 + 9] |= 0x80;
+    }
+    h.server.event(
+        &circuit,
+        SessionEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: response,
+        }),
+    );
+    let delivered = h.wait_delivered();
+    assert_eq!(delivered[2..4], [2, daf]);
+    circuit
+}
+
+fn information(reduced: Vec<u8>) -> SessionEvent {
+    SessionEvent::Information(wire::SessionInformation {
+        expedited: false,
+        reduced_unit: reduced,
+    })
+}
+
+#[test]
+fn fixed_pacing_both_ways_keeps_the_pacing_indicator() {
+    let mut h = Harness::new();
+    let circuit = guest_session(&mut h, 1, false);
+    // Guest request with PI: delivered with PI; the concentrator's credit
+    // becomes one IPR, as does a second credit with nothing owed (the
+    // native 5494 sends such an IPR after CNOS).
+    h.guest_sends(unhex("2c00010200070391200042"));
+    assert_eq!(h.wait_event(&circuit), information(unhex("00070391200042")));
+    let credit = SessionEvent::PacingCredit(wire::SessionPacingCredit {
+        normal: 1,
+        expedited: 0,
+    });
+    h.server.event(&circuit, credit.clone());
+    assert_eq!(h.wait_delivered(), unhex("2c0002010000830100"));
+    h.server.event(&circuit, credit.clone());
+    assert_eq!(h.wait_delivered(), unhex("2c0002010000830100"));
+    // Concentrator request with PI keeps it; the guest's IPR is a credit and
+    // its piggybacked pacing response stays in the RH.
+    h.server.event(&circuit, information(unhex("000803912043")));
+    assert_eq!(h.wait_delivered(), unhex("2c000201000803912043"));
+    h.guest_sends(unhex("2c0001020000830100"));
+    assert_eq!(h.wait_event(&circuit), credit);
+    h.guest_sends(unhex("2c0001020008838100"));
+    assert_eq!(h.wait_event(&circuit), information(unhex("0008838100")));
+}
+
+#[test]
+fn adaptive_pacing_translates_ipms() {
+    let mut h = Harness::new();
+    let circuit = guest_session(&mut h, 1, true);
+    h.guest_sends(unhex("2c00010200070391200042"));
+    h.wait_event(&circuit);
+    h.server.event(
+        &circuit,
+        SessionEvent::PacingCredit(wire::SessionPacingCredit {
+            normal: 1,
+            expedited: 0,
+        }),
+    );
+    // Solicited IPM with the negotiated window (the response's primary
+    // send window, 1).
+    assert_eq!(h.wait_delivered(), unhex("2c0002010000830100000001"));
+    // The guest's solicited IPM is one credit; an unsolicited reset is
+    // acknowledged on the spot and never reaches the concentrator.
+    h.guest_sends(unhex("2d0001020000830100000007"));
+    assert!(matches!(
+        h.wait_event(&circuit),
+        SessionEvent::PacingCredit(_)
+    ));
+    h.guest_sends(unhex("2d0001020000830100400000"));
+    assert_eq!(h.wait_delivered(), unhex("2d0002010000830100800000"));
+    h.settle();
+    assert!(!h.backlog.iter().any(|s| matches!(s, Seen::Event { .. })));
+}
+
+#[test]
+fn large_units_are_segmented_both_ways() {
+    let mut h = Harness::new();
+    let circuit = guest_session(&mut h, 1, false);
+    // A 1545-byte PIU from the guest arrives as one 1541-byte unit.
+    let mut piu = unhex("2c0001020009039020");
+    piu.extend((0..1536).map(|i| (i % 251) as u8));
+    h.guest_sends(piu.clone());
+    assert_eq!(h.wait_event(&circuit), information(reduced_of(&piu)));
+    // And back: the router segments it to the 1496-byte BTU.
+    let mut back = unhex("0009039020");
+    back.extend((0..1536).map(|i| (i % 13) as u8));
+    h.server.event(&circuit, information(back.clone()));
+    let got = h.wait_delivered();
+    assert_eq!(got.len(), 1545);
+    assert_eq!(reduced_of(&got), back);
+}
+
+#[test]
+fn concentrator_sessions_get_5494_lfsids_and_two_run_concurrently() {
+    let mut h = Harness::new();
+    let host = guest_session(&mut h, 1, false);
+    // The controller's SNASVCMG and QRMTWSC sessions, both open at once.
+    let snasvcmg = h.concentrator_open(vec![0xb1; 16]);
+    let qrmtwsc = h.concentrator_open(vec![0xb2; 16]);
+    let bind = |mode: &str| {
+        let capture = if mode == "SNASVCMG" {
+            "2f00000200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c317000902e2d5c1e2e5c3d4c70b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f460131f5ceb9c1a3f94480ae2d5e4e2d5e44be2e5c3"
+        } else {
+            "2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f46013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3"
+        };
+        unhex(capture)
+    };
+    h.server.event(
+        &qrmtwsc,
+        SessionEvent::BindRequest(reduced_of(&bind("QRMTWSC"))),
+    );
+    assert_eq!(h.wait_delivered(), bind("QRMTWSC"));
+    h.server.event(
+        &snasvcmg,
+        SessionEvent::BindRequest(reduced_of(&bind("SNASVCMG"))),
+    );
+    assert_eq!(h.wait_delivered(), bind("SNASVCMG"));
+    // Responses on both, then interleaved data: each reaches its circuit.
+    h.guest_sends(unhex("2f0002000000eb800031001307b0b050b300078686870006020000000000000090234000001c000902e2d5c1e2e5c3d4c71005e2d6d3d5c5e34be2f1f0f5f4f5f0f4000060131f5ceb9c1a3f94480ae2d5e4e2d5e44be2e5c3"));
+    h.guest_sends(unhex("2f0002010000eb800031001307b0b050b300078686870006020000000000000090234000001b000802d8d9d4e3e6e2c31005e2d6d3d5c5e34be2f1f0f5f4f5f0f400006013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3"));
+    assert!(matches!(h.wait_event(&snasvcmg), SessionEvent::BindResult(r) if r.accepted));
+    assert!(matches!(h.wait_event(&qrmtwsc), SessionEvent::BindResult(r) if r.accepted));
+    h.guest_sends(unhex("2e00020100010290000052"));
+    h.guest_sends(unhex("2e00020000010290000053"));
+    h.guest_sends(unhex("2c00010200010290000054"));
+    assert_eq!(h.wait_event(&qrmtwsc), information(unhex("00010290000052")));
+    assert_eq!(
+        h.wait_event(&snasvcmg),
+        information(unhex("00010290000053"))
+    );
+    assert_eq!(h.wait_event(&host), information(unhex("00010290000054")));
+    h.server
+        .event(&qrmtwsc, information(unhex("00020290000061")));
+    h.server
+        .event(&snasvcmg, information(unhex("00020290000062")));
+    let mut got = vec![h.wait_delivered(), h.wait_delivered()];
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            unhex("2e00000200020290000062"),
+            unhex("2e00010200020290000061")
+        ]
+    );
+}
+
+#[test]
+fn reset_mid_file_cleans_up_the_guest_session_and_frees_its_addresses() {
+    let mut h = Harness::new();
+    let circuit = guest_session(&mut h, 1, false);
+    h.guest_sends(unhex("2c00010200010290000052"));
+    h.wait_event(&circuit);
+    h.server.send(Command::Reset(circuit));
+    assert_eq!(h.wait_delivered(), unhex("2d00020100006b8000320f"));
+    // A unit before the cleanup response is not relayed; the response frees
+    // the addresses for the guest's next BIND.
+    h.guest_sends(unhex("2c00010200020290000053"));
+    h.guest_sends(unhex("2d0001020000eb800032"));
+    h.settle();
+    assert!(!h.backlog.iter().any(|s| matches!(s, Seen::Event { .. })));
+    assert_eq!(h.carrier.session_count(), 0);
+    let again = guest_session(&mut h, 1, false);
+    assert!(!again.is_empty());
+}
+
+#[test]
+fn unbind_exchange_from_either_side_ends_the_session_without_cleanup() {
+    let mut h = Harness::new();
+    let circuit = guest_session(&mut h, 1, false);
+    // Guest UNBIND, concentrator response, circuit closed by the service.
+    h.guest_sends(unhex("2d00010200006b80003201"));
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::Unbind(unhex("00006b80003201"))
+    );
+    h.server
+        .event(&circuit, SessionEvent::Unbind(unhex("0000eb800032")));
+    assert_eq!(h.wait_delivered(), unhex("2d0002010000eb800032"));
+    h.server.send(Command::Close(circuit));
+    h.settle();
+    assert_eq!(h.carrier.session_count(), 0);
+    assert!(
+        h.delivered.is_empty(),
+        "no cleanup UNBIND after a completed exchange"
+    );
+    // Concentrator UNBIND on a second session; the guest answers.
+    let circuit = guest_session(&mut h, 2, false);
+    h.server
+        .event(&circuit, SessionEvent::Unbind(unhex("00006b80003201")));
+    assert_eq!(h.wait_delivered(), unhex("2d00020200006b80003201"));
+    h.guest_sends(unhex("2d0002020000eb800032"));
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::Unbind(unhex("0000eb800032"))
+    );
+    h.server.send(Command::Close(circuit));
+    h.settle();
+    assert_eq!(h.carrier.session_count(), 0);
+    assert!(h.delivered.is_empty());
+}
+
+#[test]
+fn refused_circuit_rejects_the_guest_bind() {
+    let mut h = Harness::new();
+    h.server.send(Command::RefuseOpens(true));
+    h.settle();
+    let bind = unhex(HOST_SNASVCMG_BIND);
+    h.guest_sends(bind);
+    assert_eq!(h.wait_delivered(), unhex("2d0002010000ef90000801000031"));
+    assert_eq!(h.carrier.session_count(), 0);
+}
+
+#[test]
+fn link_loss_closes_every_circuit_and_refuses_new_concentrator_sessions() {
+    let mut h = Harness::new();
+    let first = guest_session(&mut h, 1, false);
+    let second = guest_session(&mut h, 2, false);
+    h.carrier.link_mut().connected = false;
+    h.carrier.link_mut().inbox.push_back(Event::Disconnected);
+    let mut closed = vec![];
+    for _ in 0..2 {
+        let Seen::Closed { circuit, reset } =
+            h.wait_seen("close", |s| matches!(s, Seen::Closed { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(!reset, "a lost link closes the circuits");
+        closed.push(circuit);
+    }
+    closed.sort();
+    let mut expected = vec![first, second];
+    expected.sort();
+    assert_eq!(closed, expected);
+    h.server.send(Command::Open {
+        circuit: vec![0xb9; 16],
+        target_lu: GUEST_LU.into(),
+    });
+    let Seen::Decision { accept, .. } =
+        h.wait_seen("decision", |s| matches!(s, Seen::Decision { .. }))
+    else {
+        unreachable!()
+    };
+    assert!(!accept);
+}
+
+#[test]
+fn debug_delay_holds_sessions_of_one_mode() {
+    let mut h = Harness::with_delay(Some(("QRMTWSC".into(), Duration::from_millis(400))));
+    let circuit = h.concentrator_open(vec![0xb3; 16]);
+    let bind = unhex("2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f46013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3");
+    let started = Instant::now();
+    h.server
+        .event(&circuit, SessionEvent::BindRequest(reduced_of(&bind)));
+    assert_eq!(h.wait_delivered(), bind);
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    // A SNASVCMG session is not held.
+    let host = guest_session(&mut h, 1, false);
+    assert!(!host.is_empty());
+}

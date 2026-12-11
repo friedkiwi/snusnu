@@ -21,6 +21,9 @@ use transport_ws::{wire, WsClient};
 /// allowance, or a peer could never send it.
 const INITIAL_ALLOWANCE: u64 = transport_ws::MAX_INFORMATION_BYTES as u64;
 const MAX_INFORMATION: usize = transport_ws::MAX_INFORMATION_BYTES;
+/// Receive window of a SessionV1 circuit: at least one pacing window of
+/// 1541-byte reduced units (1536-byte RUs), as the concentrator grants.
+const SESSION_ALLOWANCE: u64 = 64 * 1024;
 /// Unconsumed received events per circuit. The byte allowance already bounds
 /// memory; this bounds the event count for very small units.
 const MAX_PENDING_EVENTS: usize = 2048;
@@ -690,9 +693,14 @@ impl OutboundCompletions {
 impl WsRoutePort {
     /// Initial and steady receive window, within the server's window limit.
     fn initial_allowance(&self) -> u64 {
+        let wanted = if self.profile == wire::CircuitProfile::SessionV1 {
+            SESSION_ALLOWANCE
+        } else {
+            INITIAL_ALLOWANCE
+        };
         match self.welcome.max_circuit_window_bytes {
-            0 => INITIAL_ALLOWANCE,
-            limit => INITIAL_ALLOWANCE.min(limit),
+            0 => wanted,
+            limit => wanted.min(limit),
         }
     }
 
@@ -3912,7 +3920,7 @@ mod tests {
             let wire::ws_envelope::Body::CircuitCredit(credit) = read(&mut socket) else {
                 panic!("BIND receive credit expected")
             };
-            assert_eq!(credit.allowance_bytes, INITIAL_ALLOWANCE + 6);
+            assert_eq!(credit.allowance_bytes, SESSION_ALLOWANCE + 6);
             let wire::ws_envelope::Body::CircuitEvent(info) = read(&mut socket) else {
                 panic!("information expected")
             };

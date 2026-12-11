@@ -216,6 +216,63 @@ route-owned proxy MAC.
 
 When `[[llc]] local_cp` is set, the LLC port checks the guest's format-3 XID CP name against it and blocks LLC2 contact until a matching XID3 arrives. A mismatched or malformed XID3 closes that route; the gate resets after disconnect. The router still publishes configured reachability on WebSocket connection before seeing the guest XID: a passive OS/400 peer may need the concentrator route to receive the XID that elicits its own. Publication therefore asserts configured ownership, while live XID verification gates session activation. LU names remain configuration declarations; XID3 identifies the CP, not individual LUs.
 
+### LLC session carrier (`session_v1`)
+
+`converter = "session_v1"` on the route from an `[[llc]]` peer to the
+concentrator replaces the native DLC circuit with one SessionV1 circuit per
+LU-LU session. The router then terminates LLC2 itself: it answers the
+guest's XID3 as the concentrator CP named by the concentrator entry's
+`target_cp` (for `SNUSNU.SVC`, the same 5494 identity the concentrator
+presented over the native circuit), demultiplexes the guest's FID2 sessions
+by their session addresses, and relays each session, SNASVCMG included,
+end to end. Sessions the concentrator starts toward the guest LU (the 5494
+controller's own SNASVCMG and QRMTWSC sessions) get session addresses
+X'0200' and X'0201' with ODAI=1, as a native 5494 uses. The IBM i
+configuration in [Printing from IBM i](printer.md) does not change.
+
+```toml
+[[llc]]
+id = "printer-v5-llc"
+interface = "sol10"
+guest_mac = "02:04:ac:05:45:04"
+local_cp = "SOLNET.PRTGUEST"
+lus = ["SOLNET.S1054504"]
+
+[[concentrator]]
+id = "upstream"
+url = "ws://127.0.0.1:8085/router/v1/ws"
+target_cp = "SNUSNU.SVC"
+target_lu = "SNUSNU.SVC"
+token = "replace-with-router-credential"
+
+[[route]]
+from = "printer-v5-llc"
+to = "upstream"
+converter = "session_v1"
+```
+
+- `local_cp` and `lus` are required. The guest's XID3 must name `local_cp`;
+  each LU in `lus` is published as LU 6.2 unless `lu_types` says otherwise.
+  A guest BIND names its LU pair; the PLU must be one of `lus` and the SLU a
+  concentrator LU. An SLU name without a NETID takes `target_lu` when the
+  names match, otherwise the NETID of `target_cp`.
+- The LLC address the guest dials is the concentrator's managed virtual MAC
+  for `target_cp`, or `proxy_mac` on the route when set.
+- The configuration may hold only this one peer, concentrator and route.
+- Session pacing stays end to end: units keep the guest's pacing indicator,
+  each isolated pacing response from the guest becomes one pacing credit,
+  and each credit from the concentrator becomes one pacing response
+  (a solicited pacing message with the negotiated window when the BIND
+  selected adaptive pacing).
+- When a circuit is lost while its session is bound, the router sends the
+  guest a cleanup UNBIND (type X'0F'). Losing the LLC link closes every
+  circuit; the concentrator treats that as a lost session.
+- `debug_delay_mode` and `debug_delay_ms` (at most 10000) hold every new
+  session of one mode before it is relayed, to make sessions overtake each
+  other in a lab. Leave them out in normal use.
+
+Without the converter the route keeps the native DLC circuit.
+
 ## HPR/IP support for Enterprise Extender peers
 
 `[[hpr_ip]]` is the router's HPR over IP attachment. It implements the Enterprise Extender (EE) IP-side link format; EE is the familiar name for this APPN/HPR transport over UDP, while HPR/IP names the protocol used by the attachment. Each entry binds UDP ports 12000–12004 on its `local_ip`, accepts datagrams only from `peer_ip`, and preserves the EE priority port. An HPR/IP link can be attached without any LLC peers. To relay two links, configure two distinct local addresses and route the two IDs together:
