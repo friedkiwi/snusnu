@@ -81,9 +81,9 @@ otherwise the link is dropped. The guest, primary after XID3, sends
 SABME. Sessions that arrive while the router dials are accepted and wait
 on their own circuits, then each gets its own session addresses once the
 link is up. When the dial fails (no answer, a refused or different XID3,
-or no link within 30 seconds), the waiting circuits are closed and the
-concentrator returns a negative BIND response to the session's
-originator.
+or no link within 30 seconds), the waiting circuits are closed before
+their BIND is answered, as for any circuit lost while its BIND is
+pending.
 
 ### IBM i settings for an idle guest
 
