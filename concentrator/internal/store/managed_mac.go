@@ -11,8 +11,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const maxManagedSuffix = 0xFFFFFF
-
 var ErrRetiredCP = errors.New("CP address is retired")
 var ErrMACPoolExhausted = errors.New("managed MAC pool exhausted")
 

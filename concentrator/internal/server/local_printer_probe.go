@@ -1169,9 +1169,10 @@ func (p *localPrinterProbe) printerDeviceInformation(id string, c *printerProbeC
 				return err
 			}
 		}
-		scs, complete, err := c.chain.Feed(inner)
-		if err != nil {
-			return err
+		// Not err: PrepareFMDChain below assigns the function's err.
+		scs, complete, feedErr := c.chain.Feed(inner)
+		if feedErr != nil {
+			return feedErr
 		}
 		// The host paces the inner LU4 session separately from the outer
 		// LU 6.2 session: with the BIND's window of seven it stops after
