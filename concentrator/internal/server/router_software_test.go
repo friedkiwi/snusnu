@@ -10,7 +10,7 @@ import (
 )
 
 func TestCompiledRouterVersionMatchesCargoManifest(t *testing.T) {
-	manifest, err := os.ReadFile(filepath.Join("..", "..", "..", "sna_router", "crates", "snusnu-router", "Cargo.toml"))
+	manifest, err := os.ReadFile(filepath.Join("..", "..", "..", "sna_router", "Cargo.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}

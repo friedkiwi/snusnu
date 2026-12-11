@@ -4,10 +4,15 @@ A repository tag, `vX.Y.Z`, releases `sna_router` binaries from that commit. `X.
 
 ## Procedure
 
-1. Set `version` in `sna_router/crates/snusnu-router/Cargo.toml` and run `cargo check` in `sna_router/` so `Cargo.lock` records it; the release build uses `--locked`.
-2. Set `latestSnaRouterVersion` in `concentrator/internal/server/router_software.go` to the same version. `go test ./...` in `concentrator/` fails until the two match.
-3. Commit, push to `master`, and wait for the Go and Rust workflows to pass. The release workflow does not rerun the full test suites.
-4. Dry-run the release from `master` without publishing anything:
+1. Set the version with one command:
+
+   ```sh
+   scripts/bump-router-version.sh 0.2.0
+   ```
+
+   It sets the `[workspace.package]` version in `sna_router/Cargo.toml`, which every router crate inherits, refreshes `Cargo.lock` (the release build uses `--locked`), and sets `latestSnaRouterVersion` in `concentrator/internal/server/router_software.go`. The concentrator's onboarding and gateway pages, its download links and its update notices all use that constant. A Go test fails if the two versions ever differ.
+2. Commit, push to `master`, and wait for the Go and Rust workflows to pass. The release workflow does not rerun the full test suites.
+3. Dry-run the release from `master` without publishing anything:
 
    ```sh
    gh workflow run release.yml --ref master -f version=0.2.0
@@ -15,12 +20,14 @@ A repository tag, `vX.Y.Z`, releases `sna_router` binaries from that commit. `X.
    ```
 
    It runs the same version checks and builds as a tag push, and keeps the archives and `SHA256SUMS` as the run's `dry-run-v0.2.0` artifact for seven days instead of creating a release.
-5. Tag that commit and push the tag:
+4. Tag that commit and push the tag:
 
    ```sh
    git tag -a v0.2.0 -m "sna_router v0.2.0"
    git push origin v0.2.0
    ```
+
+5. Once the release is published, redeploy the concentrator from the tagged commit, so its pages link to the new downloads and older routers are told to update.
 
 `.github/workflows/release.yml` then:
 

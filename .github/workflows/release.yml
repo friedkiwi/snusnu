@@ -31,11 +31,11 @@ jobs:
             exit 1
           fi
           version=${TAG#v}
-          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' sna_router/crates/snusnu-router/Cargo.toml | head -n 1)
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' sna_router/Cargo.toml | head -n 1)
           go_version=$(sed -n 's/^const latestSnaRouterVersion = "\(.*\)"$/\1/p' concentrator/internal/server/router_software.go)
           echo "tag $version, Cargo $cargo_version, Go $go_version"
           if [[ $cargo_version != "$version" ]]; then
-            echo "::error::tag $TAG does not match sna_router/crates/snusnu-router/Cargo.toml version $cargo_version"
+            echo "::error::tag $TAG does not match sna_router/Cargo.toml workspace version $cargo_version"
             exit 1
           fi
           if [[ $go_version != "$version" ]]; then

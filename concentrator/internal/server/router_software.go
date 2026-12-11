@@ -11,8 +11,9 @@ import (
 const softwareNameHeader = "X-Snusnu-Software-Name"
 const softwareVersionHeader = "X-Snusnu-Software-Version"
 
-// Keep this in sync with sna_router/crates/snusnu-router/Cargo.toml. A test
-// checks the manifest, so a router version bump cannot silently miss Go.
+// The latest sna_router release. scripts/bump-router-version.sh sets it
+// together with the workspace version in sna_router/Cargo.toml; a test
+// checks that the two match.
 const latestSnaRouterVersion = "0.1.0"
 
 type softwarePolicy struct {

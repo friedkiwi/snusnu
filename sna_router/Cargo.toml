@@ -1,3 +1,8 @@
 [workspace]
 members = ["crates/router-core", "crates/link-linux", "crates/transport-ws", "crates/transport-ip-sna", "crates/snusnu-router"]
 resolver = "2"
+
+# The sna_router release version. scripts/bump-router-version.sh changes it
+# together with the concentrator's latestSnaRouterVersion.
+[workspace.package]
+version = "0.1.0"
