@@ -53,10 +53,12 @@ jobs:
         include:
           - { component: snusnu-router, platform: linux-amd64 }
           - { component: snusnu-router, platform: linux-arm64 }
+          - { component: snusnu-router, platform: linux-armv7 }
+          - { component: snusnu-router, platform: linux-armv6 }
     steps:
       - uses: actions/checkout@v6
-      - name: Install clang and LLVM for aarch64 cross-compilation
-        if: matrix.component == 'snusnu-router' && matrix.platform == 'linux-arm64'
+      - name: Install clang and LLVM for ARM cross-compilation
+        if: matrix.component == 'snusnu-router' && matrix.platform != 'linux-amd64'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang llvm

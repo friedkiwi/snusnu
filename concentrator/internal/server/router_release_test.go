@@ -17,6 +17,8 @@ func TestReleaseURLs(t *testing.T) {
 	want := []releaseDownload{
 		{Label: "Linux x86-64 (amd64)", Asset: "snusnu-router-v1.2.3-linux-amd64.tar.gz", URL: "https://github.com/friedkiwi/snusnu/releases/download/v1.2.3/snusnu-router-v1.2.3-linux-amd64.tar.gz"},
 		{Label: "Linux ARM64 (aarch64)", Asset: "snusnu-router-v1.2.3-linux-arm64.tar.gz", URL: "https://github.com/friedkiwi/snusnu/releases/download/v1.2.3/snusnu-router-v1.2.3-linux-arm64.tar.gz"},
+		{Label: "Linux ARMv7 (32-bit Raspberry Pi 2/3/4/5 OS)", Asset: "snusnu-router-v1.2.3-linux-armv7.tar.gz", URL: "https://github.com/friedkiwi/snusnu/releases/download/v1.2.3/snusnu-router-v1.2.3-linux-armv7.tar.gz"},
+		{Label: "Linux ARMv6 (Raspberry Pi Zero/1)", Asset: "snusnu-router-v1.2.3-linux-armv6.tar.gz", URL: "https://github.com/friedkiwi/snusnu/releases/download/v1.2.3/snusnu-router-v1.2.3-linux-armv6.tar.gz"},
 	}
 	if !slices.Equal(links.Downloads, want) {
 		t.Fatalf("downloads: %+v", links.Downloads)

@@ -20,7 +20,7 @@ A repository tag, `vX.Y.Z`, releases `sna_router` binaries from that commit. `X.
 - builds static musl binaries with `scripts/release-build.sh`;
 - creates the GitHub Release with the archives and `SHA256SUMS`.
 
-A failed tag can be deleted (`git push origin :refs/tags/v0.2.0`), fixed, and pushed again. Run `scripts/release-build.sh COMPONENT PLATFORM TAG OUTDIR` to build an archive locally; an x86-64 host cross-compiles the arm64 router with `clang`, `llvm-ar`, and `rust-lld`.
+A failed tag can be deleted (`git push origin :refs/tags/v0.2.0`), fixed, and pushed again. Run `scripts/release-build.sh COMPONENT PLATFORM TAG OUTDIR` to build an archive locally; an x86-64 host cross-compiles the ARM routers with `clang`, `llvm-ar`, and `rust-lld`.
 
 ## Assets
 
@@ -30,6 +30,8 @@ Each release has these assets:
 | --- | --- |
 | `snusnu-router-vX.Y.Z-linux-amd64.tar.gz` | `snusnu-router`, x86_64-unknown-linux-musl, static |
 | `snusnu-router-vX.Y.Z-linux-arm64.tar.gz` | `snusnu-router`, aarch64-unknown-linux-musl, static |
+| `snusnu-router-vX.Y.Z-linux-armv7.tar.gz` | `snusnu-router`, armv7-unknown-linux-musleabihf, static; 32-bit OS on Raspberry Pi 2/3/4/5 |
+| `snusnu-router-vX.Y.Z-linux-armv6.tar.gz` | `snusnu-router`, arm-unknown-linux-musleabihf, static; Raspberry Pi Zero/Zero W/1 |
 | `SHA256SUMS` | `sha256sum` output for the archives |
 
 Download URLs follow `<base>/releases/download/vX.Y.Z/<asset>`, where `<base>` is `https://github.com/friedkiwi/snusnu` unless the concentrator sets `SNUSNU_RELEASE_BASE_URL`. A test in `concentrator/internal/server/router_release_test.go` checks the workflow's build matrix and the script's archive name against the concentrator's links.

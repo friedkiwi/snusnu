@@ -27,6 +27,8 @@ type releasePlatform struct {
 var releasePlatforms = []releasePlatform{
 	{ID: "linux-amd64", Label: "Linux x86-64 (amd64)"},
 	{ID: "linux-arm64", Label: "Linux ARM64 (aarch64)"},
+	{ID: "linux-armv7", Label: "Linux ARMv7 (32-bit Raspberry Pi 2/3/4/5 OS)"},
+	{ID: "linux-armv6", Label: "Linux ARMv6 (Raspberry Pi Zero/1)"},
 }
 
 // releaseTag is the repository tag for an sna_router version.
