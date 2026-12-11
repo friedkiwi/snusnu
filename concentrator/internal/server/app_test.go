@@ -81,11 +81,11 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 	original := log.Writer()
 	log.SetOutput(&logs)
 	defer log.SetOutput(original)
-	w := postForm(a, "/register", url.Values{"email": {"bad@example.com"}, "netid": {"1BAD"}, "password": {"a-long-test-password"}}, nil)
+	w := postForm(a, "/register", url.Values{"email": {"bad@example.com"}, "netid": {"1BAD"}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}, nil)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid registration NETID: %d", w.Code)
 	}
-	w = postForm(a, "/register", url.Values{"email": {"alice@example.com"}, "netid": {"alice"}, "password": {"a-long-test-password"}}, nil)
+	w = postForm(a, "/register", url.Values{"email": {"alice@example.com"}, "netid": {"alice"}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}, nil)
 	if w.Code != 303 {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -93,7 +93,7 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 	if err != nil || registered.NetID != "ALICE" {
 		t.Fatalf("registered NETID: %+v %v", registered, err)
 	}
-	w = postForm(a, "/register", url.Values{"email": {"other@example.com"}, "netid": {"ALICE"}, "password": {"a-long-test-password"}}, nil)
+	w = postForm(a, "/register", url.Values{"email": {"other@example.com"}, "netid": {"ALICE"}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}, nil)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("duplicate registration NETID: %d", w.Code)
 	}

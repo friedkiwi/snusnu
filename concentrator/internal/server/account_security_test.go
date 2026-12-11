@@ -289,7 +289,7 @@ func TestDuplicateRegistrationIsIndistinguishable(t *testing.T) {
 	a := testApp(t)
 	logs := captureLog(t)
 	register := func(email, netid string) *httptest.ResponseRecorder {
-		return postForm(a, "/register", url.Values{"email": {email}, "netid": {netid}, "password": {"a-long-test-password"}}, nil)
+		return postForm(a, "/register", url.Values{"email": {email}, "netid": {netid}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}, nil)
 	}
 	fresh := register("taken@example.com", "TAKEN")
 	if fresh.Code != http.StatusSeeOther {
@@ -327,7 +327,7 @@ func TestRegistrationAndResendAreRateLimited(t *testing.T) {
 	a := testApp(t)
 	captureLog(t)
 	register := func(ip string, i int) int {
-		return postFormFrom(a, ip, "/register", url.Values{"email": {fmt.Sprintf("rate%d@example.com", i)}, "netid": {fmt.Sprintf("RATE%d", i)}, "password": {"a-long-test-password"}}).Code
+		return postFormFrom(a, ip, "/register", url.Values{"email": {fmt.Sprintf("rate%d@example.com", i)}, "netid": {fmt.Sprintf("RATE%d", i)}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}).Code
 	}
 	for i := 0; i < registerIPLimit; i++ {
 		if code := register("198.51.100.1", i); code != http.StatusSeeOther {
@@ -406,7 +406,7 @@ func TestUnverifiedUsersArePurged(t *testing.T) {
 		t.Fatalf("legacy account creation time: %d %v", created, err)
 	}
 	// The address can be registered again.
-	if w := postForm(a, "/register", url.Values{"email": {"stale@example.com"}, "netid": {"STALE"}, "password": {"a-long-test-password"}}, nil); w.Code != http.StatusSeeOther {
+	if w := postForm(a, "/register", url.Values{"email": {"stale@example.com"}, "netid": {"STALE"}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}, nil); w.Code != http.StatusSeeOther {
 		t.Fatalf("re-register: %d", w.Code)
 	}
 }
@@ -465,7 +465,7 @@ func TestVerificationCodesAreCappedPerAccount(t *testing.T) {
 	logs := captureLog(t)
 	ctx := context.Background()
 	codeRE := regexp.MustCompile(`email verification code for vcap@example.com: ([0-9]{6})`)
-	if w := postForm(a, "/register", url.Values{"email": {"vcap@example.com"}, "netid": {"VCAP"}, "password": {"a-long-test-password"}}, nil); w.Code != http.StatusSeeOther {
+	if w := postForm(a, "/register", url.Values{"email": {"vcap@example.com"}, "netid": {"VCAP"}, "password": {"a-long-test-password"}, "password_confirm": {"a-long-test-password"}}, nil); w.Code != http.StatusSeeOther {
 		t.Fatalf("register: %d", w.Code)
 	}
 	verify := func(code string) int {

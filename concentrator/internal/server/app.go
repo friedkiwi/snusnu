@@ -122,6 +122,9 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 	if (cfg.CaptchaSiteKey == "") != (cfg.CaptchaSecret == "") {
 		return nil, errors.New("both reCAPTCHA keys must be supplied")
 	}
+	if strings.HasPrefix(cfg.CaptchaSecret, "AIza") {
+		return nil, errors.New("SNUSNU_RECAPTCHA_SECRET is a Google Cloud API key, not a reCAPTCHA secret; use the key's legacy secret key (it starts with 6L)")
+	}
 	if len(cfg.MFAKey) != 32 {
 		return nil, errors.New("MFA encryption key must be 32 bytes")
 	}
@@ -393,6 +396,10 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 	password := r.FormValue("password")
 	if len(password) < 12 || len(password) > 72 {
 		http.Error(w, "password must be 12-72 characters", 400)
+		return
+	}
+	if r.FormValue("password_confirm") != password {
+		http.Error(w, "passwords do not match", 400)
 		return
 	}
 	ctx := r.Context()
@@ -801,14 +808,17 @@ func (a *App) captcha(w http.ResponseWriter, r *http.Request) bool {
 	}
 	defer resp.Body.Close()
 	var result struct {
-		Success  bool   `json:"success"`
-		Hostname string `json:"hostname"`
+		Success    bool     `json:"success"`
+		Hostname   string   `json:"hostname"`
+		ErrorCodes []string `json:"error-codes"`
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&result) != nil || !result.Success {
+		log.Printf("reCAPTCHA verification failed: status=%d errors=%v", resp.StatusCode, result.ErrorCodes)
 		http.Error(w, "reCAPTCHA failed", 403)
 		return false
 	}
 	if result.Hostname != mustHost(a.Config.Origin) {
+		log.Printf("reCAPTCHA hostname mismatch: token for %q, origin %q", result.Hostname, mustHost(a.Config.Origin))
 		http.Error(w, "reCAPTCHA hostname mismatch", 403)
 		return false
 	}

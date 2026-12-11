@@ -31,3 +31,16 @@ func TestSMTPAddressNeedsPort(t *testing.T) {
 		t.Fatalf("valid SMTP address rejected: %v", err)
 	}
 }
+
+func TestCloudAPIKeyIsNotAReCAPTCHASecret(t *testing.T) {
+	driver, dsn := testdb.Target(t)
+	db, err := store.Open(context.Background(), driver, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.DB.Close() })
+	cfg := Config{Origin: "http://localhost", Development: true, MFAKey: bytes.Repeat([]byte{1}, 32), DataDir: t.TempDir(), CaptchaSiteKey: "6Lsite", CaptchaSecret: "AIzaSyExampleCloudApiKey"}
+	if _, err := NewApp(db, cfg); err == nil || !strings.Contains(err.Error(), "legacy secret key") {
+		t.Fatalf("got %v, want a Cloud API key error", err)
+	}
+}
