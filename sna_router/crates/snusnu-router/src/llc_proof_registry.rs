@@ -99,6 +99,20 @@ impl LlcProofRegistry {
         Ok(())
     }
 
+    /// The identity one association proved: its CP, LUs and LU 6.2 LUs.
+    pub(crate) fn association(
+        &self,
+        attachment: &PortId,
+        association: &AssociationId,
+    ) -> Option<(QualifiedName, Vec<QualifiedName>, Vec<QualifiedName>)> {
+        let proof = self.attachments.get(attachment)?.get(association)?;
+        Some((
+            proof.cp.clone()?,
+            proof.lus.iter().cloned().collect(),
+            proof.lu62.iter().cloned().collect(),
+        ))
+    }
+
     pub(crate) fn withdraw(&mut self, attachment: &PortId, association: &AssociationId) -> bool {
         let Some(proofs) = self.attachments.get_mut(attachment) else {
             return false;

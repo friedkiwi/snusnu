@@ -13,6 +13,7 @@ use crate::{
     hpr_mptn_session_source::MptnToHprSession,
     hpr_session_source::{SessionSource, SourceUpdate},
     llc_local_mptn_session::LlcLocalMptnSession,
+    llc_on_demand::{configured_association, remembered_association, OnDemandGuests},
     llc_proof_registry::{AssociationId, LlcProofRegistry},
     llc_session_carrier::{LlcSessionMux, MuxConfig},
     llc_session_ws::LlcSessionWs,
@@ -24,7 +25,6 @@ use crate::{
     native_peer_port::NativePeerPort,
     remote::AutoWsHub,
     routing::{AutomaticFabric, IdentityObservation, PortId, RouteAddress, RoutePort, SessionSide},
-    runtime::LlcPeer,
     STOP,
 };
 use router_core::{
@@ -36,7 +36,7 @@ use std::{
     io,
     sync::atomic::Ordering,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use transport_ip_sna::mptn_ingress::IngressOffer;
 use transport_ws::{wire, RetryClass};
@@ -462,6 +462,68 @@ struct UpstreamLlcMux {
     target_cp: QualifiedName,
     mux: LlcSessionMux<crate::endpoint::Endpoint>,
     establish_by: Instant,
+    /// The guest CP is recorded as this association's proof. A dialled
+    /// association records it once its link is up.
+    proved: bool,
+}
+
+/// How often remembered on-demand guests are checked for expiry.
+const ON_DEMAND_EXPIRY_CHECK: Duration = Duration::from_secs(60);
+
+/// A verified guest XID3 on `attachment`: a remembered or configured
+/// identity with another CP is stale and withdrawn, and the contact is
+/// remembered.
+fn observe_guest_contact(
+    proofs: &mut LlcProofRegistry,
+    on_demand: &mut OnDemandGuests,
+    config: &RouterConfig,
+    attachment: &PortId,
+    cp: &str,
+) {
+    if on_demand
+        .record(&attachment.0)
+        .is_some_and(|record| record.cp != cp)
+    {
+        on_demand.forget(&attachment.0);
+    }
+    if config
+        .llc
+        .iter()
+        .find(|peer| peer.id == attachment.0)
+        .and_then(|peer| peer.local_cp.as_deref())
+        .is_some_and(|configured| configured != cp)
+        && proofs.withdraw(attachment, &configured_association())
+    {
+        tracing::warn!(attachment = %attachment.0, observed_cp = cp,
+            "guest XID3 shows another CP than the configured local_cp; hint withdrawn");
+    }
+    on_demand.remember(&attachment.0, cp, [], [], SystemTime::now());
+    on_demand.apply(proofs, attachment);
+}
+
+/// Keep what an ending association proved as the guest's on-demand
+/// identity, so it stays advertised while its link is down.
+fn remember_association(
+    proofs: &mut LlcProofRegistry,
+    on_demand: &mut OnDemandGuests,
+    attachment: &PortId,
+    owner: &AssociationId,
+) {
+    let Some((cp, lus, lu62)) = proofs.association(attachment, owner) else {
+        return;
+    };
+    on_demand.remember(
+        &attachment.0,
+        &cp.to_string(),
+        lus.iter().map(ToString::to_string),
+        lu62.iter().map(ToString::to_string),
+        SystemTime::now(),
+    );
+    on_demand.apply(proofs, attachment);
+    if on_demand.record(&attachment.0).is_some() {
+        tracing::info!(attachment = %attachment.0, cp = %cp, lus = lus.len(),
+            "LLC guest link down; guest stays advertised and is dialled on demand");
+    }
 }
 
 /// Keep automatic mode separate from the explicit pair router. Each selected
@@ -646,6 +708,8 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     ee_snapshots: HashMap<String, Vec<RouteRecord>>,
     ee_llc_targets: HashMap<[u8; 6], (String, QualifiedName)>,
     ee_llc_handoffs: Vec<ReadyLocalLlc>,
+    on_demand: OnDemandGuests,
+    next_expiry_check: Instant,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -688,7 +752,9 @@ impl<'a> AutoLocalSessionRunner<'a> {
         }
         let mut fabric = AutomaticFabric::new();
         let mut bridge = AutoLlcWsBridge::default();
-        let proofs = LlcProofRegistry::default();
+        let mut proofs = LlcProofRegistry::default();
+        let on_demand =
+            OnDemandGuests::load(config.on_demand_state_file(), config.on_demand_expiry());
         for peer in &config.llc {
             let mac = proxies.get(&peer.id).expect("local LLC proxy allocated");
             fabric
@@ -706,7 +772,23 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     &peer.lus,
                     &peer.lu_types,
                 )?;
+                if !config.remote.is_empty() {
+                    // A configured guest is reachable on demand.
+                    proofs.observe_cp(
+                        &PortId::new(&peer.id),
+                        configured_association(),
+                        expected_cp,
+                    )?;
+                }
             }
+            on_demand.apply(&mut proofs, &PortId::new(&peer.id));
+        }
+        if reconcile_proofs(
+            &proofs,
+            &mut bridge,
+            config.llc.iter().map(|peer| PortId::new(&peer.id)),
+        )? {
+            refresh_local_addresses(&mut fabric, &bridge, config, &proxies)?;
         }
         for gateway in &config.mptn_gateway {
             fabric.directory_mut().replace(
@@ -773,6 +855,8 @@ impl<'a> AutoLocalSessionRunner<'a> {
             ee_snapshots: HashMap::new(),
             ee_llc_targets: HashMap::new(),
             ee_llc_handoffs: Vec::new(),
+            on_demand,
+            next_expiry_check: Instant::now() + ON_DEMAND_EXPIRY_CHECK,
         })
     }
 
@@ -1202,6 +1286,55 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     upstream.mux.incoming_open(connected, open)?;
                     return Ok(OpenDisposition::Handled);
                 }
+                // Otherwise dial the guest from the source CP's managed MAC
+                // (C1): the session waits on its circuit for the link. A
+                // parked local adjacency for this pair is borrowed below.
+                if !self.pending_llc_upstream.values().any(|pending| {
+                    pending.attachment == selection.attachment
+                        && pending.proxy_mac == selection.proxy_mac
+                }) {
+                    let dialling = self.llc_muxes.values().find_map(|upstream| {
+                        (upstream.attachment == selection.attachment
+                            && upstream.proxy_mac == selection.proxy_mac
+                            && upstream.mux.dialling())
+                        .then_some(())
+                    });
+                    let id = match dialling {
+                        Some(()) => None,
+                        None => match self.dial_guest(connected, &selection) {
+                            Ok(id) => Some(id),
+                            Err(error) => {
+                                tracing::warn!(attachment = %selection.attachment.0,
+                                    proxy_mac = %crate::endpoint::format_mac(selection.proxy_mac),
+                                    error = %error, "LLC guest cannot be dialled; session refused");
+                                let reason = if error.kind() == io::ErrorKind::WouldBlock {
+                                    wire::OpenFailure::Busy
+                                } else {
+                                    wire::OpenFailure::RouteGone
+                                };
+                                connected.reject_incoming(&open, reason)?;
+                                return Ok(OpenDisposition::Handled);
+                            }
+                        },
+                    };
+                    let upstream = self
+                        .llc_muxes
+                        .iter_mut()
+                        .find(|(mux_id, upstream)| {
+                            id.map_or(
+                                upstream.attachment == selection.attachment
+                                    && upstream.proxy_mac == selection.proxy_mac
+                                    && upstream.mux.dialling(),
+                                |id| **mux_id == id,
+                            )
+                        })
+                        .map(|(_, upstream)| upstream)
+                        .expect("dialling association");
+                    tracing::debug!(attachment = %upstream.attachment.0,
+                        "concentrator session for an idle LLC guest waits for its dial");
+                    upstream.mux.incoming_open(connected, open)?;
+                    return Ok(OpenDisposition::Handled);
+                }
             }
         }
         let Self {
@@ -1266,7 +1399,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
                             &hosted_lu,
                             &hosted_cp,
                             config,
-                            listeners,
                             llc_ws_sessions,
                             pending_llc_upstream,
                             next_llc_ws_id,
@@ -1300,6 +1432,96 @@ impl<'a> AutoLocalSessionRunner<'a> {
             }
         }
         Ok(OpenDisposition::Handled)
+    }
+
+    /// Dial the guest of `selection` from its proxy (the source CP's managed
+    /// MAC), presenting that CP. Its XID3 must show the verified guest CP.
+    fn dial_guest(
+        &mut self,
+        connected: &AutoWsHub,
+        selection: &crate::auto_llc_ws::IncomingLlcSelection,
+    ) -> io::Result<u64> {
+        let index = self
+            .config
+            .llc
+            .iter()
+            .position(|peer| peer.id == selection.attachment.0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "selected LLC attachment is absent")
+            })?;
+        let guest_cp = self
+            .bridge
+            .observed_cp(&selection.attachment)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LLC guest CP is unknown"))?;
+        let guest_cp =
+            QualifiedName::new(&guest_cp.netid, &guest_cp.name).map_err(io::Error::other)?;
+        let presented_cp = connected
+            .managed_cp_for_mac(&selection.proxy_mac)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "proxy MAC has no managed CP")
+            })?;
+        let presented_cp = QualifiedName::new(&presented_cp.netid, &presented_cp.name)
+            .map_err(io::Error::other)?;
+        let id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("automatic session ID exhausted"))?;
+        let listener = &mut self.listeners[index];
+        listener.allow_native_proxy_mac(selection.proxy_mac)?;
+        if !listener.reserve(selection.proxy_mac)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the guest is already using this proxy MAC",
+            ));
+        }
+        let mux = (|| {
+            let local_xid =
+                LlcTargetIdentity::new(Some(&presented_cp), &selection.attachment.0)?.xid()?;
+            let endpoint = crate::endpoint::Endpoint::open(
+                &selection.interface,
+                selection.guest_mac,
+                selection.proxy_mac,
+            )?;
+            LlcSessionMux::dial(
+                MuxConfig {
+                    id: selection.attachment.0.clone(),
+                    presented_cp: presented_cp.clone(),
+                    guest_cp: Some(guest_cp.clone()),
+                    default_target_lu: None,
+                    debug_delay: None,
+                    // Fixed secondary: the guest, primary, sends SABME.
+                    active_contact: false,
+                },
+                endpoint,
+                local_xid,
+            )
+        })();
+        let mux = match mux {
+            Ok(mux) => mux,
+            Err(error) => {
+                self.listeners[index].release(selection.proxy_mac);
+                return Err(error);
+            }
+        };
+        tracing::info!(session = id, attachment = %selection.attachment.0, guest_cp = %guest_cp,
+            presented_cp = %presented_cp,
+            proxy_mac = %crate::endpoint::format_mac(selection.proxy_mac),
+            "dialling idle LLC guest for a concentrator session");
+        self.llc_muxes.insert(
+            id,
+            UpstreamLlcMux {
+                attachment: selection.attachment.clone(),
+                listener: index,
+                proxy_mac: selection.proxy_mac,
+                guest_cp,
+                target_cp: presented_cp,
+                mux,
+                establish_by: Instant::now() + LLC_MUX_ESTABLISHMENT,
+                proved: false,
+            },
+        );
+        self.next_id = id;
+        Ok(id)
     }
 
     pub(crate) fn on_hub_lost(&mut self) -> io::Result<()> {
@@ -1449,6 +1671,8 @@ impl<'a> AutoLocalSessionRunner<'a> {
             pending_mptn,
             mptn_management,
             mptn_discovery,
+            on_demand,
+            next_expiry_check,
             ..
         } = self;
         let mut next_id = self.next_id;
@@ -2144,6 +2368,21 @@ impl<'a> AutoLocalSessionRunner<'a> {
             let attachment = upstream.attachment.clone();
             let guest_cp = upstream.guest_cp.clone();
             let target_cp = upstream.target_cp.clone();
+            if !upstream.proved && upstream.mux.link_up() {
+                // A dialled guest answered with the expected CP.
+                proofs.observe_cp(&attachment, owner.clone(), &guest_cp.to_string())?;
+                observe_guest_contact(
+                    proofs,
+                    on_demand,
+                    config,
+                    &attachment,
+                    &guest_cp.to_string(),
+                );
+                changed_proofs.insert(attachment.clone());
+                upstream.proved = true;
+                tracing::info!(session = id, attachment = %attachment.0, guest_cp = %guest_cp,
+                    target_cp = %target_cp, "dialled LLC guest link up");
+            }
             let mut admit = |connected: &mut AutoWsHub,
                              source: &QualifiedName,
                              target: &QualifiedName|
@@ -2156,6 +2395,15 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     return Ok(false);
                 }
                 proofs.observe_lu62(&attachment, &owner, &source.to_string())?;
+                let lu = source.to_string();
+                on_demand.remember(
+                    &attachment.0,
+                    &guest_cp.to_string(),
+                    [lu.clone()],
+                    [lu],
+                    SystemTime::now(),
+                );
+                on_demand.apply(proofs, &attachment);
                 if reconcile_proofs(proofs, bridge, std::iter::once(attachment.clone()))? {
                     refresh_local_addresses(fabric, bridge, config, proxies)?;
                     exports_changed = true;
@@ -2171,6 +2419,8 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     if upstream.mux.link_lost() {
                         tracing::info!(session = id, attachment = %upstream.attachment.0,
                             "LLC association to concentrator CP ended");
+                        true
+                    } else if upstream.mux.dial_failed() {
                         true
                     } else if !upstream.mux.link_up() && Instant::now() >= upstream.establish_by {
                         tracing::warn!(session = id, attachment = %upstream.attachment.0,
@@ -2190,10 +2440,22 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 let mut upstream = llc_muxes.remove(&id).unwrap();
                 let _ = upstream.mux.shutdown();
                 listeners[upstream.listener].release(upstream.proxy_mac);
+                if upstream.proved {
+                    remember_association(proofs, on_demand, &upstream.attachment, &owner);
+                }
                 if proofs.withdraw(&upstream.attachment, &owner) {
                     changed_proofs.insert(upstream.attachment);
                 }
                 active = true;
+            }
+        }
+        if Instant::now() >= *next_expiry_check {
+            *next_expiry_check = Instant::now() + ON_DEMAND_EXPIRY_CHECK;
+            for attachment in on_demand.expire(SystemTime::now()) {
+                let attachment = PortId::new(&attachment);
+                if proofs.withdraw(&attachment, &remembered_association()) {
+                    changed_proofs.insert(attachment);
+                }
             }
         }
         let closed_sessions = fabric.take_closed_sessions();
@@ -2491,11 +2753,9 @@ impl<'a> AutoLocalSessionRunner<'a> {
                         .checked_add(1)
                         .ok_or_else(|| io::Error::other("automatic session ID exhausted"))?;
                     let owner = association("llc_upstream", id);
-                    proofs.observe_cp(
-                        &ingress_id,
-                        owner.clone(),
-                        offer.peer_cp.as_deref().expect("validated LLC XID3 CP"),
-                    )?;
+                    let peer_cp = offer.peer_cp.as_deref().expect("validated LLC XID3 CP");
+                    proofs.observe_cp(&ingress_id, owner.clone(), peer_cp)?;
+                    observe_guest_contact(proofs, on_demand, config, &ingress_id, peer_cp);
                     changed_proofs.insert(ingress_id.clone());
                     let opened = (|| -> io::Result<()> {
                         if reconcile_proofs(proofs, bridge, changed_proofs.drain())? {
@@ -2548,6 +2808,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
                                 target_cp: target_cp.clone(),
                                 mux,
                                 establish_by: Instant::now() + LLC_MUX_ESTABLISHMENT,
+                                proved: true,
                             },
                         );
                         next_id = id;
@@ -3701,7 +3962,6 @@ fn open_incoming_llc_session(
     hosted_lu: &wire::SnaName,
     hosted_cp: &wire::SnaName,
     config: &RouterConfig,
-    listeners: &mut [LlcAutoListener],
     circuits: &mut HashMap<u64, LlcSessionCircuit>,
     pending_llc_upstream: &mut HashMap<u64, PendingUpstreamLlc>,
     next_id: &mut u64,
@@ -3778,74 +4038,13 @@ fn open_incoming_llc_session(
             "incoming SessionV1 borrowed verified LLC2 adjacency");
         return Ok(());
     }
-    if circuits.values().any(|circuit| circuit.listener == index)
-        || !listeners[index].attachment_idle()
-    {
-        tracing::warn!(attachment = %selected.attachment.0,
-            selected_proxy_mac = ?selected.proxy_mac,
-            live_carriers = ?pending_llc_upstream.values().filter(|pending| pending.listener == index)
-                .map(|pending| pending.proxy_mac).collect::<Vec<_>>(),
-            "incoming SessionV1 has no matching idle LLC2 adjacency");
-        hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
-        return Ok(());
-    }
-    listeners[index].allow_native_proxy_mac(selected.proxy_mac)?;
-    if !listeners[index].reserve_exclusive(selected.proxy_mac)? {
-        hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
-        return Ok(());
-    }
-    let mut admitted = false;
-    let result = (|| -> io::Result<()> {
-        let target_lu = router_core::session::QualifiedName::new(&hosted_lu.netid, &hosted_lu.name)
-            .map_err(io::Error::other)?;
-        let target_cp = router_core::session::QualifiedName::new(&hosted_cp.netid, &hosted_cp.name)
-            .map_err(io::Error::other)?;
-        let Some((identity, ws)) = crate::llc_session_ws::admit(hub, open, &target_lu, &target_cp)?
-        else {
-            return Ok(());
-        };
-        let id = next_id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("automatic LLC SessionV1 ID exhausted"))?;
-        let peer = LlcPeer {
-            interface: &selected.interface,
-            guest_mac: selected.guest_mac,
-            proxy_mac: selected.proxy_mac,
-        };
-        let seed = format!("{}:{}", selected.attachment.0, id);
-        let adjacent_cp = identity
-            .source_cp
-            .as_ref()
-            .ok_or_else(|| io::Error::other("incoming LLC source CP missing"))?
-            .clone();
-        let session = LlcSessionWs::new(
-            identity,
-            ws,
-            selected.attachment.0.clone(),
-            peer,
-            &adjacent_cp,
-            seed.as_bytes(),
-        )?
-        .with_log_context(id, None);
-        *next_id = id;
-        circuits.insert(
-            id,
-            LlcSessionCircuit {
-                bridge: session,
-                listener: index,
-                proxy_mac: selected.proxy_mac,
-                verified_logged: false,
-                carrier_id: None,
-                carrier_target_cp: None,
-            },
-        );
-        admitted = true;
-        Ok(())
-    })();
-    if result.is_err() || !admitted {
-        listeners[index].release(selected.proxy_mac);
-    }
-    result
+    // Idle guests are dialled by an LLC session carrier association
+    // (`dial_guest`); this path only borrows a parked local adjacency.
+    tracing::warn!(attachment = %selected.attachment.0,
+        selected_proxy_mac = ?selected.proxy_mac,
+        "incoming SessionV1 has no matching LLC2 adjacency");
+    hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4442,6 +4641,129 @@ mod session_profile_tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound
+        );
+    }
+
+    fn on_demand_state(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("snusnu-auto-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("guests.json")
+    }
+
+    fn advertised(proofs: &LlcProofRegistry, attachment: &PortId) -> Vec<RouteKey> {
+        let mut bridge = AutoLlcWsBridge::default();
+        bridge
+            .register(
+                attachment.clone(),
+                "tap0".into(),
+                [0, 0x20, 0x35, 0xb5, 0xea, 0xa9],
+            )
+            .unwrap();
+        reconcile_proofs(proofs, &mut bridge, std::iter::once(attachment.clone())).unwrap();
+        let mut keys: Vec<RouteKey> = bridge
+            .route_records(attachment)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.key)
+            .collect();
+        keys.sort_by_key(|key| format!("{key:?}"));
+        keys
+    }
+
+    #[test]
+    fn dropped_guest_link_stays_advertised_across_restart_until_expiry() {
+        let config: RouterConfig = toml::from_str(
+            "[[concentrator]]\nid = 'upstream'\nurl = 'ws://127.0.0.1:8081/router'\n",
+        )
+        .unwrap();
+        let path = on_demand_state("restart");
+        let week = Duration::from_secs(7 * 86400);
+        let attachment = PortId::new("slonky");
+        let owner = association("llc_upstream", 7);
+        let mut proofs = LlcProofRegistry::default();
+        let mut guests = OnDemandGuests::load(Some(path.clone()), week);
+        // XID3 proves the CP, a guest BIND proves its LU.
+        proofs
+            .observe_cp(&attachment, owner.clone(), "CYBER.SLONKY")
+            .unwrap();
+        observe_guest_contact(
+            &mut proofs,
+            &mut guests,
+            &config,
+            &attachment,
+            "CYBER.SLONKY",
+        );
+        proofs
+            .observe_lu62(&attachment, &owner, "CYBER.SLONKY")
+            .unwrap();
+        let live = advertised(&proofs, &attachment);
+        assert_eq!(live.len(), 2);
+        // The guest drops its idle link.
+        remember_association(&mut proofs, &mut guests, &attachment, &owner);
+        proofs.withdraw(&attachment, &owner);
+        assert_eq!(advertised(&proofs, &attachment), live);
+        // A restarted router restores the guest from its state file.
+        let mut restarted = LlcProofRegistry::default();
+        let mut reloaded = OnDemandGuests::load(Some(path.clone()), week);
+        reloaded.apply(&mut restarted, &attachment);
+        assert_eq!(advertised(&restarted, &attachment), live);
+        // A week without contact withdraws it.
+        let expired = reloaded.expire(SystemTime::now() + week + Duration::from_secs(120));
+        assert_eq!(expired, vec!["slonky".to_owned()]);
+        assert!(restarted.withdraw(&attachment, &remembered_association()));
+        assert!(advertised(&restarted, &attachment).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn guest_xid3_with_another_cp_replaces_remembered_and_configured_identities() {
+        let config: RouterConfig = toml::from_str(
+            "[[llc]]\nid = 'slonky'\ninterface = 'ens160'\nguest_mac = '00:20:35:b5:ea:a9'\nlocal_cp = 'CYBER.OLD'\n\n[[concentrator]]\nid = 'upstream'\nurl = 'ws://127.0.0.1:8081/router'\n",
+        )
+        .unwrap();
+        let attachment = PortId::new("slonky");
+        let mut proofs = LlcProofRegistry::default();
+        let mut guests = OnDemandGuests::load(None, Duration::from_secs(86400));
+        proofs
+            .observe_cp(&attachment, configured_association(), "CYBER.OLD")
+            .unwrap();
+        guests.remember(
+            "slonky",
+            "CYBER.OLD",
+            ["CYBER.APP".into()],
+            [],
+            SystemTime::now(),
+        );
+        guests.apply(&mut proofs, &attachment);
+        proofs
+            .observe_cp(&attachment, association("llc_upstream", 1), "CYBER.NEW")
+            .unwrap();
+        // Conflicting CPs fail closed until the stale identity goes.
+        assert!(proofs.snapshot(&attachment).is_none());
+        observe_guest_contact(&mut proofs, &mut guests, &config, &attachment, "CYBER.NEW");
+        let snapshot = proofs.snapshot(&attachment).unwrap();
+        assert_eq!(snapshot.cp, "CYBER.NEW".parse().unwrap());
+        assert!(snapshot.lus.is_empty());
+        assert_eq!(guests.record("slonky").unwrap().cp, "CYBER.NEW");
+    }
+
+    #[test]
+    fn on_demand_settings_default_to_a_week_next_to_the_config() {
+        let mut config: RouterConfig = toml::from_str("").unwrap();
+        assert_eq!(config.on_demand_expiry(), Duration::from_secs(7 * 86400));
+        assert_eq!(config.on_demand_state_file(), None);
+        config.path = Some("/etc/snusnu/router.toml".into());
+        assert_eq!(
+            config.on_demand_state_file(),
+            Some("/etc/snusnu/router.guests.json".into())
+        );
+        let config: RouterConfig =
+            toml::from_str("[on_demand]\nexpiry_days = 0\nstate_file = '/var/lib/x.json'\n")
+                .unwrap();
+        assert!(config.on_demand_expiry().is_zero());
+        assert_eq!(
+            config.on_demand_state_file(),
+            Some("/var/lib/x.json".into())
         );
     }
 

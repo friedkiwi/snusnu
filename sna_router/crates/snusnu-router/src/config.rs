@@ -27,6 +27,50 @@ pub(crate) struct RouterConfig {
     pub(crate) hpr_lan: Vec<HprLanConfig>,
     pub(crate) route: Vec<RouteConfig>,
     pub(crate) remote: Vec<RemoteConfig>,
+    pub(crate) on_demand: OnDemandConfig,
+    /// The file this configuration was loaded from.
+    pub(crate) path: Option<std::path::PathBuf>,
+}
+
+/// `[on_demand]`: automatic-mode LLC guests stay advertised after their
+/// link drops and are dialled again when a session needs them.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OnDemandConfig {
+    /// Days after the last successful contact before a guest is withdrawn;
+    /// 0 withdraws it when its link drops.
+    #[serde(default = "default_on_demand_days")]
+    pub(crate) expiry_days: u64,
+    /// State file; defaults to the config file name with `.guests.json`.
+    #[serde(default)]
+    pub(crate) state_file: Option<std::path::PathBuf>,
+}
+
+impl Default for OnDemandConfig {
+    fn default() -> Self {
+        Self {
+            expiry_days: default_on_demand_days(),
+            state_file: None,
+        }
+    }
+}
+
+fn default_on_demand_days() -> u64 {
+    7
+}
+
+impl RouterConfig {
+    pub(crate) fn on_demand_expiry(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.on_demand.expiry_days.saturating_mul(86400))
+    }
+
+    pub(crate) fn on_demand_state_file(&self) -> Option<std::path::PathBuf> {
+        self.on_demand.state_file.clone().or_else(|| {
+            self.path
+                .as_ref()
+                .map(|path| path.with_extension("guests.json"))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +89,8 @@ struct RawRouterConfig {
     route: Vec<RouteConfig>,
     #[serde(default, rename = "concentrator", alias = "remote")]
     remote: Vec<RemoteConfig>,
+    #[serde(default)]
+    on_demand: OnDemandConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +138,8 @@ impl<'de> Deserialize<'de> for RouterConfig {
             hpr_lan: raw.hpr_lan,
             route: raw.route,
             remote: raw.remote,
+            on_demand: raw.on_demand,
+            path: None,
         })
     }
 }
@@ -349,8 +397,9 @@ fn invalid(message: impl Into<String>) -> io::Error {
 pub(crate) fn load(path: &Path) -> io::Result<RouterConfig> {
     let content = fs::read_to_string(path)?;
     warn_if_readable_by_others(path);
-    let config: RouterConfig = toml::from_str(&content)
+    let mut config: RouterConfig = toml::from_str(&content)
         .map_err(|error| invalid(format!("{}: {error}", path.display())))?;
+    config.path = Some(path.to_path_buf());
     config.validate()?;
     Ok(config)
 }

@@ -109,6 +109,8 @@ mod lab;
 mod llc_discovery_regression_tests;
 mod llc_local_mptn_session;
 #[cfg(target_os = "linux")]
+mod llc_on_demand;
+#[cfg(target_os = "linux")]
 #[allow(dead_code)] // Activated when the automatic runtime adopts association-scoped proofs.
 mod llc_proof_registry;
 #[cfg(target_os = "linux")]
