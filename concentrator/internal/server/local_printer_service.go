@@ -70,6 +70,10 @@ type localPrinterService struct {
 	controllers     map[printerControllerKey]*printerController
 	sessionCircuits map[string]*printerController
 	sessionOpens    map[uint64]*printerController
+	// recovery holds the remembered controllers' recovery state, loaded
+	// once; see local_printer_recovery.go.
+	recovery       map[printerControllerKey]*printerRecovery
+	recoveryLoaded bool
 	// Tests replace these to reproduce captured exchanges byte for byte;
 	// newRand, when set, gives each session controller its own source.
 	rand    io.Reader
@@ -82,7 +86,7 @@ type localPrinterService struct {
 func newLocalPrinterService(h *routerHub) *localPrinterService {
 	return &localPrinterService{hub: h, circuits: make(map[string]*printerCircuit),
 		controllers: make(map[printerControllerKey]*printerController), sessionCircuits: make(map[string]*printerController),
-		sessionOpens: make(map[uint64]*printerController)}
+		sessionOpens: make(map[uint64]*printerController), recovery: make(map[printerControllerKey]*printerRecovery)}
 }
 
 // printerCircuitSpool stores one circuit's files for its authenticated

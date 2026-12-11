@@ -21,6 +21,9 @@ type testLURouter struct {
 	owner   string
 	route   *wire.RouteReference
 	origin  *wire.RouteSnapshot // the concentrator's service routes
+	token   string
+	netID   string
+	cp, lu  string
 }
 
 func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testLURouter {
@@ -34,6 +37,14 @@ func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testL
 	if err != nil {
 		t.Fatal(err)
 	}
+	return reconnectTestLURouter(t, a, url, &testLURouter{owner: owner, token: token, netID: netID, cp: cp, lu: lu})
+}
+
+// reconnectTestLURouter connects router r (again) to the concentrator at
+// url, whose App is a, and publishes its routes.
+func reconnectTestLURouter(t *testing.T, a *App, url string, r *testLURouter) *testLURouter {
+	t.Helper()
+	owner, token, netID, cp, lu := r.owner, r.token, r.netID, r.cp, r.lu
 	conn, welcome := connectTestRouterVersion(t, url, token, "snusnu.v2")
 	// Routers of other owners are visible too, and their snapshots arrive in
 	// no fixed order: keep the services' own one.
@@ -50,7 +61,7 @@ func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testL
 		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}},
 		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: netID, Name: lu}, HostingCp: &wire.SnaName{Netid: netID, Name: cp}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
 	}}})
-	r := &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin,
+	r = &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin, token: token, netID: netID, cp: cp, lu: lu,
 		route: &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}}
 	// The snapshot is applied asynchronously; wait until the hub sees it.
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {

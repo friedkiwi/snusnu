@@ -68,6 +68,15 @@ type printerController struct {
 	sessions    map[rws.Session]*printerSessionCircuit
 	nextPartner uint32
 	idleSince   time.Time
+	// resumedAt: the service started this controller to resume a lost one
+	// (local_printer_recovery.go); established: IBM i accepted its
+	// controller conversation; lost: it ended because its sessions were.
+	resumedAt   time.Time
+	established bool
+	lost        bool
+	// giveUp, when set, ends the controller at the next tick, and a
+	// remembered one is resumed after the backoff: IBM i refused it.
+	giveUp string
 }
 
 // printerSessionCircuit is one session of a controller and its circuit.
@@ -154,6 +163,7 @@ func (s *localPrinterService) controllerFor(key printerControllerKey, source Loc
 	}
 	name := key.owner + "/" + key.host
 	spool := &printerCircuitSpool{a: s.hub.a, source: source}
+	ctl := &printerController{}
 	random := s.rand
 	if s.newRand != nil {
 		random = s.newRand()
@@ -167,12 +177,13 @@ func (s *localPrinterService) controllerFor(key printerControllerKey, source Loc
 		Notef: func(format string, args ...any) {
 			log.Printf("printer controller %s: "+format, append([]any{name}, args...)...)
 		},
+		OnEvent: func(event rws.Event) { s.controllerEvent(ctl, event) },
 	})
 	if err != nil {
 		return nil, wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
 	}
 	spool.device = controller.DeviceName()
-	ctl := &printerController{key: key, controller: controller, spool: spool, sessions: make(map[rws.Session]*printerSessionCircuit)}
+	ctl.key, ctl.controller, ctl.spool, ctl.sessions = key, controller, spool, make(map[rws.Session]*printerSessionCircuit)
 	s.controllers[key] = ctl
 	log.Printf("printer controller started: owner=%s host=%s controller=%s", key.owner, key.host, key.controller)
 	return ctl, 0
@@ -207,9 +218,10 @@ func (s *localPrinterService) sessionOpenResult(result *wire.OpenResult) {
 		return
 	}
 	if !result.Accepted || !valid {
-		s.debugController(ctl, "open %s refused: %s", c.session, result.Reason)
+		log.Printf("printer controller %s/%s: open of session %s toward %s failed: %s (the route, not IBM i, refused it)", ctl.key.owner, ctl.key.host, c.session, ctl.key.host, result.Reason)
 		s.dropCircuit(ctl, c)
-		s.sessionEnded(ctl, c.session)
+		s.openFailed(ctl, c.session)
+		s.checkLost(ctl)
 		return
 	}
 	c.id, c.outboundLimit = id, result.PeerReceiveAllowanceBytes
@@ -248,6 +260,7 @@ func (s *localPrinterService) sessionEnvelope(ctl *printerController, id string,
 		if !c.done {
 			s.debugController(ctl, "session %s circuit=%s ended", c.session, id)
 			s.sessionEnded(ctl, c.session)
+			s.checkLost(ctl)
 		}
 		return
 	}
@@ -397,7 +410,7 @@ func (s *localPrinterService) dispatch(ctl *printerController, outs []rws.Output
 		}
 		if o.Open != nil {
 			if err := s.openControllerSession(ctl, o); err != nil {
-				s.debugController(ctl, "open %s failed: %v", o.Session, err)
+				log.Printf("printer controller %s/%s: cannot open session %s: %v", ctl.key.owner, ctl.key.host, o.Session, err)
 				failed = append(failed, o.Session)
 			}
 			continue
@@ -415,7 +428,10 @@ func (s *localPrinterService) dispatch(ctl *printerController, outs []rws.Output
 		}
 	}
 	for _, session := range failed {
-		s.sessionEnded(ctl, session)
+		s.openFailed(ctl, session)
+	}
+	if len(failed) != 0 {
+		s.checkLost(ctl)
 	}
 	return nil
 }
@@ -427,9 +443,14 @@ func (s *localPrinterService) openControllerSession(ctl *printerController, o rw
 	if o.Session.Initiator != rws.LocalInitiated || o.Open.PartnerLU != ctl.key.host || o.Open.LocalLU != ctl.key.controller {
 		return fmt.Errorf("open %s->%s outside this controller", o.Open.LocalLU, o.Open.PartnerLU)
 	}
-	if ctl.hostRoute == nil {
-		return fmt.Errorf("no route to %s", ctl.key.host)
+	// Resolve the host's current route for every open: a router that
+	// reconnected has a new epoch, and the route it advertised before is
+	// gone.
+	target, ok := s.hub.printerHostRoute(ctl.key, ctl.host.RouterID, nil)
+	if !ok {
+		return fmt.Errorf("no route to %s is advertised", ctl.key.host)
 	}
+	ctl.host, ctl.hostRoute = target.peer, target.ref
 	c := &printerSessionCircuit{session: o.Session, inboundAllowance: printerSessionAllowance, held: []rws.Output{o}}
 	ctl.sessions[o.Session] = c
 	routeID := s.hub.localServices.routeIDFor("SVC")
@@ -527,6 +548,20 @@ func (s *localPrinterService) sessionEnded(ctl *printerController, session rws.S
 	_ = s.dispatch(ctl, outs)
 }
 
+// openFailed tells the controller that a session it asked for could not
+// be opened, and sends what it answers. IBM i did not refuse it.
+func (s *localPrinterService) openFailed(ctl *printerController, session rws.Session) {
+	if ctl.ended {
+		return
+	}
+	outs, err := ctl.controller.OpenFailed(session)
+	if err != nil {
+		s.endController(ctl, fmt.Sprintf("session %s open failed: %v", session, err))
+		return
+	}
+	_ = s.dispatch(ctl, outs)
+}
+
 // closeSession closes a circuit whose session is over.
 func (s *localPrinterService) closeSession(ctl *printerController, c *printerSessionCircuit) {
 	if c.ended {
@@ -553,6 +588,7 @@ func (s *localPrinterService) resetSession(ctl *printerController, c *printerSes
 	}
 	if !c.done {
 		s.sessionEnded(ctl, c.session)
+		s.checkLost(ctl)
 	}
 }
 
@@ -594,6 +630,7 @@ func (s *localPrinterService) endController(ctl *printerController, why string) 
 	}
 	s.mu.Unlock()
 	log.Printf("printer controller ended: owner=%s host=%s: %s (files=%d)", ctl.key.owner, ctl.key.host, why, ctl.controller.Files())
+	s.controllerEnded(ctl.key, ctl.lost)
 }
 
 // tickControllers runs the controllers' timers, closes circuits whose
@@ -606,6 +643,7 @@ func (s *localPrinterService) tickControllers() {
 	}
 	s.mu.Unlock()
 	now := s.clock()
+	s.loadRecovery(now)
 	for _, ctl := range controllers {
 		if !ctl.mu.TryLock() {
 			continue
@@ -615,6 +653,7 @@ func (s *localPrinterService) tickControllers() {
 		}
 		ctl.mu.Unlock()
 	}
+	s.recoverControllers(now)
 }
 
 func (s *localPrinterService) tickController(ctl *printerController, now time.Time) {
@@ -630,8 +669,21 @@ func (s *localPrinterService) tickController(ctl *printerController, now time.Ti
 			s.closeSession(ctl, c)
 		}
 	}
+	if ctl.ended {
+		return
+	}
+	if ctl.giveUp != "" {
+		s.endController(ctl, ctl.giveUp)
+		return
+	}
+	if !ctl.resumedAt.IsZero() && !ctl.established && now.Sub(ctl.resumedAt) >= printerResumeTimeout {
+		ctl.lost = true
+		s.endController(ctl, "not established after resuming")
+		return
+	}
+	s.touchController(ctl, now)
 	switch {
-	case ctl.ended || len(ctl.sessions) != 0:
+	case len(ctl.sessions) != 0:
 		ctl.idleSince = time.Time{}
 	case ctl.idleSince.IsZero():
 		ctl.idleSince = now

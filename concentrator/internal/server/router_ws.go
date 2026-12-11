@@ -1184,6 +1184,9 @@ func (h *routerHub) applyPublishLocked(c *routerSession, snapshot *wire.RouteSna
 		return err
 	}
 	h.reconcileOrigin(c)
+	if printers := h.a.printerService; printers != nil {
+		printers.routesPublished(c)
+	}
 	return nil
 }
 
