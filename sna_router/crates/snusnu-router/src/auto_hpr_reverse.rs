@@ -12,7 +12,9 @@ use router_core::{
     hpr_fid5::{encode_whole_biu, Fid5WholeBiu},
     hpr_route_setup_initiator::{DirectLinkMetrics, DirectRouteSetupInitiator, OutboundUserRoute},
     hpr_rtp_outbound_setup::UserSetupConfig,
-    hpr_session_adapter::{HprEgress, HprIngress, HprSessionAdapter, HprSessionRole},
+    hpr_session_adapter::{
+        HprEgress, HprIngress, HprSessionAdapter, HprSessionPhase, HprSessionRole,
+    },
     hpr_session_address::{RtpAssociationScope, RtpObservation},
     session::{Flow, SessionEvent, SessionIdentity, SessionUnit},
     ConnectionGeneration,
@@ -235,6 +237,44 @@ impl ReverseHprUser {
         Ok(())
     }
 
+    /// Start this session on an established outbound user RTP connection
+    /// that another session opened: a subsequent BIND on the subsequent PLU
+    /// TCID, with its own FID5 session address. Commit the returned adapter
+    /// once the BIND has been sent.
+    pub(crate) fn subsequent_bind(
+        &self,
+        scope: RtpAssociationScope,
+    ) -> io::Result<(HprSessionAdapter, HprEgress)> {
+        if self.adapter.is_some() || scope.generation != self.bootstrap.generation {
+            return Err(invalid("reverse HPR subsequent BIND not ready"));
+        }
+        let adapter = HprSessionAdapter::new_subsequent(
+            HprSessionRole::RouterPlu,
+            scope,
+            self.local_sa,
+            self.identity.source_cp.clone(),
+            self.identity.target_cp.clone(),
+        )
+        .map_err(|error| invalid(format!("reverse HPR adapter: {error:?}")))?;
+        let adapter = if self.relayed {
+            adapter.relay_pacing()
+        } else {
+            adapter
+        };
+        let (candidate, egress) = adapter
+            .preview_egress(SessionEvent::BindRequest(self.bind_request.clone()))
+            .map_err(|error| invalid(format!("reverse HPR subsequent BIND: {error:?}")))?;
+        let egress = egress.ok_or_else(|| invalid("reverse HPR subsequent BIND has no BIU"))?;
+        if egress.message != self.initial_bind
+            || egress.observation.tcid != scope.subsequent_plu_tcid
+        {
+            return Err(invalid(
+                "reverse HPR subsequent BIND differs from the source BIND",
+            ));
+        }
+        Ok((candidate, egress))
+    }
+
     pub(crate) fn preview_ws_event(
         &self,
         event: SessionEvent,
@@ -269,6 +309,13 @@ impl ReverseHprUser {
             .take_pacing_reply()
             .map_err(|error| invalid(format!("reverse HPR pacing reply: {error:?}")))?;
         Ok(reply.map(|reply| (candidate, reply)))
+    }
+
+    /// The session is bound and no UNBIND is outstanding.
+    pub(crate) fn session_open(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.phase() == HprSessionPhase::Open)
     }
 
     pub(crate) fn relayed(&self) -> bool {

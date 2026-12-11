@@ -7,10 +7,9 @@ the account that owns the router (**Prints** in the web UI, `/prints`), with
 a greenbar preview and a PDF download. Print data is stored as raw SCS.
 
 Verified with IBM i V5R4 over native LLC and over AnyNet (SNA over TCP/IP,
-TCP62) on 2026-11-30. Enterprise Extender is not supported yet: EE sessions
-are relayed whole by default ([router configuration](router-config.md#sessions-to-the-concentrator-sessions)),
-but the router carries only one concentrator-started EE session at a time,
-and the 5494 controller needs two.
+TCP62) on 2026-11-30. Enterprise Extender carries the controller's
+concurrent sessions, relayed whole by default ([router configuration](router-config.md#sessions-to-the-concentrator-sessions)),
+but has not been verified against IBM i yet.
 
 ## How it fits together
 

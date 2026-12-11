@@ -73,6 +73,17 @@ const MAX_PENDING_RTP_BYTES: usize = 128 * 1024;
 const MAX_PENDING_CP_REPLIES: usize = 16;
 const MAX_PENDING_CP_REPLY_BYTES: usize = 64 * 1024;
 const MAX_ACTIVE_HPR_SESSIONS: usize = 64;
+/// Concurrent router-started sessions toward one EE peer (concentrator
+/// circuits and local sources together).
+const MAX_REVERSE_SESSIONS: usize = 32;
+
+/// One router-started session toward the EE peer and the local source
+/// reservation it releases when it ends.
+struct ReverseSlot {
+    runtime: ReverseRuntime,
+    llc: Option<(String, [u8; 6])>,
+    mptn: Option<String>,
+}
 static NEXT_CP_NONCE: AtomicU64 = AtomicU64::new(1);
 static CP_NONCE_SEED: OnceLock<u64> = OnceLock::new();
 
@@ -90,11 +101,11 @@ enum RouteIngressDisposition {
 fn classify_route_ingress(
     request: &RouteSetupGds<'_>,
     generation: ConnectionGeneration,
-    reverse_key: Option<(ConnectionGeneration, [u8; 8])>,
+    reverse_keys: &[(ConnectionGeneration, [u8; 8])],
 ) -> RouteIngressDisposition {
     if request.kind == RouteSetupKind::Request {
         RouteIngressDisposition::Request
-    } else if reverse_key == Some((generation, request.pcid)) {
+    } else if reverse_keys.contains(&(generation, request.pcid)) {
         RouteIngressDisposition::ReverseReply
     } else {
         RouteIngressDisposition::StaleReply
@@ -147,6 +158,16 @@ fn eligible_local_exports(
                 .then(|| (lu.clone(), cp.clone()))
         })
         .collect()
+}
+
+fn reverse_admissible(
+    reciprocal_cp: Option<&ReciprocalCpSession>,
+    reverses: &BTreeMap<u64, ReverseSlot>,
+    relayed: bool,
+) -> bool {
+    reciprocal_cp.is_some_and(|cp| cp.phase() == CpInitiatorPhase::Active)
+        && reverses.len() < MAX_REVERSE_SESSIONS
+        && (relayed || !reverses.values().any(|slot| !slot.runtime.is_relayed()))
 }
 
 fn reciprocal_nonce() -> u64 {
@@ -291,10 +312,8 @@ pub(crate) struct DirectHprRuntime<'a> {
     peer_lus: Option<EePeerLus>,
     ee_attachment_id: Option<String>,
     ee_peer_ip: Option<std::net::IpAddr>,
-    reverse: Option<ReverseRuntime>,
+    reverses: BTreeMap<u64, ReverseSlot>,
     local_ingress: Option<LocalToHprRuntime>,
-    reverse_local_reservation: Option<(String, [u8; 6])>,
-    reverse_mptn_reservation: Option<String>,
     local_ws: Vec<LlcSessionWs>,
     shared_publication: bool,
     active_shared_llc: HashMap<String, u64>,
@@ -340,10 +359,8 @@ impl<'a> DirectHprRuntime<'a> {
             peer_lus: None,
             ee_attachment_id: None,
             ee_peer_ip: None,
-            reverse: None,
+            reverses: BTreeMap::new(),
             local_ingress: None,
-            reverse_local_reservation: None,
-            reverse_mptn_reservation: None,
             local_ws: Vec::new(),
             shared_publication: false,
             active_shared_llc: HashMap::new(),
@@ -361,12 +378,112 @@ impl<'a> DirectHprRuntime<'a> {
         self.shared_publication = true;
     }
 
+    /// A local source (LLC, AnyNet, another EE peer) can start a session
+    /// toward this peer. Such sessions are hop-local: their CP management
+    /// runs one at a time on a private connection.
     pub(crate) fn can_accept_local(&self) -> bool {
-        self.reverse.is_none()
-            && self
-                .reciprocal_cp
-                .as_ref()
-                .is_some_and(|cp| cp.phase() == CpInitiatorPhase::Active)
+        self.reverse_admissible(false)
+    }
+
+    /// A concentrator circuit can start a session toward this peer.
+    pub(crate) fn can_accept_remote(&self) -> bool {
+        self.reverse_admissible(self.relay_sessions)
+    }
+
+    fn reverse_admissible(&self, relayed: bool) -> bool {
+        reverse_admissible(self.reciprocal_cp.as_ref(), &self.reverses, relayed)
+    }
+
+    /// Admit a concentrator circuit toward this EE peer as one more
+    /// concurrent reverse session. The caller checked `can_accept_remote`.
+    pub(crate) fn admit_remote_open(
+        &mut self,
+        hub: &mut AutoWsHub,
+        open: wire::IncomingOpen,
+        link: &EeLdlcEndpoint,
+        attachment_id: &str,
+    ) -> io::Result<()> {
+        let peer_cp = self.bootstrap.peer.cp.clone();
+        let Some((route_identity, mut ws)) = crate::auto_hpr_inbound::admit(hub, open, &peer_cp)?
+        else {
+            return Ok(());
+        };
+        let handle = self.next_handle;
+        self.next_handle = self
+            .next_handle
+            .checked_add(1)
+            .ok_or_else(|| protocol("HPR session handles exhausted"))?;
+        let tg = link
+            .tg_number()
+            .ok_or_else(|| protocol("active EE link has no TG"))?;
+        let (label, instance) = target_nce(
+            &self.bootstrap.local.tower.route_setup_nce_label,
+            self.bootstrap.local.tower.route_setup_nce_instance,
+            127,
+        )?;
+        let advertised = Reachability {
+            lu: Some(route_identity.target_lu.clone()),
+            cp: route_identity.target_cp.clone(),
+        };
+        if let Err(error) = self.switch.replace_routes(HPR_ADAPTER, vec![advertised]) {
+            ws.close()?;
+            return Err(protocol(format!("HPR reverse route admission: {error:?}")));
+        }
+        tracing::info!(attachment = attachment_id,
+            source_lu = %route_identity.source_lu, target_lu = %route_identity.target_lu,
+            peer_cp = %peer_cp, handle, active = self.reverses.len() + 1,
+            "concentrator LU session admitted to EE peer");
+        let runtime = ReverseRuntime::new(
+            route_identity,
+            ws,
+            self.bootstrap.clone(),
+            handle,
+            tg,
+            reciprocal_nonce().to_be_bytes(),
+            label,
+            instance,
+            router_core::hpr_route_setup_initiator::DirectLinkMetrics {
+                transmission_time_us: 1000,
+                capacity_kbps: 100_000,
+                liveness_seconds: 10,
+            },
+        )
+        .relayed(self.relay_sessions);
+        self.insert_reverse(None, None, runtime);
+        Ok(())
+    }
+
+    fn insert_reverse(
+        &mut self,
+        llc: Option<(String, [u8; 6])>,
+        mptn: Option<String>,
+        runtime: ReverseRuntime,
+    ) {
+        self.reverses
+            .insert(runtime.handle(), ReverseSlot { runtime, llc, mptn });
+    }
+
+    /// A UserOut BIU goes to the session owning its connection and FID5
+    /// session address. Late units for a session that already ended (for
+    /// instance the peer's answer to a cleanup UNBIND) are dropped.
+    fn reverse_message(&mut self, message: &RtpIngress) -> io::Result<()> {
+        let connection = HprRtpPort::user_out_id(&message.observation);
+        let sa = Fid5WholeBiu::parse_complete(&message.bytes)
+            .map(|fid5| u64::from_be_bytes(fid5.session_address))
+            .map_err(|error| protocol(format!("invalid outbound HPR user BIU: {error:?}")))?;
+        let Some(slot) = self
+            .reverses
+            .values_mut()
+            .find(|slot| slot.runtime.owns_user_out(connection, sa))
+        else {
+            tracing::warn!(
+                user_tcid = format_args!("{connection:016x}"),
+                sa = format_args!("{sa:016x}"),
+                "outbound HPR user BIU for no active session dropped"
+            );
+            return Ok(());
+        };
+        slot.runtime.on_rtp(message.clone(), &mut self.switch)
     }
 
     pub(crate) fn poll_shared_local(
@@ -596,12 +713,7 @@ impl<'a> DirectHprRuntime<'a> {
         };
         let offers = mptn.poll_once()?;
         for offer in offers {
-            if self.reverse.is_some()
-                || !self
-                    .reciprocal_cp
-                    .as_ref()
-                    .is_some_and(|cp| cp.phase() == CpInitiatorPhase::Active)
-            {
+            if !reverse_admissible(self.reciprocal_cp.as_ref(), &self.reverses, false) {
                 mptn.reject_offer(
                     &offer.gateway_id,
                     offer.association,
@@ -652,23 +764,29 @@ impl<'a> DirectHprRuntime<'a> {
             tracing::info!(gateway = %ready.gateway_id, target = %ready.target_ee_id,
                 source_lu = %ready.identity.source_lu, target_lu = %ready.identity.target_lu,
                 handle, "local MPTN session admitted to EE peer");
-            self.reverse_mptn_reservation = Some(ready.gateway_id);
-            self.reverse = Some(ReverseRuntime::with_source(
-                ready.identity,
-                source,
-                LOCAL_ADAPTER,
-                self.bootstrap.clone(),
+            self.reverses.insert(
                 handle,
-                tg,
-                reciprocal_nonce().to_be_bytes(),
-                label,
-                instance,
-                router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                    transmission_time_us: 1000,
-                    capacity_kbps: 100_000,
-                    liveness_seconds: 10,
+                ReverseSlot {
+                    llc: None,
+                    mptn: Some(ready.gateway_id),
+                    runtime: ReverseRuntime::with_source(
+                        ready.identity,
+                        source,
+                        LOCAL_ADAPTER,
+                        self.bootstrap.clone(),
+                        handle,
+                        tg,
+                        reciprocal_nonce().to_be_bytes(),
+                        label,
+                        instance,
+                        router_core::hpr_route_setup_initiator::DirectLinkMetrics {
+                            transmission_time_us: 1000,
+                            capacity_kbps: 100_000,
+                            liveness_seconds: 10,
+                        },
+                    ),
                 },
-            ));
+            );
         }
         self.local_directory
             .replace_owner("mptn", mptn.trusted_routes())?;
@@ -937,11 +1055,7 @@ impl<'a> DirectHprRuntime<'a> {
                 }
                 RtpIngressKind::CpSvcMg => self.cp_message(&message),
                 RtpIngressKind::CpSvcMgOut => self.reciprocal_cp_message(&message),
-                RtpIngressKind::UserOut => self
-                    .reverse
-                    .as_mut()
-                    .ok_or_else(|| protocol("unsolicited outbound HPR RTP message"))?
-                    .on_rtp(message.clone(), &mut self.switch),
+                RtpIngressKind::UserOut => self.reverse_message(&message),
             };
             if result
                 .as_ref()
@@ -958,11 +1072,20 @@ impl<'a> DirectHprRuntime<'a> {
             self.try_external_management_replies(link, now_us)?;
         }
         self.pump_sessions(link, hub, now_us, shared.as_deref_mut())?;
-        if let Some(reverse) = self.reverse.as_mut() {
-            reverse.pump(link, &mut self.rtp, &mut self.switch, now_us)?;
-            if reverse.is_done() {
-                self.reverse = None;
-                if let Some((ingress_id, proxy_mac)) = self.reverse_local_reservation.take() {
+        let handles = self.reverses.keys().copied().collect::<Vec<_>>();
+        for handle in handles {
+            let slot = self.reverses.get_mut(&handle).unwrap();
+            slot.runtime
+                .pump(link, &mut self.rtp, &mut self.switch, now_us)?;
+            if slot.runtime.is_done() {
+                let slot = self.reverses.remove(&handle).unwrap();
+                tracing::info!(
+                    handle,
+                    active = self.reverses.len(),
+                    user_rtp = self.rtp.user_out_count(),
+                    "reverse HPR session ended"
+                );
+                if let Some((ingress_id, proxy_mac)) = slot.llc {
                     if let Some(access) = shared.as_deref_mut() {
                         access
                             .shared
@@ -971,8 +1094,8 @@ impl<'a> DirectHprRuntime<'a> {
                         local_ingress.release(&ingress_id, proxy_mac)?;
                     }
                 }
-                if let Some(gateway_id) = self.reverse_mptn_reservation.take() {
-                    if let Some(access) = shared {
+                if let Some(gateway_id) = slot.mptn {
+                    if let Some(access) = shared.as_deref_mut() {
                         access.shared.release_mptn(access.runner, &gateway_id)?;
                     } else if let Some(mptn) = self.mptn.as_mut() {
                         mptn.release(&gateway_id);
@@ -1106,12 +1229,7 @@ impl<'a> DirectHprRuntime<'a> {
     }
 
     fn try_local_reverse(&mut self, link: &EeLdlcEndpoint) -> io::Result<()> {
-        if self.reverse.is_some()
-            || !self
-                .reciprocal_cp
-                .as_ref()
-                .is_some_and(|cp| cp.phase() == CpInitiatorPhase::Active)
-        {
+        if !self.can_accept_local() {
             return Ok(());
         }
         let Some(local_ingress) = self.local_ingress.as_mut() else {
@@ -1156,23 +1274,26 @@ impl<'a> DirectHprRuntime<'a> {
         tracing::info!(ingress = %ready.ingress_id, target = %ready.target_ee_id,
             source_lu = %ready.identity.source_lu, target_lu = %ready.identity.target_lu,
             handle, "local LLC session admitted to EE peer");
-        self.reverse_local_reservation = Some((ready.ingress_id, ready.proxy_mac));
-        self.reverse = Some(ReverseRuntime::with_source(
-            ready.identity,
-            ready.source,
-            LOCAL_ADAPTER,
-            self.bootstrap.clone(),
-            handle,
-            tg,
-            reciprocal_nonce().to_be_bytes(),
-            label,
-            instance,
-            router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                transmission_time_us: 1000,
-                capacity_kbps: 100_000,
-                liveness_seconds: 10,
-            },
-        ));
+        self.insert_reverse(
+            Some((ready.ingress_id, ready.proxy_mac)),
+            None,
+            ReverseRuntime::with_source(
+                ready.identity,
+                ready.source,
+                LOCAL_ADAPTER,
+                self.bootstrap.clone(),
+                handle,
+                tg,
+                reciprocal_nonce().to_be_bytes(),
+                label,
+                instance,
+                router_core::hpr_route_setup_initiator::DirectLinkMetrics {
+                    transmission_time_us: 1000,
+                    capacity_kbps: 100_000,
+                    liveness_seconds: 10,
+                },
+            ),
+        );
         Ok(())
     }
 
@@ -1212,12 +1333,7 @@ impl<'a> DirectHprRuntime<'a> {
             } => (identity, source, target_ee_id, Reservation::Ee, 124),
         };
         let setup = (|| -> io::Result<(u8, Vec<u8>, [u8; 4], u64)> {
-            if self.reverse.is_some()
-                || !self
-                    .reciprocal_cp
-                    .as_ref()
-                    .is_some_and(|cp| cp.phase() == CpInitiatorPhase::Active)
-            {
+            if !self.can_accept_local() {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "EE reverse route busy",
@@ -1262,18 +1378,19 @@ impl<'a> DirectHprRuntime<'a> {
                 return Err(error);
             }
         };
+        let (mut reverse_llc, mut reverse_mptn) = (None, None);
         match reservation {
             Reservation::Llc(id, mac) => {
                 tracing::info!(ingress = %id, target = %target_ee_id,
                     source_lu = %identity.source_lu, target_lu = %identity.target_lu,
                     handle, "shared LLC session admitted to EE peer");
-                self.reverse_local_reservation = Some((id, mac));
+                reverse_llc = Some((id, mac));
             }
             Reservation::Mptn(id) => {
                 tracing::info!(gateway = %id, target = %target_ee_id,
                     source_lu = %identity.source_lu, target_lu = %identity.target_lu,
                     handle, "shared MPTN session admitted to EE peer");
-                self.reverse_mptn_reservation = Some(id);
+                reverse_mptn = Some(id);
             }
             Reservation::Ee => {
                 tracing::info!(target = %target_ee_id,
@@ -1281,22 +1398,26 @@ impl<'a> DirectHprRuntime<'a> {
                     handle, "local EE session admitted to EE peer");
             }
         }
-        self.reverse = Some(ReverseRuntime::with_source(
-            identity,
-            source,
-            LOCAL_ADAPTER,
-            self.bootstrap.clone(),
-            handle,
-            tg,
-            reciprocal_nonce().to_be_bytes(),
-            label,
-            instance,
-            router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                transmission_time_us: 1000,
-                capacity_kbps: 100_000,
-                liveness_seconds: 10,
-            },
-        ));
+        self.insert_reverse(
+            reverse_llc,
+            reverse_mptn,
+            ReverseRuntime::with_source(
+                identity,
+                source,
+                LOCAL_ADAPTER,
+                self.bootstrap.clone(),
+                handle,
+                tg,
+                reciprocal_nonce().to_be_bytes(),
+                label,
+                instance,
+                router_core::hpr_route_setup_initiator::DirectLinkMetrics {
+                    transmission_time_us: 1000,
+                    capacity_kbps: 100_000,
+                    liveness_seconds: 10,
+                },
+            ),
+        );
         Ok(())
     }
 
@@ -1478,9 +1599,11 @@ impl<'a> DirectHprRuntime<'a> {
         match classify_route_ingress(
             &request,
             message.observation.generation,
-            self.reverse
-                .as_ref()
-                .and_then(ReverseRuntime::route_reply_key),
+            &self
+                .reverses
+                .values()
+                .filter_map(|slot| slot.runtime.route_reply_key())
+                .collect::<Vec<_>>(),
         ) {
             RouteIngressDisposition::StaleReply => {
                 tracing::warn!(pcid = ?request.pcid, generation = message.observation.generation.get(),
@@ -1491,7 +1614,13 @@ impl<'a> DirectHprRuntime<'a> {
             RouteIngressDisposition::Request => {}
         }
         if request.kind != RouteSetupKind::Request {
-            let reverse = self.reverse.as_mut().expect("matched reverse route exists");
+            let generation = message.observation.generation;
+            let reverse = &mut self
+                .reverses
+                .values_mut()
+                .find(|slot| slot.runtime.route_reply_key() == Some((generation, request.pcid)))
+                .expect("matched reverse route exists")
+                .runtime;
             let result = if request.kind == RouteSetupKind::PositiveReply {
                 reverse.on_rtp(message.clone(), &mut self.switch)
             } else {
@@ -2866,70 +2995,13 @@ fn run_connected(
             publish_shared_routes(local, hub, &mut published)?;
             if let Some(open) = hub.poll_incoming()? {
                 if let OpenDisposition::Unhandled(open) = local.accept_upstream(hub, open)? {
-                    let ready = active.as_ref().is_some_and(|runtime| {
-                        runtime.reverse.is_none()
-                            && runtime
-                                .reciprocal_cp
-                                .as_ref()
-                                .is_some_and(|cp| cp.phase() == CpInitiatorPhase::Active)
-                    });
+                    let ready = active
+                        .as_ref()
+                        .is_some_and(DirectHprRuntime::can_accept_remote);
                     if !ready {
                         hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
                     } else if let Some(runtime) = active.as_mut() {
-                        let peer_cp = runtime.bootstrap.peer.cp.clone();
-                        if let Some((route_identity, mut ws)) =
-                            crate::auto_hpr_inbound::admit(hub, open, &peer_cp)?
-                        {
-                            let handle = runtime.next_handle;
-                            runtime.next_handle = runtime
-                                .next_handle
-                                .checked_add(1)
-                                .ok_or_else(|| protocol("HPR session handles exhausted"))?;
-                            let tg = ee
-                                .link()
-                                .tg_number()
-                                .ok_or_else(|| protocol("active EE link has no TG"))?;
-                            let (label, instance) = target_nce(
-                                &runtime.bootstrap.local.tower.route_setup_nce_label,
-                                runtime.bootstrap.local.tower.route_setup_nce_instance,
-                                127,
-                            )?;
-                            let advertised = Reachability {
-                                lu: Some(route_identity.target_lu.clone()),
-                                cp: route_identity.target_cp.clone(),
-                            };
-                            if let Err(error) =
-                                runtime.switch.replace_routes(HPR_ADAPTER, vec![advertised])
-                            {
-                                ws.close()?;
-                                return Err(protocol(format!(
-                                    "HPR reverse route admission: {error:?}"
-                                )));
-                            }
-                            tracing::info!(attachment = %attachment.id,
-                        source_lu = %route_identity.source_lu,
-                        target_lu = %route_identity.target_lu,
-                        peer_cp = %peer_cp, handle,
-                        "concentrator LU session admitted to EE peer");
-                            runtime.reverse = Some(
-                                ReverseRuntime::new(
-                                    route_identity,
-                                    ws,
-                                    runtime.bootstrap.clone(),
-                                    handle,
-                                    tg,
-                                    reciprocal_nonce().to_be_bytes(),
-                                    label,
-                                    instance,
-                                    router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                                        transmission_time_us: 1000,
-                                        capacity_kbps: 100_000,
-                                        liveness_seconds: 10,
-                                    },
-                                )
-                                .relayed(runtime.relay_sessions),
-                            );
-                        }
+                        runtime.admit_remote_open(hub, open, ee.link(), &attachment.id)?;
                     }
                 }
             }
@@ -3375,62 +3447,14 @@ fn admit_connected_ee_open(
     let Some(runtime) = slot.active.as_mut() else {
         return hub.reject_incoming(&open, wire::OpenFailure::Busy);
     };
-    if !runtime.can_accept_local() {
+    if !runtime.can_accept_remote() {
         return hub.reject_incoming(&open, wire::OpenFailure::Busy);
     }
-    let peer_cp = runtime.bootstrap.peer.cp.clone();
-    let Some((route_identity, mut ws)) = crate::auto_hpr_inbound::admit(hub, open, &peer_cp)?
-    else {
-        return Ok(());
-    };
-    let handle = runtime.next_handle;
-    runtime.next_handle = runtime
-        .next_handle
-        .checked_add(1)
-        .ok_or_else(|| protocol("HPR session handles exhausted"))?;
     let link = slot
         .link
         .as_ref()
         .ok_or_else(|| protocol("EE link absent"))?;
-    let tg = link
-        .link()
-        .tg_number()
-        .ok_or_else(|| protocol("active EE link has no TG"))?;
-    let (label, instance) = target_nce(
-        &runtime.bootstrap.local.tower.route_setup_nce_label,
-        runtime.bootstrap.local.tower.route_setup_nce_instance,
-        127,
-    )?;
-    let advertised = Reachability {
-        lu: Some(route_identity.target_lu.clone()),
-        cp: route_identity.target_cp.clone(),
-    };
-    if let Err(error) = runtime.switch.replace_routes(HPR_ADAPTER, vec![advertised]) {
-        ws.close()?;
-        return Err(protocol(format!("HPR reverse route admission: {error:?}")));
-    }
-    tracing::info!(attachment = %slot.attachment.id,
-        source_lu = %route_identity.source_lu, target_lu = %route_identity.target_lu,
-        peer_cp = %peer_cp, handle, "concentrator LU session admitted to EE peer");
-    runtime.reverse = Some(
-        ReverseRuntime::new(
-            route_identity,
-            ws,
-            runtime.bootstrap.clone(),
-            handle,
-            tg,
-            reciprocal_nonce().to_be_bytes(),
-            label,
-            instance,
-            router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                transmission_time_us: 1000,
-                capacity_kbps: 100_000,
-                liveness_seconds: 10,
-            },
-        )
-        .relayed(runtime.relay_sessions),
-    );
-    Ok(())
+    runtime.admit_remote_open(hub, open, link.link(), &slot.attachment.id)
 }
 
 /// The `session_v1` WebSocket profile carries the same complete reduced SNA
@@ -3605,18 +3629,18 @@ mod tests {
         assert_eq!(reply.pcid, [0x18, 0xd9, 0x34, 0x5a, 0xcc, 0xc7, 0xb4, 0x46]);
         let generation = ConnectionGeneration::new(1).unwrap();
         assert_eq!(
-            classify_route_ingress(&reply, generation, Some((generation, reply.pcid))),
+            classify_route_ingress(&reply, generation, &[(generation, reply.pcid)]),
             RouteIngressDisposition::ReverseReply
         );
         assert_eq!(
-            classify_route_ingress(&reply, generation, None),
+            classify_route_ingress(&reply, generation, &[]),
             RouteIngressDisposition::StaleReply
         );
         assert_eq!(
             classify_route_ingress(
                 &reply,
                 ConnectionGeneration::new(2).unwrap(),
-                Some((generation, reply.pcid))
+                &[(generation, reply.pcid)]
             ),
             RouteIngressDisposition::StaleReply
         );
@@ -3638,7 +3662,7 @@ mod tests {
         assert_eq!(request.destination_lu_name.as_deref(), Some("QAALICE.SNAA"));
         let generation = ConnectionGeneration::new(1).unwrap();
         assert_eq!(
-            classify_route_ingress(&request, generation, None),
+            classify_route_ingress(&request, generation, &[]),
             RouteIngressDisposition::Request
         );
     }
@@ -4133,3 +4157,6 @@ mod tests {
         assert!(from_session_wire(wire::SessionEvent { event: None }).is_err());
     }
 }
+#[cfg(test)]
+#[path = "ee_peer_tests.rs"]
+mod ee_peer_tests;

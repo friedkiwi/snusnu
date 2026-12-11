@@ -2,7 +2,8 @@
 //!
 //! It speaks the router WebSocket protocol (snusnu.v2) on a loopback port,
 //! publishes the concentrator's service LUs (`SNUSNU.SVC`, `SNUSNU.PRINTER`
-//! hosted by CP `SNUSNU.SVC`), accepts every SessionV1 open, grants credit
+//! hosted by CP `SNUSNU.SVC`, and `SOLNET.HOSTSVC` hosted by CP
+//! `SOLNET.SVCCP` for peers that only reach their own network), accepts every SessionV1 open, grants credit
 //! as it receives session units, and reports what the router sends. The
 //! test drives it like the Go printer service: it sends session events,
 //! opens circuits toward a router LU and closes or resets circuits.
@@ -26,11 +27,21 @@ use tungstenite::{
 
 pub(crate) const ROUTER_ID: [u8; 16] = [7; 16];
 pub(crate) const ROUTER_EPOCH: [u8; 16] = [8; 16];
+/// Upper bound for any wait in the carrier tests. Waits poll a condition;
+/// this only decides when a stuck test fails, so it is generous for slow
+/// shared runners.
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
 const SERVICE_ROUTER: [u8; 16] = [9; 16];
 const SERVICE_EPOCH: [u8; 16] = [10; 16];
 const SVC_LU_ROUTE: u64 = 2;
 const PRINTER_LU_ROUTE: u64 = 3;
 const SVC_CP_ROUTE: u64 = 4;
+const PEER_NET_LU_ROUTE: u64 = 5;
+const PEER_NET_CP_ROUTE: u64 = 6;
+/// A service LU in the EE peer's own network (see the module comment).
+pub(crate) const PEER_NET_LU: &str = "SOLNET.HOSTSVC";
+pub(crate) const PEER_NET_CP: &str = "SOLNET.SVCCP";
 pub(crate) const SESSION_ALLOWANCE: u64 = 65536;
 
 pub(crate) fn name(value: &str) -> wire::SnaName {
@@ -75,6 +86,8 @@ pub(crate) enum Command {
         target_lu: String,
     },
     RefuseOpens(bool),
+    /// Answered once every earlier command has been applied.
+    Sync(mpsc::Sender<()>),
 }
 
 pub(crate) struct FakeConcentrator {
@@ -109,6 +122,23 @@ impl FakeConcentrator {
         let _ = self.commands.send(command);
     }
 
+    /// Wait until the server thread has applied every earlier command. A
+    /// command is otherwise only queued: a router request already in flight
+    /// could still be answered under the old setting.
+    pub(crate) fn sync(&self) {
+        let (ack, acked) = mpsc::channel();
+        self.send(Command::Sync(ack));
+        acked
+            .recv_timeout(Duration::from_secs(60))
+            .expect("fake concentrator did not apply its commands");
+    }
+
+    /// Refuse (or accept) router-initiated circuits from now on.
+    pub(crate) fn refuse_opens(&self, refuse: bool) {
+        self.send(Command::RefuseOpens(refuse));
+        self.sync();
+    }
+
     pub(crate) fn event(&self, circuit: &[u8], event: wire::session_event::Event) {
         self.send(Command::Event(circuit.to_vec(), event));
     }
@@ -119,13 +149,17 @@ fn envelope(body: wire::ws_envelope::Body) -> WsMessage {
 }
 
 fn lu_route(id: u64, lu: &str) -> wire::RouteExport {
+    hosted_lu_route(id, lu, "SNUSNU.SVC")
+}
+
+fn hosted_lu_route(id: u64, lu: &str, cp: &str) -> wire::RouteExport {
     wire::RouteExport {
         id,
         generation: 1,
         resource: Some(wire::route_export::Resource::LogicalUnit(
             wire::LuReachability {
                 lu: Some(name(lu)),
-                hosting_cp: Some(name("SNUSNU.SVC")),
+                hosting_cp: Some(name(cp)),
                 supported_types: vec![wire::LuType::LuType62 as i32],
             },
         )),
@@ -195,6 +229,7 @@ fn serve(
     let mut router_routes: Vec<wire::RouteExport> = Vec::new();
     let mut received: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut refuse = false;
+    let mut service_revision = 0u64;
     let mut next_circuit = 0x100u32;
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
@@ -247,6 +282,9 @@ fn serve(
                     );
                 }
                 Ok(Command::RefuseOpens(value)) => refuse = value,
+                Ok(Command::Sync(ack)) => {
+                    let _ = ack.send(());
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
@@ -280,7 +318,10 @@ fn serve(
                         router_id: SERVICE_ROUTER.to_vec(),
                         snapshot: Some(wire::RouteSnapshot {
                             epoch: SERVICE_EPOCH.to_vec(),
-                            revision: 1,
+                            revision: {
+                                service_revision += 1;
+                                service_revision
+                            },
                             routes: vec![
                                 lu_route(SVC_LU_ROUTE, "SNUSNU.SVC"),
                                 lu_route(PRINTER_LU_ROUTE, "SNUSNU.PRINTER"),
@@ -289,6 +330,14 @@ fn serve(
                                     generation: 1,
                                     resource: Some(wire::route_export::Resource::ControlPoint(
                                         name("SNUSNU.SVC"),
+                                    )),
+                                },
+                                hosted_lu_route(PEER_NET_LU_ROUTE, PEER_NET_LU, PEER_NET_CP),
+                                wire::RouteExport {
+                                    id: PEER_NET_CP_ROUTE,
+                                    generation: 1,
+                                    resource: Some(wire::route_export::Resource::ControlPoint(
+                                        name(PEER_NET_CP),
                                     )),
                                 },
                             ],
@@ -300,6 +349,7 @@ fn serve(
                 let target_lu = match request.target.as_ref().map(|t| t.route_id) {
                     Some(SVC_LU_ROUTE) => Some("SNUSNU.SVC".to_owned()),
                     Some(PRINTER_LU_ROUTE) => Some("SNUSNU.PRINTER".to_owned()),
+                    Some(PEER_NET_LU_ROUTE) => Some(PEER_NET_LU.to_owned()),
                     _ => None,
                 };
                 if refuse || request.profile != wire::CircuitProfile::SessionV1 as i32 {

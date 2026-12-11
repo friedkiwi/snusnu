@@ -10,7 +10,7 @@ use router_core::{
 use transport_ws::wire::{self, session_event::Event as SessionEvent};
 
 use super::*;
-use crate::test_concentrator::{name, Command, FakeConcentrator, Seen};
+use crate::test_concentrator::{name, Command, FakeConcentrator, Seen, WAIT};
 
 const GUEST_CP: &str = "SOLNET.PRTGUEST";
 const GUEST_LU: &str = "SOLNET.S1054504";
@@ -130,7 +130,7 @@ impl Harness {
             }],
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         while hub.resolve_lu(&name("SNUSNU.SVC")).unwrap().is_none() {
             hub.poll_incoming().unwrap();
             assert!(Instant::now() < deadline, "service routes not received");
@@ -193,7 +193,7 @@ impl Harness {
     }
 
     fn wait_seen(&mut self, what: &str, mut accept: impl FnMut(&Seen) -> bool) -> Seen {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         loop {
             if let Some(index) = self.backlog.iter().position(&mut accept) {
                 return self.backlog.remove(index).unwrap();
@@ -223,7 +223,7 @@ impl Harness {
     }
 
     fn wait_delivered_for(&mut self, what: &str) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         loop {
             if let Some(piu) = self.delivered.pop_front() {
                 return piu;
@@ -237,6 +237,18 @@ impl Harness {
         }
     }
 
+    /// Step the carrier until `done` holds.
+    fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.step();
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Step a while for checks that nothing (more) happens. Never used
+    /// before a positive assertion: those wait on their condition.
     fn settle(&mut self) {
         for _ in 0..50 {
             self.step();
@@ -256,9 +268,9 @@ impl Harness {
         ) else {
             unreachable!()
         };
+        // OpenReady precedes the decision report on the server's socket, so
+        // later events reach the router after it.
         assert!(accept, "router refused the concentrator session");
-        // Let OpenReady arrive before the first event.
-        self.settle();
         circuit
     }
 }
@@ -382,8 +394,9 @@ fn replay(capture: &str) {
         if unbind_response {
             // The exchange is complete: the Go service closes the circuit.
             let circuit = circuits.remove(&key).unwrap();
+            let open = h.carrier.session_count();
             h.server.send(Command::Close(circuit));
-            h.settle();
+            h.wait_until("circuit close", |h| h.carrier.session_count() < open);
         }
     }
     assert!(units > 20);
@@ -645,9 +658,9 @@ fn reset_mid_file_cleans_up_the_guest_session_and_frees_its_addresses() {
     // the addresses for the guest's next BIND.
     h.guest_sends(unhex("2c00010200020290000053"));
     h.guest_sends(unhex("2d0001020000eb800032"));
+    h.wait_until("session cleanup", |h| h.carrier.session_count() == 0);
     h.settle();
     assert!(!h.backlog.iter().any(|s| matches!(s, Seen::Event { .. })));
-    assert_eq!(h.carrier.session_count(), 0);
     let again = guest_session(&mut h, 1, false);
     assert!(!again.is_empty());
 }
@@ -666,8 +679,8 @@ fn unbind_exchange_from_either_side_ends_the_session_without_cleanup() {
         .event(&circuit, SessionEvent::Unbind(unhex("0000eb800032")));
     assert_eq!(h.wait_delivered(), unhex("2d0002010000eb800032"));
     h.server.send(Command::Close(circuit));
+    h.wait_until("circuit close", |h| h.carrier.session_count() == 0);
     h.settle();
-    assert_eq!(h.carrier.session_count(), 0);
     assert!(
         h.delivered.is_empty(),
         "no cleanup UNBIND after a completed exchange"
@@ -683,20 +696,21 @@ fn unbind_exchange_from_either_side_ends_the_session_without_cleanup() {
         SessionEvent::Unbind(unhex("0000eb800032"))
     );
     h.server.send(Command::Close(circuit));
+    h.wait_until("circuit close", |h| h.carrier.session_count() == 0);
     h.settle();
-    assert_eq!(h.carrier.session_count(), 0);
     assert!(h.delivered.is_empty());
 }
 
 #[test]
 fn refused_circuit_rejects_the_guest_bind() {
     let mut h = Harness::new();
-    h.server.send(Command::RefuseOpens(true));
-    h.settle();
+    h.server.refuse_opens(true);
     let bind = unhex(HOST_SNASVCMG_BIND);
     h.guest_sends(bind);
     assert_eq!(h.wait_delivered(), unhex("2d0002010000ef90000801000031"));
-    assert_eq!(h.carrier.session_count(), 0);
+    h.wait_until("refused session removal", |h| {
+        h.carrier.session_count() == 0
+    });
 }
 
 #[test]

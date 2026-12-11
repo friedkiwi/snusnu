@@ -6,7 +6,7 @@
 //! creating RouteSetup, CP management, or bounded user RTP connections.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -34,6 +34,11 @@ const RESERVED: u64 = 1 << 62;
 const MAX_MESSAGE_BYTES: usize = 1_048_576;
 const MAX_WINDOW_BYTES: usize = 1_048_576;
 const MAX_INBOUND_USER_RTP: usize = 64;
+/// Locally originated user RTP connections on one EE link generation. Every
+/// concentrator-started session with the same COS and route shares one.
+const MAX_OUTBOUND_USER_RTP: usize = 8;
+/// LU-LU sessions sharing one locally originated user RTP connection.
+const MAX_SESSIONS_PER_USER_RTP: usize = 64;
 const RETRANSMIT_TIMEOUT_US: u64 = 250_000;
 static NEXT_TCID: AtomicU64 = AtomicU64::new(1);
 
@@ -62,6 +67,60 @@ pub(crate) struct RtpIngress {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// What makes two sessions' RTP connections interchangeable: the same
+/// COS/TPF and the same route to the same peer NCE (RouteSetup reply).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UserRouteKey {
+    cos_tpf: Vec<u8>,
+    peer_nce_label: Vec<u8>,
+    peer_nce_instance: [u8; 4],
+    peer_link_label: Vec<u8>,
+    maximum_packet_size: u16,
+}
+
+impl UserRouteKey {
+    fn of(route: &UserSetupConfig) -> Self {
+        Self {
+            cos_tpf: route.cos_tpf.clone(),
+            peer_nce_label: route.peer_nce_label.clone(),
+            peer_nce_instance: route.peer_nce_instance,
+            peer_link_label: route.peer_link_label.clone(),
+            maximum_packet_size: route.maximum_packet_size,
+        }
+    }
+}
+
+/// One locally originated user RTP connection and the sessions holding it.
+/// The first session's BIND rides the connection setup; later BINDs are
+/// subsequent BINDs on the established connection. The connection is
+/// released when its last session ends.
+struct OutboundUserRtp {
+    endpoint: RtpOutboundEndpoint,
+    key: UserRouteKey,
+    /// A private connection (CP management in hop-local mode) is never
+    /// joined by another session.
+    shared: bool,
+    sessions: BTreeSet<u64>,
+}
+
+/// How a session obtained its outbound user RTP connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UserOutLease {
+    /// The session's BIND is in this new connection's setup.
+    Opened(u64),
+    /// The session joined an existing connection: it sends a subsequent
+    /// BIND once the connection is active.
+    Joined(u64),
+}
+
+impl UserOutLease {
+    pub(crate) fn id(self) -> u64 {
+        match self {
+            Self::Opened(id) | Self::Joined(id) => id,
+        }
+    }
+}
+
 pub(crate) struct HprRtpPort {
     bootstrap: HprControlBootstrap,
     route_setup: Option<RtpInboundEndpoint>,
@@ -70,7 +129,7 @@ pub(crate) struct HprRtpPort {
     cp_svc_mg_out: Option<RtpOutboundEndpoint>,
     user: Option<RtpInboundEndpoint>,
     previous_users: Vec<RtpInboundEndpoint>,
-    user_out: Option<RtpOutboundEndpoint>,
+    user_out: Vec<OutboundUserRtp>,
     authorized_user_routes: Vec<AuthorizedUserRoute>,
     user_targets: HashMap<u64, QualifiedName>,
 }
@@ -85,7 +144,7 @@ impl HprRtpPort {
             cp_svc_mg_out: None,
             user: None,
             previous_users: Vec::new(),
-            user_out: None,
+            user_out: Vec::new(),
             authorized_user_routes: Vec::new(),
             user_targets: HashMap::new(),
         }
@@ -201,8 +260,75 @@ impl HprRtpPort {
         self.outbound_scope(self.route_setup_out.as_ref()?)
     }
 
-    pub(crate) fn user_out_scope(&self) -> Option<RtpAssociationScope> {
-        self.outbound_scope(self.user_out.as_ref()?)
+    /// The directional identifiers of one outbound user connection, once
+    /// the peer's CIE has assigned its TCID.
+    pub(crate) fn user_out_scope(&self, id: u64) -> Option<RtpAssociationScope> {
+        self.outbound_scope(&self.user_out_entry(id)?.endpoint)
+    }
+
+    /// The connection an inbound UserOut BIU arrived on.
+    pub(crate) fn user_out_id(observation: &RtpObservation) -> u64 {
+        observation.tcid | ASSIGNOR
+    }
+
+    fn user_out_entry(&self, id: u64) -> Option<&OutboundUserRtp> {
+        self.user_out
+            .iter()
+            .find(|entry| entry.endpoint.origin_tcid() == id)
+    }
+
+    fn user_out_entry_mut(&mut self, id: u64) -> Option<&mut OutboundUserRtp> {
+        self.user_out
+            .iter_mut()
+            .find(|entry| entry.endpoint.origin_tcid() == id)
+    }
+
+    /// A shared connection a new session can join without RouteSetup: HPR
+    /// reuses an RTP connection for every session with the same COS and
+    /// route. `route` is None before this session's own RouteSetup; the
+    /// reverse path always requests #CONNECT over the one EE TG, so any
+    /// shared connection on this link generation then has that COS and route.
+    pub(crate) fn joinable_user_out(&self, route: Option<&UserSetupConfig>) -> Option<u64> {
+        let key = route.map(UserRouteKey::of);
+        self.user_out
+            .iter()
+            .find(|entry| {
+                entry.shared
+                    && entry.sessions.len() < MAX_SESSIONS_PER_USER_RTP
+                    && key.as_ref().is_none_or(|key| &entry.key == key)
+            })
+            .map(|entry| entry.endpoint.origin_tcid())
+    }
+
+    /// Hold an existing shared connection for `handle`.
+    pub(crate) fn join_user_out(&mut self, id: u64, handle: u64) -> io::Result<UserOutLease> {
+        let entry = self
+            .user_out_entry_mut(id)
+            .filter(|entry| entry.shared && entry.sessions.len() < MAX_SESSIONS_PER_USER_RTP)
+            .ok_or_else(|| invalid("outbound HPR user RTP cannot be joined"))?;
+        entry.sessions.insert(handle);
+        Ok(UserOutLease::Joined(id))
+    }
+
+    /// End `handle`'s hold on a connection; the last session releases it.
+    pub(crate) fn release_user_out(&mut self, id: u64, handle: u64) {
+        let Some(entry) = self.user_out_entry_mut(id) else {
+            return;
+        };
+        entry.sessions.remove(&handle);
+        if entry.sessions.is_empty() {
+            self.user_out
+                .retain(|entry| entry.endpoint.origin_tcid() != id);
+        }
+    }
+
+    pub(crate) fn user_out_count(&self) -> usize {
+        self.user_out.len()
+    }
+
+    pub(crate) fn user_out_sessions(&self, id: u64) -> usize {
+        self.user_out_entry(id)
+            .map_or(0, |entry| entry.sessions.len())
     }
 
     fn outbound_scope(&self, endpoint: &RtpOutboundEndpoint) -> Option<RtpAssociationScope> {
@@ -230,11 +356,11 @@ impl HprRtpPort {
 
     pub(crate) fn reset_route_out(&mut self) {
         self.route_setup_out = None;
-        self.user_out = None;
+        self.user_out.clear();
     }
 
-    pub(crate) fn reset_user_out(&mut self) {
-        self.user_out = None;
+    pub(crate) fn route_out_started(&self) -> bool {
+        self.route_setup_out.is_some()
     }
 
     /// Originate the reciprocal CPSVCMG RTP connection on the same EE TG.
@@ -288,38 +414,63 @@ impl HprRtpPort {
                 .map_err(endpoint_error)?;
             self.route_setup_out = Some(endpoint);
         }
-        self.send_pending_outbound_setup(ee, RtpIngressKind::RouteSetupOut, now_us)
+        self.send_pending_outbound_setup(ee, RtpIngressKind::RouteSetupOut, 0, now_us)
     }
 
-    /// Start the shared locally originated user RTP with its first BIND.
-    /// Later sessions use `send_user_out` on the established connection.
+    /// Create a locally originated user RTP connection whose setup carries
+    /// `handle`'s first BIND. `shared` connections are joined by later
+    /// sessions with the same COS and route. Send the setup with
+    /// `send_user_out_setup`.
     pub(crate) fn open_user_out(
         &mut self,
         ee: &EeLdlcEndpoint,
+        handle: u64,
         first_bind: &[u8],
         route: UserSetupConfig,
+        shared: bool,
+    ) -> io::Result<UserOutLease> {
+        self.check_link(ee)?;
+        if self.user_out.len() >= MAX_OUTBOUND_USER_RTP {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "outbound HPR user RTP limit reached",
+            ));
+        }
+        let tg = ee.tg_number().ok_or_else(|| invalid("EE TG not active"))?;
+        let id = allocate_tcid(self.bootstrap.generation.get())?;
+        let key = UserRouteKey::of(&route);
+        let mut endpoint = RtpOutboundEndpoint::new_user(self.bootstrap.clone(), tg, id, route)
+            .map_err(endpoint_error)?;
+        endpoint.prepare_setup(first_bind).map_err(endpoint_error)?;
+        self.user_out.push(OutboundUserRtp {
+            endpoint,
+            key,
+            shared,
+            sessions: BTreeSet::from([handle]),
+        });
+        Ok(UserOutLease::Opened(id))
+    }
+
+    /// Send (or retry after backpressure) the setup of connection `id`.
+    pub(crate) fn send_user_out_setup(
+        &mut self,
+        ee: &EeLdlcEndpoint,
+        id: u64,
         now_us: u64,
     ) -> io::Result<bool> {
         self.check_link(ee)?;
-        if self.user_out.is_none() {
-            let tg = ee.tg_number().ok_or_else(|| invalid("EE TG not active"))?;
-            let id = allocate_tcid(self.bootstrap.generation.get())?;
-            let mut endpoint = RtpOutboundEndpoint::new_user(self.bootstrap.clone(), tg, id, route)
-                .map_err(endpoint_error)?;
-            endpoint.prepare_setup(first_bind).map_err(endpoint_error)?;
-            self.user_out = Some(endpoint);
-        }
-        self.send_pending_outbound_setup(ee, RtpIngressKind::UserOut, now_us)
+        self.send_pending_outbound_setup(ee, RtpIngressKind::UserOut, id, now_us)
     }
 
     fn send_pending_outbound_setup(
         &mut self,
         ee: &EeLdlcEndpoint,
         kind: RtpIngressKind,
+        user: u64,
         now_us: u64,
     ) -> io::Result<bool> {
         let endpoint = self
-            .outbound_endpoint_mut(kind)
+            .outbound_endpoint_mut(kind, user)
             .ok_or_else(|| invalid("outbound HPR RTP not started"))?;
         let Some(packet) = endpoint.pending_setup_nlp().map(ToOwned::to_owned) else {
             return Ok(true);
@@ -341,7 +492,7 @@ impl HprRtpPort {
         message: &[u8],
         now_us: u64,
     ) -> io::Result<bool> {
-        self.send_outbound(ee, RtpIngressKind::CpSvcMgOut, message, now_us)
+        self.send_outbound(ee, RtpIngressKind::CpSvcMgOut, 0, message, now_us)
     }
 
     pub(crate) fn send_route_out(
@@ -350,30 +501,35 @@ impl HprRtpPort {
         message: &[u8],
         now_us: u64,
     ) -> io::Result<bool> {
-        self.send_outbound(ee, RtpIngressKind::RouteSetupOut, message, now_us)
+        self.send_outbound(ee, RtpIngressKind::RouteSetupOut, 0, message, now_us)
     }
 
     pub(crate) fn send_user_out(
         &mut self,
         ee: &EeLdlcEndpoint,
+        id: u64,
         message: &[u8],
         now_us: u64,
     ) -> io::Result<bool> {
-        self.send_outbound(ee, RtpIngressKind::UserOut, message, now_us)
+        self.send_outbound(ee, RtpIngressKind::UserOut, id, message, now_us)
     }
 
     fn send_outbound(
         &mut self,
         ee: &EeLdlcEndpoint,
         kind: RtpIngressKind,
+        user: u64,
         message: &[u8],
         now_us: u64,
     ) -> io::Result<bool> {
         self.check_link(ee)?;
         let endpoint = self
-            .outbound_endpoint_mut(kind)
+            .outbound_endpoint_mut(kind, user)
             .ok_or_else(|| invalid("outbound HPR RTP not started"))?;
         if endpoint.phase() != OutboundPhase::Active {
+            return Ok(false);
+        }
+        if !Self::drain_outbound_segments(ee, endpoint, now_us)? {
             return Ok(false);
         }
         let packet = match endpoint.prepare_message(message, now_us) {
@@ -438,21 +594,18 @@ impl HprRtpPort {
             .as_ref()
             .is_some_and(|endpoint| endpoint.origin_tcid() & !ASSIGNOR == packet.tcid)
         {
-            return self.on_outbound(ee, datagram, packet, RtpIngressKind::CpSvcMgOut);
+            return self.on_outbound(ee, datagram, packet, RtpIngressKind::CpSvcMgOut, 0);
         }
         if self
             .route_setup_out
             .as_ref()
             .is_some_and(|endpoint| endpoint.origin_tcid() & !ASSIGNOR == packet.tcid)
         {
-            return self.on_outbound(ee, datagram, packet, RtpIngressKind::RouteSetupOut);
+            return self.on_outbound(ee, datagram, packet, RtpIngressKind::RouteSetupOut, 0);
         }
-        if self
-            .user_out
-            .as_ref()
-            .is_some_and(|endpoint| endpoint.origin_tcid() & !ASSIGNOR == packet.tcid)
-        {
-            return self.on_outbound(ee, datagram, packet, RtpIngressKind::UserOut);
+        if self.user_out_entry(packet.tcid | ASSIGNOR).is_some() {
+            let id = packet.tcid | ASSIGNOR;
+            return self.on_outbound(ee, datagram, packet, RtpIngressKind::UserOut, id);
         }
         self.on_established_packet(ee, datagram, packet)
     }
@@ -494,12 +647,73 @@ impl HprRtpPort {
         Self::send_inbound_endpoint(ee, endpoint, message, now_us)
     }
 
+    /// Send the remaining segments of a message larger than one NLP.
+    /// False: the carrier or the RTP send rate holds the rest for later.
+    fn drain_outbound_segments(
+        ee: &EeLdlcEndpoint,
+        endpoint: &mut RtpOutboundEndpoint,
+        now_us: u64,
+    ) -> io::Result<bool> {
+        loop {
+            let packet = match endpoint.prepare_continuation(now_us) {
+                Ok(None) => return Ok(true),
+                Ok(Some(packet)) => packet,
+                Err(error) if send_deferred(&error) => return Ok(false),
+                Err(error) => return Err(endpoint_error(error)),
+            };
+            let port = priority_port(packet[0])?;
+            match ee.send_nlp(port, &packet) {
+                Ok(()) => endpoint
+                    .confirm_message_sent(&packet, now_us)
+                    .map_err(endpoint_error)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    endpoint
+                        .cancel_unsent_message(&packet)
+                        .map_err(endpoint_error)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn drain_inbound_segments(
+        ee: &EeLdlcEndpoint,
+        endpoint: &mut RtpInboundEndpoint,
+        now_us: u64,
+    ) -> io::Result<bool> {
+        loop {
+            let packet = match endpoint.prepare_continuation(now_us) {
+                Ok(None) => return Ok(true),
+                Ok(Some(packet)) => packet,
+                Err(error) if send_deferred(&error) => return Ok(false),
+                Err(error) => return Err(endpoint_error(error)),
+            };
+            let port = priority_port(packet[0])?;
+            match ee.send_nlp(port, &packet) {
+                Ok(()) => endpoint
+                    .confirm_message_sent(&packet, now_us)
+                    .map_err(endpoint_error)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    endpoint
+                        .cancel_unsent_message(&packet)
+                        .map_err(endpoint_error)?;
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     fn send_inbound_endpoint(
         ee: &EeLdlcEndpoint,
         endpoint: &mut RtpInboundEndpoint,
         message: &[u8],
         now_us: u64,
     ) -> io::Result<bool> {
+        if !Self::drain_inbound_segments(ee, endpoint, now_us)? {
+            return Ok(false);
+        }
         let packet = match endpoint.prepare_message(message, now_us) {
             Ok(packet) => packet,
             Err(
@@ -542,12 +756,16 @@ impl HprRtpPort {
         for endpoint in &mut self.previous_users {
             Self::tick_inbound_endpoint(ee, endpoint, now_us)?;
         }
-        for kind in [
-            RtpIngressKind::CpSvcMgOut,
-            RtpIngressKind::RouteSetupOut,
-            RtpIngressKind::UserOut,
-        ] {
-            self.tick_outbound(ee, kind, now_us)?;
+        for kind in [RtpIngressKind::CpSvcMgOut, RtpIngressKind::RouteSetupOut] {
+            self.tick_outbound(ee, kind, 0, now_us)?;
+        }
+        let users = self
+            .user_out
+            .iter()
+            .map(|entry| entry.endpoint.origin_tcid())
+            .collect::<Vec<_>>();
+        for id in users {
+            self.tick_outbound(ee, RtpIngressKind::UserOut, id, now_us)?;
         }
         Ok(())
     }
@@ -557,6 +775,9 @@ impl HprRtpPort {
         endpoint: &mut RtpInboundEndpoint,
         now_us: u64,
     ) -> io::Result<()> {
+        if endpoint.has_unsent_segments() {
+            Self::drain_inbound_segments(ee, endpoint, now_us)?;
+        }
         if let Some(status) = endpoint.pending_status_nlp().map(ToOwned::to_owned) {
             let port = priority_port(status[0])?;
             match ee.send_nlp(port, &status) {
@@ -588,9 +809,10 @@ impl HprRtpPort {
         &mut self,
         ee: &EeLdlcEndpoint,
         kind: RtpIngressKind,
+        user: u64,
         now_us: u64,
     ) -> io::Result<()> {
-        let Some(endpoint) = self.outbound_endpoint_mut(kind) else {
+        let Some(endpoint) = self.outbound_endpoint_mut(kind, user) else {
             return Ok(());
         };
         let port = 12004 - u16::from(endpoint.priority());
@@ -620,6 +842,9 @@ impl HprRtpPort {
         if endpoint.phase() != OutboundPhase::Active {
             return Ok(());
         }
+        if endpoint.has_unsent_segments() {
+            Self::drain_outbound_segments(ee, endpoint, now_us)?;
+        }
         let packet = if let Some(pending) = endpoint.pending_retransmission_nlp() {
             pending.to_vec()
         } else if let Some(due) = endpoint.retransmit_due(now_us).map_err(endpoint_error)? {
@@ -643,9 +868,10 @@ impl HprRtpPort {
         datagram: &Datagram,
         packet: RtpPacket<'_>,
         kind: RtpIngressKind,
+        user: u64,
     ) -> io::Result<Vec<RtpIngress>> {
         let endpoint = self
-            .outbound_endpoint_mut(kind)
+            .outbound_endpoint_mut(kind, user)
             .ok_or_else(|| invalid("unknown outbound HPR RTP connection"))?;
         let priority = endpoint.priority();
         if datagram.port != 12004 - u16::from(priority) || (packet.nhdr[0] >> 1) & 3 != priority {
@@ -1025,11 +1251,18 @@ impl HprRtpPort {
         }
     }
 
-    fn outbound_endpoint_mut(&mut self, kind: RtpIngressKind) -> Option<&mut RtpOutboundEndpoint> {
+    /// `user` selects the outbound user connection by origin TCID.
+    fn outbound_endpoint_mut(
+        &mut self,
+        kind: RtpIngressKind,
+        user: u64,
+    ) -> Option<&mut RtpOutboundEndpoint> {
         match kind {
             RtpIngressKind::RouteSetupOut => self.route_setup_out.as_mut(),
             RtpIngressKind::CpSvcMgOut => self.cp_svc_mg_out.as_mut(),
-            RtpIngressKind::UserOut => self.user_out.as_mut(),
+            RtpIngressKind::UserOut => self
+                .user_out_entry_mut(user)
+                .map(|entry| &mut entry.endpoint),
             _ => None,
         }
     }
@@ -1044,6 +1277,18 @@ impl HprRtpPort {
             RtpIngressKind::User => &mut self.user,
         }
     }
+}
+
+/// Send errors that only defer a message: the RTP send rate or window.
+fn send_deferred(error: &EndpointError) -> bool {
+    matches!(
+        error,
+        EndpointError::RateLimited
+            | EndpointError::Send(
+                router_core::hpr_rtp_send::SendError::BufferFull
+                    | router_core::hpr_rtp_send::SendError::TooManyPackets,
+            )
+    )
 }
 
 fn allocate_tcid(generation: u64) -> io::Result<u64> {
@@ -1333,24 +1578,34 @@ mod tests {
     #[test]
     fn outbound_user_priority_rejects_wrong_ee_udp_port() {
         let mut port = HprRtpPort::new(bootstrap());
-        port.user_out = Some(
-            RtpOutboundEndpoint::new_user(
-                port.bootstrap.clone(),
-                1,
-                ASSIGNOR | 8,
-                UserSetupConfig {
-                    local_nce_label: vec![0xb0, 1],
-                    local_nce_instance: [0, 0, 0, 9],
-                    peer_nce_label: vec![0xb4, 2],
-                    peer_nce_instance: [0, 0, 0, 10],
-                    peer_link_label: vec![0x80, 2],
-                    cos_tpf: vec![4, 0x2c, 1, 0],
-                    target_lu: "SOLNET.APP".into(),
-                    maximum_packet_size: 1461,
-                },
-            )
-            .unwrap(),
-        );
+        let endpoint = RtpOutboundEndpoint::new_user(
+            port.bootstrap.clone(),
+            1,
+            ASSIGNOR | 8,
+            UserSetupConfig {
+                local_nce_label: vec![0xb0, 1],
+                local_nce_instance: [0, 0, 0, 9],
+                peer_nce_label: vec![0xb4, 2],
+                peer_nce_instance: [0, 0, 0, 10],
+                peer_link_label: vec![0x80, 2],
+                cos_tpf: vec![4, 0x2c, 1, 0],
+                target_lu: "SOLNET.APP".into(),
+                maximum_packet_size: 1461,
+            },
+        )
+        .unwrap();
+        port.user_out.push(OutboundUserRtp {
+            key: UserRouteKey {
+                cos_tpf: vec![4, 0x2c, 1, 0],
+                peer_nce_label: vec![0xb4, 2],
+                peer_nce_instance: [0, 0, 0, 10],
+                peer_link_label: vec![0x80, 2],
+                maximum_packet_size: 1461,
+            },
+            endpoint,
+            shared: true,
+            sessions: BTreeSet::from([1]),
+        });
         let ee = EeLdlcEndpoint::bind_dynamic(
             IpAddr::V4(Ipv4Addr::new(127, 84, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(127, 84, 0, 2)),
@@ -1367,9 +1622,15 @@ mod tests {
         let wrong_port = Datagram::decode(12001, ui).unwrap();
         let packet = RtpPacket::parse(&nlp).unwrap();
         assert!(port
-            .on_outbound(&ee, &wrong_port, packet, RtpIngressKind::UserOut)
+            .on_outbound(
+                &ee,
+                &wrong_port,
+                packet,
+                RtpIngressKind::UserOut,
+                ASSIGNOR | 8
+            )
             .is_err());
-        assert_eq!(port.user_out.as_ref().unwrap().phase(), OutboundPhase::Idle);
+        assert_eq!(port.user_out[0].endpoint.phase(), OutboundPhase::Idle);
     }
 
     #[test]

@@ -1011,3 +1011,145 @@ mod tests {
         assert!(endpoint.retry_at.is_none());
     }
 }
+
+/// A pair of active EE endpoints for tests that script an HPR peer: the
+/// router's (`local_ip`, CP SOLNET.SNAA, secondary as built for real
+/// links) and the scripted peer's (`peer_ip`, CP SOLNET.SNAB, primary). The
+/// XID exchange is fed to each endpoint directly; afterwards both exchange
+/// NLPs and LDLC TEST over real UDP sockets.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use router_core::{
+        hpr_cv61::{ArbMode, ControlFlowsTower},
+        hpr_setmode::XidDone,
+        hpr_xid_leg::local_ee_tg_descriptor,
+        xid3::{ControlVector, Xid3},
+    };
+
+    fn peer_xid(negotiation: bool) -> Vec<u8> {
+        let mut fixed = [0u8; 29];
+        fixed[2..6].copy_from_slice(&[0xff, 0xf0, 0, 2]);
+        fixed[9] = if negotiation { 0x04 } else { 0x08 };
+        fixed[12] = 0x80;
+        fixed[16] = 1;
+        fixed[19] = 0x10; // Primary, as the IBM i side of the lab link.
+        fixed[21..23].copy_from_slice(&1461u16.to_be_bytes());
+        fixed[27] = 7;
+        let mut vectors = vec![
+            ControlVector {
+                key: 0x0e,
+                data: vec![
+                    0xf4, 0xe2, 0xd6, 0xd3, 0xd5, 0xc5, 0xe3, 0x4b, 0xe2, 0xd5, 0xc1, 0xc2,
+                ],
+            },
+            local_ee_tg_descriptor(1),
+        ];
+        if negotiation {
+            vectors.push(ControlVector {
+                key: 0x61,
+                data: [
+                    vec![0xf8, 0, 2, 0x80, 2, 3, 0x80, 4],
+                    vec![
+                        0x17, 0x81, 0x05, 0xb5, 0, 0, 0xea, 0x60, 0x10, 0, 0, 0, 4, 0, 0, 0, 4, 2,
+                        0xa4, 0, 2, 0xa5, 0,
+                    ],
+                ]
+                .concat(),
+            });
+        }
+        Xid3::from_parts(fixed, vectors).unwrap().encode().unwrap()
+    }
+
+    fn router_tower() -> ControlFlowsTower {
+        let mut tower = ControlFlowsTower::decode(&[
+            0x17, 0x81, 0x05, 0xb5, 0, 0, 0xea, 0x60, 0x10, 0, 0, 0, 4, 0, 0, 0, 4, 2, 0xa4, 0, 2,
+            0xa5, 0,
+        ])
+        .unwrap();
+        tower.path_switch_time_ms = 0;
+        tower.arb_mode = ArbMode::Base;
+        tower
+    }
+
+    fn control(information: &[u8], command: u8) -> Datagram {
+        let mut bytes = vec![4, 4, command];
+        bytes.extend_from_slice(information);
+        Datagram::decode(CONTROL_PORT, bytes).unwrap()
+    }
+
+    fn negotiate(endpoint: &mut EeLdlcEndpoint, pre: &[u8], np: &[u8], now: Instant) {
+        for information in [&[][..], pre, np] {
+            endpoint.process(control(information, 0xaf), now).unwrap();
+        }
+    }
+
+    /// The secondary answers the primary's XID_DONE request.
+    fn activate_secondary(endpoint: &mut EeLdlcEndpoint, pre: &[u8], np: &[u8], now: Instant) {
+        negotiate(endpoint, pre, np, now);
+        let done = [vec![4, 4, 3], XidDone::Request.encode().to_vec()].concat();
+        endpoint
+            .process(Datagram::decode(CONTROL_PORT, done).unwrap(), now)
+            .unwrap();
+        assert_eq!(endpoint.phase(), Phase::Active);
+    }
+
+    /// The primary sent XID_DONE request and received the response.
+    fn activate_primary(endpoint: &mut EeLdlcEndpoint, pre: &[u8], np: &[u8], now: Instant) {
+        negotiate(endpoint, pre, np, now);
+        endpoint
+            .activation
+            .observe_xid_done(Side::Local, &XidDone::Request.encode())
+            .unwrap();
+        endpoint
+            .activation
+            .observe_xid_done(Side::Remote, &XidDone::Response.encode())
+            .unwrap();
+        endpoint.next_live = Some(now + LIVE_INTERVAL);
+        assert_eq!(endpoint.phase(), Phase::Active);
+    }
+
+    /// Returns (router, peer). Stale XID answers each endpoint sent toward
+    /// the other during activation are drained.
+    pub(crate) fn active_pair(
+        local_ip: IpAddr,
+        peer_ip: IpAddr,
+    ) -> (EeLdlcEndpoint, EeLdlcEndpoint) {
+        let local: QualifiedName = "SOLNET.SNAA".parse().unwrap();
+        let peer: QualifiedName = "SOLNET.SNAB".parse().unwrap();
+        let router_xids = LocalEeXids::build(
+            &local,
+            &peer,
+            [0xff, 0xf1, 0x23, 0x45],
+            1,
+            [0x80, 2],
+            &router_tower(),
+            true,
+        )
+        .unwrap();
+        let peer_xids = LocalEeXids {
+            prenegotiation: peer_xid(false),
+            negotiation: peer_xid(true),
+            expected_peer_cp: None,
+        };
+        let (router_pre, router_np) = (
+            router_xids.prenegotiation.clone(),
+            router_xids.negotiation.clone(),
+        );
+        let now = Instant::now();
+        let mut router = EeLdlcEndpoint::bind(local_ip, peer_ip, router_xids).unwrap();
+        let mut scripted = EeLdlcEndpoint::bind(peer_ip, local_ip, peer_xids).unwrap();
+        let mut peer_pre = peer_xid(false);
+        peer_pre[2..6].fill(0); // V5R4 assigns its node ID in a later NP XID.
+        activate_secondary(&mut router, &peer_pre, &peer_xid(true), now);
+        activate_primary(&mut scripted, &router_pre, &router_np, now);
+        for endpoint in [&mut router, &mut scripted] {
+            for _ in 0..64 {
+                if let Ok(None) = endpoint.sockets.receive() {
+                    break;
+                }
+            }
+        }
+        (router, scripted)
+    }
+}

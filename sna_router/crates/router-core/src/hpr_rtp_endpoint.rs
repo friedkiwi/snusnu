@@ -228,6 +228,10 @@ pub struct RtpInboundEndpoint {
     sent_setup_reply: Option<Vec<u8>>,
     pending_setup_reply: Option<Vec<u8>>,
     pending_data: Option<Vec<u8>>,
+    /// The rest of a message larger than one NLP, after the segments sent.
+    send_tail: Option<Vec<u8>>,
+    /// The tail that `pending_data`, once confirmed, leaves to send.
+    pending_tail: Option<Vec<u8>>,
     pending_status: Option<Vec<u8>>,
     pending_retransmission: Option<Vec<u8>>,
     pending_messages: Vec<Vec<u8>>,
@@ -284,6 +288,8 @@ impl RtpInboundEndpoint {
             sent_setup_reply: None,
             pending_setup_reply: None,
             pending_data: None,
+            send_tail: None,
+            pending_tail: None,
             pending_status: None,
             pending_retransmission: None,
             pending_messages: Vec::new(),
@@ -710,13 +716,47 @@ impl RtpInboundEndpoint {
         {
             return Err(EndpointError::WrongPhase);
         }
-        self.arb.unwrap().check_send_time(now_us)?;
-        let include_cie = self.phase == EndpointPhase::AwaitPeerStatus;
-        if message.is_empty()
-            || message.len() + 38 + if include_cie { 12 } else { 0 } > self.config.max_nlp_bytes
-        {
+        if self.send_tail.is_some() {
+            // The previous message is still going out segment by segment.
+            return Err(EndpointError::RateLimited);
+        }
+        if message.is_empty() || message.len() > self.config.max_message_bytes {
             return Err(EndpointError::TooLarge);
         }
+        self.prepare_segment(message, true, now_us)
+    }
+
+    /// The next segment of a message larger than one NLP, if any is left.
+    /// Send and confirm (or cancel) it like a `prepare_message` result.
+    pub fn prepare_continuation(&mut self, now_us: u64) -> Result<Option<Vec<u8>>, EndpointError> {
+        if self.pending_data.is_some() {
+            return Err(EndpointError::WrongPhase);
+        }
+        let Some(tail) = self.send_tail.clone() else {
+            return Ok(None);
+        };
+        self.prepare_segment(&tail, false, now_us).map(Some)
+    }
+
+    pub fn has_unsent_segments(&self) -> bool {
+        self.send_tail.is_some()
+    }
+
+    fn prepare_segment(
+        &mut self,
+        remaining: &[u8],
+        start: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError> {
+        self.arb.unwrap().check_send_time(now_us)?;
+        let include_cie = self.phase == EndpointPhase::AwaitPeerStatus;
+        let room = self
+            .config
+            .max_nlp_bytes
+            .checked_sub(DATA_NLP_OVERHEAD + if include_cie { 12 } else { 0 })
+            .filter(|room| *room > 0)
+            .ok_or(EndpointError::TooLarge)?;
+        let (segment, rest) = remaining.split_at(remaining.len().min(room));
         let tcid = self.origin_tcid.unwrap() & !ASSIGNOR;
         let bsn = self.send.as_ref().unwrap().next_bsn();
         let measurement_us = self
@@ -731,7 +771,8 @@ impl RtpInboundEndpoint {
             tcid,
             &self.config.path,
             bsn,
-            message,
+            data_flags(start, rest.is_empty()),
+            segment,
             measurement_us,
             include_cie.then_some(self.config.assigned_tcid),
         )?;
@@ -746,6 +787,7 @@ impl RtpInboundEndpoint {
             )
             .map_err(EndpointError::Send)?;
         self.pending_data = Some(nlp.clone());
+        self.pending_tail = (!rest.is_empty()).then(|| rest.to_vec());
         Ok(nlp)
     }
 
@@ -764,6 +806,7 @@ impl RtpInboundEndpoint {
             .map_err(EndpointError::Send)?;
         self.arb.as_mut().unwrap().sent(now_us, nlp.len())?;
         self.pending_data = None;
+        self.send_tail = self.pending_tail.take();
         Ok(())
     }
 
@@ -773,6 +816,7 @@ impl RtpInboundEndpoint {
         if self.pending_data.as_deref() != Some(nlp) {
             return Err(EndpointError::InvalidTransmittedPacket);
         }
+        self.pending_tail = None;
         self.pending_data = None;
         Ok(())
     }
@@ -844,6 +888,8 @@ impl RtpInboundEndpoint {
         self.sent_setup_reply = None;
         self.source_nce_id = None;
         self.pending_data = None;
+        self.send_tail = None;
+        self.pending_tail = None;
         self.pending_status = None;
         self.pending_retransmission = None;
         self.receive = None;
@@ -854,10 +900,21 @@ impl RtpInboundEndpoint {
     }
 }
 
+/// Bytes of a data NLP around its payload without CIE: NHDR (with a
+/// two-byte ANR label), THDR and the ARB segment.
+pub(crate) const DATA_NLP_OVERHEAD: usize = 38;
+
+/// THDR byte 8 of a data NLP: start and end of message, and a request for
+/// a prompt STATUS on every segment.
+pub(crate) fn data_flags(start: bool, end: bool) -> u8 {
+    0x0c | if start { 0x20 } else { 0 } | if end { 0x10 } else { 0 }
+}
+
 pub(crate) fn encode_data_nlp(
     tcid: u64,
     path: &EndpointPath,
     bsn: u32,
+    flags: u8,
     message: &[u8],
     measurement_us: u32,
     cie_tcid: Option<u64>,
@@ -869,10 +926,11 @@ pub(crate) fn encode_data_nlp(
     nlp.extend_from_slice(&path.peer_anr_label);
     nlp.extend_from_slice(&[0xff, 0]);
     nlp.extend_from_slice(&tcid.to_be_bytes());
-    // Request prompt STATUS for every complete data message. The V5R4 peer
-    // otherwise returns only an ARB Rate Reply, which does not acknowledge
-    // our send window; a second CP response then retransmits indefinitely.
-    nlp.extend_from_slice(&[0x3c, 4]);
+    // Request prompt STATUS for every data NLP (`data_flags`). The V5R4
+    // peer otherwise returns only an ARB Rate Reply, which does not
+    // acknowledge our send window; a second CP response then retransmits
+    // indefinitely.
+    nlp.extend_from_slice(&[flags, 4]);
     nlp.extend_from_slice(&(8u16 + if cie_tcid.is_some() { 3 } else { 0 }).to_be_bytes());
     nlp.extend_from_slice(&(message.len() as u32).to_be_bytes());
     nlp.extend_from_slice(&bsn.to_be_bytes());

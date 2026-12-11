@@ -394,11 +394,20 @@ sessions = "hop_local"
 ```
 
 Sessions between an EE peer and a local LLC or MPTN attachment keep
-hop-local pacing either way. The router carries one concentrator-started
-session toward an EE peer at a time: further opens are refused as busy
-while it lasts, so the 5494 controller's concurrent SNASVCMG and `QRMTWSC`
-sessions cannot both run over EE yet. Sessions the EE peer starts are not
-limited this way.
+hop-local pacing either way.
+
+Several concentrator-started sessions can run toward an EE peer at once,
+such as the 5494 controller's SNASVCMG and `QRMTWSC` sessions. As in native
+HPR, sessions with the same class of service over the same route share one
+RTP connection: the first BIND sets it up, later BINDs are sent on it
+without a new RouteSetup, and a session with a different class of service
+or route gets its own connection. Each session ends on its own, by UNBIND
+or a reset of its circuit, and the router releases the RTP connection when
+its last session ends. Sessions the EE peer starts run on the peer's own
+RTP connections. With `sessions = "hop_local"`, only one concentrator-started
+session at a time is accepted, because each one opens its own SNASVCMG
+exchange first. Up to 32 concentrator-started sessions can be open per EE
+link; further opens are refused as busy.
 
 ## Experimental HPR LAN to HPR/IP media route
 

@@ -5,7 +5,8 @@ use crate::{
     hpr_control_bootstrap::HprControlBootstrap,
     hpr_rtp::{RtpOptionalSegment, RtpPacket},
     hpr_rtp_endpoint::{
-        encode_data_nlp, encode_status_nlp, BaseArb, EndpointError, EndpointPath, EndpointReceive,
+        data_flags, encode_data_nlp, encode_status_nlp, BaseArb, EndpointError, EndpointPath,
+        EndpointReceive, DATA_NLP_OVERHEAD,
     },
     hpr_rtp_message::OrderedMessageAssembler,
     hpr_rtp_outbound_setup::{
@@ -49,6 +50,10 @@ pub struct RtpOutboundEndpoint {
     pending_status: Option<Vec<u8>>,
     sent_initial_status: Option<Vec<u8>>,
     pending_data: Option<Vec<u8>>,
+    /// The rest of a message larger than one NLP, after the segments sent.
+    send_tail: Option<Vec<u8>>,
+    /// The tail that `pending_data`, once confirmed, leaves to send.
+    pending_tail: Option<Vec<u8>>,
     pending_retransmission: Option<Vec<u8>>,
     pre_status_nlps: Vec<Vec<u8>>,
     receive: Option<ReliableReceiveWindow>,
@@ -105,6 +110,8 @@ impl RtpOutboundEndpoint {
             pending_status: None,
             sent_initial_status: None,
             pending_data: None,
+            send_tail: None,
+            pending_tail: None,
             pending_retransmission: None,
             pre_status_nlps: Vec::new(),
             receive: None,
@@ -558,15 +565,51 @@ impl RtpOutboundEndpoint {
         if self.phase != OutboundPhase::Active || self.pending_data.is_some() {
             return Err(EndpointError::WrongPhase);
         }
-        self.arb.unwrap().check_send_time(now_us)?;
-        if message.is_empty() || message.len() + 38 > self.max_nlp_bytes {
+        if self.send_tail.is_some() {
+            // The previous message is still going out segment by segment.
+            return Err(EndpointError::RateLimited);
+        }
+        if message.is_empty() || message.len() > MAX_MESSAGE {
             return Err(EndpointError::TooLarge);
         }
+        self.prepare_segment(message, true, now_us)
+    }
+
+    /// The next segment of a message larger than one NLP, if any is left.
+    /// Send and confirm (or cancel) it like a `prepare_message` result.
+    pub fn prepare_continuation(&mut self, now_us: u64) -> Result<Option<Vec<u8>>, EndpointError> {
+        if self.pending_data.is_some() {
+            return Err(EndpointError::WrongPhase);
+        }
+        let Some(tail) = self.send_tail.clone() else {
+            return Ok(None);
+        };
+        self.prepare_segment(&tail, false, now_us).map(Some)
+    }
+
+    pub fn has_unsent_segments(&self) -> bool {
+        self.send_tail.is_some()
+    }
+
+    fn prepare_segment(
+        &mut self,
+        remaining: &[u8],
+        start: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError> {
+        self.arb.unwrap().check_send_time(now_us)?;
+        let room = self
+            .max_nlp_bytes
+            .checked_sub(DATA_NLP_OVERHEAD)
+            .filter(|room| *room > 0)
+            .ok_or(EndpointError::TooLarge)?;
+        let (segment, rest) = remaining.split_at(remaining.len().min(room));
         let nlp = encode_data_nlp(
             self.peer_tcid.unwrap(),
             &self.path,
             self.send.as_ref().unwrap().next_bsn(),
-            message,
+            data_flags(start, rest.is_empty()),
+            segment,
             self.arb.unwrap().measurement_us(now_us),
             None,
         )?;
@@ -581,6 +624,7 @@ impl RtpOutboundEndpoint {
             )
             .map_err(EndpointError::Send)?;
         self.pending_data = Some(nlp.clone());
+        self.pending_tail = (!rest.is_empty()).then(|| rest.to_vec());
         Ok(nlp)
     }
 
@@ -588,6 +632,7 @@ impl RtpOutboundEndpoint {
         if self.pending_data.as_deref() != Some(nlp) {
             return Err(EndpointError::InvalidTransmittedPacket);
         }
+        self.pending_tail = None;
         self.pending_data = None;
         Ok(())
     }
@@ -606,6 +651,7 @@ impl RtpOutboundEndpoint {
             )
             .map_err(EndpointError::Send)?;
         self.arb.as_mut().unwrap().sent(now_us, nlp.len())?;
+        self.send_tail = self.pending_tail.take();
         self.pending_data = None;
         Ok(())
     }
@@ -839,11 +885,42 @@ mod tests {
         .unwrap();
         let status = endpoint.prepare_reply_status(&reply).unwrap();
         endpoint.confirm_status_sent(&status).unwrap();
+        // A message above the route's packet cap goes out in segments, each
+        // within the cap: SOM first, EOM last, contiguous sequence numbers.
+        let message = (0..1200u32).map(|i| i as u8).collect::<Vec<_>>();
+        let mut now = 20_000;
+        let first = endpoint.prepare_message(&message, now).unwrap();
+        endpoint.confirm_message_sent(&first, now).unwrap();
+        assert!(endpoint.has_unsent_segments());
         assert_eq!(
-            endpoint.prepare_message(&[0; 500], 20_000),
-            Err(EndpointError::TooLarge)
+            endpoint.prepare_message(&[0; 32], now),
+            Err(EndpointError::RateLimited)
         );
-        assert!(endpoint.prepare_message(&[0; 32], 20_000).is_ok());
+        let mut segments = vec![first];
+        while endpoint.has_unsent_segments() {
+            now += 1_000_000;
+            let next = endpoint.prepare_continuation(now).unwrap().unwrap();
+            endpoint.confirm_message_sent(&next, now).unwrap();
+            segments.push(next);
+        }
+        assert!(segments.len() >= 3);
+        let mut joined = Vec::new();
+        let mut next_bsn = None;
+        for (index, nlp) in segments.iter().enumerate() {
+            assert!(nlp.len() <= 512);
+            let packet = RtpPacket::parse(nlp).unwrap();
+            assert_eq!(packet.start_of_message, index == 0);
+            assert_eq!(packet.end_of_message, index == segments.len() - 1);
+            if let Some(expected) = next_bsn {
+                assert_eq!(packet.byte_sequence_number, expected);
+            }
+            next_bsn = Some(packet.next_byte_sequence_number());
+            joined.extend_from_slice(packet.data);
+        }
+        assert_eq!(joined, message);
+        assert_eq!(endpoint.prepare_continuation(now), Ok(None));
+        now += 1_000_000;
+        assert!(endpoint.prepare_message(&[0; 32], now).is_ok());
     }
 
     fn peer_data(data: &[u8]) -> Vec<u8> {

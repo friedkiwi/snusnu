@@ -1,0 +1,1155 @@
+//! A scripted HPR peer driving the EE runtime with NLPs over UDP.
+//!
+//! The peer plays the IBM i side of the lab link: it activates the EE link
+//! by XID, opens its CP-CP session and answers the router's, answers
+//! RouteSetup, accepts the router's user RTP connections and opens its own.
+//! It runs the same router-core RTP, RouteSetup and session-address code
+//! as the router, mirrored, so every NLP crosses real UDP sockets and is
+//! validated by the router's switching-path, TCID and FID5 checks. The
+//! concentrator is the fake from `test_concentrator`.
+//!
+//! Packet shapes (CP BIND, capabilities, IPM, RSP(BIND) with CV X'62')
+//! follow the V5R4 captures used by the HPR unit tests (docs/ee-lab.md,
+//! docs/ee-aping-lab.md).
+
+use std::{
+    collections::VecDeque,
+    net::IpAddr,
+    thread,
+    time::{Duration, Instant},
+};
+
+use router_core::{
+    hpr_control_bootstrap::{encode_network_name_component, HprControlBootstrap},
+    hpr_fid5::{encode_whole_biu, Fid5WholeBiu},
+    hpr_route_setup_initiator::{DirectLinkMetrics, DirectRouteSetupInitiator},
+    hpr_route_setup_reply::ReverseLinkMetrics,
+    hpr_route_setup_service::DirectRouteSetupService,
+    hpr_rtp_outbound_setup::UserSetupConfig,
+    hpr_session_adapter::{HprSessionAdapter, HprSessionRole},
+    hpr_session_address::RtpAssociationScope,
+    session::{Flow, QualifiedName, SessionEvent, SessionUnit},
+};
+use transport_ws::wire::{self, session_event::Event as WireEvent};
+
+use super::*;
+use crate::{
+    config::{EeConfig, EeSessionMode},
+    ee_ldlc_endpoint::{test_support::active_pair, EeLdlcEndpoint},
+    hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind, UserOutLease},
+    remote::AutoWsHub,
+    test_concentrator::{name, Command, FakeConcentrator, Seen, PEER_NET_LU, WAIT},
+};
+
+const ASSIGNOR: u64 = 1 << 63;
+const ADDRESS: u64 = (1 << 62) - 1;
+const ROUTER_CP: &str = "SOLNET.SNAA";
+const PEER_CP: &str = "SOLNET.SNAB";
+/// The IBM i LU the concentrator's 5494 sessions bind to.
+const PEER_LU: &str = "SOLNET.SNAB";
+const SERVICE_LU: &str = "SNUSNU.SVC";
+const CPSVCMG: [u8; 7] = [0xc3, 0xd7, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
+
+fn q(value: &str) -> QualifiedName {
+    value.parse().unwrap()
+}
+
+fn ebcdic_name(value: &str) -> Vec<u8> {
+    let name = q(value);
+    let mut bytes = encode_network_name_component(&name.netid).unwrap();
+    bytes.push(0x4b);
+    bytes.extend_from_slice(&encode_network_name_component(&name.name).unwrap());
+    bytes
+}
+
+fn ebcdic_mode(mode: &str) -> Vec<u8> {
+    encode_network_name_component(mode).unwrap()
+}
+
+/// An LU 6.2 BIND request (reduced: SNF, RH, RU). `pacing` sets RU bytes
+/// 8, 9, 12 and 13 (secondary and primary send/receive windows).
+fn bind(plu: &str, slu: &str, mode: &str, pacing: [u8; 4]) -> SessionUnit {
+    let mut ru = vec![0; 27];
+    ru[..4].copy_from_slice(&[0x31, 0, 0x13, 7]);
+    ru[4..8].copy_from_slice(&[0xb0, 0xb0, 0x51, 0x33]);
+    ru[8] = pacing[0];
+    ru[9] = pacing[1];
+    // Maximum RU sizes 13 * 2^7 = 1664 bytes both ways.
+    ru[10] = 0xd7;
+    ru[11] = 0xd7;
+    ru[12] = pacing[2];
+    ru[13] = pacing[3];
+    ru[14..16].copy_from_slice(&[6, 2]);
+    let plu = ebcdic_name(plu);
+    ru.push(plu.len() as u8);
+    ru.extend_from_slice(&plu);
+    let mode = ebcdic_mode(mode);
+    ru.extend_from_slice(&[3 + mode.len() as u8, 0, 1 + mode.len() as u8, 2]);
+    ru.extend_from_slice(&mode);
+    ru.push(0); // URC.
+    let slu = ebcdic_name(slu);
+    ru.push(slu.len() as u8);
+    ru.extend_from_slice(&slu);
+    let mut reduced = vec![0, 0, 0x6b, 0x80, 0];
+    reduced.extend_from_slice(&ru);
+    SessionUnit::from_reduced(&reduced).unwrap()
+}
+
+/// A positive RSP(BIND) without CV X'62': the SLU adapter adds it.
+fn bind_response(pacing: [u8; 4]) -> SessionUnit {
+    let mut ru = vec![0; 29];
+    ru[0] = 0x31;
+    ru[2..4].copy_from_slice(&[0x13, 7]);
+    ru[8] = pacing[0];
+    ru[9] = pacing[1];
+    ru[12] = pacing[2];
+    ru[13] = pacing[3];
+    ru[14..16].copy_from_slice(&[6, 2]);
+    ru.extend_from_slice(&[0, 0]);
+    let mut reduced = vec![0, 0, 0xeb, 0x80, 0];
+    reduced.extend_from_slice(&ru);
+    SessionUnit::from_reduced(&reduced).unwrap()
+}
+
+const FIXED_OFFER: [u8; 4] = [3, 3, 3, 3];
+const FIXED_REPLY: [u8; 4] = [3, 1, 0x81, 3];
+const ADAPTIVE_OFFER: [u8; 4] = [7, 0x87, 0x87, 7];
+const ADAPTIVE_REPLY: [u8; 4] = [7, 0x87, 0x87, 7];
+
+fn unit(reduced: &[u8]) -> SessionUnit {
+    SessionUnit::from_reduced(reduced).unwrap()
+}
+
+/// A data unit: SNF, RH (FMD, BC/EC, DR1, optionally pacing indicator), RU.
+fn data(snf: u16, paced: bool, ru: &[u8]) -> SessionUnit {
+    let mut reduced = snf.to_be_bytes().to_vec();
+    reduced.extend_from_slice(&[0x03, if paced { 0x81 } else { 0x80 }, 0]);
+    reduced.extend_from_slice(ru);
+    unit(&reduced)
+}
+
+fn wire_bind(unit: &SessionUnit) -> WireEvent {
+    WireEvent::BindRequest(unit.as_reduced().to_vec())
+}
+
+fn wire_info(unit: &SessionUnit, expedited: bool) -> WireEvent {
+    WireEvent::Information(wire::SessionInformation {
+        reduced_unit: unit.as_reduced().to_vec(),
+        expedited,
+    })
+}
+
+fn wire_credit() -> WireEvent {
+    WireEvent::PacingCredit(wire::SessionPacingCredit {
+        normal: 1,
+        expedited: 0,
+    })
+}
+
+/// Where a peer session sends: on a router-originated connection (the peer
+/// answered its setup) or on one the peer originated.
+#[derive(Clone, Copy, Debug)]
+enum PeerPath {
+    Inbound(RtpAssociationScope),
+    Outbound(u64),
+}
+
+struct PeerSession {
+    adapter: HprSessionAdapter,
+    path: PeerPath,
+    local_sa: u64,
+    events: VecDeque<SessionEvent>,
+}
+
+/// The scripted IBM i side.
+struct Peer {
+    link: EeLdlcEndpoint,
+    rtp: HprRtpPort,
+    bootstrap: HprControlBootstrap,
+    started: Instant,
+    /// CP-CP and RouteSetup messages, in arrival order.
+    control: VecDeque<RtpIngress>,
+    sessions: Vec<PeerSession>,
+    route_service: Option<DirectRouteSetupService>,
+    route_requests: usize,
+    next_sa: u64,
+    /// Units for a session the script has not created yet (a BIND).
+    unclaimed: VecDeque<RtpIngress>,
+    /// Messages waiting for RTP send capacity, in order.
+    outbox: VecDeque<(Target, Vec<u8>)>,
+    alive: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Control(RtpIngressKind),
+    Session(PeerPath),
+}
+
+impl Peer {
+    fn now_us(&self) -> u64 {
+        self.started.elapsed().as_micros() as u64
+    }
+
+    fn poll(&mut self) {
+        if !self.alive {
+            return;
+        }
+        let now = Instant::now();
+        let now_us = self.now_us();
+        for _ in 0..64 {
+            let Some(datagram) = self.link.poll(now).unwrap() else {
+                break;
+            };
+            let messages = self
+                .rtp
+                .on_ee_ui(&self.link, &datagram, now_us, |_| true)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "peer rejected an NLP of {} bytes on port {}: {error}",
+                        datagram.payload.len(),
+                        datagram.port
+                    )
+                });
+            for message in messages {
+                self.dispatch(message);
+            }
+        }
+        self.link.tick(now).unwrap();
+        self.rtp.tick(&self.link, now_us).unwrap();
+        self.flush();
+    }
+
+    /// Send queued messages while RTP accepts them (its send rate and
+    /// window apply as on the router).
+    fn flush(&mut self) {
+        while let Some((target, message)) = self.outbox.front() {
+            let now_us = self.now_us();
+            let sent = match *target {
+                Target::Control(RtpIngressKind::CpSvcMgOut) => {
+                    self.rtp.send_cp(&self.link, message, now_us)
+                }
+                Target::Control(RtpIngressKind::RouteSetupOut) => {
+                    self.rtp.send_route_out(&self.link, message, now_us)
+                }
+                Target::Control(kind) => self.rtp.send(&self.link, kind, message, now_us),
+                Target::Session(PeerPath::Inbound(scope)) => self
+                    .rtp
+                    .send_user_on_scope(&self.link, scope, message, now_us),
+                Target::Session(PeerPath::Outbound(id)) => {
+                    self.rtp.send_user_out(&self.link, id, message, now_us)
+                }
+            };
+            if !sent.unwrap() {
+                break;
+            }
+            self.outbox.pop_front();
+        }
+    }
+
+    fn dispatch(&mut self, message: RtpIngress) {
+        match message.kind {
+            RtpIngressKind::User | RtpIngressKind::UserOut => {
+                let sa = u64::from_be_bytes(
+                    Fid5WholeBiu::parse_complete(&message.bytes)
+                        .unwrap()
+                        .session_address,
+                );
+                let owner = self
+                    .sessions
+                    .iter_mut()
+                    .find(|session| sa & ASSIGNOR == 0 && session.local_sa & ADDRESS == sa);
+                match owner {
+                    Some(session) => {
+                        let ingress = session
+                            .adapter
+                            .ingest_verified(message.observation, &message.bytes)
+                            .unwrap();
+                        session.events.extend(ingress.event);
+                        session.events.extend(ingress.extra_credit);
+                    }
+                    None => self.unclaimed.push_back(message),
+                }
+            }
+            _ => self.control.push_back(message),
+        }
+    }
+
+    fn send_control(&mut self, kind: RtpIngressKind, message: &[u8]) {
+        self.outbox
+            .push_back((Target::Control(kind), message.to_vec()));
+        self.flush();
+    }
+
+    fn send_session(&mut self, index: usize, event: SessionEvent) {
+        let session = &mut self.sessions[index];
+        let Some(egress) = session.adapter.encode_event(event).unwrap() else {
+            return;
+        };
+        self.outbox
+            .push_back((Target::Session(session.path), egress.message));
+        self.flush();
+    }
+
+    fn allocate_sa(&mut self) -> u64 {
+        self.next_sa += 1;
+        ASSIGNOR | self.next_sa
+    }
+}
+
+struct Harness {
+    server: FakeConcentrator,
+    hub: AutoWsHub,
+    router: EeLdlcEndpoint,
+    runtime: Option<DirectHprRuntime<'static>>,
+    started: Instant,
+    peer: Peer,
+    backlog: VecDeque<Seen>,
+}
+
+impl Harness {
+    /// EE link up by XID, CP-CP sessions active both ways.
+    /// `ip_octet` and the next one are this test's loopback /16s (other
+    /// tests in the crate use 127.73-98).
+    fn new(ip_octet: u8) -> Self {
+        let pid = std::process::id();
+        let local_ip = IpAddr::from([127, ip_octet, (pid >> 8) as u8, pid as u8]);
+        let peer_ip = IpAddr::from([127, ip_octet.wrapping_add(1), (pid >> 8) as u8, pid as u8]);
+        let (router, peer_link) = active_pair(local_ip, peer_ip);
+        let bootstrap = router.control_bootstrap().unwrap().unwrap();
+        let peer_bootstrap = peer_link.control_bootstrap().unwrap().unwrap();
+        assert_eq!(bootstrap.local.cp, q(ROUTER_CP));
+        assert_eq!(peer_bootstrap.local.cp, q(PEER_CP));
+
+        let server = FakeConcentrator::start("SOLNET");
+        let mut hub = AutoWsHub::connect(
+            &server.url,
+            "",
+            &[name(ROUTER_CP)],
+            &[wire::LuReachability {
+                lu: Some(name(PEER_LU)),
+                hosting_cp: Some(name(PEER_CP)),
+                supported_types: vec![wire::LuType::LuType62 as i32],
+            }],
+        )
+        .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while hub.resolve_lu(&name(PEER_NET_LU)).unwrap().is_none() {
+            hub.poll_incoming().unwrap();
+            assert!(Instant::now() < deadline, "service routes not received");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut runtime = DirectHprRuntime::new(bootstrap);
+        runtime
+            .configure_peer_lus(&EeConfig {
+                id: "ibmi".into(),
+                local_ip,
+                peer_ip,
+                local_cp: Some(ROUTER_CP.into()),
+                peer_lus: vec![PEER_LU.into()],
+                sessions: EeSessionMode::Relayed,
+            })
+            .unwrap();
+        // The attachment loop publishes the EE export; do it here.
+        runtime.publish_reachability(&mut hub, None).unwrap();
+        let peer = Peer {
+            link: peer_link,
+            rtp: HprRtpPort::new(peer_bootstrap.clone()),
+            bootstrap: peer_bootstrap,
+            started: Instant::now(),
+            control: VecDeque::new(),
+            sessions: Vec::new(),
+            route_service: None,
+            route_requests: 0,
+            next_sa: 0x100,
+            unclaimed: VecDeque::new(),
+            outbox: VecDeque::new(),
+            alive: true,
+        };
+        let mut harness = Self {
+            server,
+            hub,
+            router,
+            runtime: Some(runtime),
+            started: Instant::now(),
+            peer,
+            backlog: VecDeque::new(),
+        };
+        harness.cp_sessions();
+        harness
+    }
+
+    fn runtime(&self) -> &DirectHprRuntime<'static> {
+        self.runtime.as_ref().unwrap()
+    }
+
+    fn step(&mut self) {
+        let now = Instant::now();
+        let now_us = self.started.elapsed().as_micros() as u64;
+        self.router.tick(now).unwrap();
+        if let Some(runtime) = self.runtime.as_mut() {
+            for _ in 0..64 {
+                let Some(datagram) = self.router.poll(now).unwrap() else {
+                    break;
+                };
+                runtime
+                    .on_datagram(&self.router, &datagram, now_us)
+                    .unwrap();
+            }
+            runtime.tick(&self.router, now_us).unwrap();
+            if let Some(open) = self.hub.poll_incoming().unwrap() {
+                if runtime.can_accept_remote() {
+                    runtime
+                        .admit_remote_open(&mut self.hub, open, &self.router, "ibmi")
+                        .unwrap();
+                } else {
+                    self.hub
+                        .reject_incoming(&open, wire::OpenFailure::Busy)
+                        .unwrap();
+                }
+            }
+            runtime
+                .pump(&self.router, Some(&mut self.hub), now_us, None)
+                .unwrap();
+        } else {
+            self.hub.poll_incoming().unwrap();
+        }
+        self.peer.poll();
+        while let Ok(seen) = self.server.seen.try_recv() {
+            self.backlog.push_back(seen);
+        }
+        thread::sleep(Duration::from_micros(200));
+    }
+
+    fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.step();
+        }
+    }
+
+    fn wait_seen(&mut self, what: &str, mut accept: impl FnMut(&Seen) -> bool) -> Seen {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(index) = self.backlog.iter().position(&mut accept) {
+                return self.backlog.remove(index).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {:?}",
+                self.backlog
+            );
+            self.step();
+        }
+    }
+
+    fn wait_event(&mut self, circuit: &[u8]) -> WireEvent {
+        let Seen::Event { event, .. } = self.wait_seen(
+            "concentrator event",
+            |seen| matches!(seen, Seen::Event { circuit: c, .. } if c == circuit),
+        ) else {
+            unreachable!()
+        };
+        event
+    }
+
+    fn wait_closed(&mut self, circuit: &[u8]) -> bool {
+        let Seen::Closed { reset, .. } = self.wait_seen(
+            "circuit close",
+            |seen| matches!(seen, Seen::Closed { circuit: c, .. } if c == circuit),
+        ) else {
+            unreachable!()
+        };
+        reset
+    }
+
+    fn wait_control(&mut self, what: &str, kind: RtpIngressKind) -> RtpIngress {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(index) = self
+                .peer
+                .control
+                .iter()
+                .position(|message| message.kind == kind)
+            {
+                return self.peer.control.remove(index).unwrap();
+            }
+            assert!(Instant::now() < deadline, "peer waited for {what}");
+            self.step();
+        }
+    }
+
+    fn wait_unclaimed(&mut self, what: &str) -> RtpIngress {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(message) = self.peer.unclaimed.pop_front() {
+                return message;
+            }
+            assert!(Instant::now() < deadline, "peer waited for {what}");
+            self.step();
+        }
+    }
+
+    fn peer_event(&mut self, index: usize) -> SessionEvent {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(event) = self.peer.sessions[index].events.pop_front() {
+                return event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "peer session {index} received nothing"
+            );
+            self.step();
+        }
+    }
+
+    /// The peer's CPSVCMG session to the router, then the router's
+    /// reciprocal one, as in the V5R4 captures.
+    fn cp_sessions(&mut self) {
+        let now_us = self.peer.now_us();
+        let bind = peer_cp_bind();
+        assert!(self
+            .peer
+            .rtp
+            .open_cp(&self.peer.link, &bind, now_us)
+            .unwrap());
+        let response = self.wait_control("router CP RSP(BIND)", RtpIngressKind::CpSvcMgOut);
+        let fid5 = Fid5WholeBiu::parse_complete(&response.bytes).unwrap();
+        assert_eq!(fid5.rh, [0xeb, 0x80, 0]);
+        let router_sa = cv62(fid5.ru) & ADDRESS;
+        let mut capabilities = vec![0x5c, 0, 0, 1];
+        capabilities.extend_from_slice(&router_sa.to_be_bytes());
+        capabilities.extend_from_slice(&[0x0b, 0x91, 0x20]);
+        capabilities.extend_from_slice(&[
+            0x11, 5, 2, 0xff, 0, 3, 0xd0, 0, 0, 4, 0x22, 0xf0, 0xf0, 0xf1, 0, 0, 0, 0, 30, 0x12,
+            0xc1, 0, 0, 0, 0, 0x82, 0x84, 0, 0, 6, 0x33, 0x80, 0, 0, 0xf3, 6, 0x33, 0x80, 0, 0,
+            0xf4, 6, 0x33, 0x80, 0, 0, 0xf6,
+        ]);
+        self.peer
+            .send_control(RtpIngressKind::CpSvcMgOut, &capabilities);
+        let reply = self.wait_control("router CP capabilities", RtpIngressKind::CpSvcMgOut);
+        assert_eq!(
+            Fid5WholeBiu::parse_complete(&reply.bytes).unwrap().rh,
+            [3, 0x91, 1]
+        );
+        let mut ipm = vec![0x5d, 0, 0, 0];
+        ipm.extend_from_slice(&router_sa.to_be_bytes());
+        ipm.extend_from_slice(&[0x83, 1, 0, 0, 0, 1]);
+        self.peer.send_control(RtpIngressKind::CpSvcMgOut, &ipm);
+
+        // The router's contention-winner CPSVCMG BIND on its own RTP.
+        let bind = self.wait_control("router CP BIND", RtpIngressKind::CpSvcMg);
+        let fid5 = Fid5WholeBiu::parse_complete(&bind.bytes).unwrap();
+        let nonce = u64::from_be_bytes(fid5.session_address) & !ASSIGNOR;
+        let fqpcid_at = fid5
+            .ru
+            .windows(2)
+            .position(|window| window == [0x60, 20])
+            .unwrap();
+        let fqpcid = fid5.ru[fqpcid_at..fqpcid_at + 22].to_vec();
+        let mut response = vec![0x5d, 0, 0, 0];
+        response.extend_from_slice(&nonce.to_be_bytes());
+        response.extend_from_slice(&[0xeb, 0x80, 0]);
+        response.extend_from_slice(&[
+            0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 0, 0x80, 0x86, 0x86, 0x80, 0, 6, 2, 0, 0, 0,
+            0, 0, 0, 0, 0, 0x23, 0x40, 0,
+        ]);
+        response.extend_from_slice(&[0, 13, 0, 8, 2]);
+        response.extend_from_slice(&CPSVCMG);
+        response.extend_from_slice(&[2, 3, 2, 0, 0]);
+        response.extend_from_slice(&fqpcid);
+        response.extend_from_slice(&[0x62, 8]);
+        response.extend_from_slice(&0x8000_0000_0000_0007u64.to_be_bytes());
+        self.peer.send_control(RtpIngressKind::CpSvcMg, &response);
+        let capabilities =
+            self.wait_control("router reciprocal capabilities", RtpIngressKind::CpSvcMg);
+        assert_eq!(
+            Fid5WholeBiu::parse_complete(&capabilities.bytes)
+                .unwrap()
+                .rh,
+            [0x0b, 0x91, 0x20]
+        );
+        let mut ipm = vec![0x5d, 0, 0, 0];
+        ipm.extend_from_slice(&nonce.to_be_bytes());
+        ipm.extend_from_slice(&[0x83, 1, 0, 0, 0, 1]);
+        self.peer.send_control(RtpIngressKind::CpSvcMg, &ipm);
+        let mut caps = vec![0x5c, 0, 0, 1];
+        caps.extend_from_slice(&nonce.to_be_bytes());
+        caps.extend_from_slice(&[3, 0x91, 1, 0, 12, 0x12, 0xc1, 0, 0, 0, 0, 0x82, 0x84, 0, 0]);
+        self.peer.send_control(RtpIngressKind::CpSvcMg, &caps);
+        self.wait_until("reciprocal CP session", |h| h.runtime().can_accept_remote());
+    }
+
+    /// Answer the router's next RouteSetup request to the peer LU.
+    fn answer_route_setup(&mut self) {
+        let request = self.wait_control("router RouteSetup", RtpIngressKind::RouteSetup);
+        let generation = self.peer.bootstrap.generation;
+        let service = self.peer.route_service.get_or_insert_with(|| {
+            DirectRouteSetupService::new(
+                self.peer.bootstrap.clone(),
+                q(PEER_LU),
+                vec![0xa4, 0x24],
+                [0xff, 0xfa, 0x77, 0x24],
+                1,
+                ReverseLinkMetrics {
+                    transmission_time_us: 1000,
+                    capacity_kbps: 100_000,
+                    liveness_seconds: 10,
+                },
+                16,
+            )
+            .unwrap()
+        });
+        let reply = service.prepare_reply(generation, &request.bytes).unwrap();
+        let route = service
+            .confirm_reply_sent(generation, reply.pcid, &reply.gds)
+            .unwrap();
+        self.peer
+            .send_control(RtpIngressKind::RouteSetup, &reply.gds);
+        self.peer.rtp.authorize_user_route(route).unwrap();
+        self.peer.route_requests += 1;
+    }
+
+    /// Accept the router's next BIND (initial on a new connection or
+    /// subsequent on an established one); returns the peer session index.
+    fn accept_router_bind(&mut self, reply: [u8; 4]) -> (usize, SessionUnit) {
+        let message = self.wait_unclaimed("router BIND");
+        let scope = self.peer.rtp.user_scope_for(&message.observation).unwrap();
+        let local_sa = self.peer.allocate_sa();
+        let constructor = if message.observation.tcid == scope.initial_plu_tcid {
+            HprSessionAdapter::new
+        } else {
+            assert_eq!(message.observation.tcid, scope.subsequent_plu_tcid);
+            HprSessionAdapter::new_subsequent
+        };
+        // The PLU is the concentrator's LU, hosted by its CP.
+        let mut adapter = constructor(
+            HprSessionRole::PeerPlu,
+            scope,
+            local_sa,
+            Some(q(PEER_CP)),
+            Some(q(SERVICE_LU)),
+        )
+        .unwrap()
+        .relay_pacing();
+        let ingress = adapter
+            .ingest_verified(message.observation, &message.bytes)
+            .unwrap();
+        let Some(SessionEvent::BindRequest(request)) = ingress.event else {
+            panic!("router unit is not a BIND: {:?}", ingress.event);
+        };
+        self.peer.sessions.push(PeerSession {
+            adapter,
+            path: PeerPath::Inbound(scope),
+            local_sa,
+            events: VecDeque::new(),
+        });
+        let index = self.peer.sessions.len() - 1;
+        self.peer.send_session(
+            index,
+            SessionEvent::BindResult {
+                accepted: true,
+                unit: bind_response(reply),
+            },
+        );
+        (index, request)
+    }
+
+    /// The peer starts a session to a concentrator LU: RouteSetup and a new
+    /// user RTP for the first, a subsequent BIND on it for later ones.
+    fn peer_bind(&mut self, request: SessionUnit) -> usize {
+        let existing = self
+            .peer
+            .sessions
+            .iter()
+            .find_map(|session| match session.path {
+                PeerPath::Outbound(id) => Some(id),
+                PeerPath::Inbound(_) => None,
+            });
+        let local_sa = self.peer.allocate_sa();
+        let fid5 = encode_whole_biu(local_sa.to_be_bytes(), Flow::Expedited, &request).unwrap();
+        let (id, subsequent) = match existing {
+            Some(id) => {
+                self.peer.rtp.join_user_out(id, local_sa).unwrap();
+                (id, true)
+            }
+            None => {
+                let mut initiator = DirectRouteSetupInitiator::new(
+                    self.peer.bootstrap.clone(),
+                    q(PEER_NET_LU),
+                    1,
+                    [0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58],
+                    vec![0xa4, 0x31],
+                    [0xff, 0xfa, 0x77, 0x31],
+                    DirectLinkMetrics {
+                        transmission_time_us: 1000,
+                        capacity_kbps: 100_000,
+                        liveness_seconds: 10,
+                    },
+                )
+                .unwrap();
+                let route_request = initiator.request().to_vec();
+                let now_us = self.peer.now_us();
+                assert!(self
+                    .peer
+                    .rtp
+                    .open_route_out(&self.peer.link, &route_request, now_us)
+                    .unwrap());
+                initiator.confirm_request_sent(&route_request).unwrap();
+                let reply =
+                    self.wait_control("router RouteSetup reply", RtpIngressKind::RouteSetupOut);
+                let route = initiator
+                    .observe_reply(self.peer.bootstrap.generation, &reply.bytes)
+                    .unwrap();
+                let config = UserSetupConfig {
+                    local_nce_label: route.local_user_nce_label,
+                    local_nce_instance: route.local_user_nce_instance,
+                    peer_nce_label: route.peer_user_nce_label,
+                    peer_nce_instance: route.peer_user_nce_instance,
+                    peer_link_label: route.peer_link_label,
+                    cos_tpf: route.cos_tpf,
+                    target_lu: route.target_lu.to_string(),
+                    maximum_packet_size: route.maximum_packet_size,
+                };
+                let lease = self
+                    .peer
+                    .rtp
+                    .open_user_out(&self.peer.link, local_sa, &fid5, config, true)
+                    .unwrap();
+                let UserOutLease::Opened(id) = lease else {
+                    unreachable!()
+                };
+                let now_us = self.peer.now_us();
+                assert!(self
+                    .peer
+                    .rtp
+                    .send_user_out_setup(&self.peer.link, id, now_us)
+                    .unwrap());
+                (id, false)
+            }
+        };
+        self.wait_until("peer user RTP CIE", |h| {
+            h.peer.rtp.user_out_scope(id).is_some()
+        });
+        let scope = self.peer.rtp.user_out_scope(id).unwrap();
+        let constructor = if subsequent {
+            HprSessionAdapter::new_subsequent
+        } else {
+            HprSessionAdapter::new
+        };
+        let mut adapter = constructor(
+            HprSessionRole::RouterPlu,
+            scope,
+            local_sa,
+            Some(q(PEER_CP)),
+            Some(q(crate::test_concentrator::PEER_NET_CP)),
+        )
+        .unwrap()
+        .relay_pacing();
+        let egress = adapter
+            .encode_event(SessionEvent::BindRequest(request))
+            .unwrap()
+            .unwrap();
+        assert_eq!(egress.message, fid5);
+        if subsequent {
+            self.peer
+                .outbox
+                .push_back((Target::Session(PeerPath::Outbound(id)), fid5.clone()));
+        }
+        self.peer.sessions.push(PeerSession {
+            adapter,
+            path: PeerPath::Outbound(id),
+            local_sa,
+            events: VecDeque::new(),
+        });
+        self.peer.sessions.len() - 1
+    }
+
+    /// The concentrator opens a circuit toward the peer LU.
+    fn concentrator_open(&mut self, circuit: Vec<u8>) -> Vec<u8> {
+        self.server.send(Command::Open {
+            circuit: circuit.clone(),
+            target_lu: PEER_LU.into(),
+        });
+        let Seen::Decision { accept, .. } = self.wait_seen(
+            "open decision",
+            |seen| matches!(seen, Seen::Decision { circuit: c, .. } if *c == circuit),
+        ) else {
+            unreachable!()
+        };
+        assert!(accept, "router refused the concentrator circuit");
+        circuit
+    }
+
+    fn opened_circuit(&mut self) -> Vec<u8> {
+        let Seen::Opened {
+            circuit,
+            accepted,
+            target_lu,
+        } = self.wait_seen("router circuit", |seen| matches!(seen, Seen::Opened { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(accepted);
+        assert_eq!(target_lu.as_deref(), Some(PEER_NET_LU));
+        circuit
+    }
+
+    fn user_out_count(&self) -> usize {
+        self.runtime().rtp.user_out_count()
+    }
+
+    fn reverse_count(&self) -> usize {
+        self.runtime().reverses.len()
+    }
+}
+
+/// The peer's CPSVCMG BIND (sanitized V5R4 shape, as in the CP management
+/// unit test), from SOLNET.SNAB to the router's CP.
+fn peer_cp_bind() -> Vec<u8> {
+    let mut ru = vec![
+        0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2, 0, 0, 0, 0,
+        0, 0, 0, 0x94, 0x43, 0, 0,
+    ];
+    let peer = ebcdic_name(PEER_CP);
+    let local = ebcdic_name(ROUTER_CP);
+    let mut user = vec![0, 8, 2];
+    user.extend_from_slice(&CPSVCMG);
+    user.extend_from_slice(&[9, 3, 1, 1, 2, 3, 4, 5, 6, 7]);
+    user.push((1 + peer.len()) as u8);
+    user.push(4);
+    user.extend_from_slice(&peer);
+    user.extend_from_slice(&[10, 0x13, 0, 0xb0, 1, 2, 3, 4, 5, 6, 7]);
+    ru.push(peer.len() as u8);
+    ru.extend_from_slice(&peer);
+    ru.push(user.len() as u8);
+    ru.extend_from_slice(&user);
+    ru.push(0); // URC.
+    ru.push(local.len() as u8);
+    ru.extend_from_slice(&local);
+    ru.extend_from_slice(&[0x60, 20, 1, 2, 3, 4, 5, 6, 7, 8, peer.len() as u8]);
+    ru.extend_from_slice(&peer);
+    ru.extend_from_slice(&[0x2c, 9, 4, 7]);
+    ru.extend_from_slice(&CPSVCMG);
+    let mut message = vec![0x5d, 0, 0, 0];
+    message.extend_from_slice(&0x8002_0100_f0f1_0001u64.to_be_bytes());
+    message.extend_from_slice(&[0x6b, 0x80, 0]);
+    message.extend_from_slice(&ru);
+    message
+}
+
+/// The SA in a RSP(BIND)'s CV X'62'.
+fn cv62(ru: &[u8]) -> u64 {
+    let at = ru
+        .windows(2)
+        .rposition(|window| window == [0x62, 8])
+        .expect("RSP(BIND) has CV X'62'");
+    u64::from_be_bytes(ru[at + 2..at + 10].try_into().unwrap())
+}
+
+fn bind_result(event: WireEvent) -> SessionUnit {
+    let WireEvent::BindResult(result) = event else {
+        panic!("expected BIND result, got {event:?}");
+    };
+    assert!(result.accepted);
+    unit(&result.reduced_unit)
+}
+
+fn information(event: WireEvent) -> SessionUnit {
+    let WireEvent::Information(info) = event else {
+        panic!("expected information, got {event:?}");
+    };
+    unit(&info.reduced_unit)
+}
+
+fn peer_information(event: SessionEvent) -> SessionUnit {
+    let SessionEvent::Information { unit, .. } = event else {
+        panic!("expected information at the peer, got {event:?}");
+    };
+    unit
+}
+
+#[test]
+fn concentrator_sessions_share_one_rtp_connection_and_end_independently() {
+    let mut h = Harness::new(141);
+    // The 5494's SNASVCMG and QRMTWSC sessions start together.
+    let mgmt = h.concentrator_open(vec![0xe1; 16]);
+    let device = h.concentrator_open(vec![0xe2; 16]);
+    let mgmt_bind = bind(SERVICE_LU, PEER_LU, "SNASVCMG", FIXED_OFFER);
+    let device_bind = bind(SERVICE_LU, PEER_LU, "QRMTWSC", ADAPTIVE_OFFER);
+    h.server.event(&mgmt, wire_bind(&mgmt_bind));
+    h.server.event(&device, wire_bind(&device_bind));
+    h.answer_route_setup();
+    let (peer_mgmt, seen_bind) = h.accept_router_bind(FIXED_REPLY);
+    assert_eq!(seen_bind, mgmt_bind);
+    // The second session joins that connection without a RouteSetup of its
+    // own: its BIND is a subsequent BIND on the same RTP.
+    assert_eq!(h.peer.route_requests, 1);
+    let (peer_device, seen_bind) = h.accept_router_bind(ADAPTIVE_REPLY);
+    assert_eq!(seen_bind, device_bind);
+    assert_eq!(h.peer.rtp.active_user_scopes().len(), 1);
+    assert_eq!(h.user_out_count(), 1);
+    assert_eq!(h.reverse_count(), 2);
+    let mgmt_rsp = bind_result(h.wait_event(&mgmt));
+    assert_eq!(mgmt_rsp.ru()[0], 0x31);
+    bind_result(h.wait_event(&device));
+
+    // CNOS on SNASVCMG crosses whole, in both directions.
+    let cnos = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
+    h.server.event(&mgmt, wire_info(&cnos, false));
+    assert_eq!(peer_information(h.peer_event(peer_mgmt)), cnos);
+    let reply = data(1, false, &[0x12, 0x10, 0x0a, 0, 0, 0]);
+    h.peer.send_session(
+        peer_mgmt,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: reply.clone(),
+        },
+    );
+    assert_eq!(information(h.wait_event(&mgmt)), reply);
+
+    // Adaptive pacing on QRMTWSC: a solicited IPM from the peer is one
+    // credit; one credit from the concentrator is the peer's next IPM.
+    h.peer.send_session(
+        peer_device,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: data(1, true, &[0x40; 8]),
+        },
+    );
+    assert_eq!(
+        information(h.wait_event(&device)),
+        data(1, true, &[0x40; 8])
+    );
+    h.server.event(&device, wire_credit());
+    let SessionEvent::Credit { normal: 1, .. } = h.peer_event(peer_device) else {
+        panic!("peer expected a pacing credit");
+    };
+
+    // UNBIND from the concentrator ends SNASVCMG only.
+    let unbind = unit(&[0, 0, 0x6b, 0x80, 0, 0x32, 1]);
+    h.server
+        .event(&mgmt, WireEvent::Unbind(unbind.as_reduced().to_vec()));
+    assert!(matches!(h.peer_event(peer_mgmt), SessionEvent::Unbind(_)));
+    h.peer.send_session(
+        peer_mgmt,
+        SessionEvent::Unbind(unit(&[0, 0, 0xeb, 0x80, 0, 0x32])),
+    );
+    assert!(matches!(h.wait_event(&mgmt), WireEvent::Unbind(_)));
+    h.server.send(Command::Close(mgmt.clone()));
+    h.wait_until("SNASVCMG session end", |h| h.reverse_count() == 1);
+    assert_eq!(h.user_out_count(), 1, "QRMTWSC still holds the connection");
+
+    // The device session still works, then the peer ends it.
+    let screen = data(2, false, &[0x5a; 64]);
+    h.server.event(&device, wire_info(&screen, false));
+    assert_eq!(peer_information(h.peer_event(peer_device)), screen);
+    h.peer.send_session(
+        peer_device,
+        SessionEvent::Unbind(unit(&[0, 0, 0x6b, 0x80, 0, 0x32, 1])),
+    );
+    assert!(matches!(h.wait_event(&device), WireEvent::Unbind(_)));
+    h.server.event(
+        &device,
+        WireEvent::Unbind(unit(&[0, 0, 0xeb, 0x80, 0, 0x32]).as_reduced().to_vec()),
+    );
+    assert!(matches!(h.peer_event(peer_device), SessionEvent::Unbind(_)));
+    h.server.send(Command::Close(device.clone()));
+    h.wait_until("last session end", |h| h.reverse_count() == 0);
+    assert_eq!(
+        h.user_out_count(),
+        0,
+        "the last session releases the connection"
+    );
+
+    // A later session opens a fresh connection with its BIND in the setup,
+    // after a RouteSetup of its own.
+    let again = h.concentrator_open(vec![0xe3; 16]);
+    h.server.event(&again, wire_bind(&mgmt_bind));
+    h.answer_route_setup();
+    assert_eq!(h.peer.route_requests, 2);
+    h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&again));
+    assert_eq!(h.user_out_count(), 1);
+}
+
+#[test]
+fn host_sessions_and_concentrator_sessions_run_at_once() {
+    let mut h = Harness::new(143);
+    // IBM i's own SNASVCMG to the concentrator LU, relayed whole.
+    let host_mgmt = bind(PEER_LU, PEER_NET_LU, "SNASVCMG", FIXED_OFFER);
+    let peer_mgmt = h.peer_bind(host_mgmt.clone());
+    let mgmt_circuit = h.opened_circuit();
+    let WireEvent::BindRequest(relayed) = h.wait_event(&mgmt_circuit) else {
+        panic!("expected the host BIND");
+    };
+    assert_eq!(unit(&relayed).ru(), host_mgmt.ru());
+    h.server.event(
+        &mgmt_circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    let SessionEvent::BindResult { accepted: true, .. } = h.peer_event(peer_mgmt) else {
+        panic!("peer expected +RSP(BIND)");
+    };
+
+    // Concurrently the concentrator starts its session to the host.
+    let reverse = h.concentrator_open(vec![0xe5; 16]);
+    let reverse_bind = bind(SERVICE_LU, PEER_LU, "QRMTWSC", FIXED_OFFER);
+    h.server.event(&reverse, wire_bind(&reverse_bind));
+    h.answer_route_setup();
+    let (peer_reverse, _) = h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&reverse));
+
+    // The host's device session: a subsequent BIND on its user RTP.
+    let host_device = bind(PEER_LU, PEER_NET_LU, "QRMTWSC", FIXED_OFFER);
+    let peer_device = h.peer_bind(host_device);
+    let device_circuit = h.opened_circuit();
+    assert!(matches!(
+        h.wait_event(&device_circuit),
+        WireEvent::BindRequest(_)
+    ));
+    h.server.event(
+        &device_circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(peer_device),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+    assert_eq!(h.runtime().sessions.len(), 2);
+    assert_eq!(h.reverse_count(), 1);
+
+    // Fixed pacing: the paced request keeps its indicator; one credit from
+    // the concentrator is one IPR to the host.
+    let paced = data(1, true, &[0x11; 16]);
+    h.peer.send_session(
+        peer_device,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: paced.clone(),
+        },
+    );
+    assert_eq!(information(h.wait_event(&device_circuit)), paced);
+    h.server.event(&device_circuit, wire_credit());
+    assert!(matches!(
+        h.peer_event(peer_device),
+        SessionEvent::Credit { normal: 1, .. }
+    ));
+
+    // 1541-byte units cross whole in both directions (several NLPs each).
+    let big_ru = (0..1541u32).map(|i| i as u8).collect::<Vec<_>>();
+    let from_host = data(2, false, &big_ru);
+    h.peer.send_session(
+        peer_device,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: from_host.clone(),
+        },
+    );
+    assert_eq!(information(h.wait_event(&device_circuit)), from_host);
+    let to_host = data(1, false, &big_ru);
+    h.server.event(&device_circuit, wire_info(&to_host, false));
+    assert_eq!(peer_information(h.peer_event(peer_device)), to_host);
+    let to_peer = data(1, false, &big_ru);
+    h.server.event(&reverse, wire_info(&to_peer, false));
+    assert_eq!(peer_information(h.peer_event(peer_reverse)), to_peer);
+
+    // The host's SNASVCMG traffic is untouched by the others.
+    let cnos = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
+    h.peer.send_session(
+        peer_mgmt,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: cnos.clone(),
+        },
+    );
+    assert_eq!(information(h.wait_event(&mgmt_circuit)), cnos);
+}
+
+#[test]
+fn reset_mid_file_cleans_up_one_session_only() {
+    let mut h = Harness::new(145);
+    let first = h.concentrator_open(vec![0xe7; 16]);
+    let first_bind = bind(SERVICE_LU, PEER_LU, "SNASVCMG", FIXED_OFFER);
+    h.server.event(&first, wire_bind(&first_bind));
+    h.answer_route_setup();
+    let (peer_first, _) = h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&first));
+    let file = h.concentrator_open(vec![0xe8; 16]);
+    h.server.event(
+        &file,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "QRMTWSC", FIXED_OFFER)),
+    );
+    let (peer_file, _) = h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&file));
+    assert_eq!(h.user_out_count(), 1);
+
+    // Part of a spooled file, then the concentrator resets the circuit.
+    for snf in 1..=3u16 {
+        let record = data(snf, false, &[0x40; 1000]);
+        h.server.event(&file, wire_info(&record, false));
+        assert_eq!(peer_information(h.peer_event(peer_file)), record);
+    }
+    h.server.send(Command::Reset(file.clone()));
+    // The peer is told with a cleanup UNBIND and answers it.
+    let SessionEvent::Unbind(cleanup) = h.peer_event(peer_file) else {
+        panic!("peer expected a cleanup UNBIND");
+    };
+    assert_eq!(cleanup.ru()[0], 0x32);
+    h.peer.send_session(
+        peer_file,
+        SessionEvent::Unbind(unit(&[0, 0, 0xeb, 0x80, 0, 0x32])),
+    );
+    h.wait_until("reset session end", |h| h.reverse_count() == 1);
+    assert_eq!(h.user_out_count(), 1);
+
+    // The other session and the shared connection carry on.
+    let after = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
+    h.server.event(&first, wire_info(&after, false));
+    assert_eq!(peer_information(h.peer_event(peer_first)), after);
+}
+
+#[test]
+fn peer_loss_closes_every_circuit() {
+    let mut h = Harness::new(147);
+    let first = h.concentrator_open(vec![0xe9; 16]);
+    h.server.event(
+        &first,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "SNASVCMG", FIXED_OFFER)),
+    );
+    h.answer_route_setup();
+    h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&first));
+    let second = h.concentrator_open(vec![0xea; 16]);
+    h.server.event(
+        &second,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "QRMTWSC", FIXED_OFFER)),
+    );
+    h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&second));
+
+    // The peer goes silent: EE TEST liveness fails after its retries.
+    h.peer.alive = false;
+    let mut at = Instant::now();
+    for _ in 0..8 {
+        at += Duration::from_secs(16);
+        h.router.tick(at).unwrap();
+    }
+    assert_ne!(
+        h.router.phase(),
+        router_core::hpr_ip_activation::Phase::Active
+    );
+    // The runtime goes with the link, as in the attachment loop.
+    h.runtime = None;
+    let mut closed = [h.wait_closed(&first), h.wait_closed(&second)];
+    closed.sort();
+    assert_eq!(closed.len(), 2);
+}

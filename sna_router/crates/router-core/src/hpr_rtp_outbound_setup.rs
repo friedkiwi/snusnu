@@ -171,12 +171,13 @@ pub fn encode_user_setup(
         .classify_bind()
         .map_err(|_| OutboundSetupError::InvalidBind)?
         .ok_or(OutboundSetupError::InvalidBind)?;
-    let external_cp_management = matches!(
+    // SNASVCMG is an LU-LU session (CNOS): to the peer's CP or, for a
+    // session relayed whole, to any of its LUs. Only CP-CP modes are refused.
+    let lu_management = matches!(
         &identity.class,
         BindClass::Management { mode } if mode == "SNASVCMG"
-            && identity.slu == bootstrap.peer.cp.to_string()
     );
-    if (matches!(identity.class, BindClass::Management { .. }) && !external_cp_management)
+    if (matches!(identity.class, BindClass::Management { .. }) && !lu_management)
         || identity.slu != config.target_lu
         || identity.slu.split_once('.').map(|(netid, _)| netid)
             != Some(bootstrap.peer.cp.netid.as_str())

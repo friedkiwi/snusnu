@@ -11,7 +11,7 @@ use transport_ws::wire::session_event::Event as SessionEvent;
 
 use super::*;
 use crate::config::parse_cp;
-use crate::test_concentrator::{name, Command, FakeConcentrator, Seen};
+use crate::test_concentrator::{name, Command, FakeConcentrator, Seen, WAIT};
 
 const GUEST_CP: &str = "SOLNET.PRTGUEST";
 const GUEST_LU: &str = "SOLNET.S1054504";
@@ -217,7 +217,7 @@ impl Harness {
             }],
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         while hub.resolve_lu(&name("SNUSNU.SVC")).unwrap().is_none() {
             hub.poll_incoming().unwrap();
             assert!(Instant::now() < deadline, "service routes not received");
@@ -247,7 +247,7 @@ impl Harness {
     }
 
     fn wait_seen(&mut self, what: &str, mut accept: impl FnMut(&Seen) -> bool) -> Seen {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         loop {
             if let Some(index) = self.backlog.iter().position(&mut accept) {
                 return self.backlog.remove(index).unwrap();
@@ -283,7 +283,7 @@ impl Harness {
     }
 
     fn guest_record(&mut self, guest: &mut Guest) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         loop {
             if let Some(record) = guest.try_record() {
                 return record;
@@ -295,7 +295,7 @@ impl Harness {
     }
 
     fn wait_eof(&mut self, guest: &mut Guest) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         while !guest.eof {
             assert!(guest.try_record().is_none(), "unexpected guest record");
             assert!(Instant::now() < deadline, "guest association not closed");
@@ -304,6 +304,18 @@ impl Harness {
         }
     }
 
+    /// Step the carrier until `done` holds.
+    fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            self.step();
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Step a while for checks that nothing (more) happens. Never used
+    /// before a positive assertion: those wait on their condition.
     fn settle(&mut self) {
         for _ in 0..50 {
             self.step();
@@ -363,13 +375,13 @@ impl Harness {
         ) else {
             unreachable!()
         };
+        // OpenReady precedes the decision report on the server's socket.
         assert!(accept, "router refused the concentrator session");
-        self.settle();
         let bind = hex(&format!("00006b8000{CONTROLLER_BIND_RU}"));
         self.server
             .event(&circuit, SessionEvent::BindRequest(bind.clone()));
         self.guest_listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + WAIT;
         let stream = loop {
             match self.guest_listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -542,8 +554,7 @@ fn unbind_from_either_side_ends_the_association() {
         .event(&circuit, SessionEvent::Unbind(hex("0000eb800032")));
     h.wait_eof(&mut guest);
     h.server.send(Command::Close(circuit.clone()));
-    h.settle();
-    assert_eq!(h.carrier.session_count(), 0);
+    h.wait_until("sessions closed", |h| h.carrier.session_count() == 0);
 
     let mut guest = h.concentrator_session(vec![3; 16]);
     let unbind = hex("00026b80003201");
@@ -572,14 +583,13 @@ fn reset_mid_file_aborts_the_association_and_guest_loss_closes_the_circuit() {
 
     drop(management);
     h.wait_closed(&mgmt_circuit);
-    h.settle();
-    assert_eq!(h.carrier.session_count(), 0);
+    h.wait_until("sessions closed", |h| h.carrier.session_count() == 0);
 }
 
 #[test]
 fn refused_circuit_answers_the_connect_negatively() {
     let mut h = Harness::new();
-    h.server.send(Command::RefuseOpens(true));
+    h.server.refuse_opens(true);
     let mut guest = Guest::connect(h.address);
     let connect = guest_connect(DEVICE_BIND_RU, 0x88);
     guest.send(&connect.encode().unwrap());
@@ -588,5 +598,7 @@ fn refused_circuit_answers_the_connect_negatively() {
     assert!(connect.matches_response(&response));
     assert_eq!(response.connection_data(), &hex("0000ef90000801000031")[..]);
     h.wait_eof(&mut guest);
-    assert_eq!(h.carrier.session_count(), 0);
+    h.wait_until("refused session removal", |h| {
+        h.carrier.session_count() == 0
+    });
 }

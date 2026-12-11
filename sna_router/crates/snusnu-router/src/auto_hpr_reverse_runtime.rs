@@ -3,6 +3,13 @@
 //! The WebSocket circuit and HPR RTP connections share `SessionSwitch` with
 //! guest-originated sessions. The first BIND is held as a leased fabric event
 //! until RouteSetup and user RTP have actually carried it to the peer.
+//!
+//! Several reverse sessions run at once. As in HPR, sessions with the same
+//! COS and route share one locally originated user RTP connection: the
+//! first session's BIND rides the connection setup, later sessions send a
+//! subsequent BIND on it (and skip RouteSetup when the connection already
+//! exists). Each session ends on its own; the connection is released with
+//! its last session.
 
 use std::{
     collections::VecDeque,
@@ -17,7 +24,7 @@ use router_core::{
     hpr_rtp_outbound_setup::UserSetupConfig,
     hpr_session_adapter::{negotiated_fixed_windows, HprSessionRole},
     hpr_session_address::RtpObservation,
-    session::{SessionEvent, SessionIdentity},
+    session::{SessionEvent, SessionIdentity, SessionUnit},
     session_fabric::AdapterId,
 };
 
@@ -26,7 +33,7 @@ use crate::{
     auto_hpr_runtime::{from_session_wire, to_session_wire},
     ee_ldlc_endpoint::EeLdlcEndpoint,
     hpr_management_initiator::HprManagementInitiator,
-    hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind},
+    hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind, UserOutLease},
     hpr_session_source::{SessionSource, SourceUpdate},
     remote::{SessionWsPort, SessionWsUpdate},
     session_switch::{SessionSwitch, SwitchError, HPR_ADAPTER, WS_ADAPTER},
@@ -35,6 +42,9 @@ use crate::{
 const MAX_EARLY_USER_BIUS: usize = 16;
 const MAX_EARLY_USER_BYTES: usize = 64 * 1024;
 const MANAGEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+const ASSIGNOR: u64 = 1 << 63;
+const MANAGEMENT_SA: u64 = 1 << 61;
+const ADDRESS_BITS: u64 = (1 << 61) - 1;
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -132,6 +142,12 @@ pub(crate) struct ReverseRuntime {
     early_user: VecDeque<RtpIngress>,
     early_user_bytes: usize,
     source_closed: bool,
+    /// This session's hold on its outbound user RTP connection.
+    user_lease: Option<UserOutLease>,
+    /// The private connection carrying hop-local CP management.
+    management_lease: Option<u64>,
+    /// This session started the link's outbound RouteSetup connection.
+    route_opener: bool,
     /// Carry the session whole (`ReverseHprUser::with_mode`): no CP
     /// management is generated toward the peer.
     relayed: bool,
@@ -197,6 +213,9 @@ impl ReverseRuntime {
             early_user: VecDeque::new(),
             early_user_bytes: 0,
             source_closed: false,
+            user_lease: None,
+            management_lease: None,
+            route_opener: false,
             relayed: false,
         }
     }
@@ -210,6 +229,27 @@ impl ReverseRuntime {
 
     pub(crate) fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+
+    pub(crate) fn handle(&self) -> u64 {
+        self.handle
+    }
+
+    pub(crate) fn is_relayed(&self) -> bool {
+        self.relayed
+    }
+
+    /// Whether a UserOut BIU on connection `connection` with FID5 session
+    /// address `sa` belongs to this session. The peer answers with our
+    /// PLU-assigned address, assignor bit clear.
+    pub(crate) fn owns_user_out(&self, connection: u64, sa: u64) -> bool {
+        if self.management_lease == Some(connection) {
+            return true;
+        }
+        self.user_lease
+            .is_some_and(|lease| lease.id() == connection)
+            && sa & !ASSIGNOR & ADDRESS_BITS == self.handle
+            && sa & MANAGEMENT_SA == 0
     }
 
     pub(crate) fn route_reply_key(&self) -> Option<(router_core::ConnectionGeneration, [u8; 8])> {
@@ -351,13 +391,29 @@ impl ReverseRuntime {
         if self.phase == Phase::Done {
             return self.finish(rtp);
         }
+        if self.phase == Phase::SendRoute && self.relayed {
+            if let Some(id) = rtp.joinable_user_out(None) {
+                // HPR reuses the existing connection for the same COS and
+                // route: no RouteSetup, a subsequent BIND on it.
+                self.user_lease = Some(rtp.join_user_out(id, self.handle)?);
+                self.phase = Phase::AwaitUserCie;
+                tracing::info!(handle = self.handle, source_lu = %self.identity.source_lu,
+                    target_lu = %self.identity.target_lu, user_tcid = format_args!("{id:016x}"),
+                    "reverse HPR session joins the existing user RTP connection");
+            }
+        }
         if self.phase == Phase::SendRoute {
             let reverse = self.reverse.as_mut().unwrap();
             let request = reverse.route_request().to_vec();
             let sent = if rtp.route_out_scope().is_some() {
                 rtp.send_route_out(link, &request, now_us)?
-            } else {
+            } else if !rtp.route_out_started() || self.route_opener {
+                // Another session's setup is in flight: wait for its CIE
+                // rather than replace the connection.
+                self.route_opener = true;
                 rtp.open_route_out(link, &request, now_us)?
+            } else {
+                false
             };
             if sent {
                 reverse.mark_route_sent(&request)?;
@@ -370,14 +426,26 @@ impl ReverseRuntime {
         if self.phase == Phase::SendManagement {
             let first = self.management.as_ref().unwrap().prepared()?.unwrap();
             let route = self.user_config.as_ref().unwrap().clone();
-            if rtp.open_user_out(link, &first, route, now_us)? {
+            let id = match self.management_lease {
+                Some(id) => id,
+                None => {
+                    let id = rtp
+                        .open_user_out(link, self.handle, &first, route, false)?
+                        .id();
+                    self.management_lease = Some(id);
+                    id
+                }
+            };
+            if rtp.send_user_out_setup(link, id, now_us)? {
                 self.phase = Phase::AwaitManagementCie;
                 tracing::info!(handle = self.handle, source_cp = ?self.identity.source_cp,
                     target_cp = %self.bootstrap.peer.cp,
                     "reverse HPR SNASVCMG BIND sent to EE peer");
             }
         }
-        if self.phase == Phase::AwaitManagementCie && rtp.user_out_scope().is_some() {
+        if self.phase == Phase::AwaitManagementCie
+            && rtp.user_out_scope(self.management_lease.unwrap()).is_some()
+        {
             let first = self.management.as_ref().unwrap().prepared()?.unwrap();
             self.management.as_mut().unwrap().confirm_sent(&first)?;
             self.phase = Phase::ManagementActive;
@@ -393,32 +461,67 @@ impl ReverseRuntime {
         if self.phase == Phase::ManagementActive {
             if let Some(prepared) = self.management.as_ref().unwrap().prepared()? {
                 let stage = self.management.as_ref().unwrap().phase();
-                if rtp.send_user_out(link, &prepared, now_us)? {
+                if rtp.send_user_out(link, self.management_lease.unwrap(), &prepared, now_us)? {
                     self.management.as_mut().unwrap().confirm_sent(&prepared)?;
                     tracing::info!(handle = self.handle, stage = ?stage,
                         "reverse HPR CP management BIU transmitted");
                 }
             }
             if self.management.as_ref().unwrap().complete() {
-                rtp.reset_user_out();
+                if let Some(id) = self.management_lease.take() {
+                    rtp.release_user_out(id, self.handle);
+                }
                 self.phase = Phase::SendUser;
                 tracing::info!(handle = self.handle, source_cp = ?self.identity.source_cp,
                     target_cp = %self.bootstrap.peer.cp,
                     "reverse HPR CNOS/BIS completed; starting user BIND");
             }
         }
-        if self.phase == Phase::SendUser {
-            let reverse = self.reverse.as_ref().unwrap();
+        if self.phase == Phase::SendUser && self.user_lease.is_none() {
             let route = self.user_config.as_ref().unwrap().clone();
-            if rtp.open_user_out(link, reverse.initial_bind_fid5(), route, now_us)? {
+            self.user_lease = Some(match rtp.joinable_user_out(Some(&route)) {
+                Some(id) => rtp.join_user_out(id, self.handle)?,
+                None => {
+                    let reverse = self.reverse.as_ref().unwrap();
+                    rtp.open_user_out(link, self.handle, reverse.initial_bind_fid5(), route, true)?
+                }
+            });
+        }
+        if self.phase == Phase::SendUser {
+            let sent = match self.user_lease.unwrap() {
+                UserOutLease::Opened(id) => rtp.send_user_out_setup(link, id, now_us)?,
+                UserOutLease::Joined(_) => true,
+            };
+            if sent {
                 self.phase = Phase::AwaitUserCie;
                 tracing::info!(handle = self.handle, target_lu = %self.identity.target_lu,
-                    "reverse HPR user BIND sent to EE peer");
+                    lease = ?self.user_lease, "reverse HPR user BIND under way to EE peer");
             }
         }
         if self.phase == Phase::AwaitUserCie {
-            if let Some(scope) = rtp.user_out_scope() {
-                self.reverse.as_mut().unwrap().activate_user(scope)?;
+            let lease = self.user_lease.unwrap();
+            let activated = match (lease, rtp.user_out_scope(lease.id())) {
+                (_, None) => false,
+                (UserOutLease::Opened(_), Some(scope)) => {
+                    self.reverse.as_mut().unwrap().activate_user(scope)?;
+                    true
+                }
+                (UserOutLease::Joined(id), Some(scope)) => {
+                    let reverse = self.reverse.as_mut().unwrap();
+                    let (candidate, bind) = reverse.subsequent_bind(scope)?;
+                    if rtp.send_user_out(link, id, &bind.message, now_us)? {
+                        reverse.commit_adapter(candidate);
+                        tracing::info!(handle = self.handle,
+                            target_lu = %self.identity.target_lu,
+                            sessions = rtp.user_out_sessions(id),
+                            "reverse HPR subsequent BIND sent on shared user RTP");
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if activated {
                 let first = switch
                     .next_delivery(HPR_ADAPTER, self.handle)
                     .map_err(|error| switch_error("reverse HPR first BIND lease", error))?;
@@ -474,9 +577,15 @@ impl ReverseRuntime {
     }
 
     fn finish(&mut self, rtp: &mut HprRtpPort) -> io::Result<()> {
-        // The peer may reuse this link-scoped RouteSetup RTP for its own
-        // requests after the reverse LU circuit closes.
-        rtp.reset_user_out();
+        // The link-scoped RouteSetup RTP stays: the peer may reuse it for
+        // its own requests. A user connection is released with its last
+        // session.
+        if let Some(lease) = self.user_lease.take() {
+            rtp.release_user_out(lease.id(), self.handle);
+        }
+        if let Some(id) = self.management_lease.take() {
+            rtp.release_user_out(id, self.handle);
+        }
         if !self.source_closed {
             self.source.close()?;
             self.source_closed = true;
@@ -531,6 +640,18 @@ impl ReverseRuntime {
                 self.metrics,
                 self.relayed,
             )?;
+            // Sessions toward this peer run concurrently: pin this one's
+            // target right before its BIND opens, so another admission
+            // cannot have replaced the HPR route in between.
+            switch
+                .replace_routes(
+                    HPR_ADAPTER,
+                    vec![router_core::session_fabric::Reachability {
+                        lu: Some(self.identity.target_lu.clone()),
+                        cp: self.identity.target_cp.clone(),
+                    }],
+                )
+                .map_err(|error| switch_error("reverse HPR route", error))?;
             let (id, egress) = switch
                 .open(
                     self.source_adapter,
@@ -634,10 +755,11 @@ impl ReverseRuntime {
         switch: &mut SessionSwitch,
         now_us: u64,
     ) -> io::Result<()> {
+        let id = self.user_lease.unwrap().id();
         let reverse = self.reverse.as_mut().unwrap();
         if let Some(adapter) = reverse.adapter_with_reply()? {
             let (candidate, reply) = adapter;
-            if rtp.send_user_out(link, &reply.message, now_us)? {
+            if rtp.send_user_out(link, id, &reply.message, now_us)? {
                 reverse.commit_adapter(candidate);
             }
             return Ok(());
@@ -655,17 +777,32 @@ impl ReverseRuntime {
         };
         let reset = matches!(event, SessionEvent::Reset);
         let reverse = self.reverse.as_mut().unwrap();
+        // The RTP connection may carry other sessions, so a bound session
+        // whose source is gone ends with a cleanup UNBIND rather than an RTP
+        // reset. The peer's answer arrives after the session is forgotten and
+        // is dropped.
+        let event = if reset && reverse.session_open() {
+            SessionEvent::Unbind(
+                SessionUnit::from_reduced(&crate::session_relay::cleanup_unbind())
+                    .map_err(|error| invalid(format!("cleanup UNBIND: {error:?}")))?,
+            )
+        } else {
+            event
+        };
         let (candidate, egress) = reverse.preview_ws_event(event)?;
         let sent = match egress {
-            Some(egress) => rtp.send_user_out(link, &egress.message, now_us)?,
+            Some(egress) => rtp.send_user_out(link, id, &egress.message, now_us)?,
             None => true,
         };
         if sent {
             reverse.commit_adapter(candidate);
             if reset {
-                // A closed upstream before RSP(BIND) must not leave a live
-                // outbound user RTP holding the guest's pending BIND.
-                rtp.reset_user_out();
+                // The session ends here; `finish` releases its hold on the
+                // user RTP (the connection itself if it was the last).
+                tracing::info!(
+                    handle = self.handle,
+                    "reverse HPR session reset by its source"
+                );
             }
             switch
                 .mark_sent(HPR_ADAPTER, self.handle)
