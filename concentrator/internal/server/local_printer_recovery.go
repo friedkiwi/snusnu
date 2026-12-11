@@ -240,7 +240,9 @@ func (s *localPrinterService) routesPublished(c *routerSession) {
 
 // recoverControllers runs due attempts: a new controller initiates its
 // sessions toward the host's current route, or, with no route, the next
-// attempt is scheduled. Remembered controllers that expired are forgotten.
+// attempt is scheduled. A controller IBM i started again before the
+// attempt was due is the attempt's controller (see resume). Remembered
+// controllers that expired are forgotten.
 func (s *localPrinterService) recoverControllers(now time.Time) {
 	type due struct {
 		key printerControllerKey
@@ -251,8 +253,8 @@ func (s *localPrinterService) recoverControllers(now time.Time) {
 	s.mu.Lock()
 	for key, r := range s.recovery {
 		switch {
-		case s.controllers[key] != nil || r.next.IsZero() || now.Before(r.next):
-		case now.Sub(r.lastActive) >= printerRecoveryExpiry:
+		case r.next.IsZero() || now.Before(r.next):
+		case s.controllers[key] == nil && now.Sub(r.lastActive) >= printerRecoveryExpiry:
 			delete(s.recovery, key)
 			expired = append(expired, key)
 		default:
@@ -348,11 +350,22 @@ func (s *localPrinterService) resume(key printerControllerKey, target printerHos
 	}
 	ctl.mu.Lock()
 	defer ctl.mu.Unlock()
-	if ctl.ended || ctl.controller.Phase() != rws.AwaitHostManagement || len(ctl.sessions) != 0 {
-		return // the host's own sessions got there first
+	// IBM i may have got there first. Its STRMOD (a host SNASVCMG session)
+	// leads to the controller's sessions by itself. Its device BIND does
+	// not: after a lost link IBM i binds the device session again while
+	// its mode stays started, and a controller with only that session
+	// would never open its SNASVCMG and QRMTWSC sessions. The resume
+	// starts them on the same controller, as a 5494 does at power on.
+	if ctl.ended || !ctl.controller.CanInitiate() {
+		return
 	}
 	ctl.host, ctl.hostRoute = target.peer, target.ref
-	ctl.resumedAt = s.clock()
+	if len(ctl.sessions) == 0 {
+		// A controller already serving IBM i's device session is not
+		// ended for a refusal or a slow start, which would end that
+		// session too; it retries like one IBM i started.
+		ctl.resumedAt = s.clock()
+	}
 	log.Printf("printer controller resuming: owner=%s host=%s via %s.%s router=%s", key.owner, key.host, target.peer.NetID, target.peer.CP, target.peer.RouterID)
 	outs, err := ctl.controller.Initiate()
 	if err != nil {

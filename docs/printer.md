@@ -259,7 +259,10 @@ the start.
   (within a couple of seconds, spread so that many printers do not start
   at once); without a route it retries after 5 s, then 10 s, 20 s and so
   on, doubling up to every 5 minutes. Only one attempt per controller is
-  in flight. An LLC router that keeps an idle guest advertised dials IBM i
+  in flight. IBM i may bind the printer's device session again by itself
+  before the attempt (its mode stays started); the attempt then opens the
+  controller's sessions on that same controller and the device session
+  carries on. An LLC router that keeps an idle guest advertised dials IBM i
   for the attempt (see [idle guests](automatic-routing.md#idle-guests-on-demand-state-and-dialling)).
   The opens are ordinary circuits from the concentrator: account policy,
   blocks, paused or revoked routers and the per-account service circuit

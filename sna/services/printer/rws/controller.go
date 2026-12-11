@@ -604,11 +604,21 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 // new controller, still waiting for the host's management session, can be
 // initiated.
 func (c *SessionController) Initiate() ([]Output, error) {
-	if c.phase != AwaitHostManagement || c.management != nil || c.nextLocal != 0 {
+	if !c.CanInitiate() {
 		return nil, fmt.Errorf("%w: initiate in %s", ErrProtocol, c.phase)
 	}
 	c.out = nil
 	return c.finish(c.beginSource())
+}
+
+// CanInitiate reports whether Initiate would start the controller's
+// sessions: it is new and no host management session is in progress. A
+// bound host device session does not count: after a lost link IBM i binds
+// the device session again by itself while its mode QRMTWSC stays started,
+// with no new SNASVCMG session or CNOS, and nothing on it starts the
+// controller's own sessions.
+func (c *SessionController) CanInitiate() bool {
+	return c.phase == AwaitHostManagement && c.management == nil && c.nextLocal == 0
 }
 
 func (c *SessionController) event(e Event) {
