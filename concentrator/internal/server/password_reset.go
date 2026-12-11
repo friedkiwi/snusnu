@@ -20,7 +20,7 @@ func (a *App) passwordResetRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	if !a.captcha(w, r) {
+	if !a.captcha(w, r, "PASSWORD_RESET") {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))

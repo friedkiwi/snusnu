@@ -34,10 +34,14 @@ type Config struct {
 	Origin, SMTPAddr, SMTPFrom, SMTPUser, SMTPPassword string
 	MetricsKey                                         string
 	CaptchaSiteKey, CaptchaSecret                      string
-	DataDir                                            string
-	MFAKey                                             []byte
-	Development                                        bool
-	SNADebug                                           bool
+	// CaptchaProject and CaptchaAPIKey select verification through the
+	// Google Cloud reCAPTCHA API (projects.assessments.create) instead of
+	// the legacy siteverify secret.
+	CaptchaProject, CaptchaAPIKey string
+	DataDir                       string
+	MFAKey                        []byte
+	Development                   bool
+	SNADebug                      bool
 	// PrintRetentionDays and PrintRetentionMaxDays are the default and the
 	// largest per-user print retention in days; -1 means keep and unlimited
 	// respectively (see ParsePrintRetention). Zero selects the default.
@@ -63,6 +67,7 @@ type Config struct {
 	RouterLimits RouterLimits
 }
 type App struct {
+	captchaAPIOrigin  string // tests override the reCAPTCHA Cloud API origin
 	DB                *store.Store
 	Config            Config
 	webauthn          *webauthn.WebAuthn
@@ -119,11 +124,8 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 			return nil, errors.New("SNUSNU_SMTP_ADDR must be host:port, for example smtp.example.net:587")
 		}
 	}
-	if (cfg.CaptchaSiteKey == "") != (cfg.CaptchaSecret == "") {
-		return nil, errors.New("both reCAPTCHA keys must be supplied")
-	}
-	if strings.HasPrefix(cfg.CaptchaSecret, "AIza") {
-		return nil, errors.New("SNUSNU_RECAPTCHA_SECRET is a Google Cloud API key, not a reCAPTCHA secret; use the key's legacy secret key (it starts with 6L)")
+	if err := validateCaptchaConfig(cfg); err != nil {
+		return nil, err
 	}
 	if len(cfg.MFAKey) != 32 {
 		return nil, errors.New("MFA encryption key must be 32 bytes")
@@ -380,7 +382,7 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	if !a.captcha(w, r) {
+	if !a.captcha(w, r, "REGISTER") {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
@@ -590,7 +592,7 @@ func (a *App) resendVerification(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	if !a.captcha(w, r) {
+	if !a.captcha(w, r, "RESEND_VERIFICATION") {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
@@ -735,7 +737,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	if !a.captcha(w, r) {
+	if !a.captcha(w, r, "LOGIN") {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
@@ -791,8 +793,8 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *App) captcha(w http.ResponseWriter, r *http.Request) bool {
-	if a.Config.CaptchaSecret == "" {
+func (a *App) captcha(w http.ResponseWriter, r *http.Request, action string) bool {
+	if a.Config.CaptchaSiteKey == "" {
 		return true
 	}
 	token := r.FormValue("g-recaptcha-response")
@@ -800,9 +802,13 @@ func (a *App) captcha(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "complete reCAPTCHA", 400)
 		return false
 	}
+	if a.Config.CaptchaAPIKey != "" {
+		return a.captchaAssessment(w, r, token, action)
+	}
 	v := url.Values{"secret": {a.Config.CaptchaSecret}, "response": {token}}
 	resp, err := a.client.PostForm("https://www.google.com/recaptcha/api/siteverify", v)
 	if err != nil {
+		log.Printf("reCAPTCHA siteverify unavailable: %v", err)
 		http.Error(w, "reCAPTCHA unavailable", 503)
 		return false
 	}
@@ -873,7 +879,7 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 			return "Never"
 		}
 		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }, "avatar": avatarImg}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
+	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }, "avatar": avatarImg, "captchaScript": a.captchaScript}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
 	if err != nil {
 		log.Print(err)
 		http.Error(w, "template error", 500)

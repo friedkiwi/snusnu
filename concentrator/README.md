@@ -43,7 +43,9 @@ If a user loses every MFA factor, an operator with database access can run `go r
 | `SNUSNU_SMTP_ADDR` | SMTP host and port with STARTTLS, required outside development |
 | `SNUSNU_SMTP_FROM` | Verified sender address, required outside development |
 | `SNUSNU_SMTP_USER`, `SNUSNU_SMTP_PASSWORD` | SMTP credentials, when required by the server |
-| `SNUSNU_RECAPTCHA_SITE_KEY`, `SNUSNU_RECAPTCHA_SECRET` | Optional reCAPTCHA v2 checkbox keys; supply both or neither. Enable them on a public deployment (see [Account security limits](#account-security-limits)) |
+| `SNUSNU_RECAPTCHA_SITE_KEY` | Optional reCAPTCHA checkbox site key (`6L…`). Enable reCAPTCHA on a public deployment (see [Account security limits](#account-security-limits)) |
+| `SNUSNU_RECAPTCHA_PROJECT`, `SNUSNU_RECAPTCHA_API_KEY` | Verify tokens with the Google Cloud reCAPTCHA API (`projects.assessments.create`): the Google Cloud project ID that owns the site key, and an API key restricted to the reCAPTCHA API. Set both with the site key |
+| `SNUSNU_RECAPTCHA_SECRET` | Alternative to the project and API key: a legacy secret key for `siteverify`, where Google still offers one |
 | `SNUSNU_DATA_DIR` | Directory for stored data, default `snusnu-data`; print spool files are kept in its `prints` subdirectory |
 | `SNUSNU_PRINT_RETENTION_DAYS` | Days a print job is kept for users who have not chosen their own retention, default `30`; `-1` means no automatic purge unless a user chooses one |
 | `SNUSNU_PRINT_RETENTION_MAX_DAYS` | Largest retention in days a user may choose, default `365`; `-1` means no upper limit, including "keep until deleted" |
@@ -240,7 +242,7 @@ Sign-in, registration and code checks are rate limited in the database (table `a
 
 Registration does not reveal whether an email address already has an account: registering a taken address gives the same response as a new registration, and the address's owner is emailed at most once a day. A taken NETID is reported, because NETIDs are public in the directory. Resending a verification code gives the same response whatever the address. Accounts still unverified 24 hours after registration are deleted by the `expired-records` task; accounts that were already unverified when the concentrator was upgraded to schema version 15 get 24 hours from that task's first run.
 
-reCAPTCHA is optional, but a deployment reachable from the internet should enable it (`SNUSNU_RECAPTCHA_SITE_KEY` and `SNUSNU_RECAPTCHA_SECRET`): the global registration limit stops mass registration, but without a CAPTCHA a script can use up that limit and keep legitimate users from registering.
+reCAPTCHA is optional, but a deployment reachable from the internet should enable it (`SNUSNU_RECAPTCHA_SITE_KEY` with either `SNUSNU_RECAPTCHA_PROJECT` and `SNUSNU_RECAPTCHA_API_KEY`, or a legacy `SNUSNU_RECAPTCHA_SECRET`). Registration, sign-in, verification resends and password-reset requests each carry their own action name (`REGISTER`, `LOGIN`, `RESEND_VERIFICATION`, `PASSWORD_RESET`), and a token is accepted only if it is valid, was issued for the origin's host name and for that action: the global registration limit stops mass registration, but without a CAPTCHA a script can use up that limit and keep legitimate users from registering.
 
 ## Roles and current records
 
