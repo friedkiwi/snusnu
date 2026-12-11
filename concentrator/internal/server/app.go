@@ -114,6 +114,11 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 	if !cfg.Development && (cfg.SMTPAddr == "" || cfg.SMTPFrom == "") {
 		return nil, errors.New("SMTP address and sender are required outside development mode")
 	}
+	if cfg.SMTPAddr != "" {
+		if host, port, err := net.SplitHostPort(cfg.SMTPAddr); err != nil || host == "" || port == "" {
+			return nil, errors.New("SNUSNU_SMTP_ADDR must be host:port, for example smtp.example.net:587")
+		}
+	}
 	if (cfg.CaptchaSiteKey == "") != (cfg.CaptchaSecret == "") {
 		return nil, errors.New("both reCAPTCHA keys must be supplied")
 	}
