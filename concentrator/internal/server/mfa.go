@@ -21,7 +21,7 @@ import (
 func (a *App) mfaPage(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	var count int
 	a.DB.Row(r.Context(), "SELECT COUNT(*) FROM passkeys WHERE user_id=?", u.ID).Scan(&count)
-	a.render(w, "mfa", map[string]any{"User": u, "CSRF": s.CSRF, "Enroll": s.State == "enroll", "TOTP": u.TOTPSecret != "", "Passkeys": count > 0})
+	a.render(w, "mfa", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Passkeys": count > 0})
 }
 func (a *App) mfaTOTP(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if s.State != "mfa" || u.TOTPSecret == "" {
@@ -70,30 +70,6 @@ func (a *App) mfaTOTP(w http.ResponseWriter, r *http.Request, u store.User, s st
 	}
 	a.refundAttempt(ctx, dayKey)
 	a.clearFailures(r, []string{mfaKey(u.ID)})
-	a.finishMFA(w, r, s)
-}
-func (a *App) mfaRemind(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
-	if s.State != "enroll" {
-		http.Error(w, "MFA required", 403)
-		return
-	}
-	var passkeys int
-	if err := a.DB.Row(r.Context(), "SELECT COUNT(*) FROM passkeys WHERE user_id=?", u.ID).Scan(&passkeys); err != nil {
-		dbError(w, err)
-		return
-	}
-	if u.TOTPSecret != "" || passkeys > 0 {
-		http.Error(w, "MFA is now required; sign in again", 403)
-		return
-	}
-	remind := int64(0)
-	if r.FormValue("remind") != "" {
-		remind = store.Now() + 30*24*3600
-	}
-	if _, err := a.DB.Exec(r.Context(), "UPDATE users SET remind_after=? WHERE id=?", remind, u.ID); err != nil {
-		dbError(w, err)
-		return
-	}
 	a.finishMFA(w, r, s)
 }
 func (a *App) finishMFA(w http.ResponseWriter, r *http.Request, s store.Session) {
@@ -193,7 +169,7 @@ func (a *App) totpFinish(w http.ResponseWriter, r *http.Request, u store.User, s
 		return
 	}
 	// The enrollment code's step counts as used, so it cannot also sign in.
-	if _, err = a.DB.Exec(r.Context(), "UPDATE users SET totp_secret=pending_totp,pending_totp='',remind_after=0,totp_last_step=? WHERE id=?", step, u.ID); err != nil {
+	if _, err = a.DB.Exec(r.Context(), "UPDATE users SET totp_secret=pending_totp,pending_totp='',totp_last_step=? WHERE id=?", step, u.ID); err != nil {
 		dbError(w, err)
 		return
 	}

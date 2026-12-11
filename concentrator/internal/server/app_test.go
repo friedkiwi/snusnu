@@ -75,7 +75,7 @@ func TestMetricsAreDisabledOrBearerProtected(t *testing.T) {
 	}
 }
 
-func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
+func TestRegistrationVerificationAndSignInWithoutMFA(t *testing.T) {
 	a := testApp(t)
 	var logs bytes.Buffer
 	original := log.Writer()
@@ -109,18 +109,22 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 	if w.Code != 303 {
 		t.Fatalf("verify: %d %s", w.Code, w.Body.String())
 	}
+	// Without a second factor, sign-in opens a full session straight away;
+	// users are never prompted to enrol one.
 	w = postForm(a, "/login", url.Values{"email": {"alice@example.com"}, "password": {"a-long-test-password"}}, nil)
-	if w.Code != 303 || w.Header().Get("Location") != "/mfa" {
+	if w.Code != 303 || w.Header().Get("Location") != "/directory" {
 		t.Fatalf("login: %d %s", w.Code, w.Header().Get("Location"))
 	}
 	cookie := w.Result().Cookies()[0]
 	s, err := a.DB.Session(context.Background(), cookie.Value)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || s.State != "full" {
+		t.Fatalf("session after login: %+v %v", s, err)
 	}
-	w = postForm(a, "/mfa/remind", url.Values{"csrf": {s.CSRF}, "remind": {"1"}}, cookie)
-	if w.Code != 303 {
-		t.Fatalf("remind: %d %s", w.Code, w.Body.String())
+	if page := uiGet(t, a, "/directory", cookie); page.Code != 200 {
+		t.Fatalf("directory after login: %d", page.Code)
+	}
+	if w = postForm(a, "/mfa/remind", url.Values{"csrf": {s.CSRF}, "remind": {"1"}}, cookie); w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("MFA reminder route still served: %d", w.Code)
 	}
 	w = postForm(a, "/logout", url.Values{"csrf": {s.CSRF}}, cookie)
 	if w.Code != 303 {
@@ -128,7 +132,29 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 	}
 	w = postForm(a, "/login", url.Values{"email": {"alice@example.com"}, "password": {"a-long-test-password"}}, nil)
 	if w.Code != 303 || w.Header().Get("Location") != "/directory" {
-		t.Fatalf("remembered login: %d %s", w.Code, w.Header().Get("Location"))
+		t.Fatalf("second login: %d %s", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// A session left in the retired enrolment-reminder state is signed out
+// cleanly instead of failing.
+func TestLegacyEnrollSessionIsSignedOut(t *testing.T) {
+	a := testApp(t)
+	ctx := context.Background()
+	id, _, _ := uiUser(t, a, "legacy@example.com", "user", "legacy-session-password")
+	token, _, err := a.DB.NewSession(ctx, id, "enroll")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "snusnu_session", Value: token}
+	for _, path := range []string{"/directory", "/mfa"} {
+		w := uiGet(t, a, path, cookie)
+		if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/login" {
+			t.Fatalf("%s with an enroll session: %d %s", path, w.Code, w.Header().Get("Location"))
+		}
+	}
+	if _, err = a.DB.Session(ctx, token); err == nil {
+		t.Fatal("enroll session survived")
 	}
 }
 func TestAssetsAreEmbedded(t *testing.T) {

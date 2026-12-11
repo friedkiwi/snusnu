@@ -7,7 +7,7 @@ go build -o snusnu-concentrator-qa ./cmd/snusnu-concentrator-qa
 ./snusnu-concentrator-qa
 ```
 
-It serves the same Go application and WebSocket protocol as the normal binary on all interfaces at port 8081 (`:8081`). Set `SNUSNU_LISTEN` or use `-listen` to choose another address and port; the flag takes precedence. The public origin defaults to `http://localhost:8081`; use `-origin` when the browser-facing address changes. Development mode is enabled, so registration and password-reset codes appear in the log. No SMTP, reCAPTCHA or MFA key setup is required. Preloaded accounts have verified emails and a 30-day MFA enrollment reminder deferral; MFA remains optional and can be enrolled through Settings.
+It serves the same Go application and WebSocket protocol as the normal binary on all interfaces at port 8081 (`:8081`). Set `SNUSNU_LISTEN` or use `-listen` to choose another address and port; the flag takes precedence. The public origin defaults to `http://localhost:8081`; use `-origin` when the browser-facing address changes. Development mode is enabled, so registration and password-reset codes appear in the log. No SMTP, reCAPTCHA or MFA key setup is required. Preloaded accounts have verified emails and no second factor, so they sign in with the password alone; MFA remains optional and can be enrolled through Settings.
 
 For an isolated guest that already uses another NETID, `-alice-netid SOLNET` changes only the Alice QA account's NETID in the new temporary database. Its router token stays the same. Use a separate `-listen` and `-origin` to keep this lab separate from another QA run.
 

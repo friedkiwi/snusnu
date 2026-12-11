@@ -21,7 +21,7 @@ func uiUser(t *testing.T, a *App, email, role, password string) (string, *http.C
 		t.Fatal(err)
 	}
 	netid := "T" + strings.ToUpper(strings.ReplaceAll(id, "-", ""))[:7]
-	if _, err = a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,remind_after,netid) VALUES(?,?,?,?,?,?,?)", id, email, string(hash), role, store.Now(), store.Now()+86400, netid); err != nil {
+	if _, err = a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,?,?,?)", id, email, string(hash), role, store.Now(), netid); err != nil {
 		t.Fatal(err)
 	}
 	token, session, err := a.DB.NewSession(ctx, id, "full")

@@ -34,7 +34,7 @@ func Seed(ctx context.Context, db *store.Store) error {
 		if err != nil {
 			return err
 		}
-		_, err = db.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,remind_after,username,netid) VALUES(?,?,?,?,?,?,?,?)", id, account.Email, string(hash), account.Role, store.Now(), store.Now()+30*24*3600, account.Username, account.NetID)
+		_, err = db.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,username,netid) VALUES(?,?,?,?,?,?,?)", id, account.Email, string(hash), account.Role, store.Now(), account.Username, account.NetID)
 		if err != nil {
 			return fmt.Errorf("seed user %s: %w", account.Email, err)
 		}

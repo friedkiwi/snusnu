@@ -184,7 +184,6 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /logout", a.anySession(a.logout))
 	m.HandleFunc("GET /mfa", a.pending(a.mfaPage))
 	m.HandleFunc("POST /mfa/totp", a.pending(a.mfaTOTP))
-	m.HandleFunc("POST /mfa/remind", a.pending(a.mfaRemind))
 	m.HandleFunc("POST /mfa/passkey/begin", a.pending(a.passkeyLoginBegin))
 	m.HandleFunc("POST /mfa/passkey/finish", a.pending(a.passkeyLoginFinish))
 	m.HandleFunc("GET /dashboard", a.full(a.dashboard))
@@ -273,6 +272,15 @@ func (a *App) auth(w http.ResponseWriter, r *http.Request) (store.User, store.Se
 	}
 	s, err := a.DB.Session(r.Context(), c.Value)
 	if err != nil {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return store.User{}, store.Session{}, false
+	}
+	if s.State == "enroll" {
+		// Sessions from the retired MFA enrolment reminder: sign them out,
+		// and the next sign-in opens a normal session.
+		a.forgetRecentAuth(s.ID)
+		a.DB.Exec(r.Context(), "DELETE FROM sessions WHERE id=?", s.ID)
+		a.clearSession(w)
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return store.User{}, store.Session{}, false
 	}
@@ -795,8 +803,6 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	state := "full"
 	if u.TOTPSecret != "" || count > 0 {
 		state = "mfa"
-	} else if u.RemindAfter <= store.Now() {
-		state = "enroll"
 	}
 	token, session, err := a.DB.NewSessionWithRemember(r.Context(), u.ID, state, remember)
 	if err != nil {

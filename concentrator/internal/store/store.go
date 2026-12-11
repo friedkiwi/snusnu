@@ -236,7 +236,7 @@ func (s *Store) ResetMFA(ctx context.Context, email string) error {
 	for _, query := range []string{
 		"DELETE FROM sessions WHERE user_id=?",
 		"DELETE FROM passkeys WHERE user_id=?",
-		"UPDATE users SET totp_secret='',pending_totp='',remind_after=0 WHERE id=?",
+		"UPDATE users SET totp_secret='',pending_totp='' WHERE id=?",
 	} {
 		if _, err = tx.ExecContext(ctx, s.Q(query), u.ID); err != nil {
 			return err
@@ -247,7 +247,7 @@ func (s *Store) ResetMFA(ctx context.Context, email string) error {
 
 type User struct {
 	ID, Email, PasswordHash, Role, TOTPSecret, PendingTOTP string
-	VerifiedAt, RemindAfter                                int64
+	VerifiedAt                                             int64
 	Username, FirstName, LastName, NetID                   string
 	PublicEmail                                            bool
 }
@@ -255,12 +255,12 @@ type User struct {
 func scanUser(row *sql.Row) (User, error) {
 	var u User
 	var public int
-	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Role, &u.VerifiedAt, &u.RemindAfter, &u.TOTPSecret, &u.PendingTOTP, &u.Username, &u.FirstName, &u.LastName, &public, &u.NetID)
+	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.Role, &u.VerifiedAt, &u.TOTPSecret, &u.PendingTOTP, &u.Username, &u.FirstName, &u.LastName, &public, &u.NetID)
 	u.PublicEmail = public != 0
 	return u, err
 }
 
-const userColumns = "id,email,password_hash,role,verified_at,remind_after,totp_secret,pending_totp,username,first_name,last_name,public_email,netid"
+const userColumns = "id,email,password_hash,role,verified_at,totp_secret,pending_totp,username,first_name,last_name,public_email,netid"
 
 // SNUSNU is the concentrator's service namespace and cannot be assigned to a
 // user. Keep this check at the store boundary so registration and profile edits
