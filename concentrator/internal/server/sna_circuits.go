@@ -195,8 +195,8 @@ func historyWhere(filter circuitHistoryPage, ownerID string, all bool) (string, 
 		args = append(args, filter.State)
 	}
 	if filter.Reason != "" {
-		clauses = append(clauses, "LOWER(h.close_reason) LIKE ?")
-		args = append(args, "%"+strings.ToLower(filter.Reason)+"%")
+		clauses = append(clauses, "LOWER(h.close_reason) LIKE ?"+store.LikeEscape)
+		args = append(args, store.LikeContains(strings.ToLower(filter.Reason)))
 	}
 	if filter.Search != "" {
 		if _, err := uuid.Parse(filter.Search); err == nil {
@@ -205,7 +205,7 @@ func historyWhere(filter circuitHistoryPage, ownerID string, all bool) (string, 
 				args = append(args, filter.Search)
 			}
 		} else {
-			like := "%" + strings.ToLower(filter.Search) + "%"
+			like := store.LikeContains(strings.ToLower(filter.Search))
 			fields := []string{"h.id", "h.source_router_id", "h.source_router_name", "h.source_owner_id", "h.target_router_id", "h.target_router_name", "h.target_owner_id", "h.close_reason",
 				"COALESCE(su.username,'')", "COALESCE(tu.username,'')", "COALESCE(au.username,'')"}
 			if all {
@@ -218,7 +218,7 @@ func historyWhere(filter circuitHistoryPage, ownerID string, all bool) (string, 
 			}
 			terms := make([]string, len(fields))
 			for i, field := range fields {
-				terms[i] = "LOWER(" + field + ") LIKE ?"
+				terms[i] = "LOWER(" + field + ") LIKE ?" + store.LikeEscape
 				args = append(args, like)
 			}
 			clauses = append(clauses, "("+strings.Join(terms, " OR ")+")")

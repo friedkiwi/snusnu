@@ -246,8 +246,8 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, u store.User, s stor
 	if page > 10000 {
 		page = 10000
 	}
-	filter := "%" + strings.ToLower(q) + "%"
-	rows, err := a.DB.Query(r.Context(), "SELECT id,email,username,role,verified_at FROM users WHERE LOWER(email) LIKE ? OR LOWER(username) LIKE ? ORDER BY email,id LIMIT 26 OFFSET ?", filter, filter, (page-1)*25)
+	filter := store.LikeContains(strings.ToLower(q))
+	rows, err := a.DB.Query(r.Context(), "SELECT id,email,username,role,verified_at FROM users WHERE LOWER(email) LIKE ?"+store.LikeEscape+" OR LOWER(username) LIKE ?"+store.LikeEscape+" ORDER BY email,id LIMIT 26 OFFSET ?", filter, filter, (page-1)*25)
 	if err != nil {
 		dbError(w, err)
 		return

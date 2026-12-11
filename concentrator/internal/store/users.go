@@ -112,8 +112,10 @@ func (s *Store) deleteUser(ctx context.Context, userID string, unverifiedBefore 
 	if _, err = tx.ExecContext(ctx, "UPDATE users SET role=role WHERE role='admin'"); err != nil {
 		return nil, err
 	}
+	// Lock the account so no print job can be added between listing its
+	// print jobs and the cascade that deletes them.
 	var role string
-	if err = tx.QueryRowContext(ctx, s.Q("SELECT role FROM users WHERE id=?"), userID).Scan(&role); err != nil {
+	if err = tx.QueryRowContext(ctx, s.Q("SELECT role FROM users WHERE id=?"+s.lockForUpdate(false)), userID).Scan(&role); err != nil {
 		return nil, err
 	}
 	if role == "admin" {

@@ -100,6 +100,22 @@ func (s *Store) Q(query string) string {
 	return b.String()
 }
 
+// lockForUpdate returns the clause that makes a SELECT lock the rows it reads
+// until the transaction ends. With noKey the lock still lets other
+// transactions insert rows that reference the locked one. PostgreSQL runs
+// transactions concurrently at READ COMMITTED, so a check followed by a write
+// needs this lock; SQLite runs one writer at a time and has no such clause.
+func (s *Store) lockForUpdate(noKey bool) string {
+	switch {
+	case !s.postgres:
+		return ""
+	case noKey:
+		return " FOR NO KEY UPDATE"
+	default:
+		return " FOR UPDATE"
+	}
+}
+
 func (s *Store) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	return s.DB.ExecContext(ctx, s.Q(query), args...)
 }
@@ -108,6 +124,19 @@ func (s *Store) Query(ctx context.Context, query string, args ...any) (*sql.Rows
 }
 func (s *Store) Row(ctx context.Context, query string, args ...any) *sql.Row {
 	return s.DB.QueryRowContext(ctx, s.Q(query), args...)
+}
+
+// LikeEscape is the ESCAPE clause that goes with every LIKE pattern built by
+// LikeContains.
+const LikeEscape = ` ESCAPE '\'`
+
+// LikeContains returns a LIKE pattern, for use with LikeEscape, that matches
+// values containing text literally. PostgreSQL treats a backslash in a LIKE
+// pattern as an escape character by default and SQLite does not, so user
+// text must never reach LIKE unescaped.
+func LikeContains(text string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(text) + "%"
 }
 
 func Random() (string, error) {
@@ -304,39 +333,58 @@ func migrations() [][]string {
 	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16}
 }
 
+// migrationLock is the PostgreSQL advisory lock key that serializes schema
+// migrations between concentrators starting at the same time.
+const migrationLock = 0x736e7573_6e750001
+
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.DB.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"); err != nil {
+	if err := s.migrationStep(ctx, 0, []string{"CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"}); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	for i, statements := range migrations() {
-		version := i + 1
-		var found int
-		err := s.DB.QueryRowContext(ctx, s.Q("SELECT version FROM schema_migrations WHERE version=?"), version).Scan(&found)
-		if err == nil {
-			continue
-		}
-		if err != sql.ErrNoRows {
-			return fmt.Errorf("migrate version %d: %w", version, err)
-		}
-		tx, err := s.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("migrate version %d: %w", version, err)
-		}
-		for _, stmt := range statements {
-			if _, err = tx.ExecContext(ctx, stmt); err != nil {
-				tx.Rollback()
-				return fmt.Errorf("migrate version %d: %w", version, err)
-			}
-		}
-		if _, err = tx.ExecContext(ctx, s.Q("INSERT INTO schema_migrations(version) VALUES(?)"), version); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migrate version %d: %w", version, err)
-		}
-		if err = tx.Commit(); err != nil {
-			return fmt.Errorf("migrate version %d: %w", version, err)
+		if err := s.migrationStep(ctx, i+1, statements); err != nil {
+			return fmt.Errorf("migrate version %d: %w", i+1, err)
 		}
 	}
 	return nil
+}
+
+// migrationStep applies one schema version in a transaction unless it is
+// already recorded; version 0 creates schema_migrations itself. On PostgreSQL
+// the transaction first takes an advisory lock, so a concurrent start waits
+// and then finds the version applied instead of applying it again.
+func (s *Store) migrationStep(ctx context.Context, version int, statements []string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if s.postgres {
+		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(migrationLock)); err != nil {
+			return err
+		}
+	}
+	if version > 0 {
+		var found int
+		err = tx.QueryRowContext(ctx, s.Q("SELECT version FROM schema_migrations WHERE version=?"), version).Scan(&found)
+		if err == nil {
+			return nil
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	for _, stmt := range statements {
+		if _, err = tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	if version > 0 {
+		if _, err = tx.ExecContext(ctx, s.Q("INSERT INTO schema_migrations(version) VALUES(?)"), version); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 var schema = []string{

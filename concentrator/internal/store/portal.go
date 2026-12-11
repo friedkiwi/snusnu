@@ -211,9 +211,10 @@ func (s *Store) searchLogs(ctx context.Context, filter string, args []any, q str
 		if len(q) > 100 {
 			q = q[:100]
 		}
-		query += " AND (LOWER(l.summary) LIKE LOWER(?) OR LOWER(l.event_type) LIKE LOWER(?) OR LOWER(l.source_ip) LIKE LOWER(?) OR LOWER(l.netid) LIKE LOWER(?) OR LOWER(l.node_name) LIKE LOWER(?) OR LOWER(l.details_json) LIKE LOWER(?))"
+		like := " LIKE LOWER(?)" + LikeEscape
+		query += " AND (LOWER(l.summary)" + like + " OR LOWER(l.event_type)" + like + " OR LOWER(l.source_ip)" + like + " OR LOWER(l.netid)" + like + " OR LOWER(l.node_name)" + like + " OR LOWER(l.details_json)" + like + ")"
 		for range 6 {
-			args = append(args, "%"+q+"%")
+			args = append(args, LikeContains(q))
 		}
 	}
 	query += " ORDER BY l.occurred_at DESC,l.id DESC LIMIT 100"

@@ -160,6 +160,16 @@ func (s *Store) ReplaceRouterSnapshotLimited(ctx context.Context, routerID, epoc
 	if err = tx.QueryRowContext(ctx, s.Q("SELECT owner_id FROM routers WHERE id=?"), routerID).Scan(&ownerID); err != nil {
 		return result, err
 	}
+	// Lock the owner, then the router (the order account changes use), so
+	// that the owner's managed CP limits are checked one snapshot at a time
+	// and a concurrent pause, token rotation or NETID change either runs
+	// first and fences this snapshot or runs after it and withdraws it.
+	if err = tx.QueryRowContext(ctx, s.Q("SELECT id FROM users WHERE id=?"+s.lockForUpdate(true)), ownerID).Scan(&ownerID); err != nil {
+		return result, err
+	}
+	if err = tx.QueryRowContext(ctx, s.Q("SELECT owner_id FROM routers WHERE id=?"+s.lockForUpdate(true)), routerID).Scan(&ownerID); err != nil {
+		return result, err
+	}
 	res, err := tx.ExecContext(ctx, s.Q("UPDATE router_epochs SET revision=? WHERE router_id=? AND epoch=? AND revision<?"), int64(revision), routerID, epoch, int64(revision))
 	if err != nil {
 		return result, err
@@ -199,6 +209,7 @@ func (s *Store) ReplaceRouterSnapshotLimited(ctx context.Context, routerID, epoc
 // responsible for the stable LLC address associated with an advertised CP.
 // An existing row is never changed here: a retired address stays retired and
 // a disabled one stays disabled. It reports whether it allocated a new row.
+// The caller holds the owner's row lock, so the limit counts cannot race.
 func (s *Store) ensureManagedCP(ctx context.Context, tx *sql.Tx, ownerID, netid, name string, limits ManagedCPLimits) (bool, error) {
 	var id string
 	err := tx.QueryRowContext(ctx, s.Q("SELECT id FROM managed_cp_addresses WHERE owner_id=? AND netid=? AND cp_name=?"), ownerID, netid, name).Scan(&id)

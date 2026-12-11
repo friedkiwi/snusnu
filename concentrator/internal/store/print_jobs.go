@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 )
 
@@ -103,7 +104,8 @@ func (s *Store) InsertPrintJob(ctx context.Context, job PrintJob) error {
 	var source, jobName, jobUser, jobNumber, fileName, systemName, created, fields sql.NullString
 	var fileNumber sql.NullInt64
 	if info := job.Spool; info != nil {
-		if info.Source == "" || info.FileNumber < 0 {
+		// spool_file_number is INTEGER, 32 bits on PostgreSQL.
+		if info.Source == "" || info.FileNumber < 0 || info.FileNumber > math.MaxInt32 {
 			return errors.New("invalid print job metadata")
 		}
 		source, jobName, jobUser, jobNumber, fileName = nullText(info.Source), nullText(info.JobName), nullText(info.JobUser), nullText(info.JobNumber), nullText(info.FileName)
@@ -132,11 +134,12 @@ func (s *Store) ListPrintJobs(ctx context.Context, ownerID, search string, limit
 	if len(search) > 80 {
 		return nil, errors.New("print search is too long")
 	}
-	pattern := "%" + strings.ToLower(search) + "%"
+	pattern := LikeContains(strings.ToLower(search))
 	// The spool file name and the job are searched on their own as well as
 	// through the title; the job matches as number/user/name.
-	query := "SELECT " + printJobColumns + " FROM print_jobs WHERE owner_id=? AND (LOWER(title) LIKE ? OR LOWER(source_netid||'.'||source_lu) LIKE ? OR LOWER(device_name) LIKE ?" +
-		" OR LOWER(COALESCE(spool_file_name,'')) LIKE ? OR LOWER(COALESCE(job_number,'')||'/'||COALESCE(job_user,'')||'/'||COALESCE(job_name,'')) LIKE ?)" +
+	like := " LIKE ?" + LikeEscape
+	query := "SELECT " + printJobColumns + " FROM print_jobs WHERE owner_id=? AND (LOWER(title)" + like + " OR LOWER(source_netid||'.'||source_lu)" + like + " OR LOWER(device_name)" + like +
+		" OR LOWER(COALESCE(spool_file_name,''))" + like + " OR LOWER(COALESCE(job_number,'')||'/'||COALESCE(job_user,'')||'/'||COALESCE(job_name,''))" + like + ")" +
 		" ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?"
 	rows, err := s.DB.QueryContext(ctx, s.Q(query), ownerID, pattern, pattern, pattern, pattern, pattern, limit, offset)
 	if err != nil {

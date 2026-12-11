@@ -77,6 +77,12 @@ func (s *Store) RotateRouterToken(ctx context.Context, id string) (string, error
 		return "", err
 	}
 	defer tx.Rollback()
+	// Serialize with route snapshots, which lock the router row too, so a
+	// snapshot cannot add advertisements after this rotation withdrew them.
+	var locked string
+	if err = tx.QueryRowContext(ctx, s.Q("SELECT id FROM routers WHERE id=?"+s.lockForUpdate(true)), id).Scan(&locked); err != nil {
+		return "", err
+	}
 	res, err := tx.ExecContext(ctx, s.Q("UPDATE router_credentials SET revoked_at=? WHERE router_id=? AND revoked_at=0"), now, id)
 	if err != nil {
 		return "", err
