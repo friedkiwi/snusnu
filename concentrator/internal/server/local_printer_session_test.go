@@ -158,7 +158,9 @@ func sessionEventFor(unit rws.Unit, partner, first bool) *wire.SessionEvent {
 	case first:
 		return &wire.SessionEvent{Event: &wire.SessionEvent_BindResult{BindResult: &wire.SessionBindResult{Accepted: !unit.Negative(), ReducedUnit: reduced}}}
 	case unit.IsPacingResponse():
-		return &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 7}}}
+		// One credit per isolated pacing response, as the LLC carrier
+		// (sna_router session_relay.rs) sends it.
+		return &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 1}}}
 	case len(unit.RU) != 0 && unit.RU[0] == 0x32 && (unit.RH[0] == 0x6b || unit.RH[0]&0xe0 == 0xe0):
 		return &wire.SessionEvent{Event: &wire.SessionEvent_Unbind{Unbind: reduced}}
 	}

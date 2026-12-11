@@ -20,8 +20,8 @@ import (
 //
 // Units map to session events as follows. Inbound, bind_request,
 // bind_result and unbind carry expedited units; information keeps its flow;
-// each pacing_credit is one isolated pacing response (RH 83 01 00) whatever
-// its counts. Outbound, a BIND is bind_request, a BIND response bind_result
+// each pacing_credit is `normal` isolated pacing responses (RH 83 01 00).
+// Outbound, a BIND is bind_request, a BIND response bind_result
 // (accepted unless negative), an UNBIND request or response unbind, an
 // isolated pacing response pacing_credit{normal: 1}, and every other unit
 // information. Units keep their RH as the session partner sent it,
@@ -160,7 +160,7 @@ func (s *localPrinterService) controllerFor(key printerControllerKey, source Loc
 	}
 	controller, err := rws.NewSessionController(rws.Config{
 		ControllerLU: key.controller, ManagementLUs: []string{printerServiceLU},
-		HostLU: key.host, Spool: spool, Rand: random, Now: s.now,
+		HostLU: key.host, Spool: spool, Rand: random, Now: s.now, CarrierPaced: true,
 		Logf: func(format string, args ...any) {
 			s.hub.a.debugSNA("printer controller=%s "+format, append([]any{name}, args...)...)
 		},
@@ -311,7 +311,7 @@ func (s *localPrinterService) sessionEvent(ctl *printerController, c *printerSes
 	case *wire.SessionEvent_Information:
 		unit, err = rws.ParseReducedUnit(value.Information.ReducedUnit, value.Information.Expedited)
 	case *wire.SessionEvent_PacingCredit:
-		unit = rws.Unit{RH: [3]byte{0x83, 1, 0}}
+		return s.sessionCredit(ctl, c, value.PacingCredit)
 	case *wire.SessionEvent_Unbind:
 		unit, err = rws.ParseReducedUnit(value.Unbind, true)
 		if err == nil && (len(unit.RU) == 0 || unit.RU[0] != 0x32 && !unit.Negative()) {
@@ -357,6 +357,28 @@ func (s *localPrinterService) sessionEvent(ctl *printerController, c *printerSes
 		}
 		c.done = true
 		s.closeSession(ctl, c)
+	}
+	return nil
+}
+
+// sessionCredit delivers one pacing_credit: `normal` isolated pacing
+// responses from IBM i, each a window refill for the controller's sends.
+func (s *localPrinterService) sessionCredit(ctl *printerController, c *printerSessionCircuit, credit *wire.SessionPacingCredit) error {
+	if credit.Expedited != 0 || credit.Normal == 0 || credit.Normal > maxSessionCreditResponses {
+		return fmt.Errorf("pacing credit %d/%d", credit.Normal, credit.Expedited)
+	}
+	if !c.bindSeen {
+		return fmt.Errorf("session %s pacing credit before its BIND", c.session)
+	}
+	for range credit.Normal {
+		outs, err := ctl.controller.Receive(c.session, rws.Unit{RH: [3]byte{0x83, 1, 0}})
+		if err != nil {
+			s.endController(ctl, fmt.Sprintf("session %s: %v", c.session, err))
+			return nil
+		}
+		if err := s.dispatch(ctl, outs); err != nil || ctl.ended {
+			return err
+		}
 	}
 	return nil
 }

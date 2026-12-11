@@ -107,6 +107,11 @@ type Config struct {
 	// Notef reports events an operator should see: refused controller
 	// attempts, retries and stops. Nil selects Logf.
 	Notef func(format string, args ...any)
+	// CarrierPaced: the sessions arrive on SessionV1 circuits, whose
+	// carriers deliver the host's pacing indicator as sent (none on TCP62).
+	// The host's SNASVCMG session then owes a pacing response only for a
+	// request that carries the indicator (lu62.FixedPacing).
+	CarrierPaced bool
 }
 
 type Phase uint8
@@ -354,6 +359,18 @@ func (c *SessionController) emitPIU(s Session, data []byte) error {
 	return nil
 }
 
+// emitGrantAndReply sends a management reply after the pacing response its
+// request asked for; a carrier-paced session has none for a request without
+// the pacing indicator.
+func (c *SessionController) emitGrantAndReply(s Session, grant, reply []byte) error {
+	if len(grant) != 0 {
+		if err := c.emitPIU(s, grant); err != nil {
+			return err
+		}
+	}
+	return c.emitPIU(s, reply)
+}
+
 // open starts a new local session whose first unit is the BIND PIU an lu62
 // helper built.
 func (c *SessionController) open(mode string, bind []byte) (Session, error) {
@@ -419,6 +436,9 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 		if err != nil {
 			return err
 		}
+		if c.cfg.CarrierPaced {
+			management.SetCarrierPaced()
+		}
 		response, err := management.PrepareBind(data)
 		if err != nil {
 			return err
@@ -449,20 +469,16 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 		if err != nil {
 			return err
 		}
-		if err := c.emitPIU(s, ipr); err != nil {
-			return err
-		}
-		if err := c.emitPIU(s, reply); err != nil {
+		if err := c.emitGrantAndReply(s, ipr, reply); err != nil {
 			return err
 		}
 		if err := c.management.MarkCNOSSent(ipr, reply); err != nil {
 			return err
 		}
-		if err := c.management.AckCNOS(); err != nil {
-			return err
-		}
-		if err := c.management.AckCNOS(); err != nil {
-			return err
+		for range 1 + len(ipr)/9 {
+			if err := c.management.AckCNOS(); err != nil {
+				return err
+			}
 		}
 		if c.management.CNOSReset() {
 			c.endMode()
@@ -477,19 +493,18 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 		if err != nil {
 			return err
 		}
-		if err := c.emitPIU(s, ipr); err != nil {
-			return err
-		}
-		if err := c.emitPIU(s, reply); err != nil {
+		if err := c.emitGrantAndReply(s, ipr, reply); err != nil {
 			return err
 		}
 		if err := c.management.MarkBISSent(ipr, reply); err != nil {
 			return err
 		}
-		if err := c.management.AckBIS(); err != nil {
-			return err
+		for range 1 + len(ipr)/9 {
+			if err := c.management.AckBIS(); err != nil {
+				return err
+			}
 		}
-		return c.management.AckBIS()
+		return nil
 	case lu62.ManagementBISComplete:
 		if len(u.RU) < 1 || u.RH[0] != 0x6b || u.RU[0] != 0x32 {
 			c.ignore("record before management UNBIND", s, u)
