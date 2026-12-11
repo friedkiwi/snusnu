@@ -191,6 +191,11 @@ extern "C" fn handle_signal(_: i32) {
 }
 
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(text) = informational(&args) {
+        println!("{text}");
+        return;
+    }
     if let Err(err) = init_logging() {
         eprintln!("snusnu-router: logging: {err}");
         process::exit(2);
@@ -491,12 +496,6 @@ fn run() -> io::Result<()> {
     }
     let site = match first.as_deref() {
         None => "local-dev".to_owned(),
-        Some("--help") if args.next().is_none() => {
-            println!(
-                "usage: snusnu-router --config FILE | --mptn-llc-reverse-lab FILE LOCAL_IP PEER_IP --acknowledge-experimental-x83 | --mptn-ws-gateway-lab FILE --acknowledge-experimental-x83 | --virtual-ws-management-lab FILE | --native-probe FILE | --native-management-probe FILE | --native-user-bind-probe FILE | --native-user-pacing-probe FILE | --native-converter-mock-lab FILE | --native-converter-v5-lab FILE LOCAL_IPV4 REMOTE_IPV4 --acknowledge-experimental-x83 | --native-converter-v5-flow-lab FILE LOCAL_IPV4 REMOTE_IPV4 --acknowledge-experimental-x83 | --mptn-ingress-management-lab LOCAL_IPV4 PEER_IPV4 PEER_NETID.CP LOCAL_NETID.CP --acknowledge-experimental-x83 | [--site-id ID] | --lab-link IFACE_A IFACE_B MAC_A MAC_B | --local-link IFACE_A GUEST_A PROXY_A IFACE_B GUEST_B PROXY_B | --remote-link IFACE GUEST_MAC PROXY_MAC LOCAL_NETID.CP TARGET_NETID.CP WS_URL (token in SNUSNU_ROUTER_TOKEN)"
-            );
-            return Ok(());
-        }
         Some("--site-id") => args
             .next()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing site ID"))?,
@@ -520,10 +519,34 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
+const USAGE: &str = "usage: snusnu-router --config FILE
+       snusnu-router --version
+       snusnu-router --help
+
+Runs the router described by the TOML configuration FILE.
+See sna_router/README.md for the configuration format.";
+
+/// Diagnostic and lab entry points, listed only by --help-lab.
+const LAB_USAGE: &str = "--mptn-llc-reverse-lab FILE LOCAL_IP PEER_IP --acknowledge-experimental-x83\n  --mptn-ws-gateway-lab FILE --acknowledge-experimental-x83\n  --virtual-ws-management-lab FILE\n  --native-probe FILE\n  --native-management-probe FILE\n  --native-user-bind-probe FILE\n  --native-user-pacing-probe FILE\n  --native-converter-mock-lab FILE\n  --native-converter-v5-lab FILE LOCAL_IPV4 REMOTE_IPV4 --acknowledge-experimental-x83\n  --native-converter-v5-flow-lab FILE LOCAL_IPV4 REMOTE_IPV4 --acknowledge-experimental-x83\n  --mptn-ingress-management-lab LOCAL_IPV4 PEER_IPV4 PEER_NETID.CP LOCAL_NETID.CP --acknowledge-experimental-x83\n  --site-id ID\n  --lab-link IFACE_A IFACE_B MAC_A MAC_B\n  --local-link IFACE_A GUEST_A PROXY_A IFACE_B GUEST_B PROXY_B\n  --remote-link IFACE GUEST_MAC PROXY_MAC LOCAL_NETID.CP TARGET_NETID.CP WS_URL (token in SNUSNU_ROUTER_TOKEN)";
+
+/// Handles the informational flags that need no logging or configuration.
+fn informational(args: &[String]) -> Option<String> {
+    match args {
+        [flag] if flag == "--version" || flag == "-V" => {
+            Some(format!("snusnu-router {}", env!("CARGO_PKG_VERSION")))
+        }
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE.to_owned()),
+        [flag] if flag == "--help-lab" => Some(format!(
+            "diagnostic and lab modes (not for production use):\n  {LAB_USAGE}"
+        )),
+        _ => None,
+    }
+}
+
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: snusnu-router --config FILE | --mptn-llc-reverse-lab FILE LOCAL_IP PEER_IP --acknowledge-experimental-x83 | --mptn-ws-gateway-lab FILE --acknowledge-experimental-x83 | --virtual-ws-management-lab FILE | --native-probe FILE | --native-management-probe FILE | --native-user-bind-probe FILE | --native-user-pacing-probe FILE | --native-converter-mock-lab FILE | --native-converter-v5-lab FILE LOCAL_IPV4 REMOTE_IPV4 --acknowledge-experimental-x83 | --native-converter-v5-flow-lab FILE LOCAL_IPV4 REMOTE_IPV4 --acknowledge-experimental-x83 | --mptn-ingress-management-lab LOCAL_IPV4 PEER_IPV4 PEER_NETID.CP LOCAL_NETID.CP --acknowledge-experimental-x83 | [--site-id ID] | --lab-link IFACE_A IFACE_B MAC_A MAC_B | --local-link IFACE_A GUEST_A PROXY_A IFACE_B GUEST_B PROXY_B | --remote-link IFACE GUEST_MAC PROXY_MAC LOCAL_NETID.CP TARGET_NETID.CP WS_URL (token in SNUSNU_ROUTER_TOKEN)",
+        "usage: snusnu-router --config FILE (see --help)",
     )
 }
 
@@ -572,6 +595,38 @@ fn install_signals() {
 
 #[cfg(test)]
 mod tests {
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn version_flag_prints_the_package_version() {
+        let expected = format!("snusnu-router {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            super::informational(&args(&["--version"])),
+            Some(expected.clone())
+        );
+        assert_eq!(super::informational(&args(&["-V"])), Some(expected));
+    }
+
+    #[test]
+    fn help_lists_only_production_usage() {
+        let help = super::informational(&args(&["--help"])).unwrap();
+        assert!(help.contains("--config FILE"));
+        assert!(!help.contains("-lab"), "{help}");
+        assert!(!help.contains("probe"), "{help}");
+        let lab = super::informational(&args(&["--help-lab"])).unwrap();
+        assert!(lab.contains("--native-probe FILE"));
+        assert!(lab.contains("--remote-link"));
+    }
+
+    #[test]
+    fn informational_flags_take_no_extra_arguments() {
+        assert_eq!(super::informational(&args(&["--version", "x"])), None);
+        assert_eq!(super::informational(&args(&["--config", "f"])), None);
+        assert_eq!(super::informational(&[]), None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn parses_unicast_mac() {
