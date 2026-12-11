@@ -219,10 +219,71 @@ confirm parameters on other releases.
 
 To stop, end the writer (`ENDWTR SVCPRT01`). `ENDMOD RMTLOCNAME(SVC)
 DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)` resets the mode; the concentrator
-accepts the reset, ends its controller session and keeps the link and the
-printer's device session, so a later `STRMOD` brings the printer back; IBM i
+accepts the reset, ends its controller session, no longer resumes the
+controller after an interruption, and keeps the link and the printer's
+device session, so a later `STRMOD` brings the printer back; IBM i
 reuses the existing device session for the next file (verified live on
 V5R4, 2026-11-30). Varying `LLCPRT` off and on also works.
+
+## Recovery after an interruption
+
+A physical 5494 that loses its link starts its sessions again by itself,
+and IBM i resumes printing. The concentrator's controller does the same
+when IBM i's sessions reach it on session circuits (one circuit per LU
+session: an automatic-mode LLC guest, the LLC or AnyNet session carrier,
+or Enterprise Extender). After an interruption, printing resumes with no
+operator action on IBM i; a file that was arriving is printed again from
+the start.
+
+- **What is remembered.** From IBM i's `STRMOD` of `QRMTWSC` toward the
+  controller, the concentrator records the controller in its database:
+  the account, IBM i's LU and CP, the router it came through and when it
+  was last active. A concentrator restart or deploy keeps the record.
+- **When it resumes.** When every session of a remembered controller is
+  lost without an UNBIND (the router's connection to the concentrator
+  dropped, IBM i's LLC link dropped, the router restarted), or after a
+  concentrator restart, the concentrator starts a new controller that
+  opens its SNASVCMG session (with the `QRMTWSC` CNOS) and then its
+  `QRMTWSC` controller session toward IBM i, as a 5494 does at power on.
+  IBM i then requests the printer PSID, binds the printer's device
+  session again and the writer continues. The first attempt follows as
+  soon as one of the account's routers advertises IBM i's LU again
+  (within a couple of seconds, spread so that many printers do not start
+  at once); without a route it retries after 5 s, then 10 s, 20 s and so
+  on, doubling up to every 5 minutes. Only one attempt per controller is
+  in flight. An LLC router that keeps an idle guest advertised dials IBM i
+  for the attempt (see [idle guests](automatic-routing.md#idle-guests-on-demand-state-and-dialling)).
+  The opens are ordinary circuits from the concentrator: account policy,
+  blocks, paused or revoked routers and the per-account service circuit
+  limit apply to them.
+- **What stops it.** Only `ENDMOD ... MODE(QRMTWSC)` (a CNOS reset)
+  means "stop": the controller is forgotten until IBM i starts it again
+  with `STRMOD`. A controller not active for 7 days is forgotten as well,
+  and so are an account's controllers when the account is deleted.
+- **When IBM i refuses it.** If IBM i refuses the controller (a negative
+  BIND response or a refused conversation, normally because the 5494
+  controller description `SNUPRT` is varied off), the concentrator keeps
+  trying with the same backoff, up to every 5 minutes: a resumed
+  controller gives up at the first refusal, one IBM i started after 6 (see
+  [Troubleshooting](#troubleshooting)). Each refused attempt costs IBM i
+  a `QND5MAIN` job ending in `CPF9357`, so run `ENDMOD` if the printer is
+  to stay away. An open that the router or the concentrator could not
+  make (no route to IBM i, a refused circuit) is not a refusal by IBM i
+  and is simply retried. Varying the APPC controller (`LLCPRT`) off is
+  not a stop either: the concentrator keeps trying until it is varied on
+  again, or for 7 days.
+- **On IBM i**, keep everything the printer needs in place across the
+  interruption: the APPC controller `ONLINE(*YES)` and varied on, the
+  5494 controller (`SNUPRT`) and the printer device (`SVCPRT01`) varied
+  on, and the writer started. `CHGCTLAPPC CTLD(LLCPRT) SWTDSC(*NO)` is
+  recommended so that IBM i keeps the LLC link up while no session is
+  active; otherwise the router dials IBM i for each attempt, which needs
+  the IBM i settings in [IBM i settings for an idle
+  guest](automatic-routing.md#ibm-i-settings-for-an-idle-guest).
+
+A controller that IBM i reaches with the native LLC or AnyNet profile (one
+circuit for the whole link) is not resumed by the concentrator: the link
+belongs to IBM i, which must dial it again.
 
 ## AnyNet
 
@@ -302,16 +363,24 @@ uses over LLC; the concentrator handles both.
   `STRMOD`. Each refused attempt makes IBM i start a `QND5MAIN` job that
   ends with `CPF9357` reason 1 and a job log, so after 6 refusals in a row
   the concentrator stops and logs *5494 controller stopped*, with the
-  `D822` status and the failing job. Vary `SNUPRT` on, then run `ENDMOD`
-  and `STRMOD` for `QRMTWSC` (a new host BIND resumes the retries).
+  `D822` status and the failing job. For a session-carried controller
+  the concentrator then tries again after its recovery backoff (see
+  [Recovery after an interruption](#recovery-after-an-interruption)), so
+  varying `SNUPRT` on is enough; otherwise vary `SNUPRT` on, then run
+  `ENDMOD` and `STRMOD` for `QRMTWSC` (a new host BIND resumes the
+  retries).
 - IBM i drops an LLC link that has carried no sessions for a while: the
   APPC controller's `DSCTMR(170 30)` default disconnects about 30 s after
   the last session ends once the link has been up for 170 s. The retry
   delays stay below 30 s for that reason, and the concentrator keeps the
   controller session bound while IBM i refuses its conversation.
-- Never restart the router or the concentrator, or end the LLC link, while
-  `SNUPRT` has active sessions. Vary `SNUPRT` off first; otherwise IBM i
-  keeps controller state for sessions that no longer exist.
+- With the native profile, never restart the router or the concentrator,
+  or end the LLC link, while `SNUPRT` has active sessions. Vary `SNUPRT`
+  off first; otherwise IBM i keeps controller state for sessions that no
+  longer exist. Session-carried controllers resume by themselves (see
+  [Recovery after an interruption](#recovery-after-an-interruption)); the
+  concentrator logs `printer controller resuming` for each attempt and
+  `printer controller stopped by IBM i` after `ENDMOD`.
 - IBM i's controller state is wedged when `VRYCFG SNUPRT *OFF` takes a
   minute or more, or `QSYSOPR` keeps receiving `CPF9357` reason 1 (the
   concentrator logs `D822 status 8912`). Recover in this order, stopping
