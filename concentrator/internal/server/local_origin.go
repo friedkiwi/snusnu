@@ -79,9 +79,12 @@ type localServiceRegistry struct {
 	mu        sync.Mutex
 	nextID    uint64
 	pending   map[uint64]uint64 // request ID -> service route ID
-	serial    sync.Mutex        // serializes non-concurrent services
-	queueMu   sync.Mutex
-	queues    map[string]*localQueue
+	// expect holds, for a service's session opens, the authenticated peer
+	// whose LU route alone the open may target.
+	expect  map[uint64]LocalPeer
+	serial  sync.Mutex // serializes non-concurrent services
+	queueMu sync.Mutex
+	queues  map[string]*localQueue
 }
 
 // deliveryKey orders a message with the rest of its circuit; a rejected
@@ -233,9 +236,33 @@ func (s *localServiceRegistry) call(service localService, envelope *wire.WsEnvel
 
 // openFrom starts a circuit as a concentrator-owned LU. The result and later
 // events are delivered to that service's Handle callback. The target must be
-// a live router LU route; the hub validates its owner and generation.
+// a live router LU route; the hub validates its owner and generation. It is
+// for the QA probe; services open sessions with openSession.
 func (s *localServiceRegistry) openFrom(serviceRouteID uint64, target *wire.RouteReference, profile wire.CircuitProfile) (uint64, error) {
-	if s == nil || s.hub == nil || s.hub.local == nil || target == nil || serviceRouteID < 2 {
+	return s.openWith(serviceRouteID, target, profile, 1500, nil)
+}
+
+// openSession opens a CIRCUIT_PROFILE_SESSION_V1 circuit from a service LU
+// toward a router LU route, on behalf of peer: the authenticated source of
+// a circuit that peer's router opened to the service. Besides the checks
+// the hub applies to every open (a live, current target router and route,
+// an LU route in that router's NETID, policy, circuit and pending-open
+// caps), the target route must belong to the same router and owner as peer
+// and name the same LU, and the open counts against that owner's service
+// circuits (SNUSNU_SERVICE_CIRCUITS_PER_OWNER). A nil error means the
+// request was made; its OpenResult, accepted or not, reaches the service's
+// Handle with the returned request ID. A service may hold its own lock
+// across the call: the result is always delivered later, on a worker.
+func (s *localServiceRegistry) openSession(serviceRouteID uint64, target *wire.RouteReference, peer LocalPeer, receiveAllowance uint64) (uint64, error) {
+	if peer.RouterID == "" || peer.OwnerID == "" || !peer.SNAPeer().Valid() {
+		return 0, errors.New("session open without an authenticated peer")
+	}
+	return s.openWith(serviceRouteID, target, wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1, receiveAllowance, &peer)
+}
+
+func (s *localServiceRegistry) openWith(serviceRouteID uint64, target *wire.RouteReference, profile wire.CircuitProfile, receiveAllowance uint64, expect *LocalPeer) (uint64, error) {
+	if s == nil || s.hub == nil || s.hub.local == nil || target == nil || serviceRouteID < 2 ||
+		receiveAllowance == 0 || receiveAllowance > maxCircuitWindow {
 		return 0, errors.New("invalid local service open")
 	}
 	service, ok := s.byRoute[serviceRouteID]
@@ -255,16 +282,37 @@ func (s *localServiceRegistry) openFrom(serviceRouteID uint64, target *wire.Rout
 	s.nextID++
 	requestID := s.nextID
 	s.pending[requestID] = serviceRouteID
+	if expect != nil {
+		s.expect[requestID] = *expect
+	}
 	s.mu.Unlock()
 	source := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: uuidBytes(s.hub.local.epoch), RouteId: serviceRouteID, RouteGeneration: 1}
-	err := s.hub.open(s.hub.local, &wire.OpenRequest{RequestId: requestID, SourceRoute: source, Target: target, Profile: profile, ReceiveAllowanceBytes: 1500})
+	err := s.hub.open(s.hub.local, &wire.OpenRequest{RequestId: requestID, SourceRoute: source, Target: target, Profile: profile, ReceiveAllowanceBytes: receiveAllowance})
 	if err != nil {
 		s.mu.Lock()
 		delete(s.pending, requestID)
+		delete(s.expect, requestID)
 		s.mu.Unlock()
 		return 0, err
 	}
 	return requestID, nil
+}
+
+// targetAllowed reports whether a service's open may reach route on
+// target: always for an open without an expected peer, otherwise only the
+// expected peer's own LU route.
+func (s *localServiceRegistry) targetAllowed(requestID uint64, target *routerSession, route *wire.RouteExport) bool {
+	s.mu.Lock()
+	expect, ok := s.expect[requestID]
+	s.mu.Unlock()
+	if !ok {
+		return true
+	}
+	if target == nil || route == nil || target.local {
+		return false
+	}
+	got := routePeer(target, route)
+	return got.RouterID == expect.RouterID && got.OwnerID == expect.OwnerID && got.NetID == expect.NetID && got.LU == expect.LU
 }
 
 func (s *localServiceRegistry) pendingRoute(requestID uint64) (uint64, bool) {
@@ -323,6 +371,7 @@ func (s *localServiceRegistry) handle(envelope *wire.WsEnvelope, peer LocalPeer)
 		s.mu.Lock()
 		routeID, ok := s.pending[result.RequestId]
 		delete(s.pending, result.RequestId)
+		delete(s.expect, result.RequestId)
 		s.mu.Unlock()
 		if !ok {
 			return
@@ -404,7 +453,7 @@ func (h *routerHub) registerLocalServices(ctx context.Context, services ...local
 	if h.local != nil || ctx == nil || len(services) == 0 || len(services) > 255 {
 		return errors.New("local services already registered or absent")
 	}
-	registry := &localServiceRegistry{hub: h, ctx: ctx, byRoute: make(map[uint64]localService), byCircuit: make(map[string]uint64), pending: make(map[uint64]uint64), queues: make(map[string]*localQueue)}
+	registry := &localServiceRegistry{hub: h, ctx: ctx, byRoute: make(map[uint64]localService), byCircuit: make(map[string]uint64), pending: make(map[uint64]uint64), expect: make(map[uint64]LocalPeer), queues: make(map[string]*localQueue)}
 	epoch := uuid.NewString()
 	name := func(value string) *wire.SnaName { return &wire.SnaName{Netid: "SNUSNU", Name: value} }
 	routes := []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("SVC")}}}

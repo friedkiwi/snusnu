@@ -293,19 +293,27 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 	if target != nil {
 		pairKey = source.router.OwnerID + "\x00" + target.router.ID
 	}
+	if source.local && target != nil {
+		// A service's own open counts against the target owner's service
+		// circuits, the same slot as that owner's opens to the services.
+		pairLimit = limits.ServiceCircuitsPerOwner
+		pairKey = target.router.OwnerID + "\x00" + source.router.ID
+	}
 	reason := wire.OpenFailure_OPEN_FAILURE_ROUTE_GONE
 	if target != nil && target != source {
 		if target.local && req.SourceRoute == nil {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
 		} else if target.local && (h.localServices == nil || !h.localServices.accepts(req.Target, h.routeForRef(source, req.SourceRoute), req.Profile)) {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
+		} else if source.local && (target.local || h.localServices == nil || !h.localServices.targetAllowed(req.RequestId, target, h.routeForRef(target, ref))) {
+			reason = wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
 		} else if !h.allowed(source, target) {
 			reason = wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
 		} else if req.SourceRoute != nil && (target.subprotocol != "snusnu.v2" || !sourceLUValid(target, h.routeForRef(target, ref))) {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
 		} else if h.circuitCount(source) >= maxWSCircuits || h.circuitCount(target) >= maxWSCircuits ||
 			int(target.pendingIn.Load()) >= limits.PendingOpensPerTarget ||
-			!source.local && h.pairs.count(pairKey) >= pairLimit {
+			h.pairs.count(pairKey) >= pairLimit {
 			reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 		} else {
 			candidate := &wsCircuit{source: source, target: target, targetRef: proto.Clone(ref).(*wire.RouteReference), profile: req.Profile, openedAt: time.Now(), lastActivityAt: time.Now()}
@@ -315,18 +323,14 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			}
 			candidate.targetPeer = routePeer(target, h.routeForRef(target, ref))
 			if h.routeValid(candidate) {
-				if !source.local && !h.pairs.reserve(pairKey, pairLimit) {
+				if !h.pairs.reserve(pairKey, pairLimit) {
 					reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 				} else if !reserveCircuit(source, target) {
-					if !source.local {
-						h.pairs.release(pairKey)
-					}
+					h.pairs.release(pairKey)
 					reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 				} else {
 					candidate.counted = true
-					if !source.local {
-						candidate.pairs, candidate.pairKey = &h.pairs, pairKey
-					}
+					candidate.pairs, candidate.pairKey = &h.pairs, pairKey
 					id := uuid.NewString()
 					candidate.requestID = req.RequestId
 					candidate.pending = true
