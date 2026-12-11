@@ -134,7 +134,7 @@ func TestSignInOpensRecentAuthenticationWindow(t *testing.T) {
 	password := "fresh-signin-password"
 	uiUser(t, a, "fresh@example.com", "user", password)
 	w := postForm(a, "/login", url.Values{"email": {"fresh@example.com"}, "password": {password}}, nil)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/dashboard" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/directory" {
 		t.Fatalf("login: %d %s", w.Code, w.Header().Get("Location"))
 	}
 	cookie := w.Result().Cookies()[0]

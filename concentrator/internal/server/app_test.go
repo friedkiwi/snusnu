@@ -127,7 +127,7 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 		t.Fatalf("logout: %d", w.Code)
 	}
 	w = postForm(a, "/login", url.Values{"email": {"alice@example.com"}, "password": {"a-long-test-password"}}, nil)
-	if w.Code != 303 || w.Header().Get("Location") != "/dashboard" {
+	if w.Code != 303 || w.Header().Get("Location") != "/directory" {
 		t.Fatalf("remembered login: %d %s", w.Code, w.Header().Get("Location"))
 	}
 }
@@ -383,6 +383,15 @@ func TestRoleAndClientVisibility(t *testing.T) {
 	if strings.Contains(dashboardPage, `class="nav-link" href="/clients"`) || !strings.Contains(dashboardPage, `<a class="dropdown-item" href="/clients">API keys</a>`) {
 		t.Fatalf("API key navigation placement: %s", dashboardPage)
 	}
+	// The global directory is the first navigation item and the brand's target.
+	directoryLink := strings.Index(dashboardPage, `<a class="nav-link" href="/directory">Global directory</a>`)
+	gatewaysLink := strings.Index(dashboardPage, `<a class="nav-link" href="/dashboard">My gateways</a>`)
+	if directoryLink < 0 || gatewaysLink < 0 || directoryLink > gatewaysLink || !strings.Contains(dashboardPage, `<a class="navbar-brand" href="/directory">`) {
+		t.Fatalf("navigation order: %s", dashboardPage)
+	}
+	if first := strings.Index(dashboardPage, `class="nav-link"`); first != directoryLink+len(`<a `) {
+		t.Fatalf("global directory is not the first navigation item: %s", dashboardPage)
+	}
 }
 
 func TestTOTPEnrollmentAndLogin(t *testing.T) {
@@ -437,7 +446,7 @@ func TestTOTPEnrollmentAndLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = postForm(a, "/mfa/totp", url.Values{"csrf": {mfaSession.CSRF}, "code": {next}}, mfaCookie)
-	if w.Code != 303 {
+	if w.Code != 303 || w.Header().Get("Location") != "/directory" {
 		t.Fatalf("TOTP auth: %d %s", w.Code, w.Body.String())
 	}
 }
@@ -510,6 +519,9 @@ func TestRouterOnboardingProfileAndDirectory(t *testing.T) {
 		}
 	}
 	onboarded := w.Body.String()
+	if !strings.Contains(onboarded, "Download the gateway software") {
+		t.Fatal("onboarding page lacks the gateway software heading")
+	}
 	if !strings.Contains(onboarded, `download="snusnu-router.toml" href="data:application/toml;charset=utf-8,`) || !strings.Contains(onboarded, "local_cp = &#34;SOLNET.CPNAME&#34;") {
 		t.Fatalf("onboarding page lacks the router configuration and its download link")
 	}
@@ -532,6 +544,10 @@ func TestRouterOnboardingProfileAndDirectory(t *testing.T) {
 	a.Handler().ServeHTTP(w, r)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "Basement gateway") || !strings.Contains(w.Body.String(), "Offline") {
 		t.Fatalf("dashboard: %d %s", w.Code, w.Body.String())
+	}
+	details := uiGet(t, a, "/routers/"+routerID, cookie).Body.String()
+	if !strings.Contains(details, ">Remove gateway</button>") || !strings.Contains(details, "Download the gateway software") || strings.Contains(details, "Remove router") {
+		t.Fatalf("gateway page labels: %s", details)
 	}
 	w = postForm(a, "/routers/"+routerID+"/pause", url.Values{"csrf": {s.CSRF}, "paused": {"1"}}, cookie)
 	if w.Code != 303 {

@@ -56,7 +56,7 @@ async function ceremony(kind) {
     headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
     body: JSON.stringify(credentialJSON(credential, kind))});
   if (!finish.ok) throw new Error(await finish.text());
-  location.href = kind === 'register' ? '/settings' : '/dashboard';
+  location.href = kind === 'register' ? '/settings' : '/directory';
 }
 for (const [id, kind] of [['passkey-register', 'register'], ['passkey-login', 'login']]) {
   const button = document.getElementById(id);

@@ -334,7 +334,7 @@ func (a *App) pending(h handler) http.HandlerFunc {
 			return
 		}
 		if s.State == "full" {
-			http.Redirect(w, r, "/dashboard", 303)
+			http.Redirect(w, r, "/directory", 303)
 			return
 		}
 		h(w, r, u, s)
@@ -359,7 +359,7 @@ func (a *App) setSession(w http.ResponseWriter, token string, remember bool) {
 func (a *App) clearSession(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: "snusnu_session", Path: "/", MaxAge: -1, HttpOnly: true})
 }
-func (a *App) home(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/dashboard", 303) }
+func (a *App) home(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/directory", 303) }
 
 // logout ends the session whatever its state, so a sign-in waiting for its
 // second factor can be abandoned and the pending session revoked.
@@ -806,7 +806,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	a.setSession(w, token, remember)
 	a.markRecentAuth(session.ID)
 	if state == "full" {
-		http.Redirect(w, r, "/dashboard", 303)
+		http.Redirect(w, r, "/directory", 303)
 	} else {
 		http.Redirect(w, r, "/mfa", 303)
 	}

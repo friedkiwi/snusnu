@@ -102,7 +102,7 @@ func (a *App) finishMFA(w http.ResponseWriter, r *http.Request, s store.Session)
 		return
 	}
 	a.markRecentAuth(s.ID)
-	http.Redirect(w, r, "/dashboard", 303)
+	http.Redirect(w, r, "/directory", 303)
 }
 func (a *App) settings(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	rows, err := a.DB.Query(r.Context(), "SELECT id FROM passkeys WHERE user_id=?", u.ID)
