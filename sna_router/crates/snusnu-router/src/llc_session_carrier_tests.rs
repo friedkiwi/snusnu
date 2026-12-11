@@ -24,11 +24,15 @@ pub(crate) struct FakeGuest {
     connected: bool,
     connect_allowed: bool,
     connect_requested: bool,
+    /// SABMEs the router asked the link to send.
+    sabme_requests: usize,
+    /// The guest does not answer the router's SABME with UA (yet).
+    ua_withheld: bool,
 }
 
 impl LlcLink for FakeGuest {
     fn poll(&mut self, _can_accept: bool) -> io::Result<Option<Vec<Event>>> {
-        if self.connect_requested && self.connect_allowed && !self.connected {
+        if self.connect_requested && self.connect_allowed && !self.connected && !self.ua_withheld {
             self.connect_requested = false;
             self.connected = true;
             return Ok(Some(vec![Event::Connected]));
@@ -63,6 +67,7 @@ impl LlcLink for FakeGuest {
     }
     fn begin_connect_after(&mut self, _delay: Duration) {
         self.connect_requested = true;
+        self.sabme_requests += 1;
     }
     fn disconnect(&mut self) -> io::Result<()> {
         self.connected = false;
@@ -919,8 +924,15 @@ fn xid_response(info: Vec<u8>) -> Vec<u8> {
     pdu
 }
 
-/// Answer the router's dial as IBM i does: TEST, then its XID3s.
+/// Answer the router's dial as IBM i with ROLE(*NEG) does: TEST, then a
+/// negotiable XID3, then a proceeding XID3 as secondary to the caller.
 fn answer_dial(h: &mut Harness, cp: &str) {
+    answer_dial_as(h, cp, Role::Negotiable, Role::Secondary);
+}
+
+/// Answer the router's dial with these guest roles in the prenegotiation
+/// and proceeding XID3s.
+fn answer_dial_as(h: &mut Harness, cp: &str, pre: Role, proceeding: Role) {
     h.wait_until("TEST command", |h| {
         h.carrier.mux().dialling() && !h.carrier_sent().is_empty()
     });
@@ -935,7 +947,7 @@ fn answer_dial(h: &mut Harness, cp: &str) {
     h.type1(xid_response(guest_xid3_as(
         cp,
         ExchangeState::Prenegotiation,
-        Role::Negotiable,
+        pre,
     )));
     h.settle();
     if h.carrier.mux().dial_failed() {
@@ -946,7 +958,7 @@ fn answer_dial(h: &mut Harness, cp: &str) {
     h.type1(xid_response(guest_xid3_as(
         cp,
         ExchangeState::NegotiationProceeding,
-        Role::Primary,
+        proceeding,
     )));
     h.settle();
 }
@@ -956,17 +968,17 @@ impl Harness {
         self.carrier.mux().link_ref().type1_out.clone()
     }
 
-    /// The guest, primary after XID3, sets LLC2 mode.
+    /// The guest sets LLC2 mode with its own SABME.
     fn guest_sabme(&mut self) {
         assert!(self.carrier.link_mut().connect_allowed, "SABME before XID3");
         self.carrier.link_mut().connected = true;
+        // The endpoint drops its own pending SABME once connected.
+        self.carrier.link_mut().connect_requested = false;
         self.carrier.link_mut().inbox.push_back(Event::Connected);
     }
 }
 
-#[test]
-fn dial_completes_xid3_and_delivers_queued_concentrator_sessions() {
-    let mut h = Harness::dialling();
+fn queue_two_binds(h: &mut Harness) {
     // Two sessions arrive before the link exists; both are accepted.
     let first = h.concentrator_open(vec![0xd1; 16]);
     let second = h.concentrator_open(vec![0xd2; 16]);
@@ -975,9 +987,9 @@ fn dial_completes_xid3_and_delivers_queued_concentrator_sessions() {
         .event(&first, SessionEvent::BindRequest(reduced_of(&bind)));
     h.server
         .event(&second, SessionEvent::BindRequest(reduced_of(&bind)));
-    answer_dial(&mut h, GUEST_CP);
-    assert!(h.delivered.is_empty(), "BIND sent before LLC2 contact");
-    h.guest_sabme();
+}
+
+fn expect_two_binds(h: &mut Harness) {
     let mut keys = vec![];
     for _ in 0..2 {
         let piu = h.wait_delivered();
@@ -985,6 +997,57 @@ fn dial_completes_xid3_and_delivers_queued_concentrator_sessions() {
         keys.push(guest_key(&piu, false));
     }
     assert_ne!(keys[0], keys[1], "each session has its own addresses");
+    assert!(h.carrier.mux().link_up());
+    assert_eq!(h.carrier.session_count(), 2);
+}
+
+#[test]
+fn dialled_negotiable_guest_gets_the_routers_sabme_then_queued_binds() {
+    let mut h = Harness::dialling();
+    queue_two_binds(&mut h);
+    h.carrier.link_mut().ua_withheld = true;
+    answer_dial(&mut h, GUEST_CP);
+    let ours = Xid3::decode(&h.carrier_sent()[2][3..]).unwrap();
+    assert_eq!(
+        ours.role(),
+        Ok(Role::Primary),
+        "the caller presents primary"
+    );
+    assert_eq!(h.carrier.link_mut().sabme_requests, 1, "router sends SABME");
+    h.settle();
+    assert!(h.delivered.is_empty(), "BIND sent before UA");
+    // The guest's UA completes the router's SABME.
+    h.carrier.link_mut().ua_withheld = false;
+    expect_two_binds(&mut h);
+}
+
+#[test]
+fn dialled_fixed_primary_guest_sends_sabme_itself() {
+    let mut h = Harness::dialling();
+    queue_two_binds(&mut h);
+    answer_dial_as(&mut h, GUEST_CP, Role::Primary, Role::Primary);
+    assert!(!h.carrier.mux().dial_failed());
+    let ours = Xid3::decode(h.carrier_sent().last().unwrap().get(3..).unwrap()).unwrap();
+    assert_eq!(ours.role(), Ok(Role::Secondary));
+    assert_eq!(h.carrier.link_mut().sabme_requests, 0, "secondary waits");
+    h.settle();
+    assert!(h.delivered.is_empty(), "BIND sent before LLC2 contact");
+    h.guest_sabme();
+    expect_two_binds(&mut h);
+}
+
+#[test]
+fn dialled_guest_crossing_sabme_connects_once() {
+    let mut h = Harness::dialling();
+    queue_two_binds(&mut h);
+    h.carrier.link_mut().ua_withheld = true;
+    answer_dial(&mut h, GUEST_CP);
+    assert_eq!(h.carrier.link_mut().sabme_requests, 1);
+    // The guest's SABME crosses the router's; LLC2 answers it and connects.
+    h.guest_sabme();
+    expect_two_binds(&mut h);
+    h.carrier.link_mut().ua_withheld = false;
+    h.settle();
     assert!(h.carrier.mux().link_up());
     assert_eq!(h.carrier.session_count(), 2);
 }
@@ -1013,11 +1076,17 @@ fn dial_refused_by_the_guest_xid3_fails() {
     h.wait_until("TEST command", |h| !h.carrier_sent().is_empty());
     h.type1(vec![4, 5, 0xf3]);
     h.wait_until("null XID", |h| h.carrier_sent().len() >= 2);
-    // A fixed secondary cannot pair with the router's fixed secondary.
     h.type1(xid_response(guest_xid3_as(
         GUEST_CP,
         ExchangeState::Prenegotiation,
-        Role::Secondary,
+        Role::Negotiable,
+    )));
+    h.settle();
+    // The router resolved primary; a guest insisting on primary is refused.
+    h.type1(xid_response(guest_xid3_as(
+        GUEST_CP,
+        ExchangeState::NegotiationProceeding,
+        Role::Primary,
     )));
     h.wait_seen("close", |s| matches!(s, Seen::Closed { .. }));
     assert!(h.carrier.mux().dial_failed());

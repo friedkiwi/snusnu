@@ -74,11 +74,13 @@ withdraws a configured `local_cp` that differs.
 A session the concentrator starts toward an idle guest makes the router
 dial it, as the calling station: TEST, then a null XID and its XID3, from
 the managed virtual MAC of the session's source CP and presenting that CP
-(fixed secondary), so the guest sees the source CP as its adjacent CP.
+as fixed primary, so the guest sees the source CP as its adjacent CP.
 One guest can therefore have several associations at once, one per
 partner MAC. The guest's XID3 must show the CP the router remembers;
-otherwise the link is dropped. The guest, primary after XID3, sends
-SABME. Sessions that arrive while the router dials are accepted and wait
+otherwise the link is dropped. A negotiable (or fixed secondary) guest
+becomes secondary and the router sends SABME, as IBM i expects of a
+caller; a guest that declares fixed primary keeps that role, the router
+turns secondary and waits for the guest's SABME. Sessions that arrive while the router dials are accepted and wait
 on their own circuits, then each gets its own session addresses once the
 link is up. When the dial fails (no answer, a refused or different XID3,
 or no link within 30 seconds), the waiting circuits are closed before

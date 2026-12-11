@@ -1489,7 +1489,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     guest_cp: Some(guest_cp.clone()),
                     default_target_lu: None,
                     debug_delay: None,
-                    // Fixed secondary: the guest, primary, sends SABME.
+                    // Unused when dialling: the XID3 role decides who sends SABME.
                     active_contact: false,
                 },
                 endpoint,

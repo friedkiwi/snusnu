@@ -4,15 +4,23 @@
 //! a TEST command to find the remote SAP, then a null XID command, then its
 //! own XID3 until both sides have exchanged negotiation-proceeding XID3s
 //! (IBM SC30-3422-0, chapter 2). The guest may cross with its own XID
-//! commands; those are answered as a responder would. The local role stays
-//! fixed, so the guest (primary) still sends SABME.
+//! commands; those are answered as a responder would.
+//!
+//! The calling station brings the link up: IBM i answering a call waits for
+//! the caller's SABME. The dialer therefore presents a fixed primary role
+//! (XID3 byte 9, link station role), which a negotiable or fixed secondary
+//! guest complements by becoming secondary. A guest that declares itself
+//! fixed primary in its first XID3 is complemented instead: the dialer
+//! turns fixed secondary before its proceeding XID3 and waits for the
+//! guest's SABME. The dialer never presents a negotiable role, so the
+//! negotiable-against-negotiable node identifier comparison does not arise.
 //!
 //! Every frame the dialer returns must be sent; a send failure ends the
 //! dial. Commands are retransmitted on `poll` until answered or until the
 //! retry budget for the current stage runs out.
 
 use crate::{
-    xid3::Xid3,
+    xid3::{Role, Xid3},
     xid3_activation::{ActivationError, FixedRoleActivation, Phase},
 };
 use std::{
@@ -62,6 +70,8 @@ impl fmt::Display for DialError {
 impl std::error::Error for DialError {}
 
 pub struct Xid3Dialer {
+    /// The local XID3, role aside: the role follows the guest's.
+    local: Xid3,
     activation: FixedRoleActivation,
     stage: DialStage,
     /// The command awaiting an answer and when it was last sent.
@@ -73,9 +83,13 @@ pub struct Xid3Dialer {
 }
 
 impl Xid3Dialer {
-    pub fn new(local: Xid3) -> Result<Self, ActivationError> {
+    /// Dial presenting `local`, as fixed primary until the guest's first
+    /// XID3 declares fixed primary.
+    pub fn new(mut local: Xid3) -> Result<Self, ActivationError> {
+        local.set_role(Role::Primary);
         Ok(Self {
-            activation: FixedRoleActivation::new(local)?,
+            activation: FixedRoleActivation::new(local.clone())?,
+            local,
             stage: DialStage::Test,
             pending: None,
             sends: 0,
@@ -91,6 +105,11 @@ impl Xid3Dialer {
 
     pub fn ready(&self) -> bool {
         self.stage == DialStage::Ready
+    }
+
+    /// The resolved local role: primary sends SABME once `ready`.
+    pub fn local_role(&self) -> Role {
+        self.activation.local_role()
     }
 
     /// The last XID3 the guest sent.
@@ -226,7 +245,32 @@ impl Xid3Dialer {
         }
     }
 
+    /// Before the first guest XID3 is accepted, take the role that
+    /// complements it: secondary to a fixed primary, primary otherwise.
+    /// Only a prenegotiation XID3 can have been sent so far, so the
+    /// activation restarts without losing state.
+    fn resolve_role(&mut self, info: &[u8]) -> Result<(), DialError> {
+        if self.activation.peer_node_id().is_some() {
+            return Ok(());
+        }
+        let Ok(peer) = Xid3::decode(info) else {
+            return Ok(());
+        };
+        let role = if peer.role() == Ok(Role::Primary) {
+            Role::Secondary
+        } else {
+            Role::Primary
+        };
+        if role != self.activation.local_role() {
+            let mut local = self.local.clone();
+            local.set_role(role);
+            self.activation = FixedRoleActivation::new(local).map_err(DialError::Activation)?;
+        }
+        Ok(())
+    }
+
     fn peer_xid3(&mut self, info: &[u8]) -> Result<Xid3, DialError> {
+        self.resolve_role(info)?;
         let prepared = self.activation.on_peer_xid(info);
         let xid = self.local_xid(prepared)?;
         self.peer = Xid3::decode(info).ok();
@@ -297,9 +341,10 @@ mod tests {
         let ours = decoded(&ours);
         assert_eq!(ours.cp_name().unwrap(), "SNUSNU.SVC");
         assert_eq!(ours.exchange_state(), ExchangeState::NegotiationProceeding);
-        assert_eq!(ours.role(), Ok(Role::Secondary));
+        // Against a negotiable guest the caller is primary.
+        assert_eq!(ours.role(), Ok(Role::Primary));
         assert!(!dial.ready());
-        let proceeding = guest(ExchangeState::NegotiationProceeding, Role::Primary);
+        let proceeding = guest(ExchangeState::NegotiationProceeding, Role::Secondary);
         assert_eq!(dial.on_pdu(&response(&proceeding), now).unwrap(), None);
         assert!(dial.ready());
         assert_eq!(dial.peer_name(), Some("CYBER.SLONKY"));
@@ -324,9 +369,10 @@ mod tests {
             decoded(&ours).exchange_state(),
             ExchangeState::NegotiationProceeding
         );
-        let proceeding = guest(ExchangeState::NegotiationProceeding, Role::Primary);
+        let proceeding = guest(ExchangeState::NegotiationProceeding, Role::Secondary);
         dial.on_pdu(&response(&proceeding), now).unwrap();
         assert!(dial.ready());
+        assert_eq!(dial.local_role(), Role::Primary);
     }
 
     #[test]
@@ -340,7 +386,7 @@ mod tests {
         assert_eq!(&answer[..3], &[4, 5, 0xbf]);
         assert_eq!(dial.stage(), DialStage::Exchange);
         let mut command = vec![4, 4, 0xbf];
-        command.extend(guest(ExchangeState::NegotiationProceeding, Role::Primary));
+        command.extend(guest(ExchangeState::NegotiationProceeding, Role::Secondary));
         let answer = dial.on_pdu(&command, now).unwrap().unwrap();
         assert_eq!(&answer[..3], &[4, 5, 0xbf]);
         assert!(dial.ready());
@@ -365,15 +411,61 @@ mod tests {
         assert_eq!(dial.poll(at), Err(DialError::NoAnswer(DialStage::Test)));
     }
 
+    fn exchange(dial: &mut Xid3Dialer, pre: Role, proceeding: Role) -> Result<Xid3, DialError> {
+        let now = Instant::now();
+        dial.poll(now).unwrap();
+        dial.on_pdu(&[4, 5, 0xf3], now).unwrap();
+        let ours = dial
+            .on_pdu(&response(&guest(ExchangeState::Prenegotiation, pre)), now)?
+            .unwrap();
+        dial.on_pdu(
+            &response(&guest(ExchangeState::NegotiationProceeding, proceeding)),
+            now,
+        )?;
+        Ok(decoded(&ours))
+    }
+
     #[test]
-    fn incompatible_guest_role_fails_the_dial() {
+    fn fixed_secondary_guest_makes_the_caller_primary() {
+        let mut dial = router();
+        let ours = exchange(&mut dial, Role::Secondary, Role::Secondary).unwrap();
+        assert_eq!(ours.role(), Ok(Role::Primary));
+        assert!(dial.ready());
+        assert_eq!(dial.local_role(), Role::Primary);
+    }
+
+    #[test]
+    fn fixed_primary_guest_keeps_the_caller_secondary() {
+        let mut dial = router();
+        let ours = exchange(&mut dial, Role::Primary, Role::Primary).unwrap();
+        assert_eq!(ours.role(), Ok(Role::Secondary));
+        assert_eq!(ours.exchange_state(), ExchangeState::NegotiationProceeding);
+        assert!(dial.ready());
+        assert_eq!(dial.local_role(), Role::Secondary);
+    }
+
+    #[test]
+    fn fixed_primary_after_a_null_response_turns_the_caller_secondary() {
         let now = Instant::now();
         let mut dial = router();
         dial.poll(now).unwrap();
         dial.on_pdu(&[4, 5, 0xf3], now).unwrap();
-        let secondary = guest(ExchangeState::Prenegotiation, Role::Secondary);
+        let ours = dial.on_pdu(&[4, 5, 0xbf], now).unwrap().unwrap();
+        assert_eq!(decoded(&ours).role(), Ok(Role::Primary));
+        let pre = guest(ExchangeState::Prenegotiation, Role::Primary);
+        let ours = dial.on_pdu(&response(&pre), now).unwrap().unwrap();
+        assert_eq!(decoded(&ours).role(), Ok(Role::Secondary));
+        let proceeding = guest(ExchangeState::NegotiationProceeding, Role::Primary);
+        dial.on_pdu(&response(&proceeding), now).unwrap();
+        assert!(dial.ready());
+        assert_eq!(dial.local_role(), Role::Secondary);
+    }
+
+    #[test]
+    fn guest_claiming_primary_after_the_caller_resolved_primary_fails() {
+        let mut dial = router();
         assert!(matches!(
-            dial.on_pdu(&response(&secondary), now),
+            exchange(&mut dial, Role::Negotiable, Role::Primary),
             Err(DialError::Activation(_))
         ));
     }

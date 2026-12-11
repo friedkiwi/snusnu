@@ -486,6 +486,20 @@ mod tests {
     }
 
     #[test]
+    fn crossing_sabme_while_connecting_connects_and_ignores_the_late_ua() {
+        let mut link = Llc2::new(4, 4);
+        link.begin_connect().unwrap();
+        assert_eq!(
+            receive(&mut link, &[4, 4, 0x7f]),
+            vec![Effect::Send(vec![4, 5, 0x73]), Effect::Connected]
+        );
+        assert_eq!(link.state(), State::Connected);
+        assert_eq!(receive(&mut link, &[4, 5, 0x73]), vec![]);
+        assert_eq!(link.state(), State::Connected);
+        assert_eq!(link.on_ack_timeout(), vec![]);
+    }
+
+    #[test]
     fn active_connect_times_out_without_peer() {
         let mut link = Llc2::new(4, 4);
         link.begin_connect().unwrap();

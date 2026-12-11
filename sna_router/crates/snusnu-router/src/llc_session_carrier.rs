@@ -34,7 +34,7 @@ use router_core::{
     llc2::State,
     session::QualifiedName,
     session_pacing::CarrierPacing,
-    xid3::Xid3,
+    xid3::{Role, Xid3},
     xid3_activation::{FixedRoleActivation, Phase},
     xid3_dial::Xid3Dialer,
 };
@@ -289,7 +289,8 @@ pub(crate) struct MuxConfig {
     pub(crate) default_target_lu: Option<QualifiedName>,
     pub(crate) debug_delay: Option<(String, Duration)>,
     /// Send SABME after XID3 activation. Otherwise wait for the guest's,
-    /// as a secondary link station does.
+    /// as a secondary link station does. A dialled guest ignores this: the
+    /// role resolved in the dial's XID3 exchange decides.
     pub(crate) active_contact: bool,
 }
 
@@ -321,8 +322,9 @@ pub(crate) struct LlcSessionMux<L: LlcLink> {
 }
 
 impl<L: LlcLink> LlcSessionMux<L> {
-    /// Dial the guest: TEST, XID3 as the calling station, then wait for the
-    /// guest's SABME. Concentrator sessions accepted meanwhile wait for the
+    /// Dial the guest: TEST, XID3 as the calling station, then SABME when
+    /// the exchange made the router primary (a guest declaring fixed primary
+    /// sends its own). Concentrator sessions accepted meanwhile wait for the
     /// link; the guest's XID3 must name `config.guest_cp`.
     pub(crate) fn dial(config: MuxConfig, link: L, local_xid: Xid3) -> io::Result<Self> {
         let dialer = Xid3Dialer::new(local_xid.clone())
@@ -379,6 +381,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
         let peer = dialer.peer_name().map(|name| name.parse::<QualifiedName>());
         let ready = dialer.ready();
         let peer_btu = dialer.peer_xid().map(|xid| xid.max_receive_btu());
+        let primary = dialer.local_role() == Role::Primary;
         let frame = match answer {
             Ok(frame) => frame,
             Err(error) => return self.fail_dial(&error.to_string()),
@@ -401,9 +404,13 @@ impl<L: LlcLink> LlcSessionMux<L> {
                 self.peer_max_btu = usize::from(btu).clamp(265, MAX_BTU);
             }
             tracing::info!(attachment = %self.config.id, guest_cp = ?self.observed_guest_cp,
-                presented_cp = %self.config.presented_cp, "dialled XID3 activation complete");
+                presented_cp = %self.config.presented_cp,
+                role = if primary { "primary" } else { "secondary" },
+                "dialled XID3 activation complete");
             self.link.set_connect_allowed(true)?;
-            if self.config.active_contact && self.link.state() == State::Disconnected {
+            // As primary the router sets LLC2 mode; a crossing SABME from
+            // the guest still connects (and cancels this one).
+            if primary && self.link.state() == State::Disconnected {
                 self.link.begin_connect_after(CONNECT_BARRIER);
             }
         }
