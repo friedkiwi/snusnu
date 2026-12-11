@@ -10,6 +10,7 @@
 - One protobuf `WsEnvelope` occupies one binary WebSocket message. A circuit carries Type 1 XID/TEST, link-ready, and bounded SNA information events, plus open, credit, close, and reset control messages. There is no per-event sequence number; WebSocket order and per-circuit FIFO preserve event order.
 - Per-direction cumulative byte credit gates SNA information. The server caps messages at 64 KiB, information events at 16 KiB, queued unforwarded data at 64 KiB per circuit, and active circuits at 64 per router connection. Oversized, malformed, stale, or state-invalid messages fail closed.
 - Connection loss or credential revocation withdraws that router's routes and resets its circuits. A reconnect receives a new epoch; live circuits are not replayed.
+- SessionV1 session pacing is end to end between the partner and the concentrator endpoint: units keep the partner's pacing indicator and a `pacing_credit` counts pacing responses, one per event. Carriers translate it to their own pacing ([contract](../proto/snusnu_ws_v1.proto), `SessionPacingCredit`; [shared vectors](test-vectors/README.md)).
 - Go relays remote PIUs without interpreting them. Its concentrator-owned APING service is an explicit local endpoint and terminates XID3, FID2, LU 6.2, and APING through the reusable Go [`sna`](../sna/README.md) module.
 
 ## Scope and evidence

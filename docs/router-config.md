@@ -383,7 +383,10 @@ carried whole:
 `sessions = "hop_local"` keeps the earlier behaviour: SNASVCMG to the
 concentrator CP is answered by the router, concentrator sessions get a
 router-generated SNASVCMG/CNOS exchange first, adaptive offers are declined,
-and fixed pacing is terminated on each hop.
+and fixed pacing is terminated on each hop. The concentrator's circuit
+still sees the SessionV1 pacing contract: units from the peer keep their
+pacing indicator, each IPR from the peer is one pacing credit and each
+credit from the concentrator is the IPR for the peer's oldest paced request.
 
 ```toml
 [[hpr_ip]]
@@ -653,6 +656,8 @@ association. The router then terminates only TCP62:
   and a circuit lost while bound sends the guest an empty Abort.
 - TCP62 has no session pacing: a concentrator unit carrying the pacing
   indicator loses it on TCP62 and is credited back to the circuit at once.
+  Guest units cross as sent, normally without the indicator, so the
+  concentrator owes them no pacing response.
 
 The configuration is the relay's above with `converter = "session_v1"`.
 `peer_cp`, `local_station`, `local_node_id` and `tg_number` are not used;

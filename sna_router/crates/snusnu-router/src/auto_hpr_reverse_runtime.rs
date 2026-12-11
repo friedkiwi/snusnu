@@ -639,7 +639,8 @@ impl ReverseRuntime {
                 local_sa,
                 self.metrics,
                 self.relayed,
-            )?;
+            )?
+            .sourced_by_circuit(self.source_adapter == WS_ADAPTER);
             // Sessions toward this peer run concurrently: pin this one's
             // target right before its BIND opens, so another admission
             // cannot have replaced the HPR route in between.

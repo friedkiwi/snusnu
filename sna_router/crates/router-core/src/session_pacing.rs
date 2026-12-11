@@ -18,6 +18,13 @@
 //!   carrier and answered with a credit at once; credits from the
 //!   concentrator are consumed here.
 //!
+//! A credit always counts pacing responses (`normal: 1` per response), never
+//! a window. The contract is the `SessionPacingCredit` comment in
+//! proto/snusnu_ws_v1.proto; the shared vectors in docs/test-vectors
+//! (session_v1_*.txt) are checked here and by the concentrator's tests.
+//! Hop-local EE pacing keeps the same contract toward the circuit
+//! (`HprSessionAdapter::keep_pacing_indicator`).
+//!
 //! IPM layout: IBM *SNA Formats* GA27-3136, "Isolated Pacing Message": RH
 //! X'830100' and a three-byte RU, byte 0 bits 0-1 the type (00 solicited,
 //! 01 unsolicited, 10 reset acknowledgement), bytes 1-2 bit 0 the reset
@@ -461,5 +468,161 @@ mod tests {
         );
         assert_eq!(relay.grant_partner(), None);
         assert_eq!(relay.from_partner(&ipr()), FromPartner::Drop);
+    }
+
+    /// SessionV1 vectors shared with the concentrator's tests
+    /// (concentrator/internal/server/local_session_vector_test.go): one
+    /// circuit event per line, `>` carrier to concentrator, `<` back.
+    const VECTORS: [(&str, &str); 2] = [
+        (
+            "session_v1_llc_aping.txt",
+            include_str!("../../../../docs/test-vectors/session_v1_llc_aping.txt"),
+        ),
+        (
+            "session_v1_llc_snasvcmg.txt",
+            include_str!("../../../../docs/test-vectors/session_v1_llc_snasvcmg.txt"),
+        ),
+    ];
+
+    struct VectorEvent {
+        inbound: bool,
+        kind: String,
+        unit: Vec<u8>,
+        credits: u32,
+    }
+
+    fn vector_events(text: &str) -> Vec<VectorEvent> {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('>') || line.starts_with('<'))
+            .map(|line| {
+                let mut fields = line.split_whitespace();
+                let inbound = fields.next() == Some(">");
+                let kind = fields.next().unwrap().to_owned();
+                let arg: String = fields.collect();
+                let (unit, credits) = if kind == "pacing_credit" {
+                    (Vec::new(), arg.parse().unwrap())
+                } else {
+                    (hex(&arg), 0)
+                };
+                VectorEvent {
+                    inbound,
+                    kind,
+                    unit,
+                    credits,
+                }
+            })
+            .collect()
+    }
+
+    /// The vector's `pacing MODE R S` line: the concentrator's receive and
+    /// send directions.
+    fn vector_pacing(text: &str) -> (DirectionPacing, DirectionPacing) {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("pacing "))
+            .expect("pacing line");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let mode = match fields[1] {
+            "fixed" => PacingMode::Fixed,
+            "adaptive" => PacingMode::Adaptive,
+            other => panic!("pacing mode {other}"),
+        };
+        let direction = |window: &str| DirectionPacing {
+            mode,
+            window: window.parse().unwrap(),
+        };
+        (direction(fields[2]), direction(fields[3]))
+    }
+
+    /// The LLC (and relayed HPR) carrier maps every vector event as the
+    /// concentrator expects: partner units cross unchanged, each partner IPR
+    /// is one credit, each concentrator credit answers one paced partner
+    /// request with one IPR, and each partner IPR answers one paced
+    /// concentrator request.
+    #[test]
+    fn session_carrier_maps_the_shared_session_v1_vectors() {
+        for (name, text) in VECTORS {
+            let mut relay = PacingRelay::new(CarrierPacing::Session);
+            let mut bind_request = None;
+            let mut owed_to_concentrator = 0u32;
+            for (step, event) in vector_events(text).into_iter().enumerate() {
+                let at = format!("{name} event {}", step + 1);
+                match (event.inbound, event.kind.as_str()) {
+                    (true, "bind_request") => {
+                        relay.observe_bind_request(&event.unit[5..], true);
+                        bind_request = Some(event.unit[5..].to_vec());
+                    }
+                    (false, "bind_result") => {
+                        relay.observe_bind_response(&event.unit[5..]);
+                        let pacing = relay.negotiated().expect(&at);
+                        let (receive, send) = vector_pacing(text);
+                        assert_eq!((pacing.inbound, pacing.outbound), (receive, send), "{at}");
+                        assert!(bind_request.is_some(), "{at}");
+                    }
+                    (true, "information") => {
+                        assert_eq!(
+                            relay.from_partner(&event.unit),
+                            FromPartner::Forward,
+                            "{at}"
+                        );
+                    }
+                    (true, "pacing_credit") => {
+                        for _ in 0..event.credits {
+                            assert_eq!(relay.from_partner(&ipr()), FromPartner::Credit, "{at}");
+                            assert!(owed_to_concentrator > 0, "{at}: IPR nobody asked for");
+                            owed_to_concentrator -= 1;
+                        }
+                    }
+                    (false, "information") => {
+                        let translated = relay.to_partner(&event.unit);
+                        assert_eq!(translated.reduced, event.unit, "{at}");
+                        assert!(!translated.credit_local, "{at}");
+                        if is_request(&event.unit) && carries_pacing_indicator(&event.unit) {
+                            owed_to_concentrator += 1;
+                        }
+                    }
+                    (false, "pacing_credit") => {
+                        for _ in 0..event.credits {
+                            assert!(relay.owed_to_partner() > 0, "{at}: grant nobody asked for");
+                            assert_eq!(relay.grant_partner(), Some(ipr()), "{at}");
+                        }
+                    }
+                    (_, "unbind") => {}
+                    (inbound, kind) => panic!("{at}: unexpected {inbound} {kind}"),
+                }
+            }
+            assert_eq!(
+                relay.owed_to_partner(),
+                0,
+                "{name}: paced partner request unanswered"
+            );
+            assert_eq!(relay.discarded_credits(), 0, "{name}");
+        }
+    }
+
+    /// Over TCP62 the same concentrator requests lose their indicator and
+    /// are credited at once: as many credits as the vector's partner IPRs.
+    #[test]
+    fn transport_carrier_credits_the_shared_vectors_paced_requests() {
+        for (name, text) in VECTORS {
+            let mut relay = PacingRelay::new(CarrierPacing::Transport);
+            let events = vector_events(text);
+            let partner_iprs: u32 = events
+                .iter()
+                .filter(|event| event.inbound && event.kind == "pacing_credit")
+                .map(|event| event.credits)
+                .sum();
+            let mut local_credits = 0;
+            for event in events
+                .iter()
+                .filter(|event| !event.inbound && event.kind == "information")
+            {
+                let translated = relay.to_partner(&event.unit);
+                assert!(!carries_pacing_indicator(&translated.reduced) || !is_request(&event.unit));
+                local_credits += u32::from(translated.credit_local);
+            }
+            assert_eq!(local_credits, partner_iprs, "{name}");
+        }
     }
 }

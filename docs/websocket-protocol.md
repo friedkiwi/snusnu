@@ -47,6 +47,32 @@ address appears in the session event. The default profile remains the native
 DLC/PIU profile used by existing LLC routes. Rust emits HPR/IP session events
 only after a verified EE/RTP session.
 
+#### Session pacing
+
+Session pacing runs between the session partner and the concentrator end of
+the circuit; the carrier adapter only translates it. The full contract is
+the comment on `SessionPacingCredit` in
+[`proto/snusnu_ws_v1.proto`](../proto/snusnu_ws_v1.proto); in short:
+
+- Units cross with the RH the partner sent, pacing indicator included. The
+  concentrator owes one pacing response for each request that carries it and
+  sends `pacing_credit{normal: 1}` per pacing response. A request without it
+  owes nothing and is accepted: TCP62 carries no session pacing.
+- A `pacing_credit` counts pacing responses (`normal`, one per event;
+  `expedited` is zero), never window sizes. Each one the concentrator
+  receives refills its send window, which, like its receive window, comes
+  from the BIND exchange.
+- LLC and relayed EE carry pacing end to end (partner IPR or solicited IPM
+  to one credit, one credit to one IPR or solicited IPM). Hop-local EE paces
+  its own hop with the same windows and keeps the peer's indicator toward
+  the circuit. TCP62 clears the indicator of concentrator requests and
+  credits each at once.
+
+[`test-vectors/session_v1_llc_aping.txt`](test-vectors/session_v1_llc_aping.txt)
+and [`session_v1_llc_snasvcmg.txt`](test-vectors/session_v1_llc_snasvcmg.txt)
+hold whole LLC sessions to `SNUSNU.PING` as circuit events; the Rust carrier
+and the Go concentrator tests both replay them.
+
 ### Session circuits to the printer service
 
 The concentrator's 5494 printer controller (`SNUSNU.SVC`, with `SNUSNU.PRINTER`
@@ -90,9 +116,9 @@ they implement.
   | Any other unit | `information`, with its flow |
 
   Inbound, Go treats `bind_request`, `bind_result` and `unbind` as expedited.
-  Each `pacing_credit` from the router is exactly one isolated pacing
-  response from IBM i (the counts are not used; send one event per pacing
-  response). Go sends `pacing_credit{normal: 1}` for each pacing response the
+  Each `pacing_credit` from the router stands for `normal` isolated pacing
+  responses from IBM i (routers send one event per pacing response; see
+  [Session pacing](#session-pacing)). Go sends `pacing_credit{normal: 1}` for each pacing response the
   controller grants: the router sends IBM i the pacing response its
   transport needs for the oldest request that carried the pacing indicator.
   A pacing response IBM i piggybacks on a normal response stays in that

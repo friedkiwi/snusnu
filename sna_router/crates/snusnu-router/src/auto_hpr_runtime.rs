@@ -2242,10 +2242,15 @@ impl<'a> DirectHprRuntime<'a> {
             Some(self.bootstrap.peer.cp.clone()),
         )
         .map_err(|error| protocol(format!("HPR session address: {error:?}")))?;
-        let adapter = if self.relay_sessions && matches!(destination, Destination::Ws { .. }) {
-            adapter.relay_pacing()
-        } else {
-            adapter
+        // A SessionV1 circuit always sees the SessionV1 pacing contract:
+        // relayed end to end, or hop-local with the peer's indicator kept.
+        let adapter = match (
+            self.relay_sessions,
+            matches!(destination, Destination::Ws { .. }),
+        ) {
+            (true, true) => adapter.relay_pacing(),
+            (false, true) => adapter.keep_pacing_indicator(),
+            (_, false) => adapter,
         };
         let (adapter, ingress) = adapter
             .preview_ingress(message.observation, &message.bytes)

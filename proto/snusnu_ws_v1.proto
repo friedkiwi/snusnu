@@ -125,6 +125,57 @@ message SessionInformation {
 }
 
 // Session pacing is distinct from CircuitCredit's byte-queue accounting.
+//
+// SessionV1 pacing contract. Session pacing runs between the session partner
+// and the concentrator endpoint; the carrier adapter only translates it.
+// A credit is a count of pacing responses, never a window size: `normal` is
+// the number of isolated pacing responses it stands for and senders send
+// {normal: 1, expedited: 0} per pacing response. `expedited` is always zero
+// (the expedited flow is not paced). Pacing windows come from the BIND
+// exchange (one-stage pacing; the BIND response's bytes 8 and 12, bits 2-7,
+// are the secondary's and the primary's send windows). Adaptive pacing, when
+// both BIND RUs set byte 9 bit 0, is paced with the negotiated window too:
+// the carrier converts IPMs.
+//
+// Concentrator endpoint:
+//
+// Units arrive with the RH the partner sent, pacing indicator (RH byte 1,
+// X'01') included. For each request carrying it the endpoint owes one
+// pacing response and sends {normal: 1} when it can take the next window;
+// for a request without it nothing is owed and it is accepted (a carrier
+// without session pacing delivers none).
+//
+// It sets the indicator on the first normal-flow request of each send
+// window, sends at most the window, and treats each pacing response in a
+// received credit as one window refill. A credit it did not ask for is a
+// protocol error. A response from the partner carrying the indicator is a
+// piggybacked pacing response on carriers with session pacing.
+//
+// Carriers (sna_router router-core session_pacing.rs):
+//
+// Session pacing: LLC FID2 (llc_session_carrier.rs) and relayed EE/HPR
+// (hpr_session_adapter.rs relay_pacing, `sessions = "relayed"`). Units
+// cross unchanged both ways. A partner IPR or solicited IPM becomes
+// {normal: 1}; an unsolicited IPM is acknowledged by the carrier; a reset
+// acknowledgement is dropped. Each concentrator pacing response becomes an
+// IPR (fixed) or, when one is owed, a solicited IPM with the negotiated
+// window (adaptive).
+//
+// Hop-local EE/HPR (`sessions = "hop_local"`; keep_pacing_indicator):
+// the router paces the HPR hop with the same BIND windows. Units from the
+// peer keep their indicator; a peer IPR becomes {normal: 1}; each
+// concentrator credit (exactly {normal: 1}) is the IPR for the peer's
+// oldest paced request. Concentrator indicators are recomputed by the
+// router's own pacing, which uses the same windows.
+//
+// Transport pacing: AnyNet TCP62 (mptn_session_carrier.rs). Partner units
+// cross unchanged and normally carry no indicator; its isolated pacing
+// responses are dropped. A concentrator request carrying the indicator
+// loses it and is answered with {normal: 1} at once; concentrator credits
+// are discarded.
+//
+// Shared vectors: docs/test-vectors/session_v1_*.txt, checked by both the
+// carrier (Rust) and the concentrator (Go) tests.
 message SessionPacingCredit {
   uint32 normal = 1;
   uint32 expedited = 2;

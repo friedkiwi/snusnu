@@ -105,13 +105,14 @@ pub struct HprSessionAdapter {
     identity: Option<SessionIdentity>,
     phase: HprSessionPhase,
     pacing: Option<FixedPacing>,
-    send_window: u8,
-    receive_window: u8,
     pending_pacing_snf: Option<u16>,
     pending_unbind_snf: Option<[u8; 2]>,
     /// End-to-end session pacing: the RH crosses unchanged and each
     /// isolated pacing response is one credit (`relay_pacing`).
     relay: Option<PacingRelay>,
+    /// Hop-local pacing toward a SessionV1 circuit: units keep the pacing
+    /// indicator the peer set (`keep_pacing_indicator`).
+    keep_pacing_indicator: bool,
     pacing_reply: Option<SessionUnit>,
 }
 
@@ -178,11 +179,10 @@ impl HprSessionAdapter {
             identity: None,
             phase: HprSessionPhase::AwaitBind,
             pacing: None,
-            send_window: 0,
-            receive_window: 0,
             pending_pacing_snf: None,
             pending_unbind_snf: None,
             relay: None,
+            keep_pacing_indicator: false,
             pacing_reply: None,
         })
     }
@@ -196,6 +196,19 @@ impl HprSessionAdapter {
     /// LU 6.2 BIND; the caller verifies its route. Call before the BIND.
     pub fn relay_pacing(mut self) -> Self {
         self.relay = Some(PacingRelay::new(CarrierPacing::Session));
+        self
+    }
+
+    /// Hop-local pacing whose other end is a SessionV1 circuit: the adapter
+    /// still paces the HPR hop itself, but the circuit sees the SessionV1
+    /// contract. Units from the peer keep the pacing indicator it set, so
+    /// the circuit grants one `Credit { normal: 1 }` for each paced request,
+    /// and a pacing response the peer piggybacks on a response stays in
+    /// that response's RH instead of becoming a credit. Without this, local
+    /// fabric adapters (which pace their own hop) get units with the
+    /// indicator cleared. Call before the BIND.
+    pub fn keep_pacing_indicator(mut self) -> Self {
+        self.keep_pacing_indicator = true;
         self
     }
 
@@ -261,12 +274,13 @@ impl HprSessionAdapter {
         self.phase == HprSessionPhase::Open && self.pending_pacing_snf.is_some()
     }
 
-    /// Exact credit needed to acknowledge the pending PI-bearing HPR unit.
-    /// The caller submits it only after the selected egress accepts that
-    /// unit, keeping HPR and native pacing windows independent.
+    /// The credit that acknowledges the pending PI-bearing HPR unit: one
+    /// pacing response (`normal: 1`), as on a SessionV1 circuit. The caller
+    /// submits it only after the selected egress accepts that unit, keeping
+    /// HPR and native pacing windows independent.
     pub fn receive_grant(&self) -> Option<SessionEvent> {
         self.needs_receive_grant().then_some(SessionEvent::Credit {
-            normal: u32::from(self.receive_window),
+            normal: 1,
             expedited: 0,
         })
     }
@@ -284,8 +298,6 @@ impl HprSessionAdapter {
         }
         self.pacing =
             Some(FixedPacing::new(send_window, receive_window).map_err(HprAdapterError::Pacing)?);
-        self.send_window = send_window;
-        self.receive_window = receive_window;
         Ok(())
     }
 
@@ -420,10 +432,11 @@ impl HprSessionAdapter {
                     pacing
                         .receive_pacing_response()
                         .map_err(HprAdapterError::Pacing)?;
+                    // One credit per pacing response, whatever the window.
                     return Ok(HprIngress {
                         identity: None,
                         event: Some(SessionEvent::Credit {
-                            normal: u32::from(self.send_window),
+                            normal: 1,
                             expedited: 0,
                         }),
                         extra_credit: None,
@@ -443,10 +456,14 @@ impl HprSessionAdapter {
                         pacing
                             .receive_pacing_response()
                             .map_err(HprAdapterError::Pacing)?;
-                        extra_credit = Some(SessionEvent::Credit {
-                            normal: u32::from(self.send_window),
-                            expedited: 0,
-                        });
+                        // A SessionV1 circuit reads the piggybacked pacing
+                        // response from the RH; a local adapter gets a credit.
+                        if !self.keep_pacing_indicator {
+                            extra_credit = Some(SessionEvent::Credit {
+                                normal: 1,
+                                expedited: 0,
+                            });
+                        }
                     }
                 }
                 let event = SessionEvent::Information {
@@ -455,7 +472,7 @@ impl HprSessionAdapter {
                     } else {
                         Flow::Normal
                     },
-                    unit: clear_pacing_indicator(&unit)?,
+                    unit: self.hop_pacing(&unit)?,
                 };
                 Ok(HprIngress {
                     identity: None,
@@ -619,7 +636,8 @@ impl HprSessionAdapter {
                 (self.outbound_tcid(), Flow::Expedited, address, unit)
             }
             (_, HprSessionPhase::Open, SessionEvent::Credit { normal, expedited }) => {
-                if expedited != 0 || normal != u32::from(self.receive_window) {
+                // One credit is one pacing response granted by the circuit.
+                if expedited != 0 || normal != 1 {
                     return Err(HprAdapterError::InvalidCredit);
                 }
                 let pacing = self
@@ -705,7 +723,7 @@ impl HprSessionAdapter {
 
     /// Clear the pacing indicator only when pacing is hop-local.
     fn hop_pacing(&self, unit: &SessionUnit) -> Result<SessionUnit, HprAdapterError> {
-        if self.relay.is_some() {
+        if self.relay.is_some() || self.keep_pacing_indicator {
             Ok(unit.clone())
         } else {
             clear_pacing_indicator(unit)
@@ -1116,6 +1134,96 @@ mod tests {
         let data = Fid5WholeBiu::parse_complete(&egress.message).unwrap();
         assert_eq!(data.session_address, (PLU_SA & !ASSIGNOR).to_be_bytes());
         assert_eq!(data.rh[1] & PACING_INDICATOR, 0); // expedited flow carries no normal pacing PI
+    }
+
+    /// Hop-local pacing toward a SessionV1 circuit follows the circuit's
+    /// contract: the peer's PI stays in the RH and one pacing response is
+    /// one credit whatever the window.
+    #[test]
+    fn hop_local_pacing_toward_a_circuit_keeps_pi_and_counts_pacing_responses() {
+        for keep in [false, true] {
+            let s = scope();
+            let adapter = HprSessionAdapter::new(
+                HprSessionRole::PeerPlu,
+                s,
+                SLU_SA,
+                Some(cp("NETB.CPB")),
+                Some(cp("NETA.CPA")),
+            )
+            .unwrap();
+            let mut adapter = if keep {
+                adapter.keep_pacing_indicator()
+            } else {
+                adapter
+            };
+            let bind =
+                encode_whole_biu(PLU_SA.to_be_bytes(), Flow::Expedited, &bind_unit()).unwrap();
+            adapter
+                .ingest_verified(observation(s.initial_plu_tcid), &bind)
+                .unwrap();
+            adapter
+                .encode_event(SessionEvent::BindResult {
+                    accepted: true,
+                    unit: bind_response_unit(),
+                })
+                .unwrap();
+            adapter.configure_fixed_pacing(7, 1).unwrap();
+            let address = (SLU_SA & !ASSIGNOR).to_be_bytes();
+            let inbound = encode_whole_biu(address, Flow::Normal, &data_unit()).unwrap();
+            let ingress = adapter
+                .ingest_verified(observation(s.subsequent_plu_tcid), &inbound)
+                .unwrap();
+            let Some(SessionEvent::Information { unit, .. }) = ingress.event else {
+                panic!("data not delivered");
+            };
+            assert_eq!(unit.rh()[1] & PACING_INDICATOR != 0, keep);
+            adapter
+                .encode_event(SessionEvent::Credit {
+                    normal: 1,
+                    expedited: 0,
+                })
+                .unwrap()
+                .unwrap();
+            // A concentrator request; the adapter paces the HPR hop itself.
+            let request = SessionUnit::from_reduced(&[0, 1, 0x03, 0x91, 0, 0x33]).unwrap();
+            let egress = adapter
+                .encode_event(SessionEvent::Information {
+                    flow: Flow::Normal,
+                    unit: request,
+                })
+                .unwrap()
+                .unwrap();
+            let sent = Fid5WholeBiu::parse_complete(&egress.message).unwrap();
+            assert_ne!(sent.rh[1] & PACING_INDICATOR, 0);
+            let ipr = SessionUnit::from_reduced(&[0, 0, 0x83, 0x01, 0]).unwrap();
+            let ipr = encode_whole_biu(address, Flow::Expedited, &ipr).unwrap();
+            let ingress = adapter
+                .ingest_verified(observation(s.subsequent_plu_tcid), &ipr)
+                .unwrap();
+            assert_eq!(
+                ingress.event,
+                Some(SessionEvent::Credit {
+                    normal: 1,
+                    expedited: 0
+                })
+            );
+            // A window-sized grant is not a pacing response.
+            let inbound = encode_whole_biu(
+                address,
+                Flow::Normal,
+                &SessionUnit::from_reduced(&[0, 3, 0x03, 0x81, 0, 0x22]).unwrap(),
+            )
+            .unwrap();
+            adapter
+                .ingest_verified(observation(s.subsequent_plu_tcid), &inbound)
+                .unwrap();
+            assert!(adapter
+                .encode_event(SessionEvent::Credit {
+                    normal: 7,
+                    expedited: 0,
+                })
+                .is_err());
+        }
     }
 
     #[test]

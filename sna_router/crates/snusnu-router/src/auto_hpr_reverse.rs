@@ -53,6 +53,8 @@ pub(crate) struct ReverseHprUser {
     route: Option<OutboundUserRoute>,
     adapter: Option<HprSessionAdapter>,
     relayed: bool,
+    /// Hop-local pacing whose source is a SessionV1 circuit.
+    circuit_source: bool,
 }
 
 impl ReverseHprUser {
@@ -158,7 +160,26 @@ impl ReverseHprUser {
             route: None,
             adapter: None,
             relayed,
+            circuit_source: false,
         })
+    }
+
+    /// The session's source is a SessionV1 circuit: a hop-local session
+    /// keeps the peer's pacing indicator toward it
+    /// (`HprSessionAdapter::keep_pacing_indicator`).
+    pub(crate) fn sourced_by_circuit(mut self, circuit_source: bool) -> Self {
+        self.circuit_source = circuit_source;
+        self
+    }
+
+    fn pacing_mode(&self, adapter: HprSessionAdapter) -> HprSessionAdapter {
+        if self.relayed {
+            adapter.relay_pacing()
+        } else if self.circuit_source {
+            adapter.keep_pacing_indicator()
+        } else {
+            adapter
+        }
     }
 
     pub(crate) fn route_request(&self) -> &[u8] {
@@ -220,11 +241,7 @@ impl ReverseHprUser {
             self.identity.target_cp.clone(),
         )
         .map_err(|error| invalid(format!("reverse HPR adapter: {error:?}")))?;
-        let adapter = if self.relayed {
-            adapter.relay_pacing()
-        } else {
-            adapter
-        };
+        let adapter = self.pacing_mode(adapter);
         let (candidate, egress) = adapter
             .preview_egress(SessionEvent::BindRequest(self.bind_request.clone()))
             .map_err(|error| invalid(format!("reverse HPR BIND replay: {error:?}")))?;
@@ -256,11 +273,7 @@ impl ReverseHprUser {
             self.identity.target_cp.clone(),
         )
         .map_err(|error| invalid(format!("reverse HPR adapter: {error:?}")))?;
-        let adapter = if self.relayed {
-            adapter.relay_pacing()
-        } else {
-            adapter
-        };
+        let adapter = self.pacing_mode(adapter);
         let (candidate, egress) = adapter
             .preview_egress(SessionEvent::BindRequest(self.bind_request.clone()))
             .map_err(|error| invalid(format!("reverse HPR subsequent BIND: {error:?}")))?;
