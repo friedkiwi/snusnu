@@ -85,7 +85,7 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 		t.Fatalf("version grant: %+v", grant)
 	}
 	reply := read().GetInformation()
-	wantVersion, _ := hex.DecodeString("000e12ff01022b024f532f343030")
+	wantVersion, _ := hex.DecodeString("000e12ff01022b02534e55534e55")
 	if reply == nil || !bytes.Equal(reply.ReducedUnit[5:], wantVersion) {
 		t.Fatalf("version reply: %+v", reply)
 	}

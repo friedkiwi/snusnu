@@ -203,7 +203,7 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SnaInformation{SnaInformation: versionRequest}}})
 	versionGrant := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
 	versionReply := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
-	wantVersion, _ := hex.DecodeString("000e12ff01022b024f532f343030")
+	wantVersion, _ := hex.DecodeString("000e12ff01022b02534e55534e55")
 	if !bytes.Equal(versionGrant, attachGrant) || len(versionReply) < 9 || !bytes.Equal(versionReply[:9], []byte{0x2e, 0, 2, 2, 0, 1, 3, 0x91, 0x20}) || !bytes.Equal(versionReply[9:], wantVersion) {
 		t.Fatalf("APINGD version: %x %x", versionGrant, versionReply)
 	}

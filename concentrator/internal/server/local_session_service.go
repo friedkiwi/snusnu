@@ -331,7 +331,7 @@ func (s *localSNAService) sessionInformation(c *localSNACircuit, request []byte)
 		if err != nil || attach.TPName != "APINGD" {
 			return errLocalSNA
 		}
-		app, err := apingd.NewConversation(c.peer, "OS/400")
+		app, err := apingd.NewConversation(c.peer, apingd.SystemType)
 		if err != nil {
 			return err
 		}

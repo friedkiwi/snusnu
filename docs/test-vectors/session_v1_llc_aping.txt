@@ -33,7 +33,7 @@ pacing fixed 1 3
 # Version exchange: the reply opens the concentrator's send window.
 > information 0002019120 000e12ff01022b0289f561d6e200
 < pacing_credit 1
-< information 0001039120 000e12ff01022b024f532f343030
+< information 0001039120 000e12ff01022b02534e55534e55
 > pacing_credit 1
 # Echo.
 > information 0003039120 001412ff00000000000000000000000000000000

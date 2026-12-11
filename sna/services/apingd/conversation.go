@@ -18,6 +18,11 @@ type Conversation struct {
 	packets    uint32
 }
 
+// SystemType is the operating system name the responder reports in its
+// version record; APING clients such as VFYAPPCCNN display it as the
+// remote system type. It must be six printable ASCII characters.
+const SystemType = "SNUSNU"
+
 func NewConversation(peer sna.Peer, systemType string) (*Conversation, error) {
 	if !peer.Valid() || len(systemType) != 6 {
 		return nil, ErrConversation
