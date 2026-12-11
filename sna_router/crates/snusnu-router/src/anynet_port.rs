@@ -2,7 +2,8 @@
 //!
 //! This relays complete TCP62 records between equivalent AnyNet peers. It
 //! translates IPv4 UDP/397 node-pair keepalives across router-facing IP
-//! adjacencies. Unsupported expedited UDP commands fail closed.
+//! adjacencies. UDP/397 datagrams that fail validation or match no node-pair
+//! state are discarded and never end the session.
 
 use crate::routing::{RoutePort, RoutedUnit, RouterEvent};
 use router_core::packet_log::hex_dump;
@@ -115,7 +116,7 @@ impl AnyNetPort {
                     || self.session.is_some()
                     || self.connecting.is_some()
                 {
-                    tracing::warn!(local_ip = %self.local_ip, source_ip = %address.ip(), configured_peer_ip = %self.peer_ip, "additional or unconfigured AnyNet TCP session rejected");
+                    warn_limited!(local_ip = %self.local_ip, source_ip = %address.ip(), configured_peer_ip = %self.peer_ip, "additional or unconfigured AnyNet TCP session rejected");
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(true);
                 }
@@ -204,7 +205,7 @@ impl AnyNetPort {
         match self.udp.recv_from(&mut bytes) {
             Ok((size, source)) => {
                 if source.ip() != self.peer_ip || source.port() != self.port {
-                    tracing::warn!(local_ip = %self.local_ip, source_ip = %source.ip(), source_port = source.port(), "UDP/397 from unconfigured peer discarded");
+                    warn_limited!(local_ip = %self.local_ip, source_ip = %source.ip(), source_port = source.port(), "UDP/397 from unconfigured peer discarded");
                     return Ok(Some(Vec::new()));
                 }
                 let decoded = Keepalive::decode(&bytes[..size]).and_then(|keepalive| {
@@ -216,9 +217,10 @@ impl AnyNetPort {
                     Ok(keepalive) => {
                         tracing::debug!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, kind = ?keepalive.kind, bytes = size, hex = %hex_dump(&bytes[..size]), "AnyNet node-pair keepalive received");
                         if self.incoming_udp.len() >= UDP_QUEUE_LIMIT {
-                            tracing::warn!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, "AnyNet keepalive ingress queue full; node pair closed");
-                            self.disconnect()?;
-                            return Ok(Some(vec![RouterEvent::Closed]));
+                            // UDP/397 is unreliable; dropping a keepalive is
+                            // the same as losing it in the network.
+                            warn_limited!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, "AnyNet keepalive ingress queue full; datagram discarded");
+                            return Ok(Some(Vec::new()));
                         }
                         self.incoming_udp.push_back(bytes[..size].to_vec());
                         if can_forward {
@@ -232,10 +234,13 @@ impl AnyNetPort {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, source_port = source.port(), error = %error, "unsupported AnyNet UDP/397 traffic; session closed");
-                        tracing::debug!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, bytes = size, hex = %hex_dump(&bytes[..size]), "unsupported AnyNet UDP datagram");
-                        self.disconnect()?;
-                        Ok(Some(vec![RouterEvent::Closed]))
+                        // A datagram that fails validation, or a response with
+                        // no outstanding request, matches no node-pair state.
+                        // Discard it; only TCP close or the keepalive timeout
+                        // of the TCP62 peers ends the session.
+                        warn_limited!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, source_port = source.port(), error = %error, "invalid or unmatched AnyNet UDP/397 datagram discarded");
+                        tracing::trace!(local_ip = %self.local_ip, peer_ip = %self.peer_ip, bytes = size, hex = %hex_dump(&bytes[..size]), "discarded AnyNet UDP datagram");
+                        Ok(Some(Vec::new()))
                     }
                 }
             }
@@ -660,10 +665,28 @@ mod tests {
         let udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).unwrap();
         udp.send_to(&[0, 0, 0, 8, 0x84, 0, 0, 4], SocketAddr::new(a_ip, port))
             .unwrap();
-        assert!(matches!(
-            a.poll(true).unwrap().unwrap().as_slice(),
-            [RouterEvent::Closed]
-        ));
+        // A malformed UDP/397 datagram from the peer address is discarded;
+        // it must not end the TCP62 session.
+        let mut polled = None;
+        wait_until(|| {
+            polled = a.poll(true).unwrap();
+            polled.is_some()
+        });
+        assert!(polled.unwrap().is_empty());
+        assert!(a.session.is_some());
+        client.write_all(&normal).unwrap();
+        assert_eq!(next_unit(&mut a), normal);
+
+        // TCP close is the architected end of the session.
+        drop(client);
+        let mut closed = false;
+        wait_until(|| {
+            closed = a
+                .poll(true)
+                .unwrap()
+                .is_some_and(|events| matches!(events.as_slice(), [RouterEvent::Closed]));
+            closed
+        });
         assert!(a.session.is_none());
 
         a.expected_local_lu = Some(encode_lu("SOLNET.SNAX").unwrap());
@@ -743,17 +766,28 @@ mod tests {
         assert_eq!(returned.source, Ipv4Addr::new(127, 84, 0, 2));
         assert_eq!(returned.destination, Ipv4Addr::new(127, 84, 0, 1));
 
+        // A second response has no outstanding request: it matches no
+        // node-pair state and is discarded without closing anything.
         guest_b
             .send_to(&response, SocketAddr::new(b_ip, port))
             .unwrap();
-        let mut closed = false;
+        let mut polled = None;
         wait_until(|| {
-            closed = b
-                .poll(true)
-                .unwrap()
-                .is_some_and(|events| matches!(events.as_slice(), [RouterEvent::Closed]));
-            closed
+            polled = b.poll(true).unwrap();
+            polled.is_some()
         });
+        assert!(polled.unwrap().is_empty());
+        assert!(b.incoming_udp.is_empty());
+
+        // The exchange still works afterwards.
+        guest_a
+            .send_to(&request, SocketAddr::new(a_ip, port))
+            .unwrap();
+        assert!(b
+            .send(RoutedUnit::AnyNetUdpDatagram(next_udp_unit(&mut a)))
+            .unwrap());
+        let (n, _) = guest_b.recv_from(&mut bytes).unwrap();
+        assert_eq!(Keepalive::decode(&bytes[..n]).unwrap().kind, Kind::Request);
     }
 
     #[test]

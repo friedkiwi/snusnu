@@ -372,6 +372,15 @@ impl Endpoint {
     /// Queue information for the local LLC2 peer. A full queue does not drop
     /// or acknowledge the payload; callers must apply upstream backpressure.
     pub(crate) fn queue_information(&mut self, information: Vec<u8>) -> io::Result<bool> {
+        // A circuit may carry larger units than this link. The native DLC
+        // profile cannot re-segment an opaque I-field, so fail this route
+        // rather than queue a frame that can never be sent.
+        if information.len() > router_core::llc2::MAX_INFORMATION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "SNA information exceeds the LLC link maximum",
+            ));
+        }
         if !self.has_capacity() {
             tracing::warn!(interface = %self.interface, queued = self.buffered_information_count(), limit = QUEUE_LIMIT, "LLC egress queue full");
             return Ok(false);

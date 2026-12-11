@@ -42,6 +42,9 @@ type Config struct {
 	// largest per-user print retention in days; -1 means keep and unlimited
 	// respectively (see ParsePrintRetention). Zero selects the default.
 	PrintRetentionDays, PrintRetentionMaxDays int
+	// PrintQuota limits stored print data per account and keeps free space
+	// on the data volume (see ParsePrintQuota). Zero values select defaults.
+	PrintQuota PrintQuota
 	// RouterCredentialGraceDays is how long revoked or expired router
 	// credentials are kept (see ParseRouterCredentialGrace). Zero selects
 	// the default.
@@ -55,6 +58,9 @@ type Config struct {
 	// ReleaseBaseURL is the repository base for router download links (see
 	// ParseReleaseBaseURL). Empty selects DefaultReleaseBaseURL.
 	ReleaseBaseURL string
+	// RouterLimits bounds router circuits and managed CP allocation (see
+	// RouterLimitsFromEnv). Zero fields select their defaults.
+	RouterLimits RouterLimits
 }
 type App struct {
 	DB                *store.Store
@@ -79,6 +85,7 @@ type App struct {
 	lastHeartbeat     atomic.Int64
 	fatal             chan error
 	printDir          string
+	printPending      printPendingUsage
 	historyMu         sync.Mutex
 	historyPending    map[string]pendingCircuitHistory
 	historyArchived   atomic.Uint64
@@ -371,9 +378,34 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "password must be 12-72 characters", 400)
 		return
 	}
+	ctx := r.Context()
+	if _, over := a.overLimit(ctx, store.Hash("register-ip:"+a.clientIP(r)), registerIPLimit, registerIPWindow); over {
+		http.Error(w, "too many registrations; try later", 429)
+		return
+	}
+	if _, over := a.overLimit(ctx, store.Hash("register-global"), registerGlobalLimit, registerGlobalWindow); over {
+		http.Error(w, "too many registrations; try later", 429)
+		return
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		http.Error(w, "server error", 500)
+		return
+	}
+	// NETIDs are public in the directory, so a taken NETID is reported. A
+	// registered email address is not: that gets the same response as a
+	// new account, and the address's owner is told.
+	netidTaken, emailTaken, err := a.registrationConflicts(ctx, email, netid)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if netidTaken {
+		http.Error(w, "NETID already registered", http.StatusConflict)
+		return
+	}
+	if emailTaken {
+		a.duplicateRegistration(w, r, email)
 		return
 	}
 	id, err := store.Random()
@@ -386,16 +418,27 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server error", 500)
 		return
 	}
-	ctx := r.Context()
 	tx, err := a.DB.DB.BeginTx(ctx, nil)
 	if err != nil {
 		http.Error(w, "server error", 500)
 		return
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, a.DB.Q("INSERT INTO users(id,email,password_hash,role,netid) VALUES(?,?,?,'user',?)"), id, email, string(hash), netid)
+	_, err = tx.ExecContext(ctx, a.DB.Q("INSERT INTO users(id,email,password_hash,role,netid,created_at) VALUES(?,?,?,'user',?,?)"), id, email, string(hash), netid, store.Now())
 	if err != nil {
-		http.Error(w, "email or NETID already registered", 409)
+		tx.Rollback()
+		// A concurrent registration took the address or NETID.
+		netidTaken, emailTaken, cerr := a.registrationConflicts(ctx, email, netid)
+		switch {
+		case cerr != nil:
+			dbError(w, cerr)
+		case netidTaken:
+			http.Error(w, "NETID already registered", http.StatusConflict)
+		case emailTaken:
+			a.duplicateRegistration(w, r, email)
+		default:
+			dbError(w, err)
+		}
 		return
 	}
 	_, err = tx.ExecContext(ctx, a.DB.Q("INSERT INTO email_tokens(user_id,code_hash,expires_at) VALUES(?,?,?)"), id, store.Hash(id+code), store.Now()+600)
@@ -414,6 +457,31 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Redirect(w, r, "/verify?email="+url.QueryEscape(email), 303)
 }
+
+// registrationConflicts reports whether the NETID and the email address
+// already belong to an account.
+func (a *App) registrationConflicts(ctx context.Context, email, netid string) (netidTaken, emailTaken bool, err error) {
+	var n int
+	if err = a.DB.Row(ctx, "SELECT COUNT(*) FROM users WHERE netid=?", netid).Scan(&n); err != nil {
+		return
+	}
+	netidTaken = n > 0
+	if err = a.DB.Row(ctx, "SELECT COUNT(*) FROM users WHERE email=?", email).Scan(&n); err != nil {
+		return
+	}
+	emailTaken = n > 0
+	return
+}
+
+// duplicateRegistration answers a registration for an address that already
+// has an account exactly as a successful registration is answered, and tells
+// the address's owner, at most once a day.
+func (a *App) duplicateRegistration(w http.ResponseWriter, r *http.Request, email string) {
+	if n, over := a.overLimit(r.Context(), store.Hash("register-duplicate:"+email), duplicateNoticeLimit, duplicateNoticeWindow); !over && n == 1 {
+		a.notifyDuplicateRegistration(email)
+	}
+	http.Redirect(w, r, "/verify?email="+url.QueryEscape(email), 303)
+}
 func verificationCode() (string, error) {
 	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
 	if err != nil {
@@ -429,11 +497,21 @@ func (a *App) sendEmailCode(email, code, purpose string) error {
 		log.Printf("development %s code for %s: %s", purpose, email, code)
 		return nil
 	}
+	return a.sendMail(email, "snusnu "+purpose, "Your "+purpose+" code is "+code+". It expires in 10 minutes.")
+}
+
+// sendMail sends a plain text message over SMTP with STARTTLS. In
+// development mode it writes the message to the log instead.
+func (a *App) sendMail(email, subject, body string) error {
+	if a.Config.Development {
+		log.Printf("development email to %s: %s: %s", email, subject, body)
+		return nil
+	}
 	from := a.Config.SMTPFrom
 	if from == "" {
 		return errors.New("SMTP_FROM missing")
 	}
-	msg := []byte("From: " + from + "\r\nTo: " + email + "\r\nSubject: snusnu " + purpose + "\r\n\r\nYour " + purpose + " code is " + code + ". It expires in 10 minutes.\r\n")
+	msg := []byte("From: " + from + "\r\nTo: " + email + "\r\nSubject: " + subject + "\r\n\r\n" + body + "\r\n")
 	host, _, err := net.SplitHostPort(a.Config.SMTPAddr)
 	if err != nil {
 		return err
@@ -492,24 +570,44 @@ func (a *App) resendVerification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
-	key := store.Hash("verify-resend:" + email)
-	if !a.allowed(r, []string{key}, 3) {
-		http.Error(w, "too many requests; try later", 429)
+	ctx := r.Context()
+	for _, limit := range []struct {
+		key    string
+		limit  int
+		window int64
+	}{
+		{store.Hash("verify-resend-ip:" + a.clientIP(r)), resendIPLimit, resendIPWindow},
+		{store.Hash("verify-resend-global"), resendGlobalLimit, resendGlobalWindow},
+		// Counted for every address, registered or not, so that the
+		// limit does not reveal which addresses have accounts.
+		{store.Hash("verify-resend:" + email), 3, 900},
+	} {
+		if _, over := a.overLimit(ctx, limit.key, limit.limit, limit.window); over {
+			http.Error(w, "too many requests; try later", 429)
+			return
+		}
+	}
+	// Every outcome below gets the same response, so that it does not
+	// reveal whether the address has an unverified account.
+	done := func() { http.Redirect(w, r, "/verify?email="+url.QueryEscape(email), 303) }
+	u, err := a.DB.UserByEmail(ctx, email)
+	if err != nil || u.VerifiedAt != 0 {
+		done()
 		return
 	}
-	u, err := a.DB.UserByEmail(r.Context(), email)
-	if err != nil || u.VerifiedAt != 0 {
-		http.Redirect(w, r, "/verify?email="+url.QueryEscape(email), 303)
+	// After too many wrong codes, no new code until the window ends.
+	if n, err := a.attemptCount(ctx, verifyCodeKey(u.ID)); err != nil || n >= codeDailyLimit {
+		done()
 		return
 	}
 	var expires int64
-	err = a.DB.Row(r.Context(), "SELECT expires_at FROM email_tokens WHERE user_id=?", u.ID).Scan(&expires)
+	err = a.DB.Row(ctx, "SELECT expires_at FROM email_tokens WHERE user_id=?", u.ID).Scan(&expires)
 	if err != nil && err != sql.ErrNoRows {
 		dbError(w, err)
 		return
 	}
 	if expires > store.Now()+540 {
-		http.Error(w, "wait a minute before requesting another code", 429)
+		done() // the last code was sent less than a minute ago
 		return
 	}
 	code, err := verificationCode()
@@ -517,63 +615,75 @@ func (a *App) resendVerification(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server error", 500)
 		return
 	}
+	if _, err = a.DB.Exec(ctx, "INSERT INTO email_tokens(user_id,code_hash,expires_at,attempts) VALUES(?,?,?,0) ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash,expires_at=excluded.expires_at,attempts=0", u.ID, store.Hash(u.ID+code), store.Now()+600); err != nil {
+		dbError(w, err)
+		return
+	}
 	if err = a.sendVerification(email, code); err != nil {
-		http.Error(w, "email delivery failed", 503)
-		return
+		log.Printf("email delivery failed for %s: %v", email, err)
 	}
-	if _, err = a.DB.Exec(r.Context(), "INSERT INTO email_tokens(user_id,code_hash,expires_at,attempts) VALUES(?,?,?,0) ON CONFLICT(user_id) DO UPDATE SET code_hash=excluded.code_hash,expires_at=excluded.expires_at,attempts=0", u.ID, store.Hash(u.ID+code), store.Now()+600); err != nil {
-		dbError(w, err)
-		return
-	}
-	if err = a.failed(r, []string{key}); err != nil {
-		dbError(w, err)
-		return
-	}
-	http.Redirect(w, r, "/verify?email="+url.QueryEscape(email), 303)
+	done()
 }
 func (a *App) verify(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	u, err := a.DB.UserByEmail(r.Context(), strings.ToLower(strings.TrimSpace(r.FormValue("email"))))
-	if err != nil || len(r.FormValue("code")) != 6 {
-		http.Error(w, "invalid code", 400)
+	ctx := r.Context()
+	if _, over := a.overLimit(ctx, a.codeIPKey(r), codeIPLimit, codeIPWindow); over {
+		http.Error(w, "too many attempts; try later", 429)
+		return
+	}
+	invalid := func() { http.Error(w, "invalid or expired code", 400) }
+	u, err := a.DB.UserByEmail(ctx, strings.ToLower(strings.TrimSpace(r.FormValue("email"))))
+	if err != nil || u.VerifiedAt != 0 || len(r.FormValue("code")) != 6 {
+		invalid()
 		return
 	}
 	var hash string
 	var expires int64
 	var attempts int
-	err = a.DB.Row(r.Context(), "SELECT code_hash,expires_at,attempts FROM email_tokens WHERE user_id=?", u.ID).Scan(&hash, &expires, &attempts)
+	err = a.DB.Row(ctx, "SELECT code_hash,expires_at,attempts FROM email_tokens WHERE user_id=?", u.ID).Scan(&hash, &expires, &attempts)
 	if err != nil || expires < store.Now() || attempts >= 5 {
-		http.Error(w, "code expired or unavailable", 400)
+		invalid()
 		return
 	}
-	res, err := a.DB.Exec(r.Context(), "UPDATE email_tokens SET attempts=attempts+1 WHERE user_id=? AND attempts<5 AND expires_at>?", u.ID, store.Now())
+	// Each code allows five attempts, and each account ten a day however
+	// many codes are requested. Reaching the daily limit discards the code.
+	day, over := a.overLimit(ctx, verifyCodeKey(u.ID), codeDailyLimit, codeDailyWindow)
+	if over {
+		a.DB.Exec(ctx, "DELETE FROM email_tokens WHERE user_id=?", u.ID)
+		invalid()
+		return
+	}
+	res, err := a.DB.Exec(ctx, "UPDATE email_tokens SET attempts=attempts+1 WHERE user_id=? AND attempts<5 AND expires_at>?", u.ID, store.Now())
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	n, _ := res.RowsAffected()
 	if n != 1 {
-		http.Error(w, "code expired or unavailable", 400)
+		invalid()
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(hash), []byte(store.Hash(u.ID+r.FormValue("code")))) != 1 {
-		http.Error(w, "invalid code", 400)
+		if day >= codeDailyLimit {
+			a.DB.Exec(ctx, "DELETE FROM email_tokens WHERE user_id=?", u.ID)
+		}
+		invalid()
 		return
 	}
-	tx, err := a.DB.DB.BeginTx(r.Context(), nil)
+	tx, err := a.DB.DB.BeginTx(ctx, nil)
 	if err != nil {
 		http.Error(w, "server error", 500)
 		return
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(r.Context(), a.DB.Q("UPDATE users SET verified_at=? WHERE id=?"), store.Now(), u.ID); err != nil {
+	if _, err = tx.ExecContext(ctx, a.DB.Q("UPDATE users SET verified_at=? WHERE id=?"), store.Now(), u.ID); err != nil {
 		http.Error(w, "server error", 500)
 		return
 	}
-	if _, err = tx.ExecContext(r.Context(), a.DB.Q("DELETE FROM email_tokens WHERE user_id=?"), u.ID); err != nil {
+	if _, err = tx.ExecContext(ctx, a.DB.Q("DELETE FROM email_tokens WHERE user_id=?"), u.ID); err != nil {
 		http.Error(w, "server error", 500)
 		return
 	}
@@ -620,7 +730,10 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		a.loginError(w, http.StatusUnauthorized, "The email address or password is incorrect.", email, remember)
 		return
 	}
-	a.clearFailures(r, keys)
+	// Clear only the address's counter. The client IP's counter stays, so
+	// signing in to an account of one's own does not reset the budget for
+	// guessing passwords of other accounts from the same address.
+	a.clearFailures(r, keys[1:])
 	if u.VerifiedAt == 0 {
 		a.loginError(w, http.StatusForbidden, "Verify your email address before signing in.", email, remember)
 		return
@@ -728,7 +841,7 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 			return "Never"
 		}
 		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printMetadataTemplate + pages[name])
+	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
 	if err != nil {
 		log.Print(err)
 		http.Error(w, "template error", 500)

@@ -35,6 +35,17 @@ password = "choose-a-password"
 
 Open the configured address in a browser. The page shows locally observed LLC and MPTN peers, connection and circuit state, and routes and managed MACs received from the configured concentrator. It does not enable or deny peers; that policy belongs to whichever concentrator is in use. Omit `password`, or set it to an empty string, to allow access without signing in. Omit `[web]` to leave the page disabled. The HTML, CSS, and JavaScript are embedded in the router binary. The read-only status JSON is at `/api/status` and uses the same password session as the page. The local peer cache is stored beside the router config; for `router.toml` its name is `router.peers.toml`. Entries return as `stale` until the peer is observed again. Received upstream routes are never cached.
 
+The page answers only requests whose HTTP `Host` header names this router: the listen address (any IP address when listening on `0.0.0.0` or `::`), a loopback address, `localhost` or a `*.localhost` name, or a name listed in `allowed_hosts`. Other requests, including those without a `Host` header, get `421 Misdirected Request`; this stops DNS-rebinding pages from reading the status API. Add the name you use in the browser when it is not an IP address:
+
+```toml
+[web]
+listen = "0.0.0.0:8082"
+password = "choose-a-password"
+allowed_hosts = ["router.example.lan"]
+```
+
+Each request must be read and answered within 10 seconds in total. After 10 failed sign-ins within one minute, from any client, further sign-in attempts get `429 Too Many Requests` until the minute has passed. The router logs a warning at startup when the page listens on a non-loopback address without a password, and when the configuration file is readable by its group or by other users. The file holds the concentrator token and the page password, so give it mode `600`.
+
 `proxy_mac` on `[[route]]` overrides an inferred target address for one LLC-facing direction. A bidirectional LLC-to-LLC route has two different local addresses, so it cannot use one route-level override; use the opposite guests' MACs as shown above.
 
 An optional `[[concentrator]]` entry makes a WebSocket hop another named port. For example, use this as a separate configuration to route one LLC association to `upstream`:
@@ -50,7 +61,6 @@ lu_types = { "SOLNET.SNAA" = ["lu_6_2"] }
 
 [[concentrator]]
 id = "upstream"
-url = "ws://127.0.0.1:8081/router/v1/ws"
 target_cp = "SOLNET.SNAB"
 token = "replace-with-router-credential"
 
@@ -59,7 +69,23 @@ from = "snaa"
 to = "upstream"
 ```
 
-`token` is optional. Omit it or set `token = ""` to send no Authorization header. Keep a file containing a real token readable only by the router operator; the token is never printed in logs. The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the environment.
+`url` is optional. Without it the router connects to `wss://snusnu.crusty.computer/router/v1/ws`. Set `url` to use a different concentrator, for example a local development server:
+
+```toml
+[[concentrator]]
+id = "upstream"
+url = "ws://127.0.0.1:8081/router/v1/ws"
+target_cp = "SOLNET.SNAB"
+token = "replace-with-router-credential"
+```
+
+A `token` is required when `url` is omitted. With an explicit `url`, `token` is optional: omit it or set `token = ""` to send no Authorization header. Plain `ws://` is accepted only for loopback addresses; any other host needs `wss://`. Keep a file containing a real token readable only by the router operator; the token is never printed in logs. The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the environment.
+
+### Concentrator connection behaviour
+
+The router connects on a separate thread, so local LLC, MPTN and EE links stay serviced, and a stop signal is honoured, while it connects. TCP connect, TLS, the WebSocket upgrade and the server's welcome must complete within 15 seconds; HTTP redirects are not followed. TCP keepalive is enabled. Once connected, the router sends a WebSocket Ping every 5 seconds and drops the connection when nothing at all has arrived from the concentrator for 15 seconds. A socket write that stays blocked for 10 seconds also drops the connection.
+
+After a failure the router waits before reconnecting. Network loss, timeouts and server restarts use exponential backoff with full jitter: a random delay up to 0.5 s, then up to 1 s, 2 s and so on, capped at 30 s, and reset after a connection has stayed up for 30 s. A rejection waits a random 5 to 10 minutes and is logged at error level: HTTP 400, 401, 403 or 426, a TLS certificate validation failure, a different subprotocol, or a server close with code 1008 or 4000–4999. Configuration errors such as an invalid URL or a remote `ws://` URL stop the router. When the concentrator closes the WebSocket, its close code and reason are logged.
 
 Configured `[[concentrator]]` entries share one WebSocket connection and publish one snapshot of CPs and LUs derived from their attached local peers. An LLC association declares its CP and LUs once on `[[llc]]`; the router uses those declarations for publication and verifies the CP against the guest's XID3 before LLC2 contact. The `target_cp` (and optional `target_lu`) on an LLC concentrator route currently selects one destination from the concentrator's advertised directory. These target fields are temporary per-circuit selection until the router can select a destination from each incoming session. Standalone LLC routes can omit identity declarations. With route `proxy_mac` omitted, the LLC port waits for the server-assigned virtual MAC of the target CP before accepting or transmitting LLC frames. An explicit managed-prefix route `proxy_mac` remains a provisional value and can be replaced by that binding while LLC is disconnected. Configure the OS/400 remote adapter address to the assigned value shown by the concentrator.
 
@@ -210,6 +236,8 @@ from = "ee_a"
 to = "ee_b"
 ```
 
+Datagrams that are malformed, come from another address, or match no current link or RTP connection state are discarded and counted, with rate-limited warnings; they never end a link or session. A link or session ends only through its protocol's own events, such as LDLC DISC, an RTP connection or path failure, or UNBIND.
+
 HPR/IP↔HPR/IP relays EE datagrams. The loader rejects LLC↔HPR/IP routes and does not translate LLC2 PIUs into AnyNet MPTN or HPR records. Those profiles require explicit protocol converters.
 
 The [V5R4 EE lab](ee-lab.md) records a complete OS/400 pass-through through this HPR/IP configuration on two isolated TAPs.
@@ -299,11 +327,15 @@ to = "ee_b"
 
 The loader requires `experimental = true` and rejects HPR LAN routes to LLC, AnyNet, WebSocket or another HPR LAN port. It still returns an explicit unsupported error for the HPR LAN to HPR/IP pair. The HPR LAN adapter negotiates its HPR SAP from XID3; no fixed `0xC8` SAP is configured. The [direct V5R4 HPR LAN baseline](hpr-lan-lab.md) documents the guest configuration used to validate the adapter.
 
+### Spoofing and peer authentication for EE and AnyNet
+
+Enterprise Extender and AnyNet have no peer authentication of their own. The router accepts their traffic only from the configured `peer_ip`, but a source IP address can be forged on a shared network. The router validates every datagram and acts only on those that match state the protocol itself defines, such as an outstanding node-pair keepalive or an existing RTP connection and its sequence numbers, so forged junk is discarded instead of tearing sessions down. It cannot tell a well-formed forged packet from a real one. Protect these links at the network layer: use IPsec between the router and the IBM i, carry the traffic over a VPN, or filter ingress so that only the real peer can send from its address to the router's EE and AnyNet ports. The router itself adds no authentication or encryption to these protocols.
+
 ## MPTN support for IBM AnyNet peers
 
 IBM calls its implementation of Multiprotocol Transport Networking (MPTN) **AnyNet**; the Rust config uses the protocol name. A `relay` profile forwards MPTN records between two IP peers, while a `gateway` profile converts one MPTN LU6.2 session to a native SNA circuit. These profiles need different session handling, so the `profile` field is required. [IBM's glossary](https://www.ibm.com/docs/en/i/7.4.0?topic=glossary-) describes the AnyNet and MPTN relationship.
 
-Two `[[mptn]]` relay ports can form a standalone IP-to-IP route for AnyNet peers. Each port binds TCP and UDP port 397 on its `local_ip` and accepts only the configured `peer_ip`. The adapter handles **one TCP62 LU6.2 session at a time** and validates complete MPTN records before forwarding them. It also validates and rewrites IPv4 UDP/397 node-pair keepalives (`0x84`), including response correlation. UDP/397 expedited traffic (`0x83`) and unknown datagrams close the routed session because their session semantics are not yet supported. This is a constrained MPTN relay.
+Two `[[mptn]]` relay ports can form a standalone IP-to-IP route for AnyNet peers. Each port binds TCP and UDP port 397 on its `local_ip` and accepts only the configured `peer_ip`. The adapter handles **one TCP62 LU6.2 session at a time** and validates complete MPTN records before forwarding them. It also validates and rewrites IPv4 UDP/397 node-pair keepalives (`0x84`), including response correlation: a response is forwarded only while a request to that peer is outstanding. UDP/397 expedited traffic (`0x83`), unknown or malformed datagrams, unmatched keepalive responses and datagrams from other addresses are discarded with a rate-limited warning; they never close the session. The session ends when either TCP connection closes, through the TCP62 peers' own keepalive timeout, or through UNBIND. This is a constrained MPTN relay.
 
 ```toml
 [[mptn]]

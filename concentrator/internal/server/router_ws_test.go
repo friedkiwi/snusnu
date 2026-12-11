@@ -283,15 +283,16 @@ func TestRouterWebSocketManagedBindingsAndRevocation(t *testing.T) {
 	defer srv.Close()
 	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/router/v1/ws"
 	llc, wl := connectTestRouter(t, url, recipientToken)
+	// The CP owner has no live router yet, so its address is not relevant.
 	initial := readTestEnvelope(t, llc).GetManagedCpBindings()
-	if initial == nil || initial.SchemaVersion != 1 || len(initial.Bindings) != 1 || len(initial.Bindings[0].Candidates) != 0 {
+	if initial == nil || initial.SchemaVersion != 2 || len(initial.Bindings) != 0 || initial.Part != 0 || !initial.Complete {
 		t.Fatalf("initial bindings %+v", initial)
 	}
 	source, ws := connectTestRouter(t, url, originToken)
 	sendTestEnvelope(t, source, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: ws.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "SOLNET", Name: "SNAB"}}}}}})
 	expectTestBody(t, llc, "routes")
 	binding := readTestEnvelope(t, llc).GetManagedCpBindings()
-	if binding == nil || binding.Revision <= initial.Revision || len(binding.Bindings) != 1 {
+	if binding == nil || binding.Revision <= initial.Revision || len(binding.Bindings) != 1 || !binding.Complete {
 		t.Fatalf("published bindings %+v", binding)
 	}
 	entry := binding.Bindings[0]
@@ -397,7 +398,7 @@ func TestRouterPublishesEveryDeclaredLUType(t *testing.T) {
 	a.hub.clients.Store(router.ID, c)
 	defer a.hub.clients.Delete(router.ID)
 	all := []wire.LuType{wire.LuType_LU_TYPE_0, wire.LuType_LU_TYPE_1, wire.LuType_LU_TYPE_2, wire.LuType_LU_TYPE_3, wire.LuType_LU_TYPE_4, wire.LuType_LU_TYPE_6_1, wire.LuType_LU_TYPE_6_2, wire.LuType_LU_TYPE_7}
-	snapshot := &wire.RouteSnapshot{Epoch: uuidBytes(epoch), Revision: 1, Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "OWNNET", Name: "PRINTER"}, SupportedTypes: all}}}}}
+	snapshot := &wire.RouteSnapshot{Epoch: uuidBytes(epoch), Revision: 1, Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "OWNNET", Name: "PRINTER"}, HostingCp: &wire.SnaName{Netid: "OWNNET", Name: "CP"}, SupportedTypes: all}}}}}
 	if err := a.hub.publish(c, snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -410,9 +411,19 @@ func TestRouterPublishesEveryDeclaredLUType(t *testing.T) {
 	if err := a.hub.publish(c, snapshot); err == nil {
 		t.Fatal("duplicate LU type accepted")
 	}
-	snapshot.Routes[0].GetLogicalUnit().SupportedTypes = []wire.LuType{wire.LuType(99)}
-	if err := a.hub.publish(c, snapshot); err == nil {
-		t.Fatal("unknown LU type accepted")
+	// Unknown LU types from a newer router are ignored, not fatal.
+	snapshot.Routes[0].GetLogicalUnit().SupportedTypes = []wire.LuType{wire.LuType(99), wire.LuType_LU_TYPE_6_2}
+	if err := a.hub.publish(c, snapshot); err != nil {
+		t.Fatalf("unknown LU type rejected: %v", err)
+	}
+	if got := c.snapshot.Routes[0].GetLogicalUnit().SupportedTypes; len(got) != 1 || got[0] != wire.LuType_LU_TYPE_6_2 {
+		t.Fatalf("relayed LU types %v", got)
+	}
+	// An LU export without its hosting CP is dropped.
+	snapshot.Revision = 3
+	snapshot.Routes[0].GetLogicalUnit().HostingCp = nil
+	if err := a.hub.publish(c, snapshot); err != nil || len(c.snapshot.Routes) != 0 {
+		t.Fatalf("LU without hosting CP: %v %+v", err, c.snapshot)
 	}
 }
 

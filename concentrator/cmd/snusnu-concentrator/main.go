@@ -96,6 +96,10 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
+	printQuota, err := server.ParsePrintQuota(os.Getenv("SNUSNU_PRINT_QUOTA_BYTES"), os.Getenv("SNUSNU_PRINT_QUOTA_JOBS"), os.Getenv("SNUSNU_PRINT_MIN_FREE_BYTES"))
+	if err != nil {
+		return err
+	}
 	tasks, err := server.TaskSettingsFromEnv(os.Getenv)
 	if err != nil {
 		return err
@@ -112,6 +116,10 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
+	routerLimits, err := server.RouterLimitsFromEnv(os.Getenv)
+	if err != nil {
+		return err
+	}
 	origin := env("SNUSNU_ORIGIN", "http://localhost:8080")
 	tlsSettings, err := webtls.FromEnv(os.Getenv, env("SNUSNU_DATA_DIR", "snusnu-data"), *redirectAddr)
 	if err != nil {
@@ -122,7 +130,7 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, RouterCredentialGraceDays: credentialGrace, Tasks: tasks, Origin: origin, TrustedProxies: trustedProxies, Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data"), ReleaseBaseURL: releaseBaseURL})
+	app, err := server.NewApp(db, server.Config{RouterLimits: routerLimits, PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, PrintQuota: printQuota, RouterCredentialGraceDays: credentialGrace, Tasks: tasks, Origin: origin, TrustedProxies: trustedProxies, Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data"), ReleaseBaseURL: releaseBaseURL})
 	if err != nil {
 		return err
 	}

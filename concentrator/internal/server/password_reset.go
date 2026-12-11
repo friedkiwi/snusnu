@@ -39,6 +39,12 @@ func (a *App) passwordResetRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := a.DB.UserByEmail(r.Context(), email)
 	if err == nil && u.VerifiedAt != 0 {
+		// After too many wrong codes no new code is issued until the
+		// window ends; the response stays the same.
+		if n, err := a.attemptCount(r.Context(), resetCodeKey(u.ID)); err != nil || n >= codeDailyLimit {
+			http.Redirect(w, r, "/password-reset?requested=1&email="+url.QueryEscape(email), 303)
+			return
+		}
 		code, err := verificationCode()
 		if err != nil {
 			dbError(w, err)
@@ -67,13 +73,41 @@ func (a *App) passwordResetComplete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid code or password", 400)
 		return
 	}
-	u, err := a.DB.UserByEmail(r.Context(), email)
+	ctx := r.Context()
+	if _, over := a.overLimit(ctx, a.codeIPKey(r), codeIPLimit, codeIPWindow); over {
+		http.Error(w, "too many attempts; try later", 429)
+		return
+	}
+	u, err := a.DB.UserByEmail(ctx, email)
 	if err != nil || u.VerifiedAt == 0 {
 		http.Error(w, "invalid or expired code", 400)
 		return
 	}
-	if err = a.DB.VerifyPasswordResetCode(r.Context(), u.ID, code); err != nil {
+	// Only attempts against a live code count towards the account's daily
+	// limit, which holds however many codes are requested. Reaching it
+	// discards the code, stops new codes for the rest of the window, and
+	// tells the user.
+	live, err := a.DB.HasLivePasswordReset(ctx, u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if !live {
+		http.Error(w, "invalid or expired code", 400)
+		return
+	}
+	day, over := a.overLimit(ctx, resetCodeKey(u.ID), codeDailyLimit, codeDailyWindow)
+	if over {
+		a.DB.DiscardPasswordReset(ctx, u.ID)
+		http.Error(w, "invalid or expired code", 400)
+		return
+	}
+	if err = a.DB.VerifyPasswordResetCode(ctx, u.ID, code); err != nil {
 		if errors.Is(err, store.ErrInvalidResetCode) {
+			if day >= codeDailyLimit {
+				a.DB.DiscardPasswordReset(ctx, u.ID)
+				a.notifyResetLockout(u)
+			}
 			http.Error(w, "invalid or expired code", 400)
 		} else {
 			dbError(w, err)

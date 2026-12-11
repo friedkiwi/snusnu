@@ -15,6 +15,9 @@ import (
 
 var ErrStaleEpoch = errors.New("stale router connection epoch or revision")
 
+// ErrInvalidSnapshot wraps every validation failure of a route snapshot.
+var ErrInvalidSnapshot = errors.New("invalid route snapshot")
+
 // IBM's SNA Type A names require an alphabetic or national first character.
 // https://www.ibm.com/docs/en/personal-communications/15.0.0?topic=l03pk-lu-name
 var snaName = regexp.MustCompile(`^[A-Z@#$][A-Z0-9@#$]{0,7}$`)
@@ -55,103 +58,184 @@ func (s *Store) BeginRouterEpoch(ctx context.Context, routerID, sourceIP string)
 	return epoch, tx.Commit()
 }
 
-// ReplaceRouterSnapshot installs one complete validated export set for the current epoch.
+// ManagedCPLimits bounds how many permanent managed MAC addresses route
+// advertisements can allocate. A CP over either limit is still advertised
+// but receives no managed address until an administrator raises the limit.
+type ManagedCPLimits struct {
+	// PerOwner caps every address row an owner holds, retired ones included,
+	// because a retired suffix is never reused.
+	PerOwner int
+	// PerHour caps new allocations per owner in any rolling hour.
+	PerHour int
+}
+
+// DefaultManagedCPLimits apply when a limit is zero or negative.
+var DefaultManagedCPLimits = ManagedCPLimits{PerOwner: 64, PerHour: 16}
+
+func (l ManagedCPLimits) withDefaults() ManagedCPLimits {
+	if l.PerOwner <= 0 {
+		l.PerOwner = DefaultManagedCPLimits.PerOwner
+	}
+	if l.PerHour <= 0 {
+		l.PerHour = DefaultManagedCPLimits.PerHour
+	}
+	return l
+}
+
+// ErrManagedCPLimit and ErrManagedCPRate report a CP that was advertised
+// without a managed address because its owner reached a limit.
+var ErrManagedCPLimit = errors.New("managed CP address limit reached for owner")
+var ErrManagedCPRate = errors.New("managed CP address allocation rate exceeded for owner")
+
+// SnapshotResult describes the managed addresses a snapshot allocated.
+type SnapshotResult struct {
+	// Allocated counts new managed CP addresses.
+	Allocated int
+	// Skipped lists NETID.CP names left without an address, with the reason.
+	Skipped []SkippedManagedCP
+}
+
+type SkippedManagedCP struct {
+	NetID, Name string
+	Err         error
+}
+
+// ReplaceRouterSnapshot installs one complete validated export set for the
+// current epoch with the default managed CP limits.
 func (s *Store) ReplaceRouterSnapshot(ctx context.Context, routerID, epoch string, revision uint64, exports []RouteExport) error {
+	_, err := s.ReplaceRouterSnapshotLimited(ctx, routerID, epoch, revision, exports, DefaultManagedCPLimits)
+	return err
+}
+
+// ReplaceRouterSnapshotLimited installs one complete validated export set for
+// the current epoch. Newly advertised CPs receive managed addresses within
+// limits; existing addresses, including retired ones, are left unchanged.
+func (s *Store) ReplaceRouterSnapshotLimited(ctx context.Context, routerID, epoch string, revision uint64, exports []RouteExport, limits ManagedCPLimits) (SnapshotResult, error) {
+	var result SnapshotResult
+	limits = limits.withDefaults()
 	if _, err := uuid.Parse(epoch); err != nil {
-		return errors.New("invalid epoch")
+		return result, fmt.Errorf("%w: invalid epoch", ErrInvalidSnapshot)
 	}
 	if revision == 0 || revision > math.MaxInt64 || len(exports) > 256 {
-		return errors.New("invalid snapshot size or revision")
+		return result, fmt.Errorf("%w: invalid snapshot size or revision", ErrInvalidSnapshot)
 	}
 	ids := make(map[uint64]bool, len(exports))
 	resources := make(map[string]bool, len(exports))
 	for _, x := range exports {
 		if x.ID == 0 || x.ID > math.MaxInt64 || x.Generation == 0 || x.Generation > math.MaxInt64 || !snaName.MatchString(x.NetID) || !snaName.MatchString(x.Name) || (x.Kind != "CP" && x.Kind != "LU") {
-			return errors.New("invalid route export")
+			return result, fmt.Errorf("%w: invalid route export", ErrInvalidSnapshot)
 		}
 		if x.Kind == "CP" && (x.HostingCPNetID != "" || x.HostingCPName != "") {
-			return errors.New("CP cannot have hosting CP")
+			return result, fmt.Errorf("%w: CP cannot have hosting CP", ErrInvalidSnapshot)
 		}
 		if (x.HostingCPNetID == "") != (x.HostingCPName == "") {
-			return errors.New("incomplete hosting CP")
+			return result, fmt.Errorf("%w: incomplete hosting CP", ErrInvalidSnapshot)
 		}
 		if x.HostingCPNetID != "" && (!snaName.MatchString(x.HostingCPNetID) || !snaName.MatchString(x.HostingCPName)) {
-			return errors.New("invalid hosting CP")
+			return result, fmt.Errorf("%w: invalid hosting CP", ErrInvalidSnapshot)
 		}
 		if x.Kind == "CP" && len(x.LUTypes) != 0 {
-			return errors.New("CP cannot have LU types")
+			return result, fmt.Errorf("%w: CP cannot have LU types", ErrInvalidSnapshot)
 		}
 		seenTypes := map[string]bool{}
 		for _, luType := range x.LUTypes {
 			if (luType != "LU 0" && luType != "LU 1" && luType != "LU 2" && luType != "LU 3" && luType != "LU 4" && luType != "LU 6.1" && luType != "LU 6.2" && luType != "LU 7") || seenTypes[luType] {
-				return errors.New("invalid or duplicate LU type")
+				return result, fmt.Errorf("%w: invalid or duplicate LU type", ErrInvalidSnapshot)
 			}
 			seenTypes[luType] = true
 		}
 		resource := x.Kind + ":" + x.NetID + ":" + x.Name
 		if ids[x.ID] || resources[resource] {
-			return errors.New("duplicate route ID or resource")
+			return result, fmt.Errorf("%w: duplicate route ID or resource", ErrInvalidSnapshot)
 		}
 		ids[x.ID] = true
 		resources[resource] = true
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return result, err
 	}
 	defer tx.Rollback()
 	var ownerID string
 	if err = tx.QueryRowContext(ctx, s.Q("SELECT owner_id FROM routers WHERE id=?"), routerID).Scan(&ownerID); err != nil {
-		return err
+		return result, err
 	}
 	res, err := tx.ExecContext(ctx, s.Q("UPDATE router_epochs SET revision=? WHERE router_id=? AND epoch=? AND revision<?"), int64(revision), routerID, epoch, int64(revision))
 	if err != nil {
-		return err
+		return result, err
 	}
 	n, _ := res.RowsAffected()
 	if n != 1 {
-		return ErrStaleEpoch
+		return result, ErrStaleEpoch
 	}
 	if _, err = tx.ExecContext(ctx, s.Q("DELETE FROM router_advertisements WHERE router_id=?"), routerID); err != nil {
-		return err
+		return result, err
 	}
 	for _, x := range exports {
 		luTypes, _ := json.Marshal(x.LUTypes)
 		_, err = tx.ExecContext(ctx, s.Q("INSERT INTO router_advertisements(router_id,route_id,generation,epoch,revision,kind,netid,name,hosting_cp_netid,hosting_cp_name,lu_types) VALUES(?,?,?,?,?,?,?,?,?,?,?)"), routerID, int64(x.ID), int64(x.Generation), epoch, int64(revision), x.Kind, x.NetID, x.Name, x.HostingCPNetID, x.HostingCPName, string(luTypes))
 		if err != nil {
-			return fmt.Errorf("insert route export: %w", err)
+			return result, fmt.Errorf("insert route export: %w", err)
 		}
 		if x.Kind == "CP" {
-			if err = s.ensureManagedCP(ctx, tx, ownerID, x.NetID, x.Name); err != nil {
-				return fmt.Errorf("allocate managed CP address: %w", err)
+			allocated, err := s.ensureManagedCP(ctx, tx, ownerID, x.NetID, x.Name, limits)
+			switch {
+			case errors.Is(err, ErrManagedCPLimit), errors.Is(err, ErrManagedCPRate), errors.Is(err, ErrMACPoolExhausted):
+				result.Skipped = append(result.Skipped, SkippedManagedCP{NetID: x.NetID, Name: x.Name, Err: err})
+			case err != nil:
+				return result, fmt.Errorf("allocate managed CP address: %w", err)
+			case allocated:
+				result.Allocated++
 			}
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return SnapshotResult{}, err
+	}
+	return result, nil
 }
 
 // ensureManagedCP makes the concentrator, rather than the user or router,
 // responsible for the stable LLC address associated with an advertised CP.
-func (s *Store) ensureManagedCP(ctx context.Context, tx *sql.Tx, ownerID, netid, name string) error {
+// An existing row is never changed here: a retired address stays retired and
+// a disabled one stays disabled. It reports whether it allocated a new row.
+func (s *Store) ensureManagedCP(ctx context.Context, tx *sql.Tx, ownerID, netid, name string, limits ManagedCPLimits) (bool, error) {
 	var id string
 	err := tx.QueryRowContext(ctx, s.Q("SELECT id FROM managed_cp_addresses WHERE owner_id=? AND netid=? AND cp_name=?"), ownerID, netid, name).Scan(&id)
 	if err == nil {
-		_, err = tx.ExecContext(ctx, s.Q("UPDATE managed_cp_addresses SET enabled=1,retired_at=0 WHERE id=?"), id)
-		return err
+		return false, nil
 	}
 	if err != sql.ErrNoRows {
-		return err
+		return false, err
+	}
+	var held, recent int
+	if err = tx.QueryRowContext(ctx, s.Q("SELECT COUNT(*) FROM managed_cp_addresses WHERE owner_id=?"), ownerID).Scan(&held); err != nil {
+		return false, err
+	}
+	if held >= limits.PerOwner {
+		return false, ErrManagedCPLimit
+	}
+	if err = tx.QueryRowContext(ctx, s.Q("SELECT COUNT(*) FROM managed_cp_addresses WHERE owner_id=? AND created_at>?"), ownerID, Now()-3600).Scan(&recent); err != nil {
+		return false, err
+	}
+	if recent >= limits.PerHour {
+		return false, ErrManagedCPRate
 	}
 	var suffix int64
-	err = tx.QueryRowContext(ctx, "UPDATE mac_pool_state SET next_suffix=next_suffix+1 WHERE id=1 AND next_suffix<=16777215 RETURNING next_suffix-1").Scan(&suffix)
+	// The top suffix belongs to the concentrator-owned SNUSNU.SVC CP.
+	err = tx.QueryRowContext(ctx, "UPDATE mac_pool_state SET next_suffix=next_suffix+1 WHERE id=1 AND next_suffix<16777215 RETURNING next_suffix-1").Scan(&suffix)
 	if err == sql.ErrNoRows {
-		return ErrMACPoolExhausted
+		return false, ErrMACPoolExhausted
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = tx.ExecContext(ctx, s.Q("INSERT INTO managed_cp_addresses(id,owner_id,netid,cp_name,mac_suffix,enabled,created_at) VALUES(?,?,?,?,?,1,?) ON CONFLICT(owner_id,netid,cp_name) DO UPDATE SET enabled=1,retired_at=0"), uuid.NewString(), ownerID, netid, name, suffix, Now())
-	return err
+	res, err := tx.ExecContext(ctx, s.Q("INSERT INTO managed_cp_addresses(id,owner_id,netid,cp_name,mac_suffix,enabled,created_at) VALUES(?,?,?,?,?,1,?) ON CONFLICT(owner_id,netid,cp_name) DO NOTHING"), uuid.NewString(), ownerID, netid, name, suffix, Now())
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
 }
 
 // EndRouterEpoch withdraws only the named connection's routes.

@@ -25,6 +25,7 @@ use crate::{
     auto_hpr_local_ingress::LocalToHprRuntime,
     auto_hpr_reverse_runtime::ReverseRuntime,
     auto_runtime::{AutoLocalSessionRunner, OpenDisposition},
+    backoff::Backoff,
     config::RouterConfig,
     ee_ldlc_endpoint::EeLdlcEndpoint,
     ee_peer_lus::EePeerLus,
@@ -60,10 +61,13 @@ use router_core::{
     session_fabric::{AdapterId, FabricError, FabricSessionId, Reachability},
     ConnectionGeneration,
 };
-use transport_ws::wire;
+use transport_ws::{wire, RetryClass};
 
 const IDLE_POLL: Duration = Duration::from_micros(200);
+/// Retry period for one local EE adjacency slot.
 const CONNECT_BACKOFF: Duration = Duration::from_secs(1);
+/// Local poll period while the concentrator is unavailable.
+const DISCONNECTED_POLL: Duration = Duration::from_millis(5);
 const MAX_PENDING_RTP_MESSAGES: usize = 64;
 const MAX_PENDING_RTP_BYTES: usize = 128 * 1024;
 const MAX_PENDING_CP_REPLIES: usize = 16;
@@ -821,7 +825,7 @@ impl<'a> DirectHprRuntime<'a> {
             }) {
             Ok(messages) => messages,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                tracing::warn!(attachment = self.ee_attachment_id.as_deref().unwrap_or("hpr_ip"),
+                warn_limited!(attachment = self.ee_attachment_id.as_deref().unwrap_or("hpr_ip"),
                     peer_ip = ?self.ee_peer_ip, udp_port = datagram.port,
                     dsap = datagram.dsap, ssap = datagram.ssap,
                     generation = link.generation().get(), error = %error,
@@ -2604,27 +2608,61 @@ pub(crate) fn run_hpr(config: &RouterConfig) -> io::Result<()> {
         .ok_or_else(|| protocol("HPR runtime requires one concentrator"))?;
     let mut local = AutoLocalSessionRunner::new(config)?;
     let mut shared = HprSharedLocal::new(config)?;
+    let mut backoff = Backoff::connection();
+    let mut pending: Option<transport_ws::PendingConnect> = None;
+    let mut next_connect = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
-        match AutoWsHub::connect(&remote.url, &remote.bearer_token()?, &[], &[]) {
+        if pending.is_none() && Instant::now() >= next_connect {
+            pending = Some(AutoWsHub::start_connect(
+                &remote.url,
+                &remote.bearer_token()?,
+            ));
+        }
+        // Local links stay serviced while the worker thread connects.
+        let Some(result) = pending.as_mut().and_then(|attempt| attempt.try_take()) else {
+            let polled = local.poll_local(None)?;
+            shared.poll(&mut local, &HprDestinationDirectory::new(), false)?;
+            if !polled.active {
+                thread::sleep(DISCONNECTED_POLL);
+            }
+            continue;
+        };
+        pending = None;
+        match result
+            .map_err(crate::remote::io_error)
+            .and_then(|connected| AutoWsHub::from_connected(&remote.url, connected, &[], &[]))
+        {
             Ok(mut hub) => {
+                let connected_at = Instant::now();
                 let result = if config.ee.len() == 1 {
                     run_connected(config, attachment, &mut hub, &mut local, &mut shared)
                 } else {
                     run_connected_multi(config, &mut hub, &mut local, &mut shared)
                 };
-                if let Err(error) = result {
-                    tracing::warn!(attachment = %attachment.id, error = %error,
-                        "HPR upstream or EE adjacency reset");
-                }
                 local.on_hub_lost()?;
+                match result {
+                    Err(error) => {
+                        tracing::warn!(attachment = %attachment.id, error = %error,
+                            "HPR upstream or EE adjacency reset");
+                        next_connect = Instant::now()
+                            + crate::auto_runtime::hub_lost_delay(
+                                &mut backoff,
+                                &error,
+                                connected_at,
+                            );
+                    }
+                    Ok(()) => next_connect = Instant::now(),
+                }
             }
-            Err(error) => tracing::warn!(attachment = %attachment.id, error = %error,
-                "HPR concentrator connection failed"),
-        }
-        if !STOP.load(Ordering::Relaxed) {
-            local.poll_local(None)?;
-            shared.poll(&mut local, &HprDestinationDirectory::new(), false)?;
-            thread::sleep(CONNECT_BACKOFF);
+            Err(error) => {
+                let class = crate::backoff::classify(&error);
+                if class == RetryClass::Fatal {
+                    return Err(error);
+                }
+                let delay = backoff.next_delay(class);
+                crate::auto_runtime::log_connect_failure(&remote.url, &error, class, delay);
+                next_connect = Instant::now() + delay;
+            }
         }
     }
     Ok(())

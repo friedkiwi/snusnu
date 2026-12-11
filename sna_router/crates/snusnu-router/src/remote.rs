@@ -16,8 +16,23 @@ use std::{
 use tracing::{debug, info, warn};
 use transport_ws::{wire, WsClient};
 
-const INITIAL_ALLOWANCE: u64 = 1500;
-const MAX_PENDING_EVENTS: usize = INITIAL_ALLOWANCE as usize;
+/// One maximum-size information or session event must fit the initial
+/// allowance, or a peer could never send it.
+const INITIAL_ALLOWANCE: u64 = transport_ws::MAX_INFORMATION_BYTES as u64;
+const MAX_INFORMATION: usize = transport_ws::MAX_INFORMATION_BYTES;
+/// Unconsumed received events per circuit. The byte allowance already bounds
+/// memory; this bounds the event count for very small units.
+const MAX_PENDING_EVENTS: usize = 2048;
+/// Undelivered concentrator messages queued for one port.
+const MAX_INBOX: usize = 4096;
+/// Distinct origin routers and their total routes accepted from one
+/// concentrator connection; snapshots beyond either limit are ignored.
+const MAX_ORIGINS: usize = 1024;
+const MAX_UPSTREAM_ROUTES: usize = 65_536;
+/// Bindings accepted in one multi-part managed CP revision.
+const MAX_MANAGED_BINDINGS: usize = 16_384;
+/// Superseded target epochs remembered per port.
+const MAX_RETIRED_EPOCHS: usize = 16;
 const MAX_PENDING_TYPE1: usize = 16;
 const MAX_CLOSED_IDS: usize = 64;
 const MAX_PENDING_AUTO_OPENS: usize = 64;
@@ -97,6 +112,11 @@ struct SharedWs {
     auto_incoming: VecDeque<wire::IncomingOpen>,
     auto_local_route_ids: HashSet<u64>,
     auto_free_indexes: Vec<usize>,
+    /// Incomplete multi-part managed binding revision.
+    managed_parts: Option<wire::ManagedCpBindingSnapshot>,
+    /// Route count per accepted origin router, bounded by MAX_ORIGINS.
+    origin_routes: HashMap<Vec<u8>, usize>,
+    upstream_route_total: usize,
 }
 
 impl Drop for SharedWs {
@@ -174,16 +194,135 @@ impl SharedWs {
         Ok(None)
     }
 
-    fn receive_once(&mut self) -> io::Result<bool> {
-        let Some(message) = self
-            .client
-            .recv_timeout(Duration::from_micros(100))
-            .map_err(io_error)?
-        else {
-            return Ok(false);
+    fn push_inbox(&mut self, index: usize, body: wire::ws_envelope::Body) -> io::Result<()> {
+        let inbox = &mut self.inbox[index];
+        if inbox.len() >= MAX_INBOX {
+            return Err(protocol(
+                "concentrator message backlog for one port is full",
+            ));
+        }
+        inbox.push_back(body);
+        Ok(())
+    }
+
+    /// Deliver a directory notice to every live port. Free automatic slots
+    /// are skipped; a new owner starts from the current directory.
+    fn broadcast(&mut self, body: &wire::ws_envelope::Body) -> io::Result<()> {
+        for index in 0..self.inbox.len() {
+            if !self.auto_free_indexes.contains(&index) {
+                self.push_inbox(index, body.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Collect a multi-part managed binding revision (schema 2). Returns the
+    /// whole revision once its `complete` part arrives. Schema 1 snapshots are
+    /// always a single message. Unknown schemas and out-of-order parts are
+    /// ignored; the next revision replaces the binding set anyway.
+    fn assemble_managed(
+        &mut self,
+        part: wire::ManagedCpBindingSnapshot,
+    ) -> Option<wire::ManagedCpBindingSnapshot> {
+        match part.schema_version {
+            1 => {
+                self.managed_parts = None;
+                return Some(part);
+            }
+            2 => {}
+            version => {
+                debug_limited!(version, "ignoring managed CP bindings with unknown schema");
+                return None;
+            }
+        }
+        let accumulated = if part.part == 0 {
+            part
+        } else {
+            match self.managed_parts.take() {
+                Some(mut accumulated)
+                    if accumulated.revision == part.revision
+                        && accumulated.recipient_epoch == part.recipient_epoch
+                        && accumulated.part.checked_add(1) == Some(part.part)
+                        && accumulated.bindings.len() + part.bindings.len()
+                            <= MAX_MANAGED_BINDINGS =>
+                {
+                    accumulated.bindings.extend(part.bindings);
+                    accumulated.part = part.part;
+                    accumulated.complete = part.complete;
+                    accumulated
+                }
+                _ => {
+                    warn_limited!(
+                        revision = part.revision,
+                        part = part.part,
+                        "discarding out-of-order or oversized managed CP binding part"
+                    );
+                    return None;
+                }
+            }
         };
-        let body = message.body.ok_or_else(|| protocol("empty envelope"))?;
+        if accumulated.complete {
+            Some(accumulated)
+        } else {
+            self.managed_parts = Some(accumulated);
+            None
+        }
+    }
+
+    /// Admit an origin snapshot only within the directory limits.
+    fn admit_origin(&mut self, origin: &wire::OriginRouteSnapshot) -> bool {
+        let routes = origin
+            .snapshot
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.routes.len());
+        let previous = self.origin_routes.get(&origin.router_id).copied();
+        let total = self.upstream_route_total - previous.unwrap_or(0) + routes;
+        if (previous.is_none() && self.origin_routes.len() >= MAX_ORIGINS)
+            || total > MAX_UPSTREAM_ROUTES
+        {
+            warn_limited!(
+                origin_router_id = %format_uuid(&origin.router_id),
+                origins = self.origin_routes.len(),
+                max_origins = MAX_ORIGINS,
+                routes = total,
+                max_routes = MAX_UPSTREAM_ROUTES,
+                "concentrator directory limit reached; origin route snapshot ignored"
+            );
+            return false;
+        }
+        self.origin_routes.insert(origin.router_id.clone(), routes);
+        self.upstream_route_total = total;
+        true
+    }
+
+    fn receive_once(&mut self) -> io::Result<bool> {
+        let message = match self.client.recv_timeout(Duration::from_micros(100)) {
+            Ok(Some(message)) => message,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                if let transport_ws::Error::Closed { code, reason } = &error {
+                    warn!(
+                        code,
+                        reason = %reason,
+                        administrative = transport_ws::close_code_is_administrative(*code),
+                        "concentrator closed the WebSocket"
+                    );
+                }
+                return Err(io_error(error));
+            }
+        };
         use wire::ws_envelope::Body;
+        let Some(body) = message.body else {
+            debug_limited!("ignoring empty or unknown concentrator message");
+            return Ok(true);
+        };
+        let body = match body {
+            Body::ManagedCpBindings(part) => match self.assemble_managed(part) {
+                Some(full) => Body::ManagedCpBindings(full),
+                None => return Ok(true),
+            },
+            other => other,
+        };
         match &body {
             Body::OriginRoutes(origin) => {
                 if origin.router_id.len() != 16
@@ -194,26 +333,28 @@ impl SharedWs {
                 {
                     return Err(protocol("invalid origin route snapshot"));
                 }
+                if !self.admit_origin(origin) {
+                    return Ok(true);
+                }
                 if let Some(status) = crate::status() {
                     status.observe_origin_snapshot(origin);
                 }
                 if let Some(directory) = &self.auto_directory {
                     directory.borrow_mut().replace_origin(origin)?;
                 }
-                for inbox in &mut self.inbox {
-                    inbox.push_back(body.clone());
-                }
+                self.broadcast(&body)?;
             }
             Body::OriginWithdraw(withdraw) => {
+                if let Some(routes) = self.origin_routes.remove(&withdraw.router_id) {
+                    self.upstream_route_total -= routes;
+                }
                 if let Some(status) = crate::status() {
                     status.withdraw_origin_bytes(&withdraw.router_id);
                 }
                 if let Some(directory) = &self.auto_directory {
                     directory.borrow_mut().withdraw(withdraw)?;
                 }
-                for inbox in &mut self.inbox {
-                    inbox.push_back(body.clone());
-                }
+                self.broadcast(&body)?;
             }
             Body::ManagedCpBindings(bindings) => {
                 accept_managed_revision(&mut self.last_managed_revision, bindings.revision)?;
@@ -224,9 +365,7 @@ impl SharedWs {
                 if let Some(directory) = &self.auto_directory {
                     directory.borrow_mut().replace_managed(bindings)?;
                 }
-                for inbox in &mut self.inbox {
-                    inbox.push_back(body.clone());
-                }
+                self.broadcast(&body)?;
             }
             Body::IncomingOpen(open) => {
                 if self.auto_directory.is_some()
@@ -260,7 +399,7 @@ impl SharedWs {
                         .copied()
                 };
                 if let Some(owner) = owner {
-                    self.inbox[owner].push_back(body);
+                    self.push_inbox(owner, body)?;
                 } else {
                     self.client
                         .send(envelope(Body::OpenDecision(wire::OpenDecision {
@@ -281,7 +420,7 @@ impl SharedWs {
                         inbox_depth = self.inbox[owner].len(),
                         "received concentrator circuit OpenResult"
                     );
-                    self.inbox[owner].push_back(body);
+                    self.push_inbox(owner, body)?;
                 } else if self.closed_requests.contains(&result.request_id) {
                     debug!(
                         request_id = result.request_id,
@@ -319,17 +458,23 @@ impl SharedWs {
                 let id = reset.circuit_id.clone();
                 self.queue_circuit(&id, body)?;
             }
-            Body::IdentityUpdate(_) => self.inbox[0].push_back(body),
-            _ => return Err(protocol("unexpected server message")),
+            Body::IdentityUpdate(_) => {
+                if !self.inbox.is_empty() {
+                    self.push_inbox(0, body)?;
+                }
+            }
+            _ => debug_limited!("ignoring concentrator message not addressed to a router"),
         }
         Ok(true)
     }
 
     fn queue_circuit(&mut self, id: &[u8], body: wire::ws_envelope::Body) -> io::Result<()> {
         if let Some(owner) = self.circuit_owners.get(id).copied() {
-            self.inbox[owner].push_back(body);
+            self.push_inbox(owner, body)?;
         } else if !self.closed_circuits.iter().any(|closed| closed == id) {
-            return Err(protocol("unknown circuit ID"));
+            // A close can cross a late event, and the recently-closed list
+            // is bounded. Ignore the message, as the concentrator does.
+            debug_limited!(circuit_id = %format_uuid(id), "ignoring message for unknown circuit");
         }
         Ok(())
     }
@@ -360,7 +505,7 @@ pub(crate) struct WsRoutePort {
     target_cp: wire::SnaName,
     target_lu: Option<wire::SnaName>,
     target: Option<wire::RouteReference>,
-    retired_target_epochs: HashSet<Vec<u8>>,
+    retired_target_epochs: VecDeque<Vec<u8>>,
     source_route: Option<wire::RouteReference>,
     profile: wire::CircuitProfile,
     require_managed_binding: bool,
@@ -542,6 +687,55 @@ impl OutboundCompletions {
 }
 
 impl WsRoutePort {
+    /// Initial and steady receive window, within the server's window limit.
+    fn initial_allowance(&self) -> u64 {
+        match self.welcome.max_circuit_window_bytes {
+            0 => INITIAL_ALLOWANCE,
+            limit => INITIAL_ALLOWANCE.min(limit),
+        }
+    }
+
+    /// Largest information unit this circuit may send.
+    fn max_information(&self) -> usize {
+        match self.welcome.max_information_bytes as usize {
+            0 => MAX_INFORMATION,
+            limit => MAX_INFORMATION.min(limit),
+        }
+    }
+
+    /// Remember a superseded target epoch in a bounded ring.
+    fn retire_target_epoch(&mut self, epoch: Vec<u8>) {
+        if self.retired_target_epochs.contains(&epoch) {
+            return;
+        }
+        if self.retired_target_epochs.len() >= MAX_RETIRED_EPOCHS {
+            self.retired_target_epochs.pop_front();
+        }
+        self.retired_target_epochs.push_back(epoch);
+    }
+
+    /// End this port's circuit with CircuitReset after a per-circuit
+    /// violation by the peer. The WebSocket and other circuits continue.
+    fn reset_circuit(
+        &mut self,
+        reason: wire::ResetReason,
+        why: &'static str,
+    ) -> io::Result<Vec<RouterEvent>> {
+        if let Some(circuit) = self.circuit.take() {
+            warn!(circuit_id = %format_uuid(&circuit.id), reason = ?reason, why, "resetting circuit");
+            self.shared.borrow_mut().retire_circuit(&circuit.id);
+            if let Some(status) = crate::status() {
+                status.remove_circuit(&format_uuid(&circuit.id));
+            }
+            self.send_body(wire::ws_envelope::Body::CircuitReset(wire::CircuitReset {
+                circuit_id: circuit.id,
+                reason: reason as i32,
+            }))?;
+        }
+        self.clear_circuit();
+        Ok(vec![RouterEvent::Closed])
+    }
+
     fn sync_gateway_target(&self) {
         if let Some(gateway) = self.shared.borrow_mut().gateway_inbound.as_mut() {
             gateway.target_refs[self.index] = self.target.clone();
@@ -873,6 +1067,9 @@ impl WsRoutePort {
             auto_incoming: VecDeque::new(),
             auto_local_route_ids: HashSet::new(),
             auto_free_indexes: Vec::new(),
+            managed_parts: None,
+            origin_routes: HashMap::new(),
+            upstream_route_total: 0,
         }));
         if let Some(status) = crate::status() {
             status.set_concentrator(Some(ConcentratorStatus {
@@ -898,7 +1095,7 @@ impl WsRoutePort {
                 target_cp: config.target_cp,
                 target_lu: config.target_lu,
                 target: None,
-                retired_target_epochs: HashSet::new(),
+                retired_target_epochs: VecDeque::new(),
                 source_route: source_routes
                     .as_ref()
                     .and_then(|routes| routes[index].clone()),
@@ -969,7 +1166,7 @@ impl WsRoutePort {
         self.send_body(wire::ws_envelope::Body::OpenRequest(wire::OpenRequest {
             request_id: self.request_id,
             target: Some(target),
-            receive_allowance_bytes: INITIAL_ALLOWANCE,
+            receive_allowance_bytes: self.initial_allowance(),
             source_route: self.source_route.clone(),
             profile: self.profile as i32,
         }))
@@ -1066,7 +1263,7 @@ impl WsRoutePort {
                                 .as_ref()
                                 .is_some_and(|route| route.epoch != current.epoch)
                             {
-                                self.retired_target_epochs.insert(current.epoch.clone());
+                                self.retire_target_epoch(current.epoch.clone());
                             }
                             if self.circuit.is_some() {
                                 self.disconnect()?;
@@ -1197,13 +1394,13 @@ impl WsRoutePort {
                         self.clear_circuit();
                     }
                     if retryable_auto_lu {
-                        self.retired_target_epochs.insert(withdraw.epoch.clone());
+                        self.retire_target_epoch(withdraw.epoch.clone());
                         self.retry_at = Some(Instant::now() + Duration::from_secs(30));
                     }
                 }
             }
             Body::ManagedCpBindings(bindings) => {
-                if bindings.schema_version != 1
+                if !matches!(bindings.schema_version, 1 | 2)
                     || bindings.recipient_epoch != self.welcome.connection_epoch
                 {
                     return Err(protocol("invalid managed CP binding snapshot"));
@@ -1323,11 +1520,21 @@ impl WsRoutePort {
             Body::CircuitEvent(event) => return self.incoming_event(event),
             Body::CircuitCredit(credit) => {
                 let circuit = self.checked_circuit_mut(&credit.circuit_id)?;
-                if credit.allowance_bytes <= circuit.send_allowance {
-                    return Err(protocol("credit did not increase"));
+                if credit.allowance_bytes == circuit.send_allowance {
+                    debug_limited!(circuit_id = %format_uuid(&credit.circuit_id),
+                        "ignoring repeated circuit credit");
+                    return Ok(Vec::new());
+                }
+                if credit.allowance_bytes < circuit.send_allowance {
+                    return self.reset_circuit(wire::ResetReason::Credit, "credit decreased");
                 }
                 let granted = credit.allowance_bytes - circuit.send_allowance;
-                self.outbound_completions.credit(granted)?;
+                if self.outbound_completions.credit(granted).is_err() {
+                    return self.reset_circuit(
+                        wire::ResetReason::Credit,
+                        "credit exceeds unacknowledged information",
+                    );
+                }
                 let circuit = self.checked_circuit_mut(&credit.circuit_id)?;
                 circuit.send_allowance = credit.allowance_bytes;
                 debug!(
@@ -1360,7 +1567,7 @@ impl WsRoutePort {
                     "server updated router identity"
                 );
             }
-            _ => return Err(protocol("unexpected server message")),
+            _ => debug_limited!("ignoring concentrator message not addressed to a circuit port"),
         }
         Ok(Vec::new())
     }
@@ -1431,7 +1638,7 @@ impl WsRoutePort {
                 source_router_id = %format_uuid(&incoming.source_router_id),
                 local_router_id = %format_uuid(&self.welcome.router_id),
                 local_cp = %format_cp(&self.local_cp),
-                receive_allowance_bytes = INITIAL_ALLOWANCE,
+                receive_allowance_bytes = self.initial_allowance(),
                 "accepted incoming circuit"
             );
         } else {
@@ -1445,7 +1652,7 @@ impl WsRoutePort {
         self.send_body(wire::ws_envelope::Body::OpenDecision(wire::OpenDecision {
             circuit_id: incoming.circuit_id.clone(),
             accept,
-            receive_allowance_bytes: if accept { INITIAL_ALLOWANCE } else { 0 },
+            receive_allowance_bytes: if accept { self.initial_allowance() } else { 0 },
             reason: reason as i32,
         }))?;
         if accept {
@@ -1465,7 +1672,7 @@ impl WsRoutePort {
                 ready: false,
                 send_allowance: incoming.source_receive_allowance_bytes,
                 sent_bytes: 0,
-                receive_allowance: INITIAL_ALLOWANCE,
+                receive_allowance: self.initial_allowance(),
                 received_bytes: 0,
             });
             self.record_circuit_status();
@@ -1492,9 +1699,9 @@ impl WsRoutePort {
             if self.shared.borrow().client.subprotocol() == transport_ws::SUBPROTOCOL_V2
                 && retryable_open_failure(result.reason)
             {
-                let delay = self.retry_delay;
+                let delay = crate::backoff::jitter(self.retry_delay / 2, self.retry_delay);
                 self.retry_at = Some(Instant::now() + delay);
-                self.retry_delay = delay.saturating_mul(2).min(MAX_OPEN_RETRY);
+                self.retry_delay = self.retry_delay.saturating_mul(2).min(MAX_OPEN_RETRY);
                 info!(
                     request_id = result.request_id,
                     retry_ms = delay.as_millis(),
@@ -1524,7 +1731,7 @@ impl WsRoutePort {
             ready: true,
             send_allowance: result.peer_receive_allowance_bytes,
             sent_bytes: 0,
-            receive_allowance: INITIAL_ALLOWANCE,
+            receive_allowance: self.initial_allowance(),
             received_bytes: 0,
         });
         self.shared
@@ -1540,9 +1747,23 @@ impl WsRoutePort {
         if !circuit.ready {
             return Err(protocol("event before OpenReady"));
         }
-        match event.event.ok_or_else(|| protocol("empty circuit event"))? {
+        let Some(body) = event.event else {
+            debug_limited!(circuit_id = %format_uuid(&event.circuit_id),
+                "ignoring empty or unknown circuit event");
+            return Ok(Vec::new());
+        };
+        match body {
             wire::circuit_event::Event::Type1(type1) => {
-                let pdu = decode_type1(type1)?;
+                // An unknown kind or a field larger than a local LLC Type1
+                // frame cannot be delivered; ignore it like an unknown event.
+                let pdu = match decode_type1(type1) {
+                    Ok(pdu) => pdu,
+                    Err(error) => {
+                        debug_limited!(circuit_id = %format_uuid(&event.circuit_id),
+                            error = %error, "ignoring undeliverable Type1 event");
+                        return Ok(Vec::new());
+                    }
+                };
                 debug!(
                     circuit_id = %format_uuid(&event.circuit_id),
                     bytes = pdu.len(),
@@ -1557,20 +1778,26 @@ impl WsRoutePort {
                 Ok(vec![RouterEvent::Ready])
             }
             wire::circuit_event::Event::SnaInformation(data) => {
-                if data.is_empty() || data.len() > 1496 {
-                    return Err(protocol("invalid SNA information size"));
+                if data.is_empty() || data.len() > MAX_INFORMATION {
+                    return self.reset_circuit(
+                        wire::ResetReason::Protocol,
+                        "invalid SNA information size",
+                    );
                 }
-                circuit.received_bytes = circuit
-                    .received_bytes
-                    .checked_add(data.len() as u64)
-                    .ok_or_else(|| protocol("receive byte counter overflow"))?;
-                if circuit.received_bytes > circuit.receive_allowance {
-                    return Err(protocol("peer exceeded receive allowance"));
+                if circuit.received_bytes.saturating_add(data.len() as u64)
+                    > circuit.receive_allowance
+                {
+                    return self.reset_circuit(
+                        wire::ResetReason::Credit,
+                        "peer exceeded receive allowance",
+                    );
                 }
+                circuit.received_bytes += data.len() as u64;
                 if self.pending_information.len() + self.downstream_sizes.len()
                     >= MAX_PENDING_EVENTS
                 {
-                    return Err(protocol("receive event backlog full"));
+                    return self
+                        .reset_circuit(wire::ResetReason::Queue, "receive event backlog full");
                 }
                 debug!(
                     circuit_id = %format_uuid(&event.circuit_id),
@@ -1587,13 +1814,22 @@ impl WsRoutePort {
                 if self.profile != wire::CircuitProfile::SessionV1 {
                     return Err(protocol("session event on native circuit"));
                 }
+                if session.event.is_none() {
+                    debug_limited!(circuit_id = %format_uuid(&event.circuit_id),
+                        "ignoring empty or unknown session event");
+                    return Ok(Vec::new());
+                }
                 let cost = session_event_cost(&session)?;
                 if self.pending_session.len() >= MAX_PENDING_EVENTS {
-                    return Err(protocol("session event backlog full"));
+                    return self
+                        .reset_circuit(wire::ResetReason::Queue, "session event backlog full");
                 }
                 let circuit = self.checked_circuit_mut(&event.circuit_id)?;
                 if circuit.received_bytes.saturating_add(cost as u64) > circuit.receive_allowance {
-                    return Err(protocol("session event exceeds receive allowance"));
+                    return self.reset_circuit(
+                        wire::ResetReason::Credit,
+                        "session event exceeds receive allowance",
+                    );
                 }
                 circuit.received_bytes += cost as u64;
                 self.pending_session.push_back((session, cost));
@@ -1728,7 +1964,7 @@ impl RoutePort for WsRoutePort {
                 Ok(true)
             }
             RoutedUnit::SnaInformation(data) => {
-                if data.is_empty() || data.len() > 1496 {
+                if data.is_empty() || data.len() > self.max_information() {
                     return Err(protocol("invalid SNA information size"));
                 }
                 let bytes = data.len();
@@ -2295,19 +2531,31 @@ pub(crate) struct AutoWsHub {
 }
 
 impl AutoWsHub {
+    #[cfg(test)]
     pub(crate) fn connect(
         url: &str,
         bearer: &str,
         control_points: &[wire::SnaName],
         logical_units: &[wire::LuReachability],
     ) -> io::Result<Self> {
-        let (client, welcome) = WsClient::connect_v2_with_identity(
-            url,
-            bearer,
-            "sna_router",
-            env!("CARGO_PKG_VERSION"),
-        )
-        .map_err(io_error)?;
+        let connected = WsClient::connect_with_options(url, bearer, &hub_connect_options())
+            .map_err(io_error)?;
+        Self::from_connected(url, connected, control_points, logical_units)
+    }
+
+    /// Start a connection attempt on a worker thread. The caller keeps
+    /// servicing local links and polls the result, then finishes it with
+    /// [`AutoWsHub::from_connected`].
+    pub(crate) fn start_connect(url: &str, bearer: &str) -> transport_ws::PendingConnect {
+        transport_ws::PendingConnect::spawn(url, bearer, hub_connect_options())
+    }
+
+    pub(crate) fn from_connected(
+        url: &str,
+        (client, welcome): transport_ws::Connected,
+        control_points: &[wire::SnaName],
+        logical_units: &[wire::LuReachability],
+    ) -> io::Result<Self> {
         if let Some(update) = &welcome.software_update_available {
             tracing::warn!(current_version = env!("CARGO_PKG_VERSION"), latest_version = %update.latest_version, "sna_router software update available");
         }
@@ -2327,6 +2575,9 @@ impl AutoWsHub {
             auto_incoming: VecDeque::new(),
             auto_local_route_ids: HashSet::new(),
             auto_free_indexes: Vec::new(),
+            managed_parts: None,
+            origin_routes: HashMap::new(),
+            upstream_route_total: 0,
         }));
         info!(server = %server_authority(url), router_id = %format_uuid(&welcome.router_id),
             assigned_netid = %welcome.allowed_netid, "automatic router connected to concentrator");
@@ -2853,7 +3104,7 @@ impl AutoWsHub {
             target_cp,
             target_lu,
             target: None,
-            retired_target_epochs: HashSet::new(),
+            retired_target_epochs: VecDeque::new(),
             source_route,
             profile: wire::CircuitProfile::NativeDlc,
             require_managed_binding: false,
@@ -2989,7 +3240,13 @@ pub(crate) fn server_authority(url: &str) -> &str {
 fn protocol(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn io_error(error: transport_ws::Error) -> io::Error {
+fn hub_connect_options() -> transport_ws::ConnectOptions {
+    transport_ws::ConnectOptions::v2().with_identity("sna_router", env!("CARGO_PKG_VERSION"))
+}
+
+/// Wrap a transport error for callers that classify it with
+/// `crate::backoff::classify`.
+pub(crate) fn io_error(error: transport_ws::Error) -> io::Error {
     io::Error::other(error)
 }
 
@@ -3313,6 +3570,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "session broker".into(),
                     allowed_netid: "OWNED".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -3482,7 +3741,7 @@ mod tests {
             let wire::ws_envelope::Body::CircuitCredit(credit) = read(&mut socket) else {
                 panic!("BIND receive credit expected")
             };
-            assert_eq!(credit.allowance_bytes, 1506);
+            assert_eq!(credit.allowance_bytes, INITIAL_ALLOWANCE + 6);
             let wire::ws_envelope::Body::CircuitEvent(info) = read(&mut socket) else {
                 panic!("information expected")
             };
@@ -3662,6 +3921,8 @@ mod tests {
                         max_circuits: 1,
                         display_name: "auto router".into(),
                         allowed_netid: "OWNED".into(),
+                        max_information_bytes: 16384,
+                        max_circuit_window_bytes: 262144,
                         software_update_available: None,
                     }))
                     .encode_to_vec()
@@ -3744,7 +4005,9 @@ mod tests {
                 .send(WsMessage::Binary(
                     envelope(wire::ws_envelope::Body::ManagedCpBindings(
                         wire::ManagedCpBindingSnapshot {
-                            schema_version: 1,
+                            schema_version: 2,
+                            part: 0,
+                            complete: true,
                             recipient_epoch: vec![8; 16],
                             revision: 1,
                             bindings: vec![wire::ManagedCpBinding {
@@ -3847,6 +4110,242 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// One mock concentrator session covering the tolerant v2 behaviour:
+    /// multi-part managed bindings, an unknown envelope, a 16 KiB
+    /// information event, a credit overrun that resets only its circuit, and
+    /// a late event for the reset circuit.
+    #[test]
+    fn credit_overrun_resets_only_its_circuit_and_16k_information_is_accepted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/router/v1/ws", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(
+                tcp,
+                |_: &tungstenite::handshake::server::Request,
+                 mut response: tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_static(transport_ws::SUBPROTOCOL),
+                    );
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            let send = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>, body| {
+                socket
+                    .send(WsMessage::Binary(envelope(body).encode_to_vec().into()))
+                    .unwrap();
+            };
+            let read = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>| loop {
+                if let WsMessage::Binary(payload) = socket.read().unwrap() {
+                    return wire::WsEnvelope::decode(payload).unwrap().body.unwrap();
+                }
+            };
+            send(
+                &mut socket,
+                wire::ws_envelope::Body::Welcome(wire::RouterWelcome {
+                    router_id: vec![7; 16],
+                    connection_epoch: vec![8; 16],
+                    max_message_bytes: 65536,
+                    max_circuits: 4,
+                    display_name: "test router".into(),
+                    allowed_netid: "SOLNET".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
+                    software_update_available: None,
+                }),
+            );
+            let wire::ws_envelope::Body::PublishRoutes(snapshot) = read(&mut socket) else {
+                panic!("expected published routes");
+            };
+            let route_id = snapshot.routes[0].id;
+            let binding = wire::ManagedCpBinding {
+                address_id: vec![1; 16],
+                control_point: Some(name("SOLNET", "PEERA")),
+                virtual_mac: vec![0x02, 0x53, 0x4e, 0, 0, 1],
+                candidates: vec![],
+            };
+            for (part, bindings, complete) in [(0, vec![binding], false), (1, vec![], true)] {
+                send(
+                    &mut socket,
+                    wire::ws_envelope::Body::ManagedCpBindings(wire::ManagedCpBindingSnapshot {
+                        schema_version: 2,
+                        recipient_epoch: vec![8; 16],
+                        revision: 1,
+                        bindings,
+                        part,
+                        complete,
+                    }),
+                );
+            }
+            let open = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>, id: u8| {
+                send(
+                    socket,
+                    wire::ws_envelope::Body::IncomingOpen(wire::IncomingOpen {
+                        circuit_id: vec![id; 16],
+                        source_router_id: vec![9; 16],
+                        target: Some(wire::RouteReference {
+                            router_id: vec![7; 16],
+                            epoch: vec![8; 16],
+                            route_id,
+                            route_generation: 1,
+                        }),
+                        source_receive_allowance_bytes: 1500,
+                        source_route: None,
+                        profile: wire::CircuitProfile::NativeDlc as i32,
+                    }),
+                );
+            };
+            open(&mut socket, 1);
+            let wire::ws_envelope::Body::OpenDecision(decision) = read(&mut socket) else {
+                panic!("expected open decision");
+            };
+            assert!(decision.accept);
+            assert_eq!(decision.receive_allowance_bytes, 16384);
+            send(
+                &mut socket,
+                wire::ws_envelope::Body::OpenReady(wire::OpenReady {
+                    circuit_id: vec![1; 16],
+                }),
+            );
+            // Field 99: a message type this build does not know.
+            socket
+                .send(WsMessage::Binary(vec![0x9a, 0x06, 0x01, 0x00].into()))
+                .unwrap();
+            for size in [16384, 1] {
+                send(
+                    &mut socket,
+                    wire::ws_envelope::Body::CircuitEvent(wire::CircuitEvent {
+                        circuit_id: vec![1; 16],
+                        event: Some(wire::circuit_event::Event::SnaInformation(vec![0x2d; size])),
+                    }),
+                );
+            }
+            let wire::ws_envelope::Body::CircuitReset(reset) = read(&mut socket) else {
+                panic!("expected circuit reset");
+            };
+            assert_eq!(reset.circuit_id, vec![1; 16]);
+            assert_eq!(reset.reason, wire::ResetReason::Credit as i32);
+            // A late event for the reset circuit and one for a circuit this
+            // router never knew are both ignored.
+            for id in [1, 5] {
+                send(
+                    &mut socket,
+                    wire::ws_envelope::Body::CircuitEvent(wire::CircuitEvent {
+                        circuit_id: vec![id; 16],
+                        event: Some(wire::circuit_event::Event::SnaInformation(vec![1])),
+                    }),
+                );
+            }
+            open(&mut socket, 2);
+            let wire::ws_envelope::Body::OpenDecision(decision) = read(&mut socket) else {
+                panic!("expected second open decision");
+            };
+            assert!(decision.accept);
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let mut ports = WsRoutePort::connect_many(
+            vec![Config {
+                url,
+                bearer: "test-token".into(),
+                local_cp: name("SOLNET", "SNAA"),
+                target_cp: name("SOLNET", "PEERA"),
+                target_lu: None,
+            }],
+            vec![],
+        )
+        .unwrap();
+        let port = &mut ports[0];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (mut information, mut closed, mut mac) = (None, false, None);
+        while !(information.is_some() && closed && port.circuit.is_some()) {
+            assert!(Instant::now() < deadline, "mock session timed out");
+            if let Some(events) = port.poll(true).unwrap() {
+                for event in events {
+                    match event {
+                        RouterEvent::Unit(RoutedUnit::SnaInformation(data)) => {
+                            information = Some(data.len())
+                        }
+                        RouterEvent::Closed => closed = true,
+                        RouterEvent::ManagedMac(value) => mac = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(information, Some(16384));
+        assert_eq!(mac, Some([0x02, 0x53, 0x4e, 0, 0, 1]));
+        assert_eq!(port.circuit.as_ref().unwrap().id, vec![2; 16]);
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+
+        // Bounded collections on the same live port.
+        for epoch in 0..100u8 {
+            port.retire_target_epoch(vec![epoch; 16]);
+        }
+        assert_eq!(port.retired_target_epochs.len(), MAX_RETIRED_EPOCHS);
+        assert!(port.retired_target_epochs.contains(&vec![99; 16]));
+        assert!(!port.retired_target_epochs.contains(&vec![0; 16]));
+
+        let mut shared = port.shared.borrow_mut();
+        let origin = |id: u32, routes: usize| wire::OriginRouteSnapshot {
+            router_id: [id.to_be_bytes().as_slice(), &[0; 12]].concat(),
+            snapshot: Some(wire::RouteSnapshot {
+                epoch: vec![1; 16],
+                revision: 1,
+                routes: vec![wire::RouteExport::default(); routes],
+            }),
+        };
+        for id in 0..MAX_ORIGINS as u32 {
+            assert!(shared.admit_origin(&origin(id, 1)));
+        }
+        assert!(!shared.admit_origin(&origin(MAX_ORIGINS as u32, 1)));
+        // An existing origin may still be replaced within the route limit.
+        assert!(shared.admit_origin(&origin(0, 2)));
+        assert!(!shared.admit_origin(&origin(1, MAX_UPSTREAM_ROUTES)));
+        assert_eq!(shared.origin_routes.len(), MAX_ORIGINS);
+
+        shared.inbox[0].clear();
+        for _ in 0..MAX_INBOX {
+            shared
+                .push_inbox(
+                    0,
+                    wire::ws_envelope::Body::IdentityUpdate(Default::default()),
+                )
+                .unwrap();
+        }
+        assert!(shared
+            .push_inbox(
+                0,
+                wire::ws_envelope::Body::IdentityUpdate(Default::default())
+            )
+            .is_err());
+
+        let part = |part, complete, revision| wire::ManagedCpBindingSnapshot {
+            schema_version: 2,
+            recipient_epoch: vec![8; 16],
+            revision,
+            bindings: vec![wire::ManagedCpBinding::default()],
+            part,
+            complete,
+        };
+        assert!(shared.assemble_managed(part(0, false, 5)).is_none());
+        // A part from another revision discards the accumulation.
+        assert!(shared.assemble_managed(part(1, true, 6)).is_none());
+        assert!(shared.assemble_managed(part(0, false, 7)).is_none());
+        assert!(shared.assemble_managed(part(1, false, 7)).is_none());
+        let whole = shared.assemble_managed(part(2, true, 7)).unwrap();
+        assert_eq!(whole.bindings.len(), 3);
+        assert!(shared
+            .assemble_managed(wire::ManagedCpBindingSnapshot {
+                schema_version: 3,
+                ..part(0, true, 8)
+            })
+            .is_none());
+    }
+
     #[test]
     fn shared_socket_demultiplexes_two_incoming_circuits() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3880,6 +4379,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "test router".into(),
                     allowed_netid: "SOLNET".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -3901,7 +4402,9 @@ mod tests {
             send(
                 &mut socket,
                 wire::ws_envelope::Body::ManagedCpBindings(wire::ManagedCpBindingSnapshot {
-                    schema_version: 1,
+                    schema_version: 2,
+                    part: 0,
+                    complete: true,
                     recipient_epoch: vec![8; 16],
                     revision: 1,
                     bindings: ["PEERA", "PEERB"]
@@ -4103,6 +4606,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "legacy test".into(),
                     allowed_netid: "SOLNET".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -4110,7 +4615,9 @@ mod tests {
             send(
                 &mut socket,
                 wire::ws_envelope::Body::ManagedCpBindings(wire::ManagedCpBindingSnapshot {
-                    schema_version: 1,
+                    schema_version: 2,
+                    part: 0,
+                    complete: true,
                     recipient_epoch: vec![8; 16],
                     revision: 1,
                     bindings: vec![],
@@ -4191,6 +4698,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "source router".into(),
                     allowed_netid: "SRCNET".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -4287,6 +4796,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "v2 gateway".into(),
                     allowed_netid: "QABOB".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -4423,6 +4934,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "v2 gateway".into(),
                     allowed_netid: "QABOB".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -4550,6 +5063,8 @@ mod tests {
                     max_circuits: 4,
                     display_name: "v2 gateway".into(),
                     allowed_netid: "QABOB".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
                     software_update_available: None,
                 }),
             );
@@ -4917,7 +5432,9 @@ mod tests {
         let mut directory = AutoDirectory::default();
         directory
             .replace_managed(&wire::ManagedCpBindingSnapshot {
-                schema_version: 1,
+                schema_version: 2,
+                part: 0,
+                complete: true,
                 recipient_epoch: vec![8; 16],
                 revision: 1,
                 bindings: vec![wire::ManagedCpBinding {
@@ -4961,6 +5478,8 @@ mod tests {
                         max_circuits: 1,
                         display_name: "test router".into(),
                         allowed_netid: "SOLNET".into(),
+                        max_information_bytes: 16384,
+                        max_circuit_window_bytes: 262144,
                         software_update_available: None,
                     }))
                     .encode_to_vec()
@@ -4980,7 +5499,9 @@ mod tests {
                 .send(WsMessage::Binary(
                     envelope(wire::ws_envelope::Body::ManagedCpBindings(
                         wire::ManagedCpBindingSnapshot {
-                            schema_version: 1,
+                            schema_version: 2,
+                            part: 0,
+                            complete: true,
                             recipient_epoch: vec![8; 16],
                             revision: 1,
                             bindings: vec![binding(1, 1), binding(2, 2)],

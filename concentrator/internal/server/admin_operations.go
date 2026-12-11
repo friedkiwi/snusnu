@@ -46,10 +46,14 @@ func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenan
 	m := &maintenanceManager{a: a, running: make(map[string]bool), next: make(map[string]time.Time), tasks: make(map[string]maintenanceDefinition), now: time.Now, after: time.After}
 	for _, def := range []maintenanceDefinition{
 		{Name: "expired-records", Title: "Expired authentication records",
-			Description: "Remove expired sessions, verification and password-reset tokens, WebAuthn ceremonies, and rate-limit records.",
+			Description: "Remove expired sessions, verification and password-reset tokens, WebAuthn ceremonies, and rate-limit records, and delete accounts still unverified 24 hours after registration.",
 			Run: func(ctx context.Context) (string, error) {
 				n, err := a.DB.CleanupExpired(ctx)
-				return fmt.Sprintf("Deleted %d expired records.", n), err
+				if err != nil {
+					return fmt.Sprintf("Deleted %d expired records.", n), err
+				}
+				users, err := a.purgeUnverifiedUsers(ctx)
+				return fmt.Sprintf("Deleted %d expired records and %d unverified accounts.", n, users), err
 			}},
 		{Name: "router-log-retention", Title: "Router log retention",
 			Description: "Delete router flow and operational log records older than 30 days.",

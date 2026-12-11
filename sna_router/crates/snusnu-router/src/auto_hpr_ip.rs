@@ -55,14 +55,14 @@ impl AutoHprIpListener {
             Ok(Some(received)) => received,
             Ok(None) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                tracing::warn!(local_ip = %self.local_ip, peer_ip = %self.peer_ip,
+                warn_limited!(local_ip = %self.local_ip, peer_ip = %self.peer_ip,
                     error = %error, "malformed HPR/IP datagram discarded");
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
         if source.ip() != self.peer_ip {
-            tracing::warn!(local_ip = %self.local_ip, source_ip = %source.ip(),
+            warn_limited!(local_ip = %self.local_ip, source_ip = %source.ip(),
                 configured_peer_ip = %self.peer_ip, "HPR/IP datagram from unconfigured peer discarded");
             return Ok(None);
         }
@@ -81,7 +81,7 @@ impl AutoHprIpListener {
                 }))
             }
             Err(error) => {
-                tracing::warn!(local_ip = %self.local_ip, peer_ip = %self.peer_ip,
+                warn_limited!(local_ip = %self.local_ip, peer_ip = %self.peer_ip,
                     error = %error, "HPR/IP XID3 identity rejected");
                 Ok(None)
             }

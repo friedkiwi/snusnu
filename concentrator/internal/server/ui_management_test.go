@@ -132,7 +132,8 @@ func TestFlowsAndBlocklistsAreScoped(t *testing.T) {
 	if err := a.DB.SetBlock(ctx, alice, bob, true); err != nil {
 		t.Fatal(err)
 	}
-	if w := uiGet(t, a, "/blocks", aliceCookie); w.Code != 200 || !strings.Contains(w.Body.String(), "flow-bob@example.com") {
+	// The own blocklist links the blocked user by name; their email address may be private.
+	if w := uiGet(t, a, "/blocks", aliceCookie); w.Code != 200 || !strings.Contains(w.Body.String(), "/profiles/"+bob) || strings.Contains(w.Body.String(), "flow-bob@example.com") {
 		t.Fatalf("own blocklist: %d %s", w.Code, w.Body.String())
 	}
 	if w := uiGet(t, a, "/blocks", bobCookie); w.Code != 200 || strings.Contains(w.Body.String(), "flow-alice@example.com") {

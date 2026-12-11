@@ -45,7 +45,7 @@ func (s *Store) VerifyPasswordResetCode(ctx context.Context, userID, code string
 }
 
 // CompletePasswordResetVerified consumes a previously verified code once,
-// changes the password, and revokes browser sessions atomically.
+// changes the password, and revokes browser sessions and API keys atomically.
 func (s *Store) CompletePasswordResetVerified(ctx context.Context, userID, code, passwordHash string) error {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -101,6 +101,24 @@ func updatePasswordAndSessions(ctx context.Context, s *Store, tx *sql.Tx, userID
 	if n != 1 {
 		return sql.ErrNoRows
 	}
-	_, err = tx.ExecContext(ctx, s.Q("DELETE FROM sessions WHERE user_id=?"), userID)
+	if _, err = tx.ExecContext(ctx, s.Q("DELETE FROM sessions WHERE user_id=?"), userID); err != nil {
+		return err
+	}
+	// A reset means the old password may be known to someone else, so keys
+	// created with it go too. Router credentials are left alone.
+	return s.revokeAPIClients(ctx, tx, userID)
+}
+
+// HasLivePasswordReset reports whether the user has an unexpired password
+// reset code with attempts left.
+func (s *Store) HasLivePasswordReset(ctx context.Context, userID string) (bool, error) {
+	var n int
+	err := s.Row(ctx, "SELECT COUNT(*) FROM password_reset_tokens WHERE user_id=? AND attempts<5 AND expires_at>?", userID, Now()).Scan(&n)
+	return n > 0, err
+}
+
+// DiscardPasswordReset deletes the user's outstanding password reset code.
+func (s *Store) DiscardPasswordReset(ctx context.Context, userID string) error {
+	_, err := s.Exec(ctx, "DELETE FROM password_reset_tokens WHERE user_id=?", userID)
 	return err
 }

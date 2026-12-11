@@ -178,7 +178,7 @@ func TestAdminOperationsRunsAndReportsMaintenance(t *testing.T) {
 		t.Fatalf("manual maintenance: %d %s", w.Code, w.Body.String())
 	}
 	page = uiGet(t, a, "/admin/operations", cookie)
-	for _, want := range []string{"Success", "manual by ops@example.com", "Deleted 0 expired records."} {
+	for _, want := range []string{"Success", "manual by ops@example.com", "Deleted 0 expired records and 0 unverified accounts."} {
 		if !strings.Contains(page.Body.String(), want) {
 			t.Fatalf("operations result missing %q: %s", want, page.Body.String())
 		}
@@ -212,7 +212,7 @@ func TestSNACircuitVisibilityResetAndHistory(t *testing.T) {
 
 	ownerID, peerID, outsiderID := store.RandomUUID(), store.RandomUUID(), store.RandomUUID()
 	for _, x := range []struct{ id, email string }{{ownerID, "circuit-owner@example.com"}, {peerID, "circuit-peer@example.com"}, {outsiderID, "circuit-outsider@example.com"}} {
-		if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at) VALUES(?,?,?,'user',?)", x.id, x.email, "unused", store.Now()); err != nil {
+		if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,username) VALUES(?,?,?,'user',?,?)", x.id, x.email, "unused", store.Now(), strings.TrimSuffix(x.email, "@example.com")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -251,7 +251,7 @@ func TestSNACircuitVisibilityResetAndHistory(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		var count int
-		err = a.DB.Row(ctx, "SELECT COUNT(*) FROM sna_circuit_history WHERE id=? AND actor_id=?", ownedID, "circuit-owner@example.com").Scan(&count)
+		err = a.DB.Row(ctx, "SELECT COUNT(*) FROM sna_circuit_history WHERE id=? AND actor_id=?", ownedID, ownerID).Scan(&count)
 		if err == nil && count == 1 {
 			break
 		}
@@ -260,9 +260,18 @@ func TestSNACircuitVisibilityResetAndHistory(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// Both owners see who reset the circuit by username, never by email.
 	page = uiGet(t, a, "/circuits", cookie)
-	if !strings.Contains(page.Body.String(), ownedID) || !strings.Contains(page.Body.String(), "circuit-owner@example.com") {
+	if !strings.Contains(page.Body.String(), ownedID) || !strings.Contains(page.Body.String(), "user: circuit-owner<") {
 		t.Fatalf("circuit history page: %s", page.Body.String())
+	}
+	peerToken, _, err := a.DB.NewSession(ctx, peerID, "full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page = uiGet(t, a, "/circuits", &http.Cookie{Name: "snusnu_session", Value: peerToken})
+	if !strings.Contains(page.Body.String(), ownedID) || !strings.Contains(page.Body.String(), "user: circuit-owner") || strings.Contains(page.Body.String(), "circuit-owner@example.com") {
+		t.Fatalf("peer circuit history page shows an email address: %s", page.Body.String())
 	}
 }
 
@@ -432,7 +441,16 @@ func TestTOTPEnrollmentAndLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The enrollment code's time step is used; it cannot also sign in.
 	w = postForm(a, "/mfa/totp", url.Values{"csrf": {mfaSession.CSRF}, "code": {code}}, mfaCookie)
+	if w.Code != 401 {
+		t.Fatalf("TOTP enrollment code reused: %d %s", w.Code, w.Body.String())
+	}
+	next, err := totp.GenerateCode(secret[1], time.Now().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = postForm(a, "/mfa/totp", url.Values{"csrf": {mfaSession.CSRF}, "code": {next}}, mfaCookie)
 	if w.Code != 303 {
 		t.Fatalf("TOTP auth: %d %s", w.Code, w.Body.String())
 	}

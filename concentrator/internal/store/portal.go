@@ -103,19 +103,23 @@ func (s *Store) IsBlocked(ctx context.Context, ownerID, blockedID string) (bool,
 	return count > 0, err
 }
 
+// BlockEntry is one block. The email fields are for the administrator view
+// only; a user's own blocklist shows BlockedName, the blocked user's public
+// name, because their email address may be private.
 type BlockEntry struct {
 	OwnerID, OwnerEmail, BlockedID, BlockedEmail string
+	BlockedName                                  string
 	CreatedAt                                    int64
 }
 
 func (s *Store) ListBlocks(ctx context.Context, ownerID string) ([]BlockEntry, error) {
-	query := "SELECT b.owner_id,o.email,b.blocked_user_id,u.email,b.created_at FROM user_blocks b JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=b.blocked_user_id"
+	query := "SELECT b.owner_id,o.email,b.blocked_user_id,u.email,u.username,u.first_name,u.last_name,b.created_at FROM user_blocks b JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=b.blocked_user_id"
 	args := []any{}
 	if ownerID != "" {
 		query += " WHERE b.owner_id=?"
 		args = append(args, ownerID)
 	}
-	query += " ORDER BY o.email,u.email"
+	query += " ORDER BY o.email,u.username,b.created_at,u.id"
 	rows, err := s.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -124,9 +128,11 @@ func (s *Store) ListBlocks(ctx context.Context, ownerID string) ([]BlockEntry, e
 	var items []BlockEntry
 	for rows.Next() {
 		var item BlockEntry
-		if err := rows.Scan(&item.OwnerID, &item.OwnerEmail, &item.BlockedID, &item.BlockedEmail, &item.CreatedAt); err != nil {
+		var username, first, last string
+		if err := rows.Scan(&item.OwnerID, &item.OwnerEmail, &item.BlockedID, &item.BlockedEmail, &username, &first, &last, &item.CreatedAt); err != nil {
 			return nil, err
 		}
+		item.BlockedName = PublicName(username, first, last)
 		items = append(items, item)
 	}
 	return items, rows.Err()

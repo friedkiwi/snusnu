@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log"
 	"regexp"
 	"sync"
 	"time"
@@ -11,6 +13,7 @@ import (
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/friedkiwi/snusnu/sna"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 const serviceRouterID = "00000000-0000-4000-8000-000000000001"
@@ -30,25 +33,202 @@ func (p LocalPeer) SNAPeer() sna.Peer {
 type localDelivery struct {
 	Envelope *wire.WsEnvelope
 	Peer     LocalPeer
+	// retired is the hub's final notice for circuit ID retiredID.
+	retired   bool
+	retiredID string
+	size      int // queue budget bytes; zero for lifecycle messages
+}
+
+// Each circuit has its own delivery queue and worker, so one slow circuit
+// cannot delay another. Lifecycle messages (open, open result, ready, close,
+// reset and the hub's retirement notice) are always queued; at most this
+// many events and credits, and bytes of them, wait per circuit. Credit is
+// granted only as a service consumes data, so a well-behaved router stays
+// far below these limits; an overflowing circuit is reset with
+// RESET_REASON_QUEUE.
+const (
+	maxLocalQueuedMessages = 64
+	maxLocalQueuedBytes    = maxCircuitWindow + maxCircuitControlBytes
+)
+
+type localQueue struct {
+	items    []localDelivery
+	budgeted int
+	bytes    int
 }
 
 // localService is a concentrator-owned LU hosted by SNUSNU.SVC. The handler
 // decides an incoming open synchronously and receives subsequent events for
 // that circuit. Source authorization is specific to the service and profile.
+// Handle runs on per-circuit workers: a Concurrent service must accept calls
+// for different circuits at the same time; the registry serializes calls to
+// all other services.
 type localService struct {
 	LU           string
 	Types        []wire.LuType
 	AcceptSource func(*wire.RouteExport, wire.CircuitProfile) bool
 	Handle       func(*wire.WsEnvelope, LocalPeer)
+	Concurrent   bool
 }
 
 type localServiceRegistry struct {
 	hub       *routerHub
+	ctx       context.Context
 	byRoute   map[uint64]localService
 	byCircuit map[string]uint64
 	mu        sync.Mutex
 	nextID    uint64
 	pending   map[uint64]uint64 // request ID -> service route ID
+	serial    sync.Mutex        // serializes non-concurrent services
+	queueMu   sync.Mutex
+	queues    map[string]*localQueue
+}
+
+// deliveryKey orders a message with the rest of its circuit; a rejected
+// open result has no circuit and is keyed by its request.
+func deliveryKey(e *wire.WsEnvelope) (string, bool) {
+	var idBytes []byte
+	switch body := e.Body.(type) {
+	case *wire.WsEnvelope_OpenResult:
+		if !body.OpenResult.Accepted {
+			return fmt.Sprintf("request:%d", body.OpenResult.RequestId), true
+		}
+		idBytes = body.OpenResult.CircuitId
+	case *wire.WsEnvelope_IncomingOpen:
+		idBytes = body.IncomingOpen.CircuitId
+	case *wire.WsEnvelope_OpenReady:
+		idBytes = body.OpenReady.CircuitId
+	case *wire.WsEnvelope_CircuitEvent:
+		idBytes = body.CircuitEvent.CircuitId
+	case *wire.WsEnvelope_CircuitCredit:
+		idBytes = body.CircuitCredit.CircuitId
+	case *wire.WsEnvelope_CircuitClose:
+		idBytes = body.CircuitClose.CircuitId
+	case *wire.WsEnvelope_CircuitReset:
+		idBytes = body.CircuitReset.CircuitId
+	default:
+		return "", false
+	}
+	return uuidString(idBytes)
+}
+
+// enqueueLocal hands a message to a local service without blocking. It
+// never drops a lifecycle message; it refuses an event or credit only when
+// that circuit's queue is full, and the caller then resets the circuit.
+func (h *routerHub) enqueueLocal(c *routerSession, e *wire.WsEnvelope) sendResult {
+	s := h.localServices
+	if s == nil {
+		return sendGone
+	}
+	if result := e.GetOpenResult(); result != nil {
+		if _, ok := s.pendingRoute(result.RequestId); !ok {
+			return sendGone
+		}
+	}
+	key, ok := deliveryKey(e)
+	if !ok {
+		return sendGone
+	}
+	peer := LocalPeer{}
+	if e.GetOpenResult() == nil || e.GetOpenResult().Accepted {
+		value, ok := h.circuits.Load(key)
+		if !ok {
+			return sendGone
+		}
+		circuit := value.(*wsCircuit)
+		peer = circuit.sourcePeer
+		if circuit.source == c {
+			peer = circuit.targetPeer
+		}
+	}
+	delivery := localDelivery{Envelope: proto.Clone(e).(*wire.WsEnvelope), Peer: peer}
+	if e.GetCircuitEvent() != nil || e.GetCircuitCredit() != nil {
+		delivery.size = proto.Size(e)
+	}
+	if !s.push(key, delivery) {
+		return sendCircuitFull
+	}
+	return sendOK
+}
+
+// retired queues the hub's final notice for a circuit behind its messages.
+func (s *localServiceRegistry) retired(id string) {
+	s.push(id, localDelivery{retired: true, retiredID: id})
+}
+
+func (s *localServiceRegistry) push(key string, d localDelivery) bool {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	q := s.queues[key]
+	if q == nil {
+		q = &localQueue{}
+		s.queues[key] = q
+		go s.drain(key, q)
+	}
+	if d.size > 0 {
+		// A newer credit supersedes a queued one for the same circuit.
+		if last := len(q.items) - 1; d.Envelope.GetCircuitCredit() != nil && last >= 0 && q.items[last].Envelope.GetCircuitCredit() != nil {
+			q.bytes += d.size - q.items[last].size
+			q.items[last] = d
+			return true
+		}
+		if q.budgeted+1 > maxLocalQueuedMessages || q.bytes+d.size > maxLocalQueuedBytes {
+			log.Printf("local service queue full for %s; resetting circuit", key)
+			return false
+		}
+		q.budgeted++
+		q.bytes += d.size
+	}
+	q.items = append(q.items, d)
+	return true
+}
+
+// drain is one circuit's worker. It exits, removing the queue, once empty.
+func (s *localServiceRegistry) drain(key string, q *localQueue) {
+	for {
+		s.queueMu.Lock()
+		if len(q.items) == 0 {
+			delete(s.queues, key)
+			s.queueMu.Unlock()
+			return
+		}
+		d := q.items[0]
+		q.items[0] = localDelivery{}
+		q.items = q.items[1:]
+		if d.size > 0 {
+			q.budgeted--
+			q.bytes -= d.size
+		}
+		s.queueMu.Unlock()
+		if s.ctx != nil && s.ctx.Err() != nil {
+			continue
+		}
+		if d.retired {
+			s.retire(d.retiredID)
+			continue
+		}
+		s.handle(d.Envelope, d.Peer)
+	}
+}
+
+// retire ends a service's state for a circuit the hub has retired, unless a
+// close or reset already did.
+func (s *localServiceRegistry) retire(id string) {
+	s.mu.Lock()
+	routeID, ok := s.byCircuit[id]
+	delete(s.byCircuit, id)
+	s.mu.Unlock()
+	if ok {
+		s.call(s.byRoute[routeID], &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitReset{CircuitReset: &wire.CircuitReset{CircuitId: uuidBytes(id), Reason: wire.ResetReason_RESET_REASON_REMOTE_LINK}}}, LocalPeer{})
+	}
+}
+
+func (s *localServiceRegistry) call(service localService, envelope *wire.WsEnvelope, peer LocalPeer) {
+	if !service.Concurrent {
+		s.serial.Lock()
+		defer s.serial.Unlock()
+	}
+	service.Handle(envelope, peer)
 }
 
 // openFrom starts a circuit as a concentrator-owned LU. The result and later
@@ -154,7 +334,7 @@ func (s *localServiceRegistry) handle(envelope *wire.WsEnvelope, peer LocalPeer)
 				s.mu.Unlock()
 			}
 		}
-		s.byRoute[routeID].Handle(envelope, peer)
+		s.call(s.byRoute[routeID], envelope, peer)
 		return
 	}
 	if open := envelope.GetIncomingOpen(); open != nil {
@@ -167,7 +347,7 @@ func (s *localServiceRegistry) handle(envelope *wire.WsEnvelope, peer LocalPeer)
 		if !ok {
 			return
 		}
-		service.Handle(envelope, peer)
+		s.call(service, envelope, peer)
 		if value, active := s.hub.circuits.Load(id); active {
 			c := value.(*wsCircuit)
 			c.mu.Lock()
@@ -212,7 +392,7 @@ func (s *localServiceRegistry) handle(envelope *wire.WsEnvelope, peer LocalPeer)
 		delete(s.byCircuit, id)
 	}
 	s.mu.Unlock()
-	s.byRoute[routeID].Handle(envelope, peer)
+	s.call(s.byRoute[routeID], envelope, peer)
 }
 
 var localServiceName = regexp.MustCompile(`^[A-Z@#$][A-Z0-9@#$]{0,7}$`)
@@ -224,7 +404,7 @@ func (h *routerHub) registerLocalServices(ctx context.Context, services ...local
 	if h.local != nil || ctx == nil || len(services) == 0 || len(services) > 255 {
 		return errors.New("local services already registered or absent")
 	}
-	registry := &localServiceRegistry{hub: h, byRoute: make(map[uint64]localService), byCircuit: make(map[string]uint64), pending: make(map[uint64]uint64)}
+	registry := &localServiceRegistry{hub: h, ctx: ctx, byRoute: make(map[uint64]localService), byCircuit: make(map[string]uint64), pending: make(map[uint64]uint64), queues: make(map[string]*localQueue)}
 	epoch := uuid.NewString()
 	name := func(value string) *wire.SnaName { return &wire.SnaName{Netid: "SNUSNU", Name: value} }
 	routes := []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("SVC")}}}
@@ -246,24 +426,13 @@ func (h *routerHub) registerLocalServices(ctx context.Context, services ...local
 		routes = append(routes, &wire.RouteExport{Id: id, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: name(service.LU), HostingCp: name("SVC"), SupportedTypes: append([]wire.LuType(nil), service.Types...)}}})
 	}
 	local := &routerSession{
-		local:      true,
-		localInbox: make(chan localDelivery, 256),
-		router:     store.Router{ID: serviceRouterID, OwnerID: serviceOwnerID, DisplayName: "SNUSNU services"},
-		epoch:      epoch, allowedNetID: "SNUSNU", subprotocol: "snusnu.v2",
+		local:  true,
+		router: store.Router{ID: serviceRouterID, OwnerID: serviceOwnerID, DisplayName: "SNUSNU services"},
+		epoch:  epoch, allowedNetID: "SNUSNU", subprotocol: "snusnu.v2",
 		queued: make(map[string]int), connectedAt: time.Now(),
 		snapshot: &wire.RouteSnapshot{Epoch: uuidBytes(epoch), Revision: 1, Routes: routes},
 	}
 	h.local = local
 	h.localServices = registry
-	go func() {
-		for {
-			select {
-			case delivery := <-local.localInbox:
-				registry.handle(delivery.Envelope, delivery.Peer)
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
 	return nil
 }

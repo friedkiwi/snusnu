@@ -99,8 +99,12 @@ type RouterWelcome struct {
 	DisplayName             string                   `protobuf:"bytes,5,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`                                       // Server-owned user-facing name, 1-80 characters.
 	AllowedNetid            string                   `protobuf:"bytes,6,opt,name=allowed_netid,json=allowedNetid,proto3" json:"allowed_netid,omitempty"`                                    // NETID owned by the authenticated router's user.
 	SoftwareUpdateAvailable *SoftwareUpdateAvailable `protobuf:"bytes,7,opt,name=software_update_available,json=softwareUpdateAvailable,proto3" json:"software_update_available,omitempty"` // Present only for older first-party clients.
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	MaxInformationBytes     uint32                   `protobuf:"varint,8,opt,name=max_information_bytes,json=maxInformationBytes,proto3" json:"max_information_bytes,omitempty"`            // Largest sna_information or DLC type 1 information field (16384).
+	// Largest permitted circuit window, allowance_bytes minus bytes sent, in
+	// either direction; also the initial allowance limit on open (1048576).
+	MaxCircuitWindowBytes uint64 `protobuf:"varint,9,opt,name=max_circuit_window_bytes,json=maxCircuitWindowBytes,proto3" json:"max_circuit_window_bytes,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *RouterWelcome) Reset() {
@@ -180,6 +184,20 @@ func (x *RouterWelcome) GetSoftwareUpdateAvailable() *SoftwareUpdateAvailable {
 		return x.SoftwareUpdateAvailable
 	}
 	return nil
+}
+
+func (x *RouterWelcome) GetMaxInformationBytes() uint32 {
+	if x != nil {
+		return x.MaxInformationBytes
+	}
+	return 0
+}
+
+func (x *RouterWelcome) GetMaxCircuitWindowBytes() uint64 {
+	if x != nil {
+		return x.MaxCircuitWindowBytes
+	}
+	return 0
 }
 
 type SoftwareUpdateAvailable struct {
@@ -554,7 +572,7 @@ func (x *SnaName) GetName() string {
 type LuReachability struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Lu             *SnaName               `protobuf:"bytes,1,opt,name=lu,proto3" json:"lu,omitempty"`
-	HostingCp      *SnaName               `protobuf:"bytes,2,opt,name=hosting_cp,json=hostingCp,proto3" json:"hosting_cp,omitempty"`                                                      // Optional when the owning CP is known.
+	HostingCp      *SnaName               `protobuf:"bytes,2,opt,name=hosting_cp,json=hostingCp,proto3" json:"hosting_cp,omitempty"`                                                      // Required; Go ignores an LU export without its hosting CP.
 	SupportedTypes []LuType               `protobuf:"varint,3,rep,packed,name=supported_types,json=supportedTypes,proto3,enum=snusnu.control.v1.LuType" json:"supported_types,omitempty"` // Declared capability; empty means unknown.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -683,12 +701,22 @@ func (x *RouteReference) GetRouteGeneration() uint64 {
 
 // Server-stamped, downstream-only LLC address-book view. The Rust publisher
 // never includes a managed MAC in RouteSnapshot or RouteExport.
+//
+// One revision is a full replacement that may span several messages so that
+// each stays within max_message_bytes. Every part of a revision carries the
+// same schema_version, recipient_epoch and revision; parts arrive in order
+// with part = 0, 1, 2, ... The receiver accumulates the bindings and applies
+// the whole set atomically when the part with complete = true arrives. A part
+// with a different revision, an out-of-order part or a new connection
+// discards any incomplete accumulation.
 type ManagedCpBindingSnapshot struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	SchemaVersion  uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`   // Exactly 1 for this message shape.
+	SchemaVersion  uint32                 `protobuf:"varint,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`   // Exactly 2 for this message shape.
 	RecipientEpoch []byte                 `protobuf:"bytes,2,opt,name=recipient_epoch,json=recipientEpoch,proto3" json:"recipient_epoch,omitempty"` // Current recipient RouterWelcome epoch.
 	Revision       uint64                 `protobuf:"varint,3,opt,name=revision,proto3" json:"revision,omitempty"`                                  // Increasing full-replacement revision for this recipient.
 	Bindings       []*ManagedCpBinding    `protobuf:"bytes,4,rep,name=bindings,proto3" json:"bindings,omitempty"`
+	Part           uint32                 `protobuf:"varint,5,opt,name=part,proto3" json:"part,omitempty"`         // Zero-based index of this message within the revision.
+	Complete       bool                   `protobuf:"varint,6,opt,name=complete,proto3" json:"complete,omitempty"` // True on the last part of the revision.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -749,6 +777,20 @@ func (x *ManagedCpBindingSnapshot) GetBindings() []*ManagedCpBinding {
 		return x.Bindings
 	}
 	return nil
+}
+
+func (x *ManagedCpBindingSnapshot) GetPart() uint32 {
+	if x != nil {
+		return x.Part
+	}
+	return 0
+}
+
+func (x *ManagedCpBindingSnapshot) GetComplete() bool {
+	if x != nil {
+		return x.Complete
+	}
+	return false
 }
 
 type ManagedCpBinding struct {
@@ -823,7 +865,7 @@ var File_snusnu_routes_v1_proto protoreflect.FileDescriptor
 
 const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\n" +
-	"\x16snusnu_routes_v1.proto\x12\x11snusnu.control.v1\"\xd6\x02\n" +
+	"\x16snusnu_routes_v1.proto\x12\x11snusnu.control.v1\"\xc3\x03\n" +
 	"\rRouterWelcome\x12\x1b\n" +
 	"\trouter_id\x18\x01 \x01(\fR\brouterId\x12)\n" +
 	"\x10connection_epoch\x18\x02 \x01(\fR\x0fconnectionEpoch\x12*\n" +
@@ -831,7 +873,9 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\fmax_circuits\x18\x04 \x01(\rR\vmaxCircuits\x12!\n" +
 	"\fdisplay_name\x18\x05 \x01(\tR\vdisplayName\x12#\n" +
 	"\rallowed_netid\x18\x06 \x01(\tR\fallowedNetid\x12f\n" +
-	"\x19software_update_available\x18\a \x01(\v2*.snusnu.control.v1.SoftwareUpdateAvailableR\x17softwareUpdateAvailable\"@\n" +
+	"\x19software_update_available\x18\a \x01(\v2*.snusnu.control.v1.SoftwareUpdateAvailableR\x17softwareUpdateAvailable\x122\n" +
+	"\x15max_information_bytes\x18\b \x01(\rR\x13maxInformationBytes\x127\n" +
+	"\x18max_circuit_window_bytes\x18\t \x01(\x04R\x15maxCircuitWindowBytes\"@\n" +
 	"\x17SoftwareUpdateAvailable\x12%\n" +
 	"\x0elatest_version\x18\x01 \x01(\tR\rlatestVersion\"y\n" +
 	"\rRouteSnapshot\x12\x14\n" +
@@ -865,12 +909,14 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\trouter_id\x18\x01 \x01(\fR\brouterId\x12\x14\n" +
 	"\x05epoch\x18\x02 \x01(\fR\x05epoch\x12\x19\n" +
 	"\broute_id\x18\x03 \x01(\x04R\arouteId\x12)\n" +
-	"\x10route_generation\x18\x04 \x01(\x04R\x0frouteGeneration\"\xc7\x01\n" +
+	"\x10route_generation\x18\x04 \x01(\x04R\x0frouteGeneration\"\xf7\x01\n" +
 	"\x18ManagedCpBindingSnapshot\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\rR\rschemaVersion\x12'\n" +
 	"\x0frecipient_epoch\x18\x02 \x01(\fR\x0erecipientEpoch\x12\x1a\n" +
 	"\brevision\x18\x03 \x01(\x04R\brevision\x12?\n" +
-	"\bbindings\x18\x04 \x03(\v2#.snusnu.control.v1.ManagedCpBindingR\bbindings\"\xd6\x01\n" +
+	"\bbindings\x18\x04 \x03(\v2#.snusnu.control.v1.ManagedCpBindingR\bbindings\x12\x12\n" +
+	"\x04part\x18\x05 \x01(\rR\x04part\x12\x1a\n" +
+	"\bcomplete\x18\x06 \x01(\bR\bcomplete\"\xd6\x01\n" +
 	"\x10ManagedCpBinding\x12\x1d\n" +
 	"\n" +
 	"address_id\x18\x01 \x01(\fR\taddressId\x12?\n" +

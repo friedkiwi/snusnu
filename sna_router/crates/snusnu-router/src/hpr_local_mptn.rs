@@ -453,7 +453,16 @@ impl HprToMptnSession {
             Ok((length, peer)) => {
                 if let Some(abort) = &self.pending_abort {
                     if peer.ip() == self.endpoint.peer_ip && packet.get(4) == Some(&0x83) {
-                        let reply = Datagram::decode(&packet[..length])?;
+                        // A malformed reply matches no outstanding UNBIND;
+                        // discard it like any other unmatched datagram.
+                        let reply = match Datagram::decode(&packet[..length]) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                warn_limited!(peer = %peer, error = %error,
+                                    "malformed MPTN UDP datagram discarded");
+                                return Ok(None);
+                            }
+                        };
                         if reply.sequence == abort.sequence
                             && reply.kind != Kind::Request
                             && reply.matches_connect(&self.connect)

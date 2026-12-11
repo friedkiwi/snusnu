@@ -102,6 +102,10 @@ pub(crate) struct WebConfig {
     pub(crate) listen: SocketAddr,
     #[serde(default)]
     pub(crate) password: String,
+    /// Extra host names accepted in the HTTP Host header, besides the listen
+    /// address, IP literals and localhost.
+    #[serde(default)]
+    pub(crate) allowed_hosts: Vec<String>,
 }
 
 impl fmt::Debug for WebConfig {
@@ -110,6 +114,7 @@ impl fmt::Debug for WebConfig {
             .debug_struct("WebConfig")
             .field("listen", &self.listen)
             .field("password", &"<redacted>")
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
 }
@@ -231,10 +236,18 @@ pub(crate) enum RouteConverter {
     MptnLu62Relay,
 }
 
+pub(crate) const DEFAULT_CONCENTRATOR_URL: &str = "wss://snusnu.crusty.computer/router/v1/ws";
+
+fn default_concentrator_url() -> String {
+    DEFAULT_CONCENTRATOR_URL.to_owned()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoteConfig {
     pub(crate) id: String,
+    /// Concentrator WebSocket URL; omitted selects [`DEFAULT_CONCENTRATOR_URL`].
+    #[serde(default = "default_concentrator_url")]
     pub(crate) url: String,
     pub(crate) target_cp: Option<String>,
     pub(crate) target_lu: Option<String>,
@@ -305,10 +318,24 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 pub(crate) fn load(path: &Path) -> io::Result<RouterConfig> {
     let content = fs::read_to_string(path)?;
+    warn_if_readable_by_others(path);
     let config: RouterConfig = toml::from_str(&content)
         .map_err(|error| invalid(format!("{}: {error}", path.display())))?;
     config.validate()?;
     Ok(config)
+}
+
+/// The file holds the concentrator bearer token and web password, so it
+/// should be readable by its owner only.
+fn warn_if_readable_by_others(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = fs::metadata(path) {
+        let mode = metadata.permissions().mode();
+        if mode & 0o044 != 0 {
+            tracing::warn!(path = %path.display(), mode = format_args!("{:04o}", mode & 0o7777),
+                "router config file is readable by group or others and may expose the concentrator token; use chmod 600");
+        }
+    }
 }
 
 impl RemoteConfig {
@@ -941,6 +968,12 @@ impl RouterConfig {
             kinds.insert(&remote.id, "remote");
             if !remote.url.starts_with("ws://") && !remote.url.starts_with("wss://") {
                 return Err(invalid("concentrator.url must be a ws:// or wss:// URL"));
+            }
+            if remote.url == DEFAULT_CONCENTRATOR_URL && remote.token.is_empty() {
+                return Err(invalid(format!(
+                    "concentrator {} needs a token to connect to {DEFAULT_CONCENTRATOR_URL}",
+                    remote.id
+                )));
             }
             let target_cp = remote.target_cp.as_deref().map(parse_cp).transpose()?;
             if let Some(target_lu) = &remote.target_lu {
@@ -1649,6 +1682,52 @@ to = "east"
             "[[ee]]\nid='old'\nlocal_ip='127.0.0.2'\npeer_ip='127.0.0.3'\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn concentrator_url_defaults_to_central_service_and_can_be_overridden() {
+        let config = r#"
+[[llc]]
+id = "a"
+interface = "sol5"
+guest_mac = "02:00:35:27:23:01"
+local_cp = "SOLNET.SNAA"
+[[concentrator]]
+id = "upstream"
+target_cp = "DSTNET.SNAB"
+token = "test-token"
+[[route]]
+from = "a"
+to = "upstream"
+"#;
+        let parsed = parse(config);
+        parsed.validate().unwrap();
+        assert_eq!(parsed.remote[0].url, DEFAULT_CONCENTRATOR_URL);
+        assert_eq!(
+            DEFAULT_CONCENTRATOR_URL,
+            "wss://snusnu.crusty.computer/router/v1/ws"
+        );
+        let explicit = parse(&config.replace(
+            "id = \"upstream\"\n",
+            "id = \"upstream\"\nurl = \"wss://concentrator.example/router/v1/ws\"\n",
+        ));
+        explicit.validate().unwrap();
+        assert_eq!(
+            explicit.remote[0].url,
+            "wss://concentrator.example/router/v1/ws"
+        );
+        let without_token = parse(&config.replace("token = \"test-token\"\n", ""));
+        assert!(without_token
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("needs a token"));
+    }
+
+    #[test]
+    fn local_web_accepts_extra_allowed_host_names() {
+        let config = parse("[web]\nlisten = \"0.0.0.0:8082\"\nallowed_hosts = [\"router.lan\"]\n");
+        assert_eq!(config.web.unwrap().allowed_hosts, vec!["router.lan"]);
     }
 
     #[test]

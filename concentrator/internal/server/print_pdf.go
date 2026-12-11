@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/friedkiwi/snusnu/sna/services/printer"
@@ -33,42 +35,81 @@ const (
 // the device-neutral page image. Output is deterministic: no dates, IDs or
 // compression whose output could vary.
 func renderGreenbarPDF(pages []printer.Page) ([]byte, error) {
-	if len(pages) == 0 || len(pages) > printer.MaxPages {
-		return nil, printer.ErrSCS
+	var out bytes.Buffer
+	if err := writeGreenbarPDF(&out, pages); err != nil {
+		return nil, err
 	}
-	// 1 catalog, 2 pages tree, 3 Courier, 4 Helvetica, 5 paper form XObject.
+	return out.Bytes(), nil
+}
+
+// pdfWriter tracks the output offset for the cross-reference table and
+// keeps the first write error.
+type pdfWriter struct {
+	w   *bufio.Writer
+	n   int
+	err error
+}
+
+func (p *pdfWriter) printf(format string, args ...any) {
+	if p.err != nil {
+		return
+	}
+	var n int
+	n, p.err = fmt.Fprintf(p.w, format, args...)
+	p.n += n
+}
+
+// writeGreenbarPDF writes the same document as renderGreenbarPDF to w one
+// page at a time, so only one page's drawing is held in memory.
+func writeGreenbarPDF(w io.Writer, pages []printer.Page) error {
+	if len(pages) == 0 || len(pages) > printer.MaxPages {
+		return printer.ErrSCS
+	}
+	// 1 catalog, 2 pages tree, 3 Courier, 4 Helvetica, 5 paper form
+	// XObject, then a page object and its content stream for each page.
+	const firstPage = 6
 	paper := paperStream()
+	var kids strings.Builder
+	for i := range pages {
+		fmt.Fprintf(&kids, "%d 0 R ", firstPage+2*i)
+	}
 	objects := []string{"",
 		"<< /Type /Catalog /Pages 2 0 R >>",
-		"",
+		fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.TrimSpace(kids.String()), len(pages)),
 		"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
 		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
 		fmt.Sprintf("<< /Type /XObject /Subtype /Form /BBox [0 0 %s %s] /Resources << /Font << /F2 4 0 R >> >> /Length %d >>\nstream\n%sendstream", num(formWidth), num(formHeight), len(paper), paper),
 	}
-	var kids strings.Builder
-	for _, page := range pages {
+	count := firstPage + 2*len(pages)
+	out := &pdfWriter{w: bufio.NewWriterSize(w, 64<<10)}
+	offsets := make([]int, count)
+	out.printf("%%PDF-1.4\n%%\xe2\xe3\xcf\xd3\n")
+	object := func(id int, body string) {
+		offsets[id] = out.n
+		out.printf("%d 0 obj\n%s\nendobj\n", id, body)
+	}
+	for i := 1; i < len(objects); i++ {
+		object(i, objects[i])
+	}
+	for i, page := range pages {
+		pageID := firstPage + 2*i
 		body := pageText(page)
-		pageID := len(objects)
-		objects = append(objects,
-			fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s %s] /Resources << /Font << /F1 3 0 R >> /XObject << /Paper 5 0 R >> >> /Contents %d 0 R >>", num(formWidth), num(formHeight), pageID+1),
-			fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(body), body))
-		fmt.Fprintf(&kids, "%d 0 R ", pageID)
+		object(pageID, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s %s] /Resources << /Font << /F1 3 0 R >> /XObject << /Paper 5 0 R >> >> /Contents %d 0 R >>", num(formWidth), num(formHeight), pageID+1))
+		object(pageID+1, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(body), body))
+		if out.err != nil {
+			return out.err
+		}
 	}
-	objects[2] = fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.TrimSpace(kids.String()), len(pages))
-	var out bytes.Buffer
-	out.WriteString("%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-	offsets := make([]int, len(objects))
-	for i := 1; i < len(objects); i++ {
-		offsets[i] = out.Len()
-		fmt.Fprintf(&out, "%d 0 obj\n%s\nendobj\n", i, objects[i])
+	xref := out.n
+	out.printf("xref\n0 %d\n0000000000 65535 f \n", count)
+	for i := 1; i < count; i++ {
+		out.printf("%010d 00000 n \n", offsets[i])
 	}
-	xref := out.Len()
-	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", len(objects))
-	for i := 1; i < len(objects); i++ {
-		fmt.Fprintf(&out, "%010d 00000 n \n", offsets[i])
+	out.printf("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", count, xref)
+	if out.err != nil {
+		return out.err
 	}
-	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects), xref)
-	return out.Bytes(), nil
+	return out.w.Flush()
 }
 
 // paperStream draws the form once; every page paints it with /Paper Do.

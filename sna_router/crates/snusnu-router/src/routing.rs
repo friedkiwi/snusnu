@@ -807,9 +807,12 @@ impl Router {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let delay = FIRST_RETRY
+        let ceiling = FIRST_RETRY
             .saturating_mul(1u32 << failures.saturating_sub(1).min(6))
             .min(MAX_RETRY);
+        // Full jitter keeps components that failed together from retrying
+        // in lockstep.
+        let delay = crate::backoff::jitter(ceiling / 2, ceiling);
         let retry_at = Instant::now() + delay;
         tracing::warn!(source_port = %source.0, component = ?component.iter().map(|id| id.0.as_str()).collect::<Vec<_>>(), error = %error, retry_ms = delay.as_millis(), "route component quarantined");
         for id in component {

@@ -185,6 +185,8 @@ const (
 	ResetReason_RESET_REASON_ROUTE_GONE  ResetReason = 3
 	ResetReason_RESET_REASON_CREDIT      ResetReason = 4
 	ResetReason_RESET_REASON_PROTOCOL    ResetReason = 5
+	ResetReason_RESET_REASON_QUEUE       ResetReason = 6 // A per-circuit queue or control budget overflowed.
+	ResetReason_RESET_REASON_IDLE        ResetReason = 7 // No event or credit in either direction for the idle timeout.
 )
 
 // Enum value maps for ResetReason.
@@ -196,6 +198,8 @@ var (
 		3: "RESET_REASON_ROUTE_GONE",
 		4: "RESET_REASON_CREDIT",
 		5: "RESET_REASON_PROTOCOL",
+		6: "RESET_REASON_QUEUE",
+		7: "RESET_REASON_IDLE",
 	}
 	ResetReason_value = map[string]int32{
 		"RESET_REASON_UNSPECIFIED": 0,
@@ -204,6 +208,8 @@ var (
 		"RESET_REASON_ROUTE_GONE":  3,
 		"RESET_REASON_CREDIT":      4,
 		"RESET_REASON_PROTOCOL":    5,
+		"RESET_REASON_QUEUE":       6,
+		"RESET_REASON_IDLE":        7,
 	}
 )
 
@@ -235,6 +241,8 @@ func (ResetReason) EnumDescriptor() ([]byte, []int) {
 }
 
 // One encoded Envelope is one binary WebSocket message. No extra length prefix.
+// A receiver ignores an envelope whose body it does not know (an empty oneof
+// after decoding) so that later versions can add message types.
 type WsEnvelope struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Body:
@@ -574,7 +582,7 @@ type OpenRequest struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	RequestId             uint64                 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	Target                *RouteReference        `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"`
-	ReceiveAllowanceBytes uint64                 `protobuf:"varint,3,opt,name=receive_allowance_bytes,json=receiveAllowanceBytes,proto3" json:"receive_allowance_bytes,omitempty"` // Initial total data bytes peer may send.
+	ReceiveAllowanceBytes uint64                 `protobuf:"varint,3,opt,name=receive_allowance_bytes,json=receiveAllowanceBytes,proto3" json:"receive_allowance_bytes,omitempty"` // Initial total data bytes peer may send; 1..max_circuit_window_bytes.
 	SourceRoute           *RouteReference        `protobuf:"bytes,4,opt,name=source_route,json=sourceRoute,proto3" json:"source_route,omitempty"`                                  // Required for snusnu.v2; live LU owned by sender.
 	Profile               CircuitProfile         `protobuf:"varint,5,opt,name=profile,proto3,enum=snusnu.control.v1.CircuitProfile" json:"profile,omitempty"`                      // Unspecified retains the existing native DLC/PIU profile.
 	unknownFields         protoimpl.UnknownFields
@@ -1029,7 +1037,7 @@ type CircuitEvent_LinkReady struct {
 }
 
 type CircuitEvent_SnaInformation struct {
-	SnaInformation []byte `protobuf:"bytes,4,opt,name=sna_information,json=snaInformation,proto3,oneof"` // LLC2 I information field; may need SNA reassembly.
+	SnaInformation []byte `protobuf:"bytes,4,opt,name=sna_information,json=snaInformation,proto3,oneof"` // LLC2 I information field, 1..16384 bytes; may need SNA reassembly.
 }
 
 type CircuitEvent_SessionEvent struct {
@@ -1342,7 +1350,7 @@ type DlcType1 struct {
 	PollFinal     bool                   `protobuf:"varint,3,opt,name=poll_final,json=pollFinal,proto3" json:"poll_final,omitempty"`
 	Dsap          uint32                 `protobuf:"varint,4,opt,name=dsap,proto3" json:"dsap,omitempty"`              // Even base SAP; validate 2..254.
 	Ssap          uint32                 `protobuf:"varint,5,opt,name=ssap,proto3" json:"ssap,omitempty"`              // Even base SAP; response bit is separate.
-	Information   []byte                 `protobuf:"bytes,6,opt,name=information,proto3" json:"information,omitempty"` // Excludes MAC, 802.3 length, LLC header and padding.
+	Information   []byte                 `protobuf:"bytes,6,opt,name=information,proto3" json:"information,omitempty"` // At most 16384 bytes. Excludes MAC, 802.3 length, LLC header and padding.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1455,8 +1463,10 @@ func (*LinkReady) Descriptor() ([]byte, []int) {
 	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{13}
 }
 
-// Absolute total number of sna_information bytes allowed in this direction
-// since circuit creation. A grant must increase; it cannot revoke sent credit.
+// Absolute total number of data bytes allowed in this direction since circuit
+// creation. A grant must strictly increase and cannot revoke sent credit.
+// There is no lifetime cap: the grant may exceed the bytes already sent by at
+// most RouterWelcome.max_circuit_window_bytes.
 type CircuitCredit struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	CircuitId      []byte                 `protobuf:"bytes,1,opt,name=circuit_id,json=circuitId,proto3" json:"circuit_id,omitempty"`
@@ -1509,7 +1519,11 @@ func (x *CircuitCredit) GetAllowanceBytes() uint64 {
 	return 0
 }
 
-// Orderly end after earlier events in this direction are delivered.
+// Full, orderly close of the whole circuit in both directions. Events the
+// sender sent earlier are delivered first; afterwards neither side may send
+// any message for this circuit ID. Go keeps closed IDs for 60 seconds and
+// ignores late messages for them; a late message for an ID it no longer
+// knows is also ignored, not treated as a protocol violation.
 type CircuitClose struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CircuitId     []byte                 `protobuf:"bytes,1,opt,name=circuit_id,json=circuitId,proto3" json:"circuit_id,omitempty"`
@@ -1727,14 +1741,16 @@ const file_snusnu_ws_v1_proto_rawDesc = "" +
 	"\tType1Kind\x12\x1a\n" +
 	"\x16TYPE1_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eTYPE1_KIND_XID\x10\x01\x12\x13\n" +
-	"\x0fTYPE1_KIND_TEST\x10\x02*\xb7\x01\n" +
+	"\x0fTYPE1_KIND_TEST\x10\x02*\xe6\x01\n" +
 	"\vResetReason\x12\x1c\n" +
 	"\x18RESET_REASON_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17RESET_REASON_LOCAL_LINK\x10\x01\x12\x1c\n" +
 	"\x18RESET_REASON_REMOTE_LINK\x10\x02\x12\x1b\n" +
 	"\x17RESET_REASON_ROUTE_GONE\x10\x03\x12\x17\n" +
 	"\x13RESET_REASON_CREDIT\x10\x04\x12\x19\n" +
-	"\x15RESET_REASON_PROTOCOL\x10\x05BJZHgithub.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1;routesv1b\x06proto3"
+	"\x15RESET_REASON_PROTOCOL\x10\x05\x12\x16\n" +
+	"\x12RESET_REASON_QUEUE\x10\x06\x12\x15\n" +
+	"\x11RESET_REASON_IDLE\x10\aBJZHgithub.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1;routesv1b\x06proto3"
 
 var (
 	file_snusnu_ws_v1_proto_rawDescOnce sync.Once

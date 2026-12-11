@@ -88,10 +88,43 @@ dropped if another separator page arrives first (the later one is used) or
 if the circuit, device session or file ends before the next file is
 complete. Each separator applies to one file; when IBM i prints several
 copies with a separator before each, every copy gets its own. The
-separator is recognised by its layout (`*.label . . . : value` lines);
-English labels are mapped to the fields above, and lines with other labels,
-such as those of other national languages, are kept and shown as printed.
+separator is recognised by its layout (`*.label . . . : value` lines) and
+must print the English `Job name`, `User name`, `Job number` and `File
+name` lines with values, as IBM i does; a document of your own laid out
+the same way but without those lines is stored as a print. English labels
+are mapped to the fields above, and further lines with other labels are
+kept and shown as printed. A separator page printed entirely in another
+national language is not recognised: it is stored as a print of its own
+and the spool file after it is untitled.
 Jobs stored before this feature have no details and are shown as untitled.
+
+## When print storage is full
+
+The concentrator limits the print data each account stores and keeps a
+minimum of free disk space (see [Print storage
+limits](../concentrator/README.md#print-storage-limits)). The **Prints** page
+shows your use against the limits and says when storage is full.
+
+The limits are checked as each part of a file arrives, before it is
+acknowledged to IBM i, and again when IBM i ends the file. The 5494
+controller cannot reject a single file, so when a file does not fit the
+concentrator ends the printer circuit, as if the link had dropped. Nothing
+of that file is stored. On IBM i:
+
+- The spool file stays on the output queue; it has not printed.
+- The writer loses the printer and waits on an inquiry message, normally
+  `CPA3387` (device not available), in `QSYSOPR`. The printer device and
+  the 5494 controller may show as failed or recovery pending.
+- Once you have deleted prints (or the administrator has freed space),
+  reply `R` to the inquiry, or end and start the writer. IBM i prints the
+  file again from the start once the controller and printer are active
+  again (vary them off and on if they do not recover by themselves).
+
+If you reply `R` while storage is still full, the same file is refused
+again. The concentrator logs `printer file refused` with the account and
+the limit that was reached. This behaviour follows the documented
+link-loss handling; a refusal has not yet been tried against a live IBM i
+system.
 
 ## IBM i configuration
 

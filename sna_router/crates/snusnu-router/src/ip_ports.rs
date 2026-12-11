@@ -71,13 +71,13 @@ impl RoutePort for EePort {
             Ok(Some(received)) => received,
             Ok(None) => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                tracing::warn!(local_ip = %self.local_ip, error = %error, "malformed EE datagram discarded");
+                warn_limited!(local_ip = %self.local_ip, error = %error, "malformed EE datagram discarded");
                 return Ok(Some(Vec::new()));
             }
             Err(error) => return Err(error),
         };
         if source.ip() != self.peer_ip {
-            tracing::warn!(
+            warn_limited!(
                 local_ip = %self.local_ip,
                 source_ip = %source.ip(),
                 configured_peer_ip = %self.peer_ip,

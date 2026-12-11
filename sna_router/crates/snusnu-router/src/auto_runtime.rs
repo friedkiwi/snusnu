@@ -7,6 +7,7 @@ use crate::{
     auto_llc::{AutoLlcPort, LlcAutoListener, LlcIngressOffer},
     auto_llc_ws::AutoLlcWsBridge,
     auto_local_dispatch::AutoLocalDispatch,
+    backoff::{self, Backoff},
     config::{self, RouterConfig},
     hpr_local_llc_ingress::LocalLlcIngress,
     hpr_mptn_session_source::MptnToHprSession,
@@ -38,7 +39,7 @@ use std::{
     time::{Duration, Instant},
 };
 use transport_ip_sna::mptn_ingress::IngressOffer;
-use transport_ws::wire;
+use transport_ws::{wire, RetryClass};
 
 const IDLE_POLL: Duration = Duration::from_micros(200);
 const MAX_PENDING_HANDOFFS: usize = 256;
@@ -369,12 +370,53 @@ pub(crate) fn run(config: &RouterConfig) -> io::Result<()> {
     run_attachments(config)
 }
 
+/// Log a failed concentrator connection with the delay chosen for it.
+pub(crate) fn log_connect_failure(
+    url: &str,
+    error: &io::Error,
+    class: RetryClass,
+    delay: Duration,
+) {
+    let upstream = crate::remote::server_authority(url);
+    if class == RetryClass::Rejected {
+        tracing::error!(upstream = %upstream, error = %error, retry_ms = delay.as_millis(),
+            "concentrator rejected this router; check its token, TLS trust and status, retrying slowly");
+    } else {
+        tracing::warn!(upstream = %upstream, error = %error, retry_ms = delay.as_millis(),
+            "concentrator connection failed");
+    }
+}
+
+/// Delay after an established hub connection ends. A connection that stayed
+/// up for a while starts the backoff afresh.
+pub(crate) fn hub_lost_delay(
+    backoff: &mut Backoff,
+    error: &io::Error,
+    connected_at: Instant,
+) -> Duration {
+    if connected_at.elapsed() >= crate::backoff::CONNECT_CAP {
+        backoff.reset();
+    }
+    let class = match backoff::classify(error) {
+        RetryClass::Fatal => RetryClass::Rejected,
+        class => class,
+    };
+    let delay = backoff.next_delay(class);
+    if class == RetryClass::Rejected {
+        tracing::error!(error = %error, retry_ms = delay.as_millis(),
+            "concentrator ended the connection administratively; retrying slowly");
+    }
+    delay
+}
+
 fn run_attachments(config: &RouterConfig) -> io::Result<()> {
     let mut runner = AutoLocalSessionRunner::new(config)?;
     let remote = config.remote.first();
     let mut hub: Option<AutoWsHub> = None;
     let mut next_connect = Instant::now();
-    let mut connect_delay = Duration::from_millis(500);
+    let mut backoff = Backoff::connection();
+    let mut pending: Option<transport_ws::PendingConnect> = None;
+    let mut connected_at = Instant::now();
     tracing::info!(
         llc_attachments = config.llc.len(),
         mptn_attachments = config.mptn_gateway.len(),
@@ -382,21 +424,40 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
         "automatic routing started"
     );
     while !STOP.load(Ordering::Relaxed) {
-        if let Some(remote) = remote.filter(|_| hub.is_none() && Instant::now() >= next_connect) {
-            match AutoWsHub::connect(&remote.url, &remote.bearer_token()?, &[], &[]) {
-                Ok(mut connected) => {
-                    runner.sync_upstream(&connected)?;
-                    let (cps, lus) = runner.exports(connected.allowed_netid());
-                    connected.publish_local(&cps, &lus)?;
-                    hub = Some(connected);
-                    connect_delay = Duration::from_millis(500);
-                }
-                Err(error) => {
-                    tracing::warn!(upstream = %crate::remote::server_authority(&remote.url),
-                        error = %error, retry_ms = connect_delay.as_millis(),
-                        "automatic concentrator connection failed");
-                    next_connect = Instant::now() + connect_delay;
-                    connect_delay = connect_delay.saturating_mul(2).min(Duration::from_secs(30));
+        // The connection attempt runs on its own thread so local LLC/MPTN
+        // links stay serviced and STOP is honoured while it is in progress.
+        if let Some(remote) =
+            remote.filter(|_| hub.is_none() && pending.is_none() && Instant::now() >= next_connect)
+        {
+            pending = Some(AutoWsHub::start_connect(
+                &remote.url,
+                &remote.bearer_token()?,
+            ));
+        }
+        if let (Some(remote), Some(attempt)) = (remote, pending.as_mut()) {
+            if let Some(result) = attempt.try_take() {
+                pending = None;
+                match result
+                    .map_err(crate::remote::io_error)
+                    .and_then(|connected| {
+                        AutoWsHub::from_connected(&remote.url, connected, &[], &[])
+                    }) {
+                    Ok(mut connected) => {
+                        runner.sync_upstream(&connected)?;
+                        let (cps, lus) = runner.exports(connected.allowed_netid());
+                        connected.publish_local(&cps, &lus)?;
+                        hub = Some(connected);
+                        connected_at = Instant::now();
+                    }
+                    Err(error) => {
+                        let class = backoff::classify(&error);
+                        if class == RetryClass::Fatal {
+                            return Err(error);
+                        }
+                        let delay = backoff.next_delay(class);
+                        log_connect_failure(&remote.url, &error, class, delay);
+                        next_connect = Instant::now() + delay;
+                    }
                 }
             }
         }
@@ -414,7 +475,8 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
                     tracing::warn!(error = %error, "automatic concentrator directory disconnected");
                     runner.on_hub_lost()?;
                     hub = None;
-                    next_connect = Instant::now() + connect_delay;
+                    next_connect =
+                        Instant::now() + hub_lost_delay(&mut backoff, &error, connected_at);
                 }
             }
         }
@@ -425,7 +487,8 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
         if result.hub_lost {
             runner.on_hub_lost()?;
             hub = None;
-            next_connect = Instant::now() + connect_delay;
+            backoff.reset();
+            next_connect = Instant::now() + backoff.next_delay(RetryClass::Transient);
         } else if result.exports_changed {
             if let Some(connected) = hub.as_mut() {
                 let (cps, lus) = runner.exports(connected.allowed_netid());

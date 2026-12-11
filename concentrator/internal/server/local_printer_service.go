@@ -38,6 +38,10 @@ const (
 var errPrinterCircuit = errors.New("printer circuit protocol error")
 
 type printerCircuit struct {
+	// mu serializes this circuit's delivery worker and the timer. Spool
+	// writes and job commits run under it, so they delay only this circuit.
+	mu               sync.Mutex
+	ended            bool
 	id               string
 	source           LocalPeer
 	xid              *xid3.Activation
@@ -52,9 +56,10 @@ type printerCircuit struct {
 	backlogBytes     int
 }
 
-// localPrinterService is invoked by the hub's single local-delivery
-// goroutine, like localSNAService, and by its own timer goroutine; mu
-// serializes the two.
+// localPrinterService is invoked by the hub's per-circuit delivery workers
+// and by its own timer goroutine. mu guards only the circuit map; each
+// circuit's own mutex guards its state, so slow spool and commit work on
+// one circuit does not hold up the others.
 type localPrinterService struct {
 	mu       sync.Mutex
 	hub      *routerHub
@@ -77,7 +82,9 @@ type printerCircuitSpool struct {
 	spool  printerSpool
 }
 
-func (s *printerCircuitSpool) Append(data []byte) error { return s.spool.append(s.a.printDir, data) }
+func (s *printerCircuitSpool) Append(data []byte) error {
+	return s.spool.appendFor(s.a, s.source, data)
+}
 
 func (s *printerCircuitSpool) Commit() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -91,8 +98,6 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	if envelope == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if open := envelope.GetIncomingOpen(); open != nil {
 		s.open(open, source)
 		return
@@ -114,8 +119,15 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	if !ok {
 		return
 	}
+	s.mu.Lock()
 	c := s.circuits[id]
+	s.mu.Unlock()
 	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ended {
 		return
 	}
 	if envelope.GetCircuitClose() != nil || envelope.GetCircuitReset() != nil {
@@ -150,9 +162,18 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	}
 }
 
+// end requires c.mu.
 func (s *localPrinterService) end(c *printerCircuit, why string) {
+	if c.ended {
+		return
+	}
+	c.ended = true
 	c.controller.Close()
-	delete(s.circuits, c.id)
+	s.mu.Lock()
+	if s.circuits[c.id] == c {
+		delete(s.circuits, c.id)
+	}
+	s.mu.Unlock()
 	s.hub.a.debugSNA("printer circuit=%s %s files=%d", c.id, why, c.controller.Files())
 }
 
@@ -161,8 +182,15 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 	reject := func(reason wire.OpenFailure) {
 		_ = s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Reason: reason})
 	}
-	if !ok || !source.SNAPeer().Valid() || source.RouterID == "" || open.Target == nil || len(s.circuits) >= maxPrinterCircuits {
+	s.mu.Lock()
+	full := len(s.circuits) >= maxPrinterCircuits
+	s.mu.Unlock()
+	if !ok || !source.SNAPeer().Valid() || source.RouterID == "" || open.Target == nil {
 		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
+		return
+	}
+	if full {
+		reject(wire.OpenFailure_OPEN_FAILURE_BUSY)
 		return
 	}
 	// AnyNet circuits carry the same LU 6.2 sessions but need a separate
@@ -199,9 +227,13 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 	spool.device = controller.DeviceName()
 	c := &printerCircuit{id: id, source: source, xid: activation, controller: controller, spool: spool, segments: piu.NewReassembler(printerMaxPIU),
 		inboundAllowance: printerReceiveAllowance, outboundLimit: open.SourceReceiveAllowanceBytes}
+	s.mu.Lock()
 	s.circuits[id] = c
+	s.mu.Unlock()
 	if err := s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: c.inboundAllowance}); err != nil {
-		delete(s.circuits, id)
+		c.mu.Lock()
+		s.end(c, "open failed")
+		c.mu.Unlock()
 		return
 	}
 	log.Printf("printer circuit open: circuit=%s owner=%s host=%s.%s/%s", id, source.OwnerID, source.NetID, source.CP, source.LU)
@@ -268,9 +300,7 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 	if err := s.send(c, out); err != nil {
 		return err
 	}
-	if c.inboundAllowance+uint64(len(data)) > 1<<32 {
-		return errors.New("printer circuit inbound credit overflow")
-	}
+	// The window stays printerReceiveAllowance: grant what was consumed.
 	c.inboundAllowance += uint64(len(data))
 	return s.hub.credit(s.hub.local, &wire.CircuitCredit{CircuitId: uuidBytes(c.id), AllowanceBytes: c.inboundAllowance})
 }
@@ -311,17 +341,28 @@ func (s *localPrinterService) run(ctx context.Context) {
 
 func (s *localPrinterService) tick() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, c := range s.circuits {
-		out, err := c.controller.Tick()
-		if err == nil {
-			err = s.send(c, out)
+	circuits := make([]*printerCircuit, 0, len(s.circuits))
+	for _, c := range s.circuits {
+		circuits = append(circuits, c)
+	}
+	s.mu.Unlock()
+	for _, c := range circuits {
+		// A circuit busy with spool or commit work catches up next tick.
+		if !c.mu.TryLock() {
+			continue
 		}
-		if err != nil {
-			log.Printf("printer circuit %s reset: %v (timer, phase=%s)", id, err, c.controller.Phase())
-			s.end(c, "reset")
-			s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
+		if !c.ended {
+			out, err := c.controller.Tick()
+			if err == nil {
+				err = s.send(c, out)
+			}
+			if err != nil {
+				log.Printf("printer circuit %s reset: %v (timer, phase=%s)", c.id, err, c.controller.Phase())
+				s.end(c, "reset")
+				s.hub.resetCircuit(c.id, wire.ResetReason_RESET_REASON_PROTOCOL)
+			}
 		}
+		c.mu.Unlock()
 	}
 }
 

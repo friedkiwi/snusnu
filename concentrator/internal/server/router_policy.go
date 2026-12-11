@@ -283,7 +283,13 @@ func (a *App) revokeRouters(selectIDs func() []string, mutate func() error) erro
 	}
 	for _, id := range ids {
 		if session := h.session(id); session != nil && session.conn != nil {
-			_ = session.conn.Close()
+			code, reason := closeAuthRevoked, "router access revoked"
+			lookupCtx, lookupCancel := context.WithTimeout(context.Background(), time.Second)
+			if router, err := a.DB.RouterByID(lookupCtx, id); err == nil && router.Paused {
+				code, reason = closePaused, "router paused"
+			}
+			lookupCancel()
+			session.closeWith(code, reason)
 		}
 	}
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

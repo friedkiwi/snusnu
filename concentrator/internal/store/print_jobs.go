@@ -294,6 +294,38 @@ func printJobIDs(ctx context.Context, db queryer, query string, args ...any) ([]
 	return ids, rows.Err()
 }
 
+// schemaV16 records the size of each job's cached greenbar PDF, which is
+// kept next to its SCS and counts towards the owner's print storage quota.
+var schemaV16 = []string{
+	`ALTER TABLE print_jobs ADD COLUMN pdf_byte_count BIGINT NOT NULL DEFAULT 0`,
+}
+
+// PrintUsage is an account's stored print data: job count and bytes,
+// including cached PDFs.
+type PrintUsage struct {
+	Jobs, Bytes int64
+}
+
+func (s *Store) PrintUsage(ctx context.Context, ownerID string) (PrintUsage, error) {
+	var usage PrintUsage
+	err := s.Row(ctx, "SELECT COUNT(*),COALESCE(SUM(byte_count+pdf_byte_count),0) FROM print_jobs WHERE owner_id=?", ownerID).Scan(&usage.Jobs, &usage.Bytes)
+	return usage, err
+}
+
+// SetPrintJobPDFBytes records the size of a job's cached PDF; 0 means none.
+// It reports false when the owner has no such job.
+func (s *Store) SetPrintJobPDFBytes(ctx context.Context, ownerID, id string, n int64) (bool, error) {
+	if n < 0 {
+		return false, errors.New("invalid PDF size")
+	}
+	result, err := s.Exec(ctx, "UPDATE print_jobs SET pdf_byte_count=? WHERE owner_id=? AND id=?", n, ownerID, id)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed == 1, err
+}
+
 func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }

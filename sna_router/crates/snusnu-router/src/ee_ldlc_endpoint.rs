@@ -313,7 +313,7 @@ impl EeLdlcEndpoint {
         let received = match self.sockets.receive() {
             Ok(received) => received,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                warn_limited!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
                     error=%error, "malformed EE datagram discarded");
                 return Ok(None);
             }
@@ -323,7 +323,7 @@ impl EeLdlcEndpoint {
             return Ok(None);
         };
         if source.ip() != self.peer_ip {
-            tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+            warn_limited!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
                 source_ip=%source.ip(), "EE control packet from wrong peer discarded");
             return Ok(None);
         }
@@ -337,7 +337,7 @@ impl EeLdlcEndpoint {
             Ok(result) => Ok(result),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                warn_limited!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
                     error=%error, "invalid EE control or link state discarded");
                 Ok(None)
             }

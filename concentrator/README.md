@@ -43,10 +43,13 @@ If a user loses every MFA factor, an operator with database access can run `go r
 | `SNUSNU_SMTP_ADDR` | SMTP host and port with STARTTLS, required outside development |
 | `SNUSNU_SMTP_FROM` | Verified sender address, required outside development |
 | `SNUSNU_SMTP_USER`, `SNUSNU_SMTP_PASSWORD` | SMTP credentials, when required by the server |
-| `SNUSNU_RECAPTCHA_SITE_KEY`, `SNUSNU_RECAPTCHA_SECRET` | Optional reCAPTCHA v2 checkbox keys; supply both or neither |
+| `SNUSNU_RECAPTCHA_SITE_KEY`, `SNUSNU_RECAPTCHA_SECRET` | Optional reCAPTCHA v2 checkbox keys; supply both or neither. Enable them on a public deployment (see [Account security limits](#account-security-limits)) |
 | `SNUSNU_DATA_DIR` | Directory for stored data, default `snusnu-data`; print spool files are kept in its `prints` subdirectory |
 | `SNUSNU_PRINT_RETENTION_DAYS` | Days a print job is kept for users who have not chosen their own retention, default `30`; `-1` means no automatic purge unless a user chooses one |
 | `SNUSNU_PRINT_RETENTION_MAX_DAYS` | Largest retention in days a user may choose, default `365`; `-1` means no upper limit, including "keep until deleted" |
+| `SNUSNU_PRINT_QUOTA_BYTES` | Print data each account may store, including cached PDFs, default `1G` (1 GiB); accepts a byte count with an optional `K`, `M`, `G` or `T` suffix (powers of 1024), or `-1` for no limit. See [Print storage limits](#print-storage-limits) |
+| `SNUSNU_PRINT_QUOTA_JOBS` | Print jobs each account may store, default `10000`; `-1` means no limit |
+| `SNUSNU_PRINT_MIN_FREE_BYTES` | Free space the data volume keeps: print data that would leave less is refused, default `1G`; same suffixes, `0` turns the check off |
 | `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` | Days a revoked or expired router credential is kept before the `revoked-router-credentials` task deletes it, default `7`; a number of days from 1 to 36500 |
 | `SNUSNU_RELEASE_BASE_URL` | Repository base for router download links on the onboarding and router pages, default `https://github.com/friedkiwi/snusnu`; links are `<base>/releases/download/v<version>/<asset>`, so a fork or mirror must keep that layout (see [Releasing](../docs/releasing.md)) |
 | `SNUSNU_TRUSTED_PROXIES` | Comma-separated IP addresses and CIDR prefixes of reverse proxies whose `X-Forwarded-For` header gives the client IP, for example `127.0.0.1,10.0.0.0/8`; default empty (trust none, use the TCP peer address). See [Running behind a reverse proxy](#running-behind-a-reverse-proxy) |
@@ -59,6 +62,12 @@ If a user loses every MFA factor, an operator with database access can run `go r
 | `SNUSNU_ACME_CA_ROOT` | Optional PEM file of root certificates to trust for the ACME server's own HTTPS endpoint (private CAs, Pebble); default the system roots |
 | `SNUSNU_ACME_DOMAINS` | Optional comma-separated certificate names; default the `SNUSNU_ORIGIN` host, which the list must include |
 | `SNUSNU_REDIRECT_LISTEN` | Optional plain HTTP listen address, usually `:80`, that redirects to `SNUSNU_ORIGIN` and answers ACME HTTP-01 challenges; `-redirect-listen` overrides it. Default empty (no listener); requires TLS |
+| `SNUSNU_MANAGED_CP_LIMIT` | Managed virtual MAC addresses one owner's CP advertisements can allocate, retired ones included, default `64`; a CP beyond it is routed without a managed MAC (see [virtual LLC MACs](../docs/virtual-llc-mac.md)) |
+| `SNUSNU_MANAGED_CP_ALLOCATIONS_PER_HOUR` | New managed MAC addresses per owner in any hour, default `16` |
+| `SNUSNU_ROUTER_CIRCUITS_PER_PEER` | Circuits, pending or active, from one owner's routers to one target router, default `16`, at most `64` |
+| `SNUSNU_ROUTER_PENDING_OPENS` | Circuit opens waiting for one target router's decision, default `32`, at most `64` |
+| `SNUSNU_SERVICE_CIRCUITS_PER_OWNER` | Circuits from one owner to the concentrator's own services (APING, printer), default `8`, at most `64` |
+| `SNUSNU_CIRCUIT_IDLE_TIMEOUT` | Resets a router-to-router circuit with no traffic in either direction for this Go duration (at least `1m`), default `24h`; `0` disables it. Circuits to the concentrator's services are exempt. See [WebSocket protocol limits](../docs/websocket-protocol.md#limits-applied-by-go) |
 
 ### Print retention
 
@@ -74,9 +83,15 @@ Each user can choose in **Settings → Print retention** to follow the concentra
 
 Lowering `SNUSNU_PRINT_RETENTION_MAX_DAYS` does not rewrite users' saved choices. The purge clamps them instead: a saved choice longer than the new maximum, including "keep until deleted", is treated as the maximum, and Settings tells the user so. If the maximum is raised again, the saved choice applies again (prints purged in the meantime are gone).
 
-Two scheduled tasks (below) apply retention. **Purge expired prints** (`purge-expired-prints`) deletes each expired job's database row and then its spool file, tolerating a file that is already missing. **Print orphan files** (`print-orphan-files`) removes spool files (`<uuid>.scs` and leftover `<uuid>.tmp`) that have no job, once they are ten minutes old so that a print being saved is never touched. Both run at startup and hourly by default. Deleting an account deletes its print jobs and their spool files immediately.
+Two scheduled tasks (below) apply retention. **Purge expired prints** (`purge-expired-prints`) deletes each expired job's database row and then its spool file, tolerating a file that is already missing. **Print orphan files** (`print-orphan-files`) removes spool files and cached PDFs (`<uuid>.scs`, `<uuid>.pdf`) that have no job, and leftover temporary files (`<uuid>.tmp`, `<uuid>.pdf-*.tmp`), once they are ten minutes old so that a print being saved is never touched. Both run at startup and hourly by default. Deleting an account deletes its print jobs and their spool files immediately.
 
 A printer file that is still arriving is kept in a `printer-*.partial` file in the same directory until the host ends it. At startup, before any printer can connect, the concentrator deletes every such file left by an earlier process; the host must resend those files. **Stale printer spools** (`printer-stale-spools`, hourly) deletes any later leftover, for example after a failed removal, but never a file that a connected printer circuit is writing and never one modified within the last hour.
+
+### Print storage limits
+
+Each account (router owner) may store at most `SNUSNU_PRINT_QUOTA_BYTES` of print data and `SNUSNU_PRINT_QUOTA_JOBS` jobs, and no print data is accepted that would leave less than `SNUSNU_PRINT_MIN_FREE_BYTES` free on the volume holding `SNUSNU_DATA_DIR`. The limits are checked as each piece of a file arrives, before the controller acknowledges it to IBM i, and again when the file completes; files still arriving on other circuits of the same account count too. A refused file is never stored in part: the concentrator resets the printer circuit, logs `printer file refused`, and IBM i keeps the spool file (see [When print storage is full](../docs/printer.md#when-print-storage-is-full)). The **Prints** page shows each user's use against the limits. A greenbar PDF is cached next to its spool file on first download and counts towards the byte limit; when it would not fit, the PDF is rendered for that download only. Schema version 16 adds `print_jobs.pdf_byte_count`.
+
+At most three previews or PDF renders run at once across all users; a request that waits more than 30 seconds for one gets HTTP 503. The preview shows the first 100 pages. PDF and raw SCS downloads may take up to ten minutes to send, whatever the server's normal write timeout.
 
 A print's title and its IBM i job and spool file details come only from the file separator page IBM i sends before each spool file, so start the IBM i writer with `FILESEP(1)` (see [Printing from IBM i](../docs/printer.md#job-and-spool-file-details)). The separator page is not stored as a job or in the spool file. Prints without one are shown as *Untitled print* with instructions. Schema version 14 adds the nullable metadata columns to `print_jobs` and clears the titles that earlier versions derived from print contents.
 
@@ -169,15 +184,32 @@ To test against Let's Encrypt staging on the real VM before going live:
 
 ### Running behind a reverse proxy
 
-Behind a reverse proxy every request arrives from the proxy's address. By default the concentrator uses that address for the per-IP sign-in and password reset rate limits and as the source IP recorded for router connections. All users then share one rate limit, so one client making failed attempts can lock everyone else out. Set `SNUSNU_TRUSTED_PROXIES` to the proxy's address or network, for example `SNUSNU_TRUSTED_PROXIES=127.0.0.1,::1` for a proxy on the same host.
+Behind a reverse proxy every request arrives from the proxy's address. By default the concentrator uses that address for the per-IP sign-in, registration and code rate limits and as the source IP recorded for router connections. All users then share one rate limit, so one client making failed attempts can lock everyone else out. Set `SNUSNU_TRUSTED_PROXIES` to the proxy's address or network, for example `SNUSNU_TRUSTED_PROXIES=127.0.0.1,::1` for a proxy on the same host.
 
 When the TCP peer is a trusted proxy, the concentrator reads `X-Forwarded-For` (all header lines, in order) from right to left and skips trusted addresses. The first untrusted address is the client. It never takes the leftmost entry on trust, because a client can put any value there. A malformed entry stops the walk at the last trusted hop. Requests from untrusted peers keep their peer address whatever headers they send. `X-Real-IP` and `Forwarded` are ignored. Configure the proxy to append the address it received the connection from to `X-Forwarded-For`, as nginx's `$proxy_add_x_forwarded_for`, Caddy and HAProxy's `option forwardfor` do. List only proxies you control: trusting a network that clients can connect from lets them choose their address. An invalid entry stops the concentrator at startup. The proxy must pass WebSocket upgrades through to `/router/v1/ws`.
+
+### Account security limits
+
+Sign-in, registration and code checks are rate limited in the database (table `auth_attempts`), so the limits survive restarts. Each attempt is counted atomically before the password, code or passkey is checked, so parallel requests cannot exceed a limit. The limits are fixed; there is no configuration for them.
+
+| What | Limit |
+| --- | --- |
+| Password sign-in | 10 failures per 15 minutes per client IP and per email address. A successful sign-in clears only the address's counter, not the IP's |
+| Authenticator (TOTP) codes | 10 per 15 minutes per user. After 20 wrong codes in 24 hours, authenticator sign-in for that user is locked for the rest of the 24 hours and the user is emailed. The limits are per user, so signing in again with the password does not reset them. Each code is accepted once: a code whose 30-second step has already been used is refused |
+| Passkey sign-in | 10 per 15 minutes per user, counted separately from TOTP so that TOTP guessing cannot lock out a passkey |
+| Registration | 5 per hour per client IP and 100 per hour in total |
+| Verification code resends | 3 per 15 minutes per address, 10 per hour per client IP and 200 per hour in total |
+| Verification and password reset codes | 5 attempts per code, 10 wrong codes per account in 24 hours, and 30 code attempts per hour per client IP. Reaching the account limit discards the outstanding code, and no new code is sent for that account until the 24 hours end; for password reset the user is emailed |
+
+Registration does not reveal whether an email address already has an account: registering a taken address gives the same response as a new registration, and the address's owner is emailed at most once a day. A taken NETID is reported, because NETIDs are public in the directory. Resending a verification code gives the same response whatever the address. Accounts still unverified 24 hours after registration are deleted by the `expired-records` task; accounts that were already unverified when the concentrator was upgraded to schema version 15 get 24 hours from that task's first run.
+
+reCAPTCHA is optional, but a deployment reachable from the internet should enable it (`SNUSNU_RECAPTCHA_SITE_KEY` and `SNUSNU_RECAPTCHA_SECRET`): the global registration limit stops mass registration, but without a CAPTCHA a script can use up that limit and keep legitimate users from registering.
 
 ## Roles and current records
 
 New accounts have the `user` role and must verify email before login. An administrator can manually verify a pending account from **Admin → Users**; this invalidates its outstanding email verification code. The dashboard shows the user's named sna_router clients and their live CP/LU exports. Users can onboard a router, name it, pause or resume it, rotate its bearer credential, or remove it. Router credentials are separate from user API client credentials and are hashed at rest. The onboarding page shows the `wss://<host>/router/v1/ws` URL and the token once, with download links for the sna_router release this concentrator was built to recommend (Linux amd64 and arm64, `SHA256SUMS`, and the release page). Pausing and token rotation revoke the current connection epoch and withdraw its exports. The WebSocket service closes the affected socket on its next policy check.
 
-Users can reset their own password from the sign-in page using a six-digit code sent to their verified email address. Codes expire after 10 minutes and allow five attempts; reset requests are rate limited and require reCAPTCHA when configured. Development mode logs the password reset code, as it does verification codes. Admins can reset a user's password from the Users page or profile: a random temporary password is displayed once to the admin. Both reset paths revoke the user's browser sessions, preserve enrolled MFA, and require the new password for the next sign-in. Admins always see user email addresses, even when a profile has private email visibility.
+Users can reset their own password from the sign-in page using a six-digit code sent to their verified email address. Codes expire after 10 minutes and allow five attempts; reset requests are rate limited and require reCAPTCHA when configured. Development mode logs the password reset code, as it does verification codes. Admins can reset a user's password from the Users page or profile: a random temporary password is displayed once to the admin. Both reset paths revoke the user's browser sessions and API keys, preserve enrolled MFA and router credentials, and require the new password for the next sign-in. Changing the password in Settings revokes the user's other browser sessions and, unless the user clears the box that is ticked by default, their API keys; Settings lists the active API keys. Admins always see user email addresses, even when a profile has private email visibility.
 
 The global directory and `/api/v1/directory` list live exports, including `SNUSNU.SVC` and its hosted LU `SNUSNU.PING`; the browser view links to owner profiles. Profiles support a username, optional first and last names, an optional PNG/JPEG picture, and an email visibility choice. Users can block another user on that user's profile; the store's forwarding policy denies flows in either direction between the two owners. Admins can inspect all routers, search and page through router sessions and circuits on separate operations pages, and manage user roles and legacy planning records.
 

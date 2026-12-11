@@ -655,12 +655,14 @@ impl MptnGatewayPort {
                     return Ok(None);
                 };
                 let id = *id;
-                self.with_association(id, |port| port.handle_udp_datagram(&bytes[..len], peer))
-                    .map(|event| event.map(|event| (id, event)))
+                let result =
+                    self.with_association(id, |port| port.handle_udp_datagram(&bytes[..len], peer));
+                discard_invalid_udp(result, peer).map(|event| event.map(|event| (id, event)))
             }
-            Ok((len, peer)) => self
-                .handle_udp_datagram(&bytes[..len], peer)
-                .map(|event| event.map(|event| (0, event))),
+            Ok((len, peer)) => {
+                discard_invalid_udp(self.handle_udp_datagram(&bytes[..len], peer), peer)
+                    .map(|event| event.map(|event| (0, event)))
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
         }
@@ -1717,6 +1719,30 @@ fn fresh_token() -> io::Result<[u8; 7]> {
         return Err(invalid("TCP62 BIND token entropy was zero"));
     }
     Ok([0x23, random[0], random[1], random[2], random[3], 0x80, 0])
+}
+
+/// UDP/397 is connectionless and unauthenticated. A datagram that fails
+/// validation or matches no association state is discarded; it never ends an
+/// association. Only TCP close, the TCP62 keepalive timeout or a validated
+/// UNBIND does that.
+fn discard_invalid_udp<T>(
+    result: io::Result<Option<T>>,
+    peer: SocketAddr,
+) -> io::Result<Option<T>> {
+    match result {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
+            warn_limited!(%peer, %error, "invalid or unmatched TCP62 UDP/397 datagram discarded");
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -3041,5 +3067,22 @@ mod tests {
         let mut rest = Vec::new();
         assert_eq!(guest_socket.read_to_end(&mut rest).unwrap(), 0);
         assert!(port.has_association(inbound_id));
+    }
+
+    #[test]
+    fn invalid_udp_is_discarded_but_transport_errors_still_surface() {
+        let peer: SocketAddr = "192.0.2.1:397".parse().unwrap();
+        for kind in [
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Unsupported,
+        ] {
+            let result: io::Result<Option<()>> = Err(io::Error::new(kind, "junk"));
+            assert!(discard_invalid_udp(result, peer).unwrap().is_none());
+        }
+        let failed: io::Result<Option<()>> =
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "socket"));
+        assert!(discard_invalid_udp(failed, peer).is_err());
+        assert_eq!(discard_invalid_udp(Ok(Some(7)), peer).unwrap(), Some(7));
     }
 }

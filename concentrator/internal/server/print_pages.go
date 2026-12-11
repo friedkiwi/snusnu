@@ -3,11 +3,15 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	"github.com/friedkiwi/snusnu/sna/services/printer"
@@ -42,11 +46,59 @@ func (a *App) printJobs(w http.ResponseWriter, r *http.Request, u store.User, s 
 		dbError(w, err)
 		return
 	}
+	usage, err := a.printUsageView(r.Context(), u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
 	missingMetadata := false
 	for _, item := range items {
 		missingMetadata = missingMetadata || item.Spool == nil
 	}
-	a.render(w, "print_jobs", map[string]any{"User": u, "CSRF": s.CSRF, "Items": items, "Search": q, "MissingMetadata": missingMetadata, "Page": page, "HasPrev": page > 1, "PrevPage": page - 1, "HasNext": hasNext, "NextPage": page + 1, "Retention": retention})
+	a.render(w, "print_jobs", map[string]any{"User": u, "CSRF": s.CSRF, "Items": items, "Search": q, "MissingMetadata": missingMetadata, "Page": page, "HasPrev": page > 1, "PrevPage": page - 1, "HasNext": hasNext, "NextPage": page + 1, "Retention": retention, "Usage": usage})
+}
+
+const (
+	// printRenderSlots bounds the print renders (previews and PDFs) that
+	// run at once across all users; each may hold a 32 MiB job, its page
+	// image and its output.
+	printRenderSlots = 3
+	// printWebMaxCells bounds the page image a web render may build: 8 MiB
+	// of one-byte cells, room for 1000 full 132x66 pages. Larger jobs are
+	// downloadable as raw SCS only.
+	printWebMaxCells = 8 << 20
+	// printPreviewPages is the most pages the HTML preview shows; the PDF
+	// has them all.
+	printPreviewPages = 100
+	// printDownloadTimeout replaces the server's 10 s write timeout for
+	// print downloads, so a large PDF or SCS file reaches a slow client.
+	printDownloadTimeout = 10 * time.Minute
+)
+
+var printRenderSem = make(chan struct{}, printRenderSlots)
+
+// printRenderWait is how long a request waits for a render slot.
+var printRenderWait = 30 * time.Second
+
+// acquirePrintRender waits for a render slot. It reports false, having
+// answered the request, when the wait times out or the client leaves.
+func acquirePrintRender(w http.ResponseWriter, r *http.Request) (func(), bool) {
+	timer := time.NewTimer(printRenderWait)
+	defer timer.Stop()
+	select {
+	case printRenderSem <- struct{}{}:
+		return func() { <-printRenderSem }, true
+	case <-timer.C:
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "the print renderer is busy; try again shortly", http.StatusServiceUnavailable)
+	case <-r.Context().Done():
+	}
+	return nil, false
+}
+
+// extendPrintWrite lets this response outlast the server's write timeout.
+func extendPrintWrite(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(printDownloadTimeout))
 }
 
 func (a *App) printJob(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
@@ -56,47 +108,167 @@ func (a *App) printJob(w http.ResponseWriter, r *http.Request, u store.User, s s
 		return
 	}
 	a.markPrintJobViewed(r.Context(), &job)
-	var preview []printPreviewPage
-	if pages, err := printer.RenderSCS(raw); err == nil {
-		preview = previewPages(pages)
+	release, ok := acquirePrintRender(w, r)
+	if !ok {
+		return
 	}
-	a.render(w, "print_job", map[string]any{"User": u, "CSRF": s.CSRF, "Job": job, "Pages": preview})
+	var preview []printPreviewPage
+	total := 0
+	if pages, err := printer.RenderSCSLimit(raw, printWebMaxCells); err == nil {
+		total = len(pages)
+		preview = previewPages(pages[:min(len(pages), printPreviewPages)])
+	}
+	release()
+	extendPrintWrite(w)
+	a.render(w, "print_job", map[string]any{"User": u, "CSRF": s.CSRF, "Job": job, "Pages": preview, "TotalPages": total, "MorePages": total > len(preview)})
 }
 
 func (a *App) printJobPDF(w http.ResponseWriter, r *http.Request, u store.User, _ store.Session) {
-	job, raw, err := a.readPrintJob(r.Context(), u.ID, r.PathValue("id"))
+	job, err := a.DB.PrintJobByID(r.Context(), u.ID, r.PathValue("id"))
+	if err == nil {
+		_, err = uuid.Parse(job.ID)
+	}
+	if err != nil {
+		printReadError(w, store.ErrNotFound)
+		return
+	}
+	extendPrintWrite(w)
+	file, err := os.Open(a.printPDFPath(job.ID))
+	if errors.Is(err, os.ErrNotExist) {
+		file, err = a.renderPrintPDF(w, r, job)
+		if file == nil && err == nil {
+			return // answered
+		}
+	}
 	if err != nil {
 		printReadError(w, err)
 		return
 	}
-	pages, err := printer.RenderSCS(raw)
-	if err != nil || len(pages) == 0 {
-		http.Error(w, "this print file has no preview; download the raw SCS instead", http.StatusUnprocessableEntity)
-		return
-	}
-	pdf, err := renderGreenbarPDF(pages)
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
-		http.Error(w, "print data cannot be rendered", http.StatusInternalServerError)
+		printReadError(w, err)
 		return
 	}
 	a.markPrintJobViewed(r.Context(), &job)
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+job.ID+".pdf\"")
-	w.Write(pdf)
+	http.ServeContent(w, r, "", info.ModTime(), file)
+}
+
+func (a *App) printPDFPath(id string) string { return filepath.Join(a.printDir, id+".pdf") }
+
+// renderPrintPDF renders a job's PDF into a temporary file in the print
+// directory and returns it open for reading. The PDF is then kept as the
+// job's cached copy if it fits the owner's quota and the free-space floor;
+// otherwise the temporary file is removed once the caller has served it.
+// It returns (nil, nil) after answering the request itself.
+func (a *App) renderPrintPDF(w http.ResponseWriter, r *http.Request, job store.PrintJob) (*os.File, error) {
+	q := a.printQuota()
+	if err := checkPrintDiskFree(a.printDir, q.MinFreeBytes, job.ByteCount); err != nil {
+		w.Header().Set("Retry-After", "300")
+		http.Error(w, "print storage is full; download the raw SCS instead", http.StatusServiceUnavailable)
+		return nil, nil
+	}
+	release, ok := acquirePrintRender(w, r)
+	if !ok {
+		return nil, nil
+	}
+	_, raw, err := a.readPrintJob(r.Context(), job.OwnerID, job.ID)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	pages, err := printer.RenderSCSLimit(raw, printWebMaxCells)
+	if err != nil || len(pages) == 0 {
+		release()
+		http.Error(w, "this print file has no preview; download the raw SCS instead", http.StatusUnprocessableEntity)
+		return nil, nil
+	}
+	file, err := os.CreateTemp(a.printDir, job.ID+".pdf-*.tmp")
+	if err != nil {
+		release()
+		return nil, err
+	}
+	err = writeGreenbarPDF(file, pages)
+	release()
+	if err == nil {
+		err = file.Sync()
+	}
+	var size int64
+	if err == nil {
+		size, err = file.Seek(0, io.SeekEnd)
+	}
+	if err == nil {
+		_, err = file.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		file.Close()
+		os.Remove(file.Name())
+		return nil, err
+	}
+	if a.cachePrintPDF(r.Context(), job, file.Name(), size) {
+		return file, nil
+	}
+	// Not cached: unlink now; the open file stays readable until closed.
+	os.Remove(file.Name())
+	return file, nil
+}
+
+// cachePrintPDF keeps a rendered PDF as the job's cached copy when the
+// owner's quota and the free-space floor allow. The size is recorded
+// before the file is renamed into place, so a cached PDF is never
+// uncounted; one left by a job deleted meanwhile is an orphan the
+// print-orphan-files task removes.
+func (a *App) cachePrintPDF(ctx context.Context, job store.PrintJob, temp string, size int64) bool {
+	q := a.printQuota()
+	if checkPrintDiskFree(a.printDir, q.MinFreeBytes, 0) != nil {
+		return false
+	}
+	usage, err := a.DB.PrintUsage(ctx, job.OwnerID)
+	if err != nil || q.check(usage, printPending{bytes: size}) != nil {
+		return false
+	}
+	if ok, err := a.DB.SetPrintJobPDFBytes(ctx, job.OwnerID, job.ID, size); err != nil || !ok {
+		return false
+	}
+	if err := os.Rename(temp, a.printPDFPath(job.ID)); err != nil {
+		a.DB.SetPrintJobPDFBytes(ctx, job.OwnerID, job.ID, 0)
+		return false
+	}
+	return true
 }
 
 // printJobSCS returns the stored print data unchanged, including files the
-// preview renderer cannot interpret.
+// preview renderer cannot interpret. The file is streamed, not loaded.
 func (a *App) printJobSCS(w http.ResponseWriter, r *http.Request, u store.User, _ store.Session) {
-	job, raw, err := a.readPrintJob(r.Context(), u.ID, r.PathValue("id"))
+	job, err := a.DB.PrintJobByID(r.Context(), u.ID, r.PathValue("id"))
+	if err == nil {
+		_, err = uuid.Parse(job.ID)
+	}
+	if err != nil {
+		printReadError(w, store.ErrNotFound)
+		return
+	}
+	file, err := os.Open(filepath.Join(a.printDir, job.ID+".scs"))
+	if errors.Is(err, os.ErrNotExist) {
+		err = store.ErrNotFound
+	}
 	if err != nil {
 		printReadError(w, err)
 		return
 	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() != job.ByteCount {
+		printReadError(w, errors.New("stored print data is incomplete"))
+		return
+	}
+	extendPrintWrite(w)
 	a.markPrintJobViewed(r.Context(), &job)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+job.ID+".scs\"")
-	w.Write(raw)
+	http.ServeContent(w, r, "", info.ModTime(), file)
 }
 
 func printReadError(w http.ResponseWriter, err error) {

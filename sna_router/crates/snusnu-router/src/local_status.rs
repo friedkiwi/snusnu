@@ -602,7 +602,9 @@ mod tests {
             }),
         });
         status.observe_managed_snapshot(&wire::ManagedCpBindingSnapshot {
-            schema_version: 1,
+            schema_version: 2,
+            part: 0,
+            complete: true,
             recipient_epoch: vec![0x33; 16],
             revision: 1,
             bindings: vec![wire::ManagedCpBinding {

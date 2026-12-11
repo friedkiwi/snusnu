@@ -3,10 +3,10 @@
 
 use crate::{config::WebConfig, local_status::LocalStatus, STOP};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{IpAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -24,12 +24,126 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// Whole-request deadline: reading the request and writing the response.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Failed sign-ins accepted per window, across all clients. Further attempts
+/// are refused without checking the password until the window moves on.
+const LOGIN_FAILURE_LIMIT: usize = 10;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
+#[derive(Debug)]
 struct Request {
     method: String,
     path: String,
+    host: Option<String>,
     cookie: Option<String>,
     body: Vec<u8>,
+}
+
+/// Host header policy against DNS rebinding: a page served from another
+/// origin whose name resolves to this router still sends its own host name,
+/// which is refused here.
+pub(crate) struct HostPolicy {
+    listen_ip: IpAddr,
+    names: Vec<String>,
+}
+
+impl HostPolicy {
+    pub(crate) fn new(listen_ip: IpAddr, names: &[String]) -> Self {
+        Self {
+            listen_ip,
+            names: names
+                .iter()
+                .map(|name| name.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|name| !name.is_empty())
+                .collect(),
+        }
+    }
+
+    /// Accept the listen address, any IP literal when listening on all
+    /// addresses, loopback literals, localhost names and configured names.
+    /// The port is not checked.
+    fn allows(&self, host: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        let name = if let Some(rest) = host.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((inner, tail)) if tail.is_empty() || is_port(tail) => inner.to_owned(),
+                _ => return false,
+            }
+        } else {
+            match host.rsplit_once(':') {
+                Some((name, port)) if !name.contains(':') && is_port(&format!(":{port}")) => {
+                    name.to_owned()
+                }
+                Some(_) => return false,
+                None => host.clone(),
+            }
+        };
+        let name = name.trim_end_matches('.');
+        if name.is_empty() {
+            return false;
+        }
+        if let Ok(ip) = name.parse::<IpAddr>() {
+            return ip == self.listen_ip || ip.is_loopback() || self.listen_ip.is_unspecified();
+        }
+        name == "localhost"
+            || name.ends_with(".localhost")
+            || self.names.iter().any(|allowed| allowed == name)
+    }
+}
+
+fn is_port(tail: &str) -> bool {
+    tail.strip_prefix(':')
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Global limit on failed sign-ins, independent of the client address.
+#[derive(Default)]
+struct LoginThrottle {
+    failures: VecDeque<Instant>,
+}
+
+impl LoginThrottle {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .failures
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= LOGIN_FAILURE_WINDOW)
+        {
+            self.failures.pop_front();
+        }
+    }
+
+    fn allows(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        self.failures.len() < LOGIN_FAILURE_LIMIT
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.expire(now);
+        if self.failures.len() < LOGIN_FAILURE_LIMIT {
+            self.failures.push_back(now);
+        }
+    }
+}
+
+/// State shared by all request threads.
+pub(crate) struct WebState {
+    password: Arc<str>,
+    sessions: Mutex<Sessions>,
+    throttle: Mutex<LoginThrottle>,
+    hosts: HostPolicy,
+}
+
+impl WebState {
+    pub(crate) fn new(password: &str, hosts: HostPolicy) -> Self {
+        Self {
+            password: Arc::from(password),
+            sessions: Mutex::new(Sessions::default()),
+            throttle: Mutex::new(LoginThrottle::default()),
+            hosts,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,10 +198,16 @@ pub(crate) fn start(config: &WebConfig, status: LocalStatus) -> io::Result<threa
     let listener = TcpListener::bind(config.listen)?;
     listener.set_nonblocking(true)?;
     let listen = listener.local_addr()?;
-    let password = Arc::<str>::from(config.password.as_str());
-    let sessions = Arc::new(Mutex::new(Sessions::default()));
+    let state = Arc::new(WebState::new(
+        &config.password,
+        HostPolicy::new(listen.ip(), &config.allowed_hosts),
+    ));
     let active = Arc::new(AtomicUsize::new(0));
-    tracing::info!(listen = %listen, authentication = !password.is_empty(), "local web UI listening");
+    tracing::info!(listen = %listen, authentication = !config.password.is_empty(), "local web UI listening");
+    if config.password.is_empty() && !listen.ip().is_loopback() {
+        tracing::warn!(listen = %listen,
+            "local web UI is reachable from other hosts without a password; set [web] password or listen on 127.0.0.1");
+    }
     thread::Builder::new()
         .name("snusnu-local-web".to_owned())
         .spawn(move || {
@@ -100,13 +220,12 @@ pub(crate) fn start(config: &WebConfig, status: LocalStatus) -> io::Result<threa
                             continue;
                         }
                         let status = status.clone();
-                        let password = password.clone();
-                        let sessions = sessions.clone();
+                        let state = state.clone();
                         let active_for_handler = active.clone();
                         if let Err(error) = thread::Builder::new()
                             .name("snusnu-web-request".to_owned())
                             .spawn(move || {
-                                if let Err(error) = handle_connection(stream, &password, &sessions, &status) {
+                                if let Err(error) = handle_connection(stream, &state, &status) {
                                     tracing::debug!(peer = %peer, error = %error, "local web request failed");
                                 }
                                 active_for_handler.fetch_sub(1, Ordering::Relaxed);
@@ -131,17 +250,31 @@ pub(crate) fn start(config: &WebConfig, status: LocalStatus) -> io::Result<threa
         })
 }
 
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "local web request deadline expired",
+        ))
+    } else {
+        Ok(left)
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
-    password: &str,
-    sessions: &Mutex<Sessions>,
+    state: &WebState,
     status: &LocalStatus,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let request = match read_request(&mut stream) {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
+    let result = read_request(&mut stream, deadline);
+    // Responses are small; allow a short write even after a slow request.
+    stream.set_write_timeout(Some(remaining(deadline).unwrap_or(Duration::from_secs(1))))?;
+    let request = match result {
         Ok(Some(request)) => request,
         Ok(None) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
         Err(error) => {
             response(
                 &mut stream,
@@ -153,6 +286,22 @@ fn handle_connection(
             return Err(error);
         }
     };
+    if !request
+        .host
+        .as_deref()
+        .is_some_and(|host| state.hosts.allows(host))
+    {
+        debug_limited!(host = ?request.host, "local web request with unrecognised Host refused");
+        return response(
+            &mut stream,
+            "421 Misdirected Request",
+            "text/plain; charset=utf-8",
+            b"Unrecognised Host header",
+            &[],
+        );
+    }
+    let password: &str = &state.password;
+    let sessions = &state.sessions;
     let auth_required = !password.is_empty();
     let authorized = !auth_required
         || sessions
@@ -201,6 +350,23 @@ fn handle_connection(
             LOGIN.as_bytes(),
             &[],
         ),
+        ("POST", "/login")
+            if auth_required
+                && !state
+                    .throttle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .allows(Instant::now()) =>
+        {
+            warn_limited!("local web sign-in refused: too many failed attempts");
+            response(
+                &mut stream,
+                "429 Too Many Requests",
+                "text/plain; charset=utf-8",
+                b"Too many failed sign-in attempts; try again later",
+                &[("Retry-After", LOGIN_FAILURE_WINDOW.as_secs().to_string())],
+            )
+        }
         ("POST", "/login") if auth_required => {
             let entered = form_password(&request.body).unwrap_or_default();
             if constant_time_eq(entered.as_bytes(), password.as_bytes()) {
@@ -216,7 +382,12 @@ fn handle_connection(
                     )),
                 )
             } else {
-                tracing::warn!("local web sign-in rejected");
+                state
+                    .throttle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record_failure(Instant::now());
+                warn_limited!("local web sign-in rejected");
                 thread::sleep(Duration::from_millis(200));
                 redirect(&mut stream, "/login?error=1", None)
             }
@@ -376,7 +547,7 @@ fn url_decode(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> io::Result<Option<Request>> {
     let mut bytes = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -386,7 +557,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         if bytes.len() >= MAX_HEADER {
             return Err(invalid("request headers too large"));
         }
-        let count = stream.read(&mut chunk)?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let count = read_before(stream, &mut chunk)?;
         if count == 0 {
             if bytes.is_empty() {
                 return Ok(None);
@@ -418,6 +590,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         return Err(invalid("invalid request line"));
     }
     let mut cookie = None;
+    let mut host = None;
     let mut content_length = None;
     for line in lines {
         let (name, value) = line
@@ -427,6 +600,10 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         let value = value.trim();
         if name.eq_ignore_ascii_case("Cookie") {
             cookie = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("Host") {
+            if host.replace(value.to_owned()).is_some() {
+                return Err(invalid("duplicate Host"));
+            }
         } else if name.eq_ignore_ascii_case("Content-Length") {
             if content_length.is_some() {
                 return Err(invalid("duplicate Content-Length"));
@@ -450,7 +627,8 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     }
     while body.len() < length {
         let limit = chunk.len().min(length - body.len());
-        let count = stream.read(&mut chunk[..limit])?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let count = read_before(stream, &mut chunk[..limit])?;
         if count == 0 {
             return Err(invalid("incomplete request body"));
         }
@@ -459,9 +637,27 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     Ok(Some(Request {
         method: method.to_owned(),
         path: path.to_owned(),
+        host,
         cookie,
         body,
     }))
+}
+
+/// A socket read timeout is reported as the request deadline expiring.
+fn read_before(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+    stream.read(buffer).map_err(|error| {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local web request deadline expired",
+            )
+        } else {
+            error
+        }
+    })
 }
 
 fn response(
@@ -546,12 +742,19 @@ mod tests {
 
     use std::net::Shutdown;
 
-    fn exchange(request: &str, sessions: &Mutex<Sessions>, status: &LocalStatus) -> String {
+    fn test_state() -> WebState {
+        WebState::new(
+            "test secret",
+            HostPolicy::new("127.0.0.1".parse().unwrap(), &["router.lan".to_owned()]),
+        )
+    }
+
+    fn exchange(request: &str, state: &WebState, status: &LocalStatus) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         thread::scope(|scope| {
-            let worker = scope.spawn(|| handle_connection(server, "test secret", sessions, status));
+            let worker = scope.spawn(|| handle_connection(server, state, status));
             client.write_all(request.as_bytes()).unwrap();
             client.shutdown(Shutdown::Write).unwrap();
             let mut reply = String::new();
@@ -586,7 +789,7 @@ mod tests {
     #[test]
     fn status_requires_password_cookie_and_login_issues_one() {
         let status = LocalStatus::new();
-        let sessions = Mutex::new(Sessions::default());
+        let sessions = test_state();
         let denied = exchange(
             "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
             &sessions,
@@ -630,5 +833,107 @@ mod tests {
         assert!(route_query("/api/routes?page=0").is_none());
         assert!(route_query("/api/routes?per_page=101").is_none());
         assert!(route_query("/api/routes?q=%zz").is_none());
+    }
+
+    #[test]
+    fn host_header_must_name_this_router() {
+        let policy = HostPolicy::new("127.0.0.1".parse().unwrap(), &["Router.LAN.".to_owned()]);
+        for host in [
+            "localhost",
+            "localhost:8082",
+            "LOCALHOST.",
+            "ui.localhost",
+            "127.0.0.1:8082",
+            "[::1]:8082",
+            "router.lan",
+            "router.lan:8082",
+        ] {
+            assert!(policy.allows(host), "{host}");
+        }
+        for host in [
+            "attacker.example",
+            "attacker.example:8082",
+            "192.0.2.10",
+            "localhost.attacker.example",
+            "",
+            "router.lan:port",
+            "[::1",
+        ] {
+            assert!(!policy.allows(host), "{host}");
+        }
+        let any = HostPolicy::new("0.0.0.0".parse().unwrap(), &[]);
+        assert!(any.allows("192.0.2.10:8082"));
+        assert!(!any.allows("rebind.attacker.example"));
+
+        let status = LocalStatus::new();
+        let state = test_state();
+        let refused = exchange(
+            "GET /healthz HTTP/1.1\r\nHost: rebind.attacker.example\r\n\r\n",
+            &state,
+            &status,
+        );
+        assert!(refused.starts_with("HTTP/1.1 421 Misdirected Request\r\n"));
+        let missing = exchange("GET /healthz HTTP/1.1\r\n\r\n", &state, &status);
+        assert!(missing.starts_with("HTTP/1.1 421 Misdirected Request\r\n"));
+        let accepted = exchange(
+            "GET /healthz HTTP/1.1\r\nHost: router.lan:8082\r\n\r\n",
+            &state,
+            &status,
+        );
+        assert!(accepted.starts_with("HTTP/1.1 200 OK\r\n"));
+    }
+
+    #[test]
+    fn failed_sign_ins_are_limited_globally() {
+        let mut throttle = LoginThrottle::default();
+        let start = Instant::now();
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            assert!(throttle.allows(start));
+            throttle.record_failure(start);
+        }
+        assert!(!throttle.allows(start + Duration::from_secs(59)));
+        assert!(throttle.allows(start + LOGIN_FAILURE_WINDOW));
+
+        let status = LocalStatus::new();
+        let state = test_state();
+        let attempt = |password: &str| {
+            let body = format!("password={password}");
+            exchange(
+                &format!(
+                    "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+                &state,
+                &status,
+            )
+        };
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            assert!(attempt("wrong").starts_with("HTTP/1.1 303 See Other\r\n"));
+        }
+        // Even the right password is refused until the window moves on.
+        assert!(attempt("test+secret").starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+    }
+
+    #[test]
+    fn slow_request_is_bounded_by_one_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        let trickle = thread::spawn(move || {
+            // One byte every 50 ms never trips a per-read timeout.
+            for byte in b"GET / HTTP/1.1\r\nHost: localhost\r\n" {
+                if client.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let error = read_request(&mut server, deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(server);
+        trickle.join().unwrap();
     }
 }

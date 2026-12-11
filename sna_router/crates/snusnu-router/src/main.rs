@@ -9,6 +9,11 @@ use std::{
 };
 use tracing_subscriber::{fmt::time::UtcTime, EnvFilter};
 
+// Declared first so its rate-limited logging macros reach every module.
+#[macro_use]
+#[allow(unused_macros)]
+mod log_limit;
+
 #[cfg(target_os = "linux")]
 mod anynet_port;
 #[cfg(target_os = "linux")]
@@ -49,6 +54,8 @@ mod auto_local_converter;
 mod auto_local_dispatch;
 #[cfg(target_os = "linux")]
 mod auto_runtime;
+#[cfg(target_os = "linux")]
+mod backoff;
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]

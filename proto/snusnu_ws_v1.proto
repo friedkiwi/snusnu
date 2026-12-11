@@ -7,6 +7,8 @@ option go_package = "github.com/friedkiwi/snusnu/concentrator/internal/wire/rout
 import "snusnu_routes_v1.proto";
 
 // One encoded Envelope is one binary WebSocket message. No extra length prefix.
+// A receiver ignores an envelope whose body it does not know (an empty oneof
+// after decoding) so that later versions can add message types.
 message WsEnvelope {
   oneof body {
     RouterWelcome welcome = 1;                // Go -> Rust, first message.
@@ -35,7 +37,7 @@ message RouterIdentityUpdate {
 message OpenRequest {
   uint64 request_id = 1;
   RouteReference target = 2;
-  uint64 receive_allowance_bytes = 3; // Initial total data bytes peer may send.
+  uint64 receive_allowance_bytes = 3; // Initial total data bytes peer may send; 1..max_circuit_window_bytes.
   RouteReference source_route = 4; // Required for snusnu.v2; live LU owned by sender.
   CircuitProfile profile = 5; // Unspecified retains the existing native DLC/PIU profile.
 }
@@ -93,7 +95,7 @@ message CircuitEvent {
   oneof event {
     DlcType1 type1 = 2;
     LinkReady link_ready = 3;
-    bytes sna_information = 4; // LLC2 I information field; may need SNA reassembly.
+    bytes sna_information = 4; // LLC2 I information field, 1..16384 bytes; may need SNA reassembly.
     SessionEvent session_event = 5; // Complete reduced SNF/RH/RU session event.
   }
 }
@@ -134,7 +136,7 @@ message DlcType1 {
   bool poll_final = 3;
   uint32 dsap = 4; // Even base SAP; validate 2..254.
   uint32 ssap = 5; // Even base SAP; response bit is separate.
-  bytes information = 6; // Excludes MAC, 802.3 length, LLC header and padding.
+  bytes information = 6; // At most 16384 bytes. Excludes MAC, 802.3 length, LLC header and padding.
 }
 
 enum Type1Kind {
@@ -145,14 +147,20 @@ enum Type1Kind {
 
 message LinkReady {}
 
-// Absolute total number of sna_information bytes allowed in this direction
-// since circuit creation. A grant must increase; it cannot revoke sent credit.
+// Absolute total number of data bytes allowed in this direction since circuit
+// creation. A grant must strictly increase and cannot revoke sent credit.
+// There is no lifetime cap: the grant may exceed the bytes already sent by at
+// most RouterWelcome.max_circuit_window_bytes.
 message CircuitCredit {
   bytes circuit_id = 1;
   uint64 allowance_bytes = 2;
 }
 
-// Orderly end after earlier events in this direction are delivered.
+// Full, orderly close of the whole circuit in both directions. Events the
+// sender sent earlier are delivered first; afterwards neither side may send
+// any message for this circuit ID. Go keeps closed IDs for 60 seconds and
+// ignores late messages for them; a late message for an ID it no longer
+// knows is also ignored, not treated as a protocol violation.
 message CircuitClose {
   bytes circuit_id = 1;
 }
@@ -170,4 +178,6 @@ enum ResetReason {
   RESET_REASON_ROUTE_GONE = 3;
   RESET_REASON_CREDIT = 4;
   RESET_REASON_PROTOCOL = 5;
+  RESET_REASON_QUEUE = 6; // A per-circuit queue or control budget overflowed.
+  RESET_REASON_IDLE = 7; // No event or credit in either direction for the idle timeout.
 }

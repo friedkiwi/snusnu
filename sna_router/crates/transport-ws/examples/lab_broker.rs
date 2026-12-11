@@ -321,6 +321,8 @@ fn main() -> io::Result<()> {
                         max_circuits: 1,
                         display_name: format!("V4R4 lab {}", if side == 0 { "A" } else { "B" }),
                         allowed_netid: "SOLNET".into(),
+                        max_information_bytes: 16384,
+                        max_circuit_window_bytes: 262144,
                         software_update_available: None,
                     }),
                 )?;

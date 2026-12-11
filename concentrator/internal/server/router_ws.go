@@ -3,26 +3,24 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
-
-const maxWSMessage = 64 * 1024
-const maxWSCircuits = 64
-const wsPingInterval = 5 * time.Second
-const wsReadTimeout = 15 * time.Second
-const wsWriteTimeout = 10 * time.Second
 
 // Policy mutations refresh immediately. This slower poll covers expiry and
 // changes made outside the application.
@@ -34,12 +32,30 @@ type outboundMessage struct {
 	circuitRef     *wsCircuit
 	routeOrigin    string
 	bindingOrigins []string
-	cost           int
+	// bindingRevision is nonzero for a ManagedCpBindingSnapshot part. If the
+	// writer drops one part, it drops the rest of that revision too.
+	bindingRevision uint64
+	cost            int // credited data bytes
+	control         int // uncredited circuit control bytes
 }
+
+// controlUsage is one circuit's uncredited control messages in a queue.
+type controlUsage struct{ messages, bytes int }
+
+// sendResult says why a message was not queued.
+type sendResult int
+
+const (
+	sendOK sendResult = iota
+	sendGone
+	sendCircuitFull
+	sendConnectionFull
+	sendOversize
+)
+
 type routerSession struct {
 	mu                             sync.Mutex
 	local                          bool
-	localInbox                     chan localDelivery
 	router                         store.Router
 	token, epoch, ip, allowedNetID string
 	subprotocol                    string
@@ -48,9 +64,23 @@ type routerSession struct {
 	out                            *dynamicQueue[outboundMessage]
 	snapshot                       *wire.RouteSnapshot
 	sent                           map[string]routeVersion
-	binding                        *wire.ManagedCpBindingSnapshot
+	bindings                       []*wire.ManagedCpBinding // last complete set sent
+	bindingsSent                   bool
 	bindingRevision                uint64
+	droppedBindingRevision         uint64 // writer goroutine only
 	queued                         map[string]int
+	queuedCount                    map[string]int
+	queuedControl                  map[string]controlUsage
+	publishMu                      sync.Mutex // serializes applying snapshots
+	publishPending                 *wire.RouteSnapshot
+	publishRevision                uint64
+	nextPublishAt                  time.Time
+	ignoredAt                      time.Time
+	ignoredCount                   int
+	closeCode                      int
+	closeReason                    string
+	closeSent                      atomic.Bool
+	pendingIn                      atomic.Int32 // opens awaiting this target's decision
 	pendingRequests                map[uint64]struct{}
 	history                        map[uint64]routeSignature
 	rateWindow                     time.Time
@@ -84,6 +114,9 @@ type routerHub struct {
 	blockDenials    sync.Map // owner pair -> temporary denial while policy catches up
 	revocationMu    sync.Mutex
 	revokedRouters  sync.Map // router ID -> temporary denial while policy catches up
+	pairs           pairCounter
+	oversized       atomic.Uint64
+	ignoredBodies   atomic.Uint64
 	reconcileMu     sync.Mutex
 	clients         sync.Map // router ID -> *routerSession
 	circuits        sync.Map // circuit UUID -> *wsCircuit
@@ -165,10 +198,14 @@ func (a *App) routerWebSocket(w http.ResponseWriter, r *http.Request) {
 	host := a.clientIP(r)
 	epoch, err := a.DB.BeginRouterEpoch(r.Context(), router.ID, host)
 	if err != nil {
-		conn.Close()
+		if errors.Is(err, store.ErrPaused) {
+			closeConnWith(conn, closePaused, "router paused")
+		} else {
+			closeConnWith(conn, closeInternalError, "connection epoch unavailable")
+		}
 		return
 	}
-	c := &routerSession{router: router, token: parts[1], epoch: epoch, ip: host, allowedNetID: owner.NetID, subprotocol: conn.Subprotocol(), softwareName: software.name, softwareVersion: software.version, conn: conn, out: newDynamicQueue[outboundMessage](4096, 32<<20, func(x outboundMessage) int { return len(x.data) }), sent: map[string]routeVersion{}, queued: map[string]int{}, history: map[uint64]routeSignature{}, connectedAt: time.Now(), done: make(chan struct{})}
+	c := &routerSession{router: router, token: parts[1], epoch: epoch, ip: host, allowedNetID: owner.NetID, subprotocol: conn.Subprotocol(), softwareName: software.name, softwareVersion: software.version, conn: conn, out: newDynamicQueue[outboundMessage](maxQueuedMessages, maxQueuedBytes, func(x outboundMessage) int { return len(x.data) }), sent: map[string]routeVersion{}, queued: map[string]int{}, history: map[uint64]routeSignature{}, connectedAt: time.Now(), done: make(chan struct{})}
 	h := a.hub
 	h.revocationMu.Lock()
 	_, policyErr := h.loadPolicy(r.Context())
@@ -190,7 +227,16 @@ func (a *App) routerWebSocket(w http.ResponseWriter, r *http.Request) {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = a.DB.EndRouterEpoch(cleanupCtx, router.ID, epoch)
 		cancel()
-		conn.Close()
+		switch {
+		case policyErr != nil:
+			closeConnWith(conn, closeInternalError, "router policy unavailable")
+		case value.paused:
+			closeConnWith(conn, closePaused, "router paused")
+		case value.ownerID == router.OwnerID && value.epoch != "" && value.epoch != epoch:
+			closeConnWith(conn, closeReplaced, "replaced by a newer connection")
+		default:
+			closeConnWith(conn, closeAuthRevoked, "router credential not authorized")
+		}
 		return
 	}
 	h.lifecycleMu.Lock()
@@ -200,7 +246,7 @@ func (a *App) routerWebSocket(w http.ResponseWriter, r *http.Request) {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = a.DB.EndRouterEpoch(cleanupCtx, router.ID, epoch)
 		cancel()
-		conn.Close()
+		closeConnWith(conn, closeServerDraining, "service is draining")
 		return
 	}
 	h.sessionWG.Add(1)
@@ -209,9 +255,11 @@ func (a *App) routerWebSocket(w http.ResponseWriter, r *http.Request) {
 	previous, loaded := h.clients.Swap(router.ID, c)
 	h.revocationMu.Unlock()
 	if loaded {
-		h.remove(previous.(*routerSession))
+		old := previous.(*routerSession)
+		old.setClose(closeReplaced, "replaced by a newer connection")
+		h.remove(old)
 	}
-	welcome := &wire.RouterWelcome{RouterId: uuidBytes(router.ID), ConnectionEpoch: uuidBytes(epoch), MaxMessageBytes: maxWSMessage, MaxCircuits: maxWSCircuits, DisplayName: router.DisplayName, AllowedNetid: owner.NetID}
+	welcome := &wire.RouterWelcome{RouterId: uuidBytes(router.ID), ConnectionEpoch: uuidBytes(epoch), MaxMessageBytes: maxWSMessage, MaxCircuits: maxWSCircuits, DisplayName: router.DisplayName, AllowedNetid: owner.NetID, MaxInformationBytes: maxInformationBytes, MaxCircuitWindowBytes: maxCircuitWindow}
 	if software.updateVersion != "" {
 		welcome.SoftwareUpdateAvailable = &wire.SoftwareUpdateAvailable{LatestVersion: software.updateVersion}
 	}
@@ -282,23 +330,22 @@ func (h *routerHub) write(c *routerSession) {
 				return
 			}
 			c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-			if !h.outboundAllowed(c, msg) {
-				if msg.cost > 0 {
-					c.mu.Lock()
-					c.queued[msg.circuit] -= msg.cost
-					c.mu.Unlock()
-				}
-				continue
-			}
-			if err := c.conn.WriteMessage(websocket.BinaryMessage, msg.data); err != nil {
-				h.detach(c)
-				return
-			}
-			if msg.cost > 0 {
+			allowed := !(msg.bindingRevision != 0 && msg.bindingRevision == c.droppedBindingRevision) && h.outboundAllowed(c, msg)
+			if !allowed && msg.bindingRevision != 0 {
+				// Never deliver the rest of a revision that lost a part;
+				// the next refresh sends a complete set again.
+				c.droppedBindingRevision = msg.bindingRevision
 				c.mu.Lock()
-				c.queued[msg.circuit] -= msg.cost
+				c.bindingsSent = false
 				c.mu.Unlock()
 			}
+			if allowed {
+				if err := c.conn.WriteMessage(websocket.BinaryMessage, msg.data); err != nil {
+					h.detach(c)
+					return
+				}
+			}
+			c.releaseQueued(msg)
 		case <-ticker.C:
 			c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
@@ -319,22 +366,126 @@ func (h *routerHub) read(c *routerSession) {
 			return
 		}
 		if kind != websocket.BinaryMessage {
+			h.endSession(c, protocolError("non-binary WebSocket message"))
 			return
 		}
 		var envelope wire.WsEnvelope
 		if err := proto.Unmarshal(payload, &envelope); err != nil {
+			h.endSession(c, protocolError("undecodable envelope"))
 			return
 		}
 		if !h.isCurrent(c) {
+			c.setClose(h.policyCloseCode(c), "connection no longer current")
 			return
 		}
-		err = h.handle(c, &envelope)
-		if err != nil {
-			log.Printf("router %s (%s %s) protocol: %v", c.router.ID, c.softwareName, c.softwareVersion, err)
-			h.a.enqueueRouterLog(store.LogEntry{RouterID: c.router.ID, Direction: "system", Level: "error", EventType: "protocol", SourceIP: c.ip, Summary: err.Error()})
+		if err = h.handle(c, &envelope); err != nil {
+			h.endSession(c, err)
 			return
 		}
 	}
+}
+
+// endSession logs why the hub ends a router connection and records the
+// WebSocket close code that remove sends.
+func (h *routerHub) endSession(c *routerSession, err error) {
+	code := closeProtocolViolation
+	var se *sessionError
+	switch {
+	case errors.As(err, &se):
+		code = se.code
+	case errors.Is(err, store.ErrStaleEpoch):
+		code = closeStaleEpoch
+	}
+	log.Printf("router %s (%s %s) closed with %d: %v", c.router.ID, c.softwareName, c.softwareVersion, code, err)
+	h.a.enqueueRouterLog(store.LogEntry{RouterID: c.router.ID, Direction: "system", Level: "error", EventType: "protocol", SourceIP: c.ip, Summary: err.Error()})
+	c.setClose(code, err.Error())
+}
+
+// setClose records the first close code for this connection.
+func (c *routerSession) setClose(code int, reason string) {
+	c.mu.Lock()
+	if c.closeCode == 0 {
+		c.closeCode, c.closeReason = code, reason
+	}
+	c.mu.Unlock()
+}
+
+// closeWith sends a WebSocket close frame once and closes the connection.
+// It is safe to call concurrently with the reader and writer.
+func (c *routerSession) closeWith(code int, reason string) {
+	c.setClose(code, reason)
+	if c.conn == nil {
+		return
+	}
+	c.mu.Lock()
+	code, reason = c.closeCode, c.closeReason
+	c.mu.Unlock()
+	if code != 0 && c.closeSent.CompareAndSwap(false, true) {
+		_ = c.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncateCloseReason(reason)), time.Now().Add(time.Second))
+	}
+	_ = c.conn.Close()
+}
+
+func closeConnWith(conn *websocket.Conn, code int, reason string) {
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncateCloseReason(reason)), time.Now().Add(time.Second))
+	_ = conn.Close()
+}
+
+// truncateCloseReason keeps a close reason within the 123-byte frame limit.
+func truncateCloseReason(reason string) string {
+	if len(reason) <= 120 {
+		return reason
+	}
+	reason = reason[:120]
+	for len(reason) > 0 && !utf8.ValidString(reason) {
+		reason = reason[:len(reason)-1]
+	}
+	return reason
+}
+
+// policyCloseCode explains why policy no longer accepts a connection.
+func (h *routerHub) policyCloseCode(c *routerSession) int {
+	if c == nil || c.local {
+		return closeAuthRevoked
+	}
+	if h.draining.Load() {
+		return closeServerDraining
+	}
+	if current := h.session(c.router.ID); current != nil && current != c {
+		return closeReplaced
+	}
+	policy := h.policy.Load()
+	if policy == nil {
+		return closeStaleEpoch
+	}
+	value, ok := policy.routers[c.router.ID]
+	if !ok || value.ownerID != c.router.OwnerID || value.netID != c.allowedNetID {
+		return closeAuthRevoked
+	}
+	if value.paused {
+		return closePaused
+	}
+	if _, ok := value.credentials[store.Hash(c.token)]; !ok {
+		return closeAuthRevoked
+	}
+	// Epoch ended or LLC-facing setting changed: reconnecting fixes it.
+	return closeStaleEpoch
+}
+
+// ignored logs a benign late or unknown message at most every ten seconds
+// per connection.
+func (h *routerHub) ignored(c *routerSession, what string) {
+	now := time.Now()
+	c.mu.Lock()
+	c.ignoredCount++
+	if now.Sub(c.ignoredAt) < 10*time.Second {
+		c.mu.Unlock()
+		return
+	}
+	count := c.ignoredCount
+	c.ignoredAt, c.ignoredCount = now, 0
+	c.mu.Unlock()
+	log.Printf("router %s (%s %s): ignored %d late or unknown message(s), latest: %s", c.router.ID, c.softwareName, c.softwareVersion, count, what)
 }
 func (h *routerHub) detach(c *routerSession) {
 	if h.clients.CompareAndDelete(c.router.ID, c) {
@@ -366,108 +517,129 @@ func (h *routerHub) remove(c *routerSession) {
 		circuit.mu.Unlock()
 		return true
 	})
-	_ = c.conn.Close()
+	c.closeWith(0, "")
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = h.a.DB.EndRouterEpoch(cleanupCtx, c.router.ID, c.epoch)
 	cancel()
 }
 func (h *routerHub) send(c *routerSession, e *wire.WsEnvelope, circuit string, cost int) bool {
+	return h.enqueue(c, e, circuit, cost) == sendOK
+}
+
+// enqueue queues one message for a router or local service. A message with
+// a circuit ID and no cost is uncredited circuit control and uses that
+// circuit's control budget; credited data uses its data queue. Lifecycle
+// messages carry no circuit ID and are bounded by the circuit count.
+func (h *routerHub) enqueue(c *routerSession, e *wire.WsEnvelope, circuit string, cost int) sendResult {
 	if c == nil || !h.isCurrent(c) || c.closed.Load() {
-		return false
+		return sendGone
 	}
 	if c.local {
-		var idBytes []byte
-		var result *wire.OpenResult
-		switch body := e.Body.(type) {
-		case *wire.WsEnvelope_OpenResult:
-			result = body.OpenResult
-		case *wire.WsEnvelope_IncomingOpen:
-			idBytes = body.IncomingOpen.CircuitId
-		case *wire.WsEnvelope_OpenReady:
-			idBytes = body.OpenReady.CircuitId
-		case *wire.WsEnvelope_CircuitEvent:
-			idBytes = body.CircuitEvent.CircuitId
-		case *wire.WsEnvelope_CircuitCredit:
-			idBytes = body.CircuitCredit.CircuitId
-		case *wire.WsEnvelope_CircuitClose:
-			idBytes = body.CircuitClose.CircuitId
-		case *wire.WsEnvelope_CircuitReset:
-			idBytes = body.CircuitReset.CircuitId
-		default:
-			return false
-		}
-		peer := LocalPeer{}
-		if result != nil {
-			if h.localServices == nil {
-				return false
-			}
-			if _, ok := h.localServices.pendingRoute(result.RequestId); !ok {
-				return false
-			}
-			if result.Accepted {
-				idBytes = result.CircuitId
-			}
-		}
-		if len(idBytes) != 0 {
-			id, ok := uuidString(idBytes)
-			if !ok {
-				return false
-			}
-			value, ok := h.circuits.Load(id)
-			if !ok {
-				return false
-			}
-			circuit := value.(*wsCircuit)
-			peer = circuit.sourcePeer
-			if circuit.source == c {
-				peer = circuit.targetPeer
-			}
-		}
-		select {
-		case c.localInbox <- localDelivery{Envelope: proto.Clone(e).(*wire.WsEnvelope), Peer: peer}:
-			return true
-		default:
-			return false
-		}
+		return h.enqueueLocal(c, e)
 	}
 	data, err := proto.Marshal(e)
-	if err != nil || len(data) > maxWSMessage {
-		return false
+	if err != nil {
+		return sendGone
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed.Load() || cost > 0 && c.queued[circuit]+cost > 64*1024 {
-		return false
+	if len(data) > maxWSMessage {
+		h.oversized.Add(1)
+		log.Printf("router %s: refusing %T of %d bytes over the %d-byte message limit", c.router.ID, e.Body, len(data), maxWSMessage)
+		if testing.Testing() {
+			panic(fmt.Sprintf("oversized %T message: %d bytes", e.Body, len(data)))
+		}
+		return sendOversize
 	}
 	msg := outboundMessage{data: data, circuit: circuit, cost: cost}
 	if circuit != "" {
 		value, ok := h.circuits.Load(circuit)
 		if !ok {
-			return false
+			return sendGone
 		}
 		msg.circuitRef = value.(*wsCircuit)
+		if cost == 0 {
+			msg.control = len(data)
+		}
 	}
 	if route := e.GetOriginRoutes(); route != nil {
 		msg.routeOrigin, _ = uuidString(route.RouterId)
 	}
 	if bindings := e.GetManagedCpBindings(); bindings != nil {
+		msg.bindingRevision = bindings.Revision
 		for _, binding := range bindings.Bindings {
 			for _, candidate := range binding.Candidates {
 				origin, ok := uuidString(candidate.RouterId)
 				if !ok {
-					return false
+					return sendGone
 				}
 				msg.bindingOrigins = append(msg.bindingOrigins, origin)
 			}
 		}
 	}
-	if c.out.push(msg) {
-		c.queued[circuit] += cost
-		return true
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return sendGone
 	}
-	// A peer exceeding the explicit dynamic queue limits is unhealthy.
-	go c.conn.Close()
-	return false
+	if circuit != "" {
+		if c.queued == nil {
+			c.queued = make(map[string]int)
+		}
+		if c.queuedControl == nil {
+			c.queuedControl = make(map[string]controlUsage)
+		}
+		if c.queuedCount == nil {
+			c.queuedCount = make(map[string]int)
+		}
+		usage := c.queuedControl[circuit]
+		if cost > 0 && (c.queued[circuit]+cost > maxCircuitWindow || c.queuedCount[circuit]+1 > maxCircuitDataMessages) ||
+			msg.control > 0 && (usage.messages+1 > maxCircuitControlMessages || usage.bytes+msg.control > maxCircuitControlBytes) {
+			return sendCircuitFull
+		}
+	}
+	if !c.out.push(msg) {
+		// Per-circuit budgets keep a healthy peer below the connection
+		// limits, so reaching them means the peer stopped reading.
+		log.Printf("router %s outbound queue full; closing connection", c.router.ID)
+		go c.closeWith(closeTooSlow, "outbound queue full")
+		return sendConnectionFull
+	}
+	if circuit != "" {
+		if cost > 0 {
+			c.queued[circuit] += cost
+			c.queuedCount[circuit]++
+		}
+		if msg.control > 0 {
+			usage := c.queuedControl[circuit]
+			c.queuedControl[circuit] = controlUsage{messages: usage.messages + 1, bytes: usage.bytes + msg.control}
+		}
+	}
+	return sendOK
+}
+
+// releaseQueued returns a written or dropped message's circuit budget.
+func (c *routerSession) releaseQueued(msg outboundMessage) {
+	if msg.circuit == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if msg.cost > 0 {
+		c.queued[msg.circuit] -= msg.cost
+		if c.queuedCount[msg.circuit]--; c.queuedCount[msg.circuit] <= 0 {
+			delete(c.queued, msg.circuit)
+			delete(c.queuedCount, msg.circuit)
+		}
+	}
+	if msg.control > 0 {
+		usage := c.queuedControl[msg.circuit]
+		usage.messages--
+		usage.bytes -= msg.control
+		if usage.messages <= 0 {
+			delete(c.queuedControl, msg.circuit)
+		} else {
+			c.queuedControl[msg.circuit] = usage
+		}
+	}
 }
 
 // Drop queued data and advertisements if a block arrived after enqueue.
@@ -705,6 +877,7 @@ func (h *routerHub) refreshLocked() {
 	sessions := h.sessions()
 	for _, c := range sessions {
 		if !h.current(c) && h.clients.CompareAndDelete(c.router.ID, c) {
+			c.setClose(h.policyCloseCode(c), "router policy changed")
 			h.remove(c)
 		}
 	}
@@ -759,25 +932,29 @@ func (h *routerHub) refreshLocked() {
 	})
 }
 
+// refreshBindings sends an LLC-facing recipient the managed CP bindings it
+// can use: those of other owners that currently have a live route origin the
+// recipient may reach, and the concentrator's own SNUSNU.SVC. A snapshot
+// larger than one message is split into ordered parts; the last part has
+// complete set.
 func (h *routerHub) refreshBindings(c *routerSession, origins map[string]publishedRoutes, policy *routerPolicySnapshot) {
-	c.mu.Lock()
-	revision := c.bindingRevision + 1
-	c.mu.Unlock()
 	if policy == nil {
 		return
 	}
 	// Index CP exports once for this recipient instead of scanning every route
 	// for every managed address.
 	candidates := make(map[string][]*wire.RouteReference)
+	liveOwners := make(map[string]bool)
 	for originID, origin := range origins {
 		originPolicy, ok := policy.routers[originID]
 		if origin.session != nil && origin.session.local {
 			originPolicy = liveRouterPolicy{ownerID: serviceOwnerID}
 			ok = true
 		}
-		if !ok || !h.allowed(c, origin.session) {
+		if !ok || origin.snapshot == nil || originPolicy.ownerID == c.router.OwnerID || !h.allowed(c, origin.session) || h.ownersBlocked(policy, c.router.OwnerID, originPolicy.ownerID) {
 			continue
 		}
+		liveOwners[originPolicy.ownerID] = true
 		for _, route := range origin.snapshot.Routes {
 			if cp := route.GetControlPoint(); cp != nil {
 				key := originPolicy.ownerID + "\x00" + cp.Netid + "\x00" + cp.Name
@@ -791,53 +968,95 @@ func (h *routerHub) refreshBindings(c *routerSession, origins map[string]publish
 			id: serviceRouterID, ownerID: serviceOwnerID, netID: "SNUSNU", cpName: "SVC", suffix: serviceMACSuffix,
 		})
 	}
-	bindings := make([]*wire.ManagedCpBinding, 0, len(addresses))
+	var bindings []*wire.ManagedCpBinding
 	for _, address := range addresses {
-		if address.ownerID == c.router.OwnerID {
-			continue
-		}
-		if _, blocked := policy.blocks[ownerPair(c.router.OwnerID, address.ownerID)]; blocked {
-			continue
-		}
-		eligible := address.ownerID == serviceOwnerID && h.local != nil
-		for _, router := range policy.routers {
-			if router.ownerID == address.ownerID && !router.paused && router.netID == address.netID {
-				eligible = true
-				break
-			}
-		}
-		if !eligible {
+		if !liveOwners[address.ownerID] {
 			continue
 		}
 		refs := candidates[address.ownerID+"\x00"+address.netID+"\x00"+address.cpName]
 		sort.Slice(refs, func(i, j int) bool {
 			return string(refs[i].RouterId) < string(refs[j].RouterId) || string(refs[i].RouterId) == string(refs[j].RouterId) && refs[i].RouteId < refs[j].RouteId
 		})
+		if len(refs) > maxBindingCandidates {
+			refs = refs[:maxBindingCandidates]
+		}
 		mac := store.ManagedCP{Suffix: address.suffix}.MACBytes()
 		bindings = append(bindings, &wire.ManagedCpBinding{AddressId: uuidBytes(address.id), ControlPoint: &wire.SnaName{Netid: address.netID, Name: address.cpName}, VirtualMac: mac[:], Candidates: refs})
 	}
-	next := &wire.ManagedCpBindingSnapshot{SchemaVersion: 1, RecipientEpoch: uuidBytes(c.epoch), Revision: revision, Bindings: bindings}
 	c.mu.Lock()
-	if c.binding != nil {
-		prior := proto.Clone(c.binding).(*wire.ManagedCpBindingSnapshot)
-		prior.Revision = next.Revision
-		if proto.Equal(prior, next) {
+	if c.bindingsSent && bindingSetsEqual(c.bindings, bindings) {
+		c.mu.Unlock()
+		return
+	}
+	revision := c.bindingRevision + 1
+	c.bindingRevision = revision
+	c.mu.Unlock()
+	h.a.debugSNA("managed_cp_bindings router=%s revision=%d bindings=%+v", c.router.ID, revision, bindings)
+	parts := bindingParts(uuidBytes(c.epoch), revision, bindings)
+	for _, part := range parts {
+		if !h.send(c, &wire.WsEnvelope{Body: &wire.WsEnvelope_ManagedCpBindings{ManagedCpBindings: part}}, "", 0) {
+			c.mu.Lock()
+			c.bindingsSent = false
 			c.mu.Unlock()
 			return
 		}
 	}
-	c.mu.Unlock()
-	h.a.debugSNA("managed_cp_bindings router=%s revision=%d bindings=%+v", c.router.ID, revision, bindings)
-	if h.send(c, &wire.WsEnvelope{Body: &wire.WsEnvelope_ManagedCpBindings{ManagedCpBindings: next}}, "", 0) {
-		c.mu.Lock()
-		c.binding = next
-		c.bindingRevision = revision
-		c.mu.Unlock()
+	c.mu.Lock()
+	if c.bindingRevision == revision {
+		c.bindings, c.bindingsSent = bindings, true
 	}
+	c.mu.Unlock()
 }
+
+// ownersBlocked includes block denials still waiting for a policy reload.
+func (h *routerHub) ownersBlocked(policy *routerPolicySnapshot, a, b string) bool {
+	pair := ownerPair(a, b)
+	if _, blocked := policy.blocks[pair]; blocked {
+		return true
+	}
+	_, denied := h.blockDenials.Load(pair)
+	return denied
+}
+
+func bindingSetsEqual(a, b []*wire.ManagedCpBinding) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !proto.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// bindingParts splits one binding revision into messages that each encode
+// within maxWSMessage. An empty set is one complete, empty part.
+func bindingParts(epoch []byte, revision uint64, bindings []*wire.ManagedCpBinding) []*wire.ManagedCpBindingSnapshot {
+	const schemaVersion = 2
+	// Room for the envelope, header fields, part number and complete flag.
+	const overhead = 128
+	var parts []*wire.ManagedCpBindingSnapshot
+	current := &wire.ManagedCpBindingSnapshot{SchemaVersion: schemaVersion, RecipientEpoch: epoch, Revision: revision}
+	size := overhead
+	for _, binding := range bindings {
+		n := proto.Size(binding)
+		n += protowire.SizeTag(4) + protowire.SizeVarint(uint64(n))
+		if len(current.Bindings) != 0 && size+n > maxWSMessage {
+			parts = append(parts, current)
+			current = &wire.ManagedCpBindingSnapshot{SchemaVersion: schemaVersion, RecipientEpoch: epoch, Revision: revision, Part: uint32(len(parts))}
+			size = overhead
+		}
+		current.Bindings = append(current.Bindings, binding)
+		size += n
+	}
+	current.Complete = true
+	return append(parts, current)
+}
+
 func (h *routerHub) handle(c *routerSession, e *wire.WsEnvelope) error {
 	if !h.current(c) {
-		return errors.New("credential revoked or epoch replaced")
+		return &sessionError{code: h.policyCloseCode(c), reason: "credential revoked or epoch replaced"}
 	}
 	now := time.Now()
 	c.mu.Lock()
@@ -848,21 +1067,18 @@ func (h *routerHub) handle(c *routerSession, e *wire.WsEnvelope) error {
 	c.rateCount++
 	if c.rateCount > 256 {
 		c.mu.Unlock()
-		return errors.New("router message rate exceeded")
+		return &sessionError{code: closeRateExceeded, reason: "router message rate exceeded"}
 	}
 	c.mu.Unlock()
 	switch body := e.Body.(type) {
 	case *wire.WsEnvelope_PublishRoutes:
 		if body.PublishRoutes == nil {
-			return errors.New("empty route snapshot")
+			return protocolError("empty route snapshot")
 		}
-		if err := h.publish(c, body.PublishRoutes); err != nil {
-			return err
-		}
-		h.reconcileOrigin(c)
+		return h.publishRoutes(c, body.PublishRoutes)
 	case *wire.WsEnvelope_OpenRequest:
 		if h.draining.Load() {
-			return errors.New("service is draining")
+			return &sessionError{code: closeServerDraining, reason: "service is draining"}
 		}
 		return h.open(c, body.OpenRequest)
 	case *wire.WsEnvelope_OpenDecision:
@@ -873,25 +1089,92 @@ func (h *routerHub) handle(c *routerSession, e *wire.WsEnvelope) error {
 		return h.credit(c, body.CircuitCredit)
 	case *wire.WsEnvelope_CircuitClose:
 		if body.CircuitClose == nil {
-			return errors.New("empty circuit close")
+			return protocolError("empty circuit close")
 		}
 		return h.endCircuit(c, body.CircuitClose.CircuitId, false, 0)
 	case *wire.WsEnvelope_CircuitReset:
 		if body.CircuitReset == nil {
-			return errors.New("empty circuit reset")
+			return protocolError("empty circuit reset")
 		}
 		return h.endCircuit(c, body.CircuitReset.CircuitId, true, body.CircuitReset.Reason)
+	case nil:
+		// A body added by a later protocol version decodes as an unknown
+		// field. Ignore it so newer routers can talk to this concentrator.
+		h.ignoredBodies.Add(1)
+		h.ignored(c, "envelope with unknown body")
+		return nil
 	default:
-		return errors.New("message direction or type invalid")
+		return protocolError(fmt.Sprintf("message %T is not sent by routers", body))
 	}
+}
+
+// publishRoutes applies a snapshot at most once per publishInterval. A
+// snapshot that arrives sooner waits, replacing any snapshot already waiting,
+// so a fast publisher costs one database and policy update per interval.
+func (h *routerHub) publishRoutes(c *routerSession, snapshot *wire.RouteSnapshot) error {
+	epoch, ok := uuidString(snapshot.Epoch)
+	if !ok || epoch != c.epoch {
+		return store.ErrStaleEpoch
+	}
+	now := time.Now()
+	c.mu.Lock()
+	if snapshot.Revision == 0 || snapshot.Revision <= c.publishRevision {
+		c.mu.Unlock()
+		return store.ErrStaleEpoch
+	}
+	c.publishRevision = snapshot.Revision
+	if c.publishPending != nil || now.Before(c.nextPublishAt) {
+		first := c.publishPending == nil
+		c.publishPending = snapshot
+		wait := c.nextPublishAt.Sub(now)
+		c.mu.Unlock()
+		if first {
+			time.AfterFunc(wait, func() { h.flushPublish(c) })
+		}
+		return nil
+	}
+	c.nextPublishAt = now.Add(publishInterval)
+	c.mu.Unlock()
+	return h.applyPublish(c, snapshot)
+}
+
+func (h *routerHub) flushPublish(c *routerSession) {
+	c.mu.Lock()
+	snapshot := c.publishPending
+	c.publishPending = nil
+	c.nextPublishAt = time.Now().Add(publishInterval)
+	c.mu.Unlock()
+	if snapshot == nil || !h.isCurrent(c) {
+		return
+	}
+	if err := h.applyPublish(c, snapshot); err != nil {
+		h.endSession(c, err)
+		h.detach(c)
+	}
+}
+
+func (h *routerHub) applyPublish(c *routerSession, snapshot *wire.RouteSnapshot) error {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	if !h.isCurrent(c) {
+		return store.ErrStaleEpoch
+	}
+	if err := h.publish(c, snapshot); err != nil {
+		return err
+	}
+	h.reconcileOrigin(c)
 	return nil
 }
+
+// publish validates and stores one snapshot. LU exports without a hosting
+// CP are dropped, and unknown LU types are ignored for forward compatibility;
+// both are noted in the router log.
 func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) error {
 	h.a.debugSNA("route_snapshot router=%s epoch=%x revision=%d routes=%+v", c.router.ID, snapshot.GetEpoch(), snapshot.GetRevision(), snapshot.GetRoutes())
 	c.mu.Lock()
 	if len(c.history) > 4096 {
 		c.mu.Unlock()
-		return errors.New("route ID history limit exceeded")
+		return protocolError("route ID history limit exceeded")
 	}
 	history := make(map[uint64]routeSignature, len(c.history))
 	for id, signature := range c.history {
@@ -902,97 +1185,106 @@ func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) erro
 	if !ok || epoch != c.epoch {
 		return store.ErrStaleEpoch
 	}
+	if len(snapshot.Routes) > 256 {
+		return protocolError("too many route exports")
+	}
+	accepted := &wire.RouteSnapshot{Epoch: snapshot.Epoch, Revision: snapshot.Revision}
 	exports := make([]store.RouteExport, 0, len(snapshot.Routes))
 	updates := map[uint64]routeSignature{}
+	var notes []string
 	for _, r := range snapshot.Routes {
 		if r == nil {
-			return errors.New("nil route")
+			return protocolError("nil route")
 		}
 		x := store.RouteExport{ID: r.Id, Generation: r.Generation}
+		route := r
 		switch v := r.Resource.(type) {
 		case *wire.RouteExport_ControlPoint:
 			if v.ControlPoint == nil {
-				return errors.New("empty CP")
+				return protocolError("empty CP")
 			}
 			x.Kind = "CP"
 			x.NetID = v.ControlPoint.Netid
 			x.Name = v.ControlPoint.Name
 			if x.NetID != c.allowedNetID {
-				return errors.New("route NETID is not owned by router user")
+				return protocolError("route NETID is not owned by router user")
 			}
 		case *wire.RouteExport_LogicalUnit:
-			if v.LogicalUnit == nil || v.LogicalUnit.Lu == nil {
-				return errors.New("empty LU")
+			unit := v.LogicalUnit
+			if unit == nil || unit.Lu == nil {
+				return protocolError("empty LU")
 			}
 			x.Kind = "LU"
-			x.NetID = v.LogicalUnit.Lu.Netid
-			x.Name = v.LogicalUnit.Lu.Name
+			x.NetID = unit.Lu.Netid
+			x.Name = unit.Lu.Name
 			if x.NetID != c.allowedNetID {
-				return errors.New("route NETID is not owned by router user")
+				return protocolError("route NETID is not owned by router user")
+			}
+			if unit.GetHostingCp() == nil {
+				notes = append(notes, fmt.Sprintf("LU %s.%s ignored: hosting CP required", x.NetID, x.Name))
+				continue
+			}
+			x.HostingCPNetID = unit.GetHostingCp().GetNetid()
+			x.HostingCPName = unit.GetHostingCp().GetName()
+			if x.HostingCPNetID != c.allowedNetID {
+				return protocolError("hosting CP NETID is not owned by router user")
 			}
 			seenTypes := map[wire.LuType]bool{}
-			for _, luType := range v.LogicalUnit.SupportedTypes {
-				label := ""
-				switch luType {
-				case wire.LuType_LU_TYPE_0:
-					label = "LU 0"
-				case wire.LuType_LU_TYPE_1:
-					label = "LU 1"
-				case wire.LuType_LU_TYPE_2:
-					label = "LU 2"
-				case wire.LuType_LU_TYPE_3:
-					label = "LU 3"
-				case wire.LuType_LU_TYPE_4:
-					label = "LU 4"
-				case wire.LuType_LU_TYPE_6_1:
-					label = "LU 6.1"
-				case wire.LuType_LU_TYPE_6_2:
-					label = "LU 6.2"
-				case wire.LuType_LU_TYPE_7:
-					label = "LU 7"
-				default:
-					return errors.New("unsupported LU type")
+			var known []wire.LuType
+			for _, luType := range unit.SupportedTypes {
+				label := localLUTypeLabel(luType)
+				if label == "" {
+					notes = append(notes, fmt.Sprintf("LU %s.%s: unknown LU type %d ignored", x.NetID, x.Name, luType))
+					continue
 				}
 				if seenTypes[luType] {
-					return errors.New("duplicate LU type")
+					return protocolError("duplicate LU type")
 				}
 				seenTypes[luType] = true
+				known = append(known, luType)
 				x.LUTypes = append(x.LUTypes, label)
 			}
-			if v.LogicalUnit.HostingCp != nil {
-				x.HostingCPNetID = v.LogicalUnit.HostingCp.Netid
-				x.HostingCPName = v.LogicalUnit.HostingCp.Name
-				if x.HostingCPNetID != c.allowedNetID {
-					return errors.New("hosting CP NETID is not owned by router user")
-				}
+			if len(known) != len(unit.SupportedTypes) {
+				route = proto.Clone(r).(*wire.RouteExport)
+				route.GetLogicalUnit().SupportedTypes = known
 			}
 		default:
-			return errors.New("route resource absent")
+			return protocolError("route resource absent")
 		}
 		exports = append(exports, x)
+		accepted.Routes = append(accepted.Routes, route)
 		identity := x.Kind + ":" + x.NetID + ":" + x.Name + ":" + x.HostingCPNetID + ":" + x.HostingCPName
 		if previous, seen := history[x.ID]; seen && (x.Generation < previous.generation || (x.Generation == previous.generation && identity != previous.identity)) {
-			return errors.New("route ID retargeted without new generation")
+			return protocolError("route ID retargeted without new generation")
 		}
 		updates[x.ID] = routeSignature{generation: x.Generation, identity: identity}
 	}
 	persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	err := h.a.DB.ReplaceRouterSnapshot(persistCtx, c.router.ID, c.epoch, snapshot.Revision, exports)
+	result, err := h.a.DB.ReplaceRouterSnapshotLimited(persistCtx, c.router.ID, c.epoch, snapshot.Revision, exports, h.limits().managedCP())
 	cancel()
 	if err != nil {
-		return err
+		if errors.Is(err, store.ErrStaleEpoch) {
+			return err
+		}
+		if errors.Is(err, store.ErrInvalidSnapshot) {
+			return protocolError(err.Error())
+		}
+		return &sessionError{code: closeInternalError, reason: "route snapshot not stored"}
 	}
-	if len(exports) > 0 {
-		for _, x := range exports {
-			if x.Kind == "CP" {
-				policyCtx, policyCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, policyErr := h.loadPolicy(policyCtx)
-				policyCancel()
-				if policyErr != nil {
-					log.Printf("refresh managed CP policy: %v", policyErr)
-				}
-				break
-			}
+	for _, skipped := range result.Skipped {
+		notes = append(notes, fmt.Sprintf("CP %s.%s has no managed MAC: %v", skipped.NetID, skipped.Name, skipped.Err))
+	}
+	for _, note := range notes {
+		log.Printf("router %s snapshot %d: %s", c.router.ID, snapshot.Revision, note)
+		h.a.enqueueRouterLog(store.LogEntry{RouterID: c.router.ID, Direction: "system", Level: "warning", EventType: "snapshot", SourceIP: c.ip, Summary: note})
+	}
+	// Only a newly allocated managed address changes the policy snapshot.
+	if result.Allocated > 0 {
+		policyCtx, policyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, policyErr := h.loadPolicy(policyCtx)
+		policyCancel()
+		if policyErr != nil {
+			log.Printf("refresh managed CP policy: %v", policyErr)
 		}
 	}
 	if !h.isCurrent(c) {
@@ -1000,9 +1292,13 @@ func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) erro
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.snapshot = proto.Clone(snapshot).(*wire.RouteSnapshot)
+	c.snapshot = accepted
 	for id, sig := range updates {
 		c.history[id] = sig
 	}
 	return nil
+}
+
+func (h *routerHub) limits() RouterLimits {
+	return h.a.Config.RouterLimits.withDefaults()
 }

@@ -2,6 +2,7 @@
 
 use crate::{
     anynet_port::AnyNetPort,
+    backoff::Backoff,
     config::{self, BidirectionalGatewayConfig, RouterConfig},
     endpoint::{format_mac, Endpoint, EndpointRegistry, Event},
     hpr_lan_port::HprLanPort,
@@ -24,6 +25,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use transport_ws::RetryClass;
 
 const CONNECT_BARRIER: Duration = Duration::from_millis(200);
 
@@ -354,9 +357,7 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
     if !config.mptn_gateway.is_empty() {
         return crate::mptn_ws_gateway_lab::run_config(config, false);
     }
-    const FIRST_RETRY: Duration = Duration::from_millis(500);
-    const MAX_RETRY: Duration = Duration::from_secs(30);
-    let mut delay = FIRST_RETRY;
+    let mut backoff = Backoff::connection();
     while !crate::STOP.load(Ordering::Relaxed) {
         let mut registry = EndpointRegistry::default();
         for peer in &config.llc {
@@ -479,13 +480,11 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
             };
             match connected {
                 Ok(ports) => Some(ports),
-                Err(error) if retryable_remote_error(&error) => {
-                    tracing::warn!(upstream = upstream_authority(&remote.url), error = %error, retry_ms = delay.as_millis(), "concentrator connection failed");
+                Err(error) => {
+                    let delay = remote_retry(&mut backoff, &error, &remote.url).ok_or(error)?;
                     wait_or_stop(delay);
-                    delay = delay.saturating_mul(2).min(MAX_RETRY);
                     continue;
                 }
-                Err(error) => return Err(error),
             }
         } else {
             None
@@ -506,17 +505,16 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
         }
         match router.run() {
             Ok(()) => return Ok(()),
-            Err(error) if !config.remote.is_empty() && retryable_remote_error(&error) => {
+            Err(error) if !config.remote.is_empty() && remote_error_class(&error).is_some() => {
                 for peer in &config.llc {
                     router.disconnect_port(&PortId::new(&peer.id))?;
                 }
-                if connected_at.elapsed() >= MAX_RETRY {
-                    delay = FIRST_RETRY;
+                if connected_at.elapsed() >= crate::backoff::CONNECT_CAP {
+                    backoff.reset();
                 }
                 let url = &config.remote.first().expect("checked").url;
-                tracing::warn!(upstream = upstream_authority(url), error = %error, retry_ms = delay.as_millis(), "concentrator link lost");
+                let delay = remote_retry(&mut backoff, &error, url).ok_or(error)?;
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(MAX_RETRY);
             }
             Err(error) => return Err(error),
         }
@@ -527,7 +525,7 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
 /// The per-session MPTN relay owns one native circuit for all TCP62
 /// sessions of its guest. Reconnect after the circuit or listener fails.
 fn run_relay_gateway(config: RelayGatewayConfig) -> io::Result<()> {
-    let mut delay = Duration::from_millis(500);
+    let mut backoff = Backoff::connection();
     tracing::info!(
         local_ip = %config.local_ip,
         peer_ip = %config.peer_ip,
@@ -539,19 +537,18 @@ fn run_relay_gateway(config: RelayGatewayConfig) -> io::Result<()> {
     while !crate::STOP.load(Ordering::Relaxed) {
         match mptn_relay_gateway::run_once(&config) {
             Ok(()) => return Ok(()),
-            Err(error) if retryable_reverse_error(&error) || retryable_remote_error(&error) => {
-                tracing::warn!(peer_ip = %config.peer_ip, upstream = %upstream_authority(&config.remote.url), error = %error, retry_ms = delay.as_millis(), "MPTN session relay circuit failed");
+            Err(error) => {
+                let delay = gateway_retry(&mut backoff, &error, &config.remote.url).ok_or(error)?;
+                tracing::warn!(peer_ip = %config.peer_ip, upstream = %upstream_authority(&config.remote.url), retry_ms = delay.as_millis(), "MPTN session relay circuit failed");
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(Duration::from_secs(30));
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(())
 }
 
 fn run_bidirectional_gateway(config: BidirectionalGatewayConfig<'_>) -> io::Result<()> {
-    let mut delay = Duration::from_millis(500);
+    let mut backoff = Backoff::connection();
     tracing::info!(
         local_ip=%config.gateway.local_ip,
         peer_ip=%config.gateway.peer_ip,
@@ -563,16 +560,16 @@ fn run_bidirectional_gateway(config: BidirectionalGatewayConfig<'_>) -> io::Resu
     while !crate::STOP.load(Ordering::Relaxed) {
         match mptn_bidirectional_gateway::run_once(&config) {
             Ok(()) => {
-                delay = Duration::from_millis(500);
+                backoff.reset();
                 tracing::info!(hosted_lu=%config.gateway.source_lu, "duplex gateway circuit closed");
                 wait_or_stop(Duration::from_millis(200));
             }
-            Err(error) if retryable_reverse_error(&error) || retryable_remote_error(&error) => {
-                tracing::warn!(peer_ip=%config.gateway.peer_ip, upstream=%upstream_authority(&config.concentrator.url), error=%error, retry_ms=delay.as_millis(), "duplex gateway circuit failed");
+            Err(error) => {
+                let delay =
+                    gateway_retry(&mut backoff, &error, &config.concentrator.url).ok_or(error)?;
+                tracing::warn!(peer_ip=%config.gateway.peer_ip, upstream=%upstream_authority(&config.concentrator.url), retry_ms=delay.as_millis(), "duplex gateway circuit failed");
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(Duration::from_secs(30));
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -583,7 +580,7 @@ fn run_bidirectional_gateway(config: BidirectionalGatewayConfig<'_>) -> io::Resu
 /// configured route remains available for the next OS/400 contact.
 fn run_reverse_llc(config: ReverseLlcConfig) -> io::Result<()> {
     config.validate()?;
-    let mut delay = Duration::from_millis(500);
+    let mut backoff = Backoff::connection();
     tracing::info!(
         interface = %config.interface,
         guest_cp = %config.guest_cp,
@@ -596,11 +593,12 @@ fn run_reverse_llc(config: ReverseLlcConfig) -> io::Result<()> {
     while !crate::STOP.load(Ordering::Relaxed) {
         match mptn_llc_reverse::run_once(&config) {
             Ok(()) => {
-                delay = Duration::from_millis(500);
+                backoff.reset();
                 tracing::info!(source_lu = %config.source_lu, destination_lu = %config.destination_lu, "native LLC to MPTN circuit closed");
                 wait_or_stop(Duration::from_millis(200));
             }
             Err(error) if retryable_reverse_error(&error) => {
+                let delay = backoff.next_delay(RetryClass::Transient);
                 tracing::warn!(
                     peer_ip = %config.endpoint.peer_ip,
                     source_lu = %config.source_lu,
@@ -610,7 +608,6 @@ fn run_reverse_llc(config: ReverseLlcConfig) -> io::Result<()> {
                     "native LLC to MPTN circuit failed"
                 );
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(Duration::from_secs(30));
             }
             Err(error) => return Err(error),
         }
@@ -623,7 +620,7 @@ fn run_reverse_llc(config: ReverseLlcConfig) -> io::Result<()> {
 /// a new TCP62 correlator on the next attempt.
 fn run_reverse_ws(config: ReverseWsConfig) -> io::Result<()> {
     config.validate()?;
-    let mut delay = Duration::from_millis(500);
+    let mut backoff = Backoff::connection();
     tracing::info!(
         hosted_cp = %config.hosted_cp,
         hosted_lu = %config.hosted_lu,
@@ -636,23 +633,21 @@ fn run_reverse_ws(config: ReverseWsConfig) -> io::Result<()> {
     while !crate::STOP.load(Ordering::Relaxed) {
         match mptn_ws_reverse::run_once(&config) {
             Ok(()) => {
-                delay = Duration::from_millis(500);
+                backoff.reset();
                 tracing::info!(source_lu = %config.source_lu, hosted_lu = %config.hosted_lu, "concentrator to MPTN circuit closed");
                 wait_or_stop(Duration::from_millis(200));
             }
-            Err(error) if retryable_reverse_error(&error) || retryable_remote_error(&error) => {
+            Err(error) => {
+                let delay = gateway_retry(&mut backoff, &error, &config.remote.url).ok_or(error)?;
                 tracing::warn!(
                     source_lu = %config.source_lu,
                     hosted_lu = %config.hosted_lu,
                     peer_ip = %config.endpoint.peer_ip,
-                    error = %error,
                     retry_ms = delay.as_millis(),
                     "concentrator to MPTN circuit failed"
                 );
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(Duration::from_secs(30));
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -728,20 +723,16 @@ pub(crate) fn run(a: LlcPeer<'_>, b: LlcPeer<'_>) -> io::Result<()> {
 }
 
 pub(crate) fn run_remote(local: LlcPeer<'_>, config: RemoteConfig) -> io::Result<()> {
-    const FIRST_RETRY: Duration = Duration::from_millis(500);
-    const MAX_RETRY: Duration = Duration::from_secs(30);
-    let mut delay = FIRST_RETRY;
+    let mut backoff = Backoff::connection();
     tracing::info!(interface = local.interface, guest_mac = %format_mac(local.guest_mac), proxy_mac = %format_mac(local.proxy_mac), local_cp = %format!("{}.{}", config.local_cp.netid, config.local_cp.name), target_cp = %format!("{}.{}", config.target_cp.netid, config.target_cp.name), upstream = upstream_authority(&config.url), "remote LLC route starting");
     while !crate::STOP.load(Ordering::Relaxed) {
         let remote = match WsRoutePort::connect(config.clone()) {
             Ok(port) => port,
-            Err(error) if retryable_remote_error(&error) => {
-                tracing::warn!(upstream = upstream_authority(&config.url), error = %error, retry_ms = delay.as_millis(), "concentrator connection failed");
+            Err(error) => {
+                let delay = remote_retry(&mut backoff, &error, &config.url).ok_or(error)?;
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(MAX_RETRY);
                 continue;
             }
-            Err(error) => return Err(error),
         };
         let connected_at = Instant::now();
         let local_id = PortId::new("local-llc");
@@ -757,27 +748,55 @@ pub(crate) fn run_remote(local: LlcPeer<'_>, config: RemoteConfig) -> io::Result
                 // The old server epoch and circuit cannot be reused. Notify
                 // the OS/400 LLC peer before constructing a fresh router.
                 router.disconnect_port(&local_id)?;
-                if !retryable_remote_error(&error) {
-                    return Err(error);
+                if connected_at.elapsed() >= crate::backoff::CONNECT_CAP {
+                    backoff.reset();
                 }
-                if connected_at.elapsed() >= MAX_RETRY {
-                    delay = FIRST_RETRY;
-                }
-                tracing::warn!(upstream = upstream_authority(&config.url), error = %error, retry_ms = delay.as_millis(), "concentrator link lost");
+                let delay = remote_retry(&mut backoff, &error, &config.url).ok_or(error)?;
                 wait_or_stop(delay);
-                delay = delay.saturating_mul(2).min(MAX_RETRY);
             }
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn retryable_remote_error(error: &io::Error) -> bool {
-    use transport_ws::Error as WsError;
+    remote_error_class(error) == Some(RetryClass::Transient)
+}
+
+/// The retry class of a concentrator transport error; `None` for any other
+/// error, which ends the router as before.
+fn remote_error_class(error: &io::Error) -> Option<RetryClass> {
     error
         .get_ref()
-        .and_then(|source| source.downcast_ref::<WsError>())
-        .is_some_and(WsError::is_retryable)
+        .and_then(|source| source.downcast_ref::<transport_ws::Error>())
+        .map(transport_ws::Error::retry_class)
+}
+
+/// Delay before reconnecting after a concentrator failure, or `None` when
+/// the error must end the router (local configuration, non-transport error).
+/// Rejected connections wait 5-10 minutes and log at error level.
+fn remote_retry(backoff: &mut Backoff, error: &io::Error, url: &str) -> Option<Duration> {
+    let class = remote_error_class(error).filter(|class| *class != RetryClass::Fatal)?;
+    let delay = backoff.next_delay(class);
+    if class == RetryClass::Rejected {
+        tracing::error!(upstream = upstream_authority(url), error = %error, retry_ms = delay.as_millis(),
+            "concentrator rejected this router; check its token, TLS trust and status, retrying slowly");
+    } else {
+        tracing::warn!(upstream = upstream_authority(url), error = %error, retry_ms = delay.as_millis(),
+            "concentrator connection failed or lost");
+    }
+    Some(delay)
+}
+
+/// Gateway loops also retry local TCP62 transport failures.
+fn gateway_retry(backoff: &mut Backoff, error: &io::Error, url: &str) -> Option<Duration> {
+    if retryable_reverse_error(error) {
+        let delay = backoff.next_delay(RetryClass::Transient);
+        tracing::warn!(error = %error, retry_ms = delay.as_millis(), "gateway circuit failed");
+        return Some(delay);
+    }
+    remote_retry(backoff, error, url)
 }
 
 fn upstream_authority(url: &str) -> &str {

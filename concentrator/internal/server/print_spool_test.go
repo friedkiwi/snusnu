@@ -130,7 +130,7 @@ func TestPrinterSpoolPublishesOnlyAfterCompleteTurn(t *testing.T) {
 		t.Fatalf("assembled spool: %x %v", raw, err)
 	}
 	if spool.path != "" || spool.file != nil || spool.size != 0 {
-		t.Fatalf("partial spool retained: %+v", spool)
+		t.Fatalf("partial spool retained: path=%q size=%d", spool.path, spool.size)
 	}
 }
 

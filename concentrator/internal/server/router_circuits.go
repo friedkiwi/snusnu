@@ -34,13 +34,61 @@ type wsCircuit struct {
 	peakQueued     uint64
 	closed         bool
 	counted        bool
+	// pairs and pairKey hold this circuit's (source owner, target) slot.
+	pairs   *pairCounter
+	pairKey string
+	// Token buckets for DLC type 1 and link-ready events per direction.
+	controlTokens [2]float64
+	controlAt     [2]time.Time
 }
 
-var errCircuitClosed = errors.New("circuit is already closed")
+// pairCounter counts circuits from one source owner to one target router.
+type pairCounter struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (p *pairCounter) reserve(key string, limit int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.counts == nil {
+		p.counts = make(map[string]int)
+	}
+	if p.counts[key] >= limit {
+		return false
+	}
+	p.counts[key]++
+	return true
+}
+
+func (p *pairCounter) release(key string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.counts[key]--; p.counts[key] <= 0 {
+		delete(p.counts, key)
+	}
+}
+
+func (p *pairCounter) count(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.counts[key]
+}
+
+// errCircuitIgnored marks a message for a circuit that is closed, unknown,
+// still opening or not the sender's. Such late messages are ignored.
+var errCircuitIgnored = errors.New("message for a closed or unknown circuit")
+
+const circuitTombstone = time.Minute
 
 func (h *routerHub) retireCircuit(id string, c *wsCircuit) {
 	h.circuits.CompareAndDelete(id, c)
-	h.tombstones.Store(id, time.Now().Add(time.Minute))
+	h.tombstones.Store(id, time.Now().Add(circuitTombstone))
+	if h.localServices != nil && (c.source != nil && c.source.local || c.target != nil && c.target.local) {
+		// Tell the local service directly, after anything already queued
+		// for the circuit, so its state never outlives the circuit.
+		h.localServices.retired(id)
+	}
 }
 
 func (h *routerHub) isTombstoned(id string) bool {
@@ -55,6 +103,7 @@ func (h *routerHub) expireCircuits(now time.Time) {
 		}
 		return true
 	})
+	idle := h.limits().CircuitIdleTimeout
 	h.circuits.Range(func(key, value any) bool {
 		id, c := key.(string), value.(*wsCircuit)
 		c.mu.Lock()
@@ -66,6 +115,9 @@ func (h *routerHub) expireCircuits(now time.Time) {
 			releaseCircuitValue(c)
 			h.archiveCircuitLocked(id, c, "open timeout", "system", "")
 			h.retireCircuit(id, c)
+		} else if !c.closed && !c.pending && idle > 0 && !c.source.local && !c.target.local && now.Sub(c.lastActivityAt) >= idle {
+			// Circuits to local services rely on the services' own timers.
+			h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_IDLE, "system", "", "idle timeout")
 		}
 		c.mu.Unlock()
 		return true
@@ -96,13 +148,15 @@ func releasePendingRequest(c *routerSession, requestID uint64) {
 }
 
 // releaseCircuitRequest requires c.mu. Pending circuits own their source
-// request reservation from insertion until their opening resolves or teardown.
+// request reservation and a pending slot at the target from insertion until
+// their opening resolves or teardown.
 func releaseCircuitRequest(c *wsCircuit) {
 	if !c.pending {
 		return
 	}
 	c.pending = false
 	releasePendingRequest(c.source, c.requestID)
+	c.target.pendingIn.Add(-1)
 }
 
 func reserveCircuit(source, target *routerSession) bool {
@@ -127,6 +181,9 @@ func releaseCircuitValue(c *wsCircuit) {
 	c.counted = false
 	c.source.circuitCount.Add(-1)
 	c.target.circuitCount.Add(-1)
+	if c.pairs != nil {
+		c.pairs.release(c.pairKey)
+	}
 }
 func (h *routerHub) routeValid(c *wsCircuit) bool {
 	if h.routeForRef(c.target, c.targetRef) == nil {
@@ -156,38 +213,51 @@ func (h *routerHub) routeForRef(owner *routerSession, ref *wire.RouteReference) 
 }
 
 func sourceLUValid(owner *routerSession, route *wire.RouteExport) bool {
-	if owner == nil || route == nil || route.GetLogicalUnit() == nil || route.GetLogicalUnit().Lu == nil || route.GetLogicalUnit().HostingCp == nil {
+	unit := route.GetLogicalUnit()
+	if owner == nil || unit.GetLu() == nil || unit.GetHostingCp() == nil {
 		return false
 	}
-	return route.GetLogicalUnit().Lu.Netid == owner.allowedNetID && route.GetLogicalUnit().HostingCp.Netid == owner.allowedNetID
+	return unit.GetLu().GetNetid() == owner.allowedNetID && unit.GetHostingCp().GetNetid() == owner.allowedNetID
 }
 func sourceLUSupports62(route *wire.RouteExport) bool {
-	if route == nil || route.GetLogicalUnit() == nil {
-		return false
-	}
-	for _, kind := range route.GetLogicalUnit().SupportedTypes {
+	for _, kind := range route.GetLogicalUnit().GetSupportedTypes() {
 		if kind == wire.LuType_LU_TYPE_6_2 {
 			return true
 		}
 	}
 	return false
 }
+
+// routePeer stamps a circuit end from its live LU route.
+func routePeer(owner *routerSession, route *wire.RouteExport) LocalPeer {
+	unit := route.GetLogicalUnit()
+	if unit.GetLu() == nil {
+		return LocalPeer{}
+	}
+	return LocalPeer{RouterID: owner.router.ID, OwnerID: owner.router.OwnerID, NetID: unit.GetLu().GetNetid(), CP: unit.GetHostingCp().GetName(), LU: unit.GetLu().GetName()}
+}
+
+func (h *routerHub) rejectOpen(source *routerSession, requestID uint64, reason wire.OpenFailure) {
+	h.send(source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: requestID, Accepted: false, Reason: reason}}}, "", 0)
+	h.a.debugSNA("open rejected router=%s request=%d reason=%s", source.router.ID, requestID, reason)
+}
+
 func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 	if req != nil {
 		h.a.debugSNA("open request router=%s request=%d source_route=%v target_route=%v profile=%s receive_allowance=%d",
 			source.router.ID, req.RequestId, req.SourceRoute, req.Target, req.Profile, req.ReceiveAllowanceBytes)
 	}
-	if req == nil || req.RequestId == 0 || req.Target == nil || req.ReceiveAllowanceBytes == 0 || req.ReceiveAllowanceBytes > 1<<20 {
-		return errors.New("invalid open request")
+	if req == nil || req.RequestId == 0 || req.Target == nil {
+		return protocolError("invalid open request")
 	}
-	if req.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC && req.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 {
-		return errors.New("unsupported circuit profile")
+	if source.subprotocol == "snusnu.v1" && req.SourceRoute != nil {
+		return protocolError("source route requires snusnu.v2")
 	}
-	if req.Profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 && source.subprotocol != "snusnu.v2" {
-		return errors.New("session circuit requires snusnu.v2")
+	if source.subprotocol == "snusnu.v2" && req.SourceRoute == nil {
+		return protocolError("snusnu.v2 open requires source LU route")
 	}
 	if !reservePendingRequest(source, req.RequestId) {
-		return errors.New("duplicate outstanding request ID")
+		return protocolError("duplicate outstanding request ID")
 	}
 	requestOwnedByCircuit := false
 	defer func() {
@@ -195,22 +265,34 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			releasePendingRequest(source, req.RequestId)
 		}
 	}()
+	if req.ReceiveAllowanceBytes == 0 || req.ReceiveAllowanceBytes > maxCircuitWindow {
+		h.rejectOpen(source, req.RequestId, wire.OpenFailure_OPEN_FAILURE_PROTOCOL)
+		return nil
+	}
+	if req.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC && req.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 ||
+		req.Profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 && source.subprotocol != "snusnu.v2" {
+		h.rejectOpen(source, req.RequestId, wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED)
+		return nil
+	}
 	ref := req.Target
-	if source.subprotocol == "snusnu.v1" && req.SourceRoute != nil {
-		return errors.New("source route requires snusnu.v2")
-	}
-	if source.subprotocol == "snusnu.v2" && req.SourceRoute == nil {
-		return errors.New("snusnu.v2 open requires source LU route")
-	}
 	if req.SourceRoute != nil && !sourceLUValid(source, h.routeForRef(source, req.SourceRoute)) {
-		h.send(source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: req.RequestId, Accepted: false, Reason: wire.OpenFailure_OPEN_FAILURE_FORBIDDEN}}}, "", 0)
+		h.rejectOpen(source, req.RequestId, wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
 		return nil
 	}
 	targetID, ok := uuidString(ref.RouterId)
 	if !ok || len(ref.Epoch) != 16 || ref.RouteId == 0 || ref.RouteGeneration == 0 {
-		return errors.New("invalid route reference")
+		return protocolError("invalid route reference")
 	}
 	target := h.session(targetID)
+	limits := h.limits()
+	pairLimit := limits.CircuitsPerPeer
+	if target != nil && target.local {
+		pairLimit = limits.ServiceCircuitsPerOwner
+	}
+	pairKey := ""
+	if target != nil {
+		pairKey = source.router.OwnerID + "\x00" + target.router.ID
+	}
 	reason := wire.OpenFailure_OPEN_FAILURE_ROUTE_GONE
 	if target != nil && target != source {
 		if target.local && req.SourceRoute == nil {
@@ -221,29 +303,34 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			reason = wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
 		} else if req.SourceRoute != nil && (target.subprotocol != "snusnu.v2" || !sourceLUValid(target, h.routeForRef(target, ref))) {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
-		} else if h.circuitCount(source) >= maxWSCircuits || h.circuitCount(target) >= maxWSCircuits {
+		} else if h.circuitCount(source) >= maxWSCircuits || h.circuitCount(target) >= maxWSCircuits ||
+			int(target.pendingIn.Load()) >= limits.PendingOpensPerTarget ||
+			!source.local && h.pairs.count(pairKey) >= pairLimit {
 			reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 		} else {
 			candidate := &wsCircuit{source: source, target: target, targetRef: proto.Clone(ref).(*wire.RouteReference), profile: req.Profile, openedAt: time.Now(), lastActivityAt: time.Now()}
 			if req.SourceRoute != nil {
 				candidate.sourceRef = proto.Clone(req.SourceRoute).(*wire.RouteReference)
-				if sourceLU := h.routeForRef(source, req.SourceRoute).GetLogicalUnit(); sourceLU != nil {
-					candidate.sourcePeer = LocalPeer{RouterID: source.router.ID, OwnerID: source.router.OwnerID, NetID: sourceLU.Lu.Netid, CP: sourceLU.HostingCp.Name, LU: sourceLU.Lu.Name}
-				}
+				candidate.sourcePeer = routePeer(source, h.routeForRef(source, req.SourceRoute))
 			}
-			if targetRoute := h.routeForRef(target, ref); targetRoute != nil {
-				if targetLU := targetRoute.GetLogicalUnit(); targetLU != nil {
-					candidate.targetPeer = LocalPeer{RouterID: target.router.ID, OwnerID: target.router.OwnerID, NetID: targetLU.Lu.Netid, CP: targetLU.HostingCp.Name, LU: targetLU.Lu.Name}
-				}
-			}
+			candidate.targetPeer = routePeer(target, h.routeForRef(target, ref))
 			if h.routeValid(candidate) {
-				if !reserveCircuit(source, target) {
+				if !source.local && !h.pairs.reserve(pairKey, pairLimit) {
+					reason = wire.OpenFailure_OPEN_FAILURE_BUSY
+				} else if !reserveCircuit(source, target) {
+					if !source.local {
+						h.pairs.release(pairKey)
+					}
 					reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 				} else {
 					candidate.counted = true
+					if !source.local {
+						candidate.pairs, candidate.pairKey = &h.pairs, pairKey
+					}
 					id := uuid.NewString()
 					candidate.requestID = req.RequestId
 					candidate.pending = true
+					target.pendingIn.Add(1)
 					candidate.allowance[1] = req.ReceiveAllowanceBytes
 					h.circuits.Store(id, candidate)
 					h.debugCircuitState(id, "open_pending", candidate)
@@ -260,188 +347,231 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			}
 		}
 	}
-	h.send(source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: req.RequestId, Accepted: false, Reason: reason}}}, "", 0)
-	h.a.debugSNA("open rejected router=%s request=%d reason=%s", source.router.ID, req.RequestId, reason)
+	h.rejectOpen(source, req.RequestId, reason)
 	return nil
 }
+
+// failPendingLocked ends a pending circuit without disconnecting either
+// router: the source gets OpenResult(openReason) and, unless the target
+// rejected it itself, the target gets CircuitReset(resetReason). It requires
+// c.mu.
+func (h *routerHub) failPendingLocked(id string, c *wsCircuit, openReason wire.OpenFailure, resetTarget bool, resetReason wire.ResetReason, history, actorType, actorID string) {
+	h.debugCircuitState(id, "open_failed", c)
+	c.discardQueued.Store(true)
+	c.closed = true
+	releaseCircuitValue(c)
+	if resetTarget {
+		h.send(c.target, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitReset{CircuitReset: &wire.CircuitReset{CircuitId: uuidBytes(id), Reason: resetReason}}}, "", 0)
+	}
+	h.send(c.source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: c.requestID, Accepted: false, Reason: openReason}}}, "", 0)
+	h.archiveCircuitLocked(id, c, history, actorType, actorID)
+	h.retireCircuit(id, c)
+}
+
 func (h *routerHub) decision(target *routerSession, decision *wire.OpenDecision) error {
 	if decision == nil {
-		return errors.New("empty open decision")
+		return protocolError("empty open decision")
 	}
 	id, ok := uuidString(decision.CircuitId)
 	if !ok {
-		return errors.New("invalid circuit ID")
+		return protocolError("invalid circuit ID")
 	}
 	value, found := h.circuits.Load(id)
 	if !found {
-		if h.isTombstoned(id) {
-			return nil
+		// Timed out, reset or never offered: a late decision is benign.
+		if !h.isTombstoned(id) {
+			h.ignored(target, "open decision for unknown circuit")
 		}
-		return errors.New("unexpected open decision")
+		return nil
 	}
 	c := value.(*wsCircuit)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.target != target || !c.pending {
-		return errors.New("unexpected open decision")
-	}
-	h.circuits.CompareAndDelete(id, c)
-	accepted := decision.Accept && decision.ReceiveAllowanceBytes > 0 && decision.ReceiveAllowanceBytes <= 1<<20 && h.routeValid(c) && h.allowed(c.source, target)
-	if accepted && c.source.local {
-		accepted = h.localServices != nil && h.localServices.bindCircuit(c.requestID, id)
-	}
-	if decision.Accept && !accepted {
-		c.discardQueued.Store(true)
-		h.send(c.source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: c.requestID, Accepted: false, Reason: wire.OpenFailure_OPEN_FAILURE_PROTOCOL}}}, "", 0)
-		c.closed = true
-		releaseCircuitValue(c)
-		h.archiveCircuitLocked(id, c, "invalid open acceptance", "router", target.router.ID)
-		h.retireCircuit(id, c)
-		return errors.New("invalid accepted open")
-	}
-	if accepted {
-		releaseCircuitRequest(c)
-		c.activatedAt = time.Now()
-		c.lastActivityAt = c.activatedAt
-		c.allowance[0] = decision.ReceiveAllowanceBytes
-		h.circuits.Store(id, c)
-		h.debugCircuitState(id, "open_accepted", c)
-		// The target must receive OpenReady before the source can send data.
-		h.send(target, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenReady{OpenReady: &wire.OpenReady{CircuitId: decision.CircuitId}}}, "", 0)
-	}
-	reason := decision.Reason
-	if !accepted && reason == wire.OpenFailure_OPEN_FAILURE_UNSPECIFIED {
-		reason = wire.OpenFailure_OPEN_FAILURE_PROTOCOL
-	}
-	if !accepted {
-		h.debugCircuitState(id, "open_rejected", c)
-		c.discardQueued.Store(true)
-		c.closed = true
-		releaseCircuitValue(c)
-		h.archiveCircuitLocked(id, c, reason.String(), "router", target.router.ID)
-		h.retireCircuit(id, c)
-	}
-	h.send(c.source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: c.requestID, CircuitId: func() []byte {
-		if accepted {
-			return decision.CircuitId
-		}
+		h.ignored(target, "open decision for a circuit not pending at this router")
 		return nil
-	}(), Accepted: accepted, PeerReceiveAllowanceBytes: func() uint64 {
-		if accepted {
-			return decision.ReceiveAllowanceBytes
+	}
+	// The circuit stays in h.circuits throughout, so a concurrent teardown
+	// of either router always finds and releases it.
+	if !decision.Accept {
+		reason := decision.Reason
+		if reason == wire.OpenFailure_OPEN_FAILURE_UNSPECIFIED {
+			reason = wire.OpenFailure_OPEN_FAILURE_PROTOCOL
 		}
-		return 0
-	}(), Reason: reason}}}, "", 0)
+		h.failPendingLocked(id, c, reason, false, 0, reason.String(), "router", target.router.ID)
+		return nil
+	}
+	if decision.ReceiveAllowanceBytes == 0 || decision.ReceiveAllowanceBytes > maxCircuitWindow {
+		h.failPendingLocked(id, c, wire.OpenFailure_OPEN_FAILURE_PROTOCOL, true, wire.ResetReason_RESET_REASON_PROTOCOL, "invalid open acceptance", "router", target.router.ID)
+		return nil
+	}
+	// Route or policy changed while the open was pending: a benign race.
+	if !h.routeValid(c) || !h.allowed(c.source, target) || c.source.local && (h.localServices == nil || !h.localServices.bindCircuit(c.requestID, id)) {
+		h.failPendingLocked(id, c, wire.OpenFailure_OPEN_FAILURE_ROUTE_GONE, true, wire.ResetReason_RESET_REASON_ROUTE_GONE, "route gone while opening", "system", "")
+		return nil
+	}
+	releaseCircuitRequest(c)
+	c.activatedAt = time.Now()
+	c.lastActivityAt = c.activatedAt
+	c.allowance[0] = decision.ReceiveAllowanceBytes
+	h.debugCircuitState(id, "open_accepted", c)
+	// The target must receive OpenReady before the source can send data.
+	h.send(target, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenReady{OpenReady: &wire.OpenReady{CircuitId: decision.CircuitId}}}, "", 0)
+	h.send(c.source, &wire.WsEnvelope{Body: &wire.WsEnvelope_OpenResult{OpenResult: &wire.OpenResult{RequestId: c.requestID, CircuitId: decision.CircuitId, Accepted: true, PeerReceiveAllowanceBytes: decision.ReceiveAllowanceBytes}}}, "", 0)
 	return nil
 }
 
-// findCircuit returns a circuit with its mutex held. The caller must unlock it.
+// findCircuit returns a circuit with its mutex held. The caller must unlock
+// it. A message for a closed, unknown, pending or foreign circuit returns
+// errCircuitIgnored: routers can legitimately send late messages after a
+// reset or close they have not yet seen.
 func (h *routerHub) findCircuit(sender *routerSession, idBytes []byte) (string, *wsCircuit, int, error) {
 	id, ok := uuidString(idBytes)
 	if !ok {
-		return "", nil, 0, errors.New("invalid circuit ID")
+		return "", nil, 0, protocolError("invalid circuit ID")
 	}
 	value, found := h.circuits.Load(id)
 	if !found {
-		if h.isTombstoned(id) {
-			return "", nil, 0, errCircuitClosed
+		if !h.isTombstoned(id) {
+			h.ignored(sender, "message for unknown circuit "+id)
 		}
-		return "", nil, 0, errors.New("unknown or pending circuit")
+		return "", nil, 0, errCircuitIgnored
 	}
 	c := value.(*wsCircuit)
 	c.mu.Lock()
-	if c.closed || c.pending {
+	if c.closed {
 		c.mu.Unlock()
-		return "", nil, 0, errors.New("unknown or pending circuit")
+		return "", nil, 0, errCircuitIgnored
 	}
+	side := -1
 	if c.source == sender {
-		return id, c, 0, nil
+		side = 0
+	} else if c.target == sender {
+		side = 1
 	}
-	if c.target == sender {
-		return id, c, 1, nil
+	if side < 0 || c.pending {
+		c.mu.Unlock()
+		h.ignored(sender, "message for circuit "+id+" that is pending or not this router's")
+		return "", nil, 0, errCircuitIgnored
 	}
-	c.mu.Unlock()
-	return "", nil, 0, errors.New("circuit sender mismatch")
+	return id, c, side, nil
 }
+
+// controlAllowed takes one token from a circuit direction's control bucket.
+// It requires c.mu.
+func (c *wsCircuit) controlAllowed(side int, now time.Time) bool {
+	if c.controlAt[side].IsZero() {
+		c.controlTokens[side] = circuitControlBurst
+	} else {
+		c.controlTokens[side] += now.Sub(c.controlAt[side]).Seconds() * circuitControlRate
+		if c.controlTokens[side] > circuitControlBurst {
+			c.controlTokens[side] = circuitControlBurst
+		}
+	}
+	c.controlAt[side] = now
+	if c.controlTokens[side] < 1 {
+		return false
+	}
+	c.controlTokens[side]--
+	return true
+}
+
+// relayFailed resets a circuit whose message could not be queued. It
+// requires c.mu.
+func (h *routerHub) relayFailed(id string, c *wsCircuit, result sendResult) {
+	reason := wire.ResetReason_RESET_REASON_REMOTE_LINK
+	switch result {
+	case sendCircuitFull:
+		reason = wire.ResetReason_RESET_REASON_QUEUE
+	case sendOversize:
+		reason = wire.ResetReason_RESET_REASON_PROTOCOL
+	}
+	h.resetCircuitValue(id, c, reason, "system", "")
+}
+
 func (h *routerHub) event(sender *routerSession, event *wire.CircuitEvent) error {
 	if event == nil {
-		return errors.New("empty circuit event")
+		return protocolError("empty circuit event")
 	}
 	id, c, side, err := h.findCircuit(sender, event.CircuitId)
 	if err != nil {
-		if errors.Is(err, errCircuitClosed) {
+		if errors.Is(err, errCircuitIgnored) {
 			return nil
 		}
 		return err
 	}
+	defer c.mu.Unlock()
 	h.debugCircuitEvent(id, side, event)
 	if !h.routeValid(c) || !h.allowed(c.source, c.target) {
 		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
-		c.mu.Unlock()
 		return nil
 	}
 	peer := c.target
 	if side == 1 {
 		peer = c.source
 	}
+	// A malformed event ends its circuit, not the connection.
+	invalid := func(why string) error {
+		h.ignored(sender, "circuit "+id+" reset: "+why)
+		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_PROTOCOL, "system", "", why)
+		return nil
+	}
+	now := time.Now()
 	cost := 0
 	switch value := event.Event.(type) {
 	case *wire.CircuitEvent_SnaInformation:
 		if c.profile != wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC {
-			c.mu.Unlock()
-			return errors.New("native event on session circuit")
+			return invalid("native event on session circuit")
 		}
 		cost = len(value.SnaInformation)
-		if cost == 0 || cost > 16*1024 {
-			c.mu.Unlock()
-			return errors.New("invalid SNA information size")
+		if cost == 0 || cost > maxInformationBytes {
+			return invalid("invalid SNA information size")
 		}
 		if c.sent[side] > c.allowance[side] || uint64(cost) > c.allowance[side]-c.sent[side] {
 			h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_CREDIT, "system", "")
-			c.mu.Unlock()
 			return nil
 		}
 	case *wire.CircuitEvent_Type1:
 		if c.profile != wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC {
-			c.mu.Unlock()
-			return errors.New("native event on session circuit")
+			return invalid("native event on session circuit")
 		}
-		if value.Type1 == nil || len(value.Type1.Information) > 16*1024 || (value.Type1.Kind != wire.Type1Kind_TYPE1_KIND_XID && value.Type1.Kind != wire.Type1Kind_TYPE1_KIND_TEST) || value.Type1.Dsap < 2 || value.Type1.Dsap > 254 || value.Type1.Dsap%2 != 0 || value.Type1.Ssap < 2 || value.Type1.Ssap > 254 || value.Type1.Ssap%2 != 0 {
-			c.mu.Unlock()
-			return errors.New("invalid DLC type 1 event")
+		if value.Type1 == nil || len(value.Type1.Information) > maxInformationBytes || (value.Type1.Kind != wire.Type1Kind_TYPE1_KIND_XID && value.Type1.Kind != wire.Type1Kind_TYPE1_KIND_TEST) || value.Type1.Dsap < 2 || value.Type1.Dsap > 254 || value.Type1.Dsap%2 != 0 || value.Type1.Ssap < 2 || value.Type1.Ssap > 254 || value.Type1.Ssap%2 != 0 {
+			return invalid("invalid DLC type 1 event")
+		}
+		if !c.controlAllowed(side, now) {
+			h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_QUEUE, "system", "", "control event rate exceeded")
+			return nil
 		}
 	case *wire.CircuitEvent_LinkReady:
 		if c.profile != wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC {
-			c.mu.Unlock()
-			return errors.New("native event on session circuit")
+			return invalid("native event on session circuit")
+		}
+		if !c.controlAllowed(side, now) {
+			h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_QUEUE, "system", "", "control event rate exceeded")
+			return nil
 		}
 	case *wire.CircuitEvent_SessionEvent:
 		if c.profile != wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 {
-			c.mu.Unlock()
-			return errors.New("session event on native circuit")
+			return invalid("session event on native circuit")
 		}
 		cost, err = validateSessionWireEvent(value.SessionEvent)
 		if err != nil {
-			c.mu.Unlock()
-			return err
+			return invalid(err.Error())
 		}
 		if c.sent[side] > c.allowance[side] || uint64(cost) > c.allowance[side]-c.sent[side] {
 			h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_CREDIT, "system", "")
-			c.mu.Unlock()
 			return nil
 		}
 	default:
-		c.mu.Unlock()
-		return errors.New("invalid circuit event")
+		return invalid("unknown circuit event")
 	}
-	if !h.send(peer, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitEvent{CircuitEvent: event}}, id, cost) {
-		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_PROTOCOL, "system", "")
-		c.mu.Unlock()
+	if result := h.enqueue(peer, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitEvent{CircuitEvent: event}}, id, cost); result != sendOK {
+		h.relayFailed(id, c, result)
 		return nil
 	}
 	c.sent[side] += uint64(cost)
 	c.events[side]++
-	c.lastActivityAt = time.Now()
+	c.lastActivityAt = now
 	h.debugCircuitState(id, "event_forwarded", c)
 	peer.mu.Lock()
 	queued := uint64(peer.queued[id])
@@ -449,46 +579,52 @@ func (h *routerHub) event(sender *routerSession, event *wire.CircuitEvent) error
 	if queued > c.peakQueued {
 		c.peakQueued = queued
 	}
-	c.mu.Unlock()
 	h.logEvent(sender, peer, event)
 	return nil
 }
+
+// credit relays a strictly increasing grant. A grant may exceed the bytes
+// the other side has sent by at most maxCircuitWindow; there is no lifetime
+// cap. An invalid grant resets the circuit.
 func (h *routerHub) credit(sender *routerSession, credit *wire.CircuitCredit) error {
 	if credit == nil {
-		return errors.New("empty credit")
+		return protocolError("empty credit")
 	}
 	id, c, side, err := h.findCircuit(sender, credit.CircuitId)
 	if err != nil {
-		if errors.Is(err, errCircuitClosed) {
+		if errors.Is(err, errCircuitIgnored) {
 			return nil
 		}
 		return err
 	}
+	defer c.mu.Unlock()
 	if !h.routeValid(c) || !h.allowed(c.source, c.target) {
 		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
-		c.mu.Unlock()
 		return nil
 	}
 	other := 1 - side
-	if credit.AllowanceBytes <= c.allowance[other] || credit.AllowanceBytes > 1<<32 {
-		c.mu.Unlock()
-		return errors.New("invalid or nonincreasing credit")
+	if credit.AllowanceBytes <= c.allowance[other] || credit.AllowanceBytes-c.sent[other] > maxCircuitWindow {
+		h.ignored(sender, "circuit "+id+" reset: nonincreasing credit or window too large")
+		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_CREDIT, "system", "", "invalid credit")
+		return nil
 	}
-	c.allowance[other] = credit.AllowanceBytes
-	c.lastActivityAt = time.Now()
-	h.debugCircuitState(id, "credit", c)
 	peer := c.target
 	if side == 1 {
 		peer = c.source
 	}
-	c.mu.Unlock()
-	h.send(peer, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitCredit{CircuitCredit: credit}}, "", 0)
+	if result := h.enqueue(peer, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitCredit{CircuitCredit: credit}}, id, 0); result != sendOK {
+		h.relayFailed(id, c, result)
+		return nil
+	}
+	c.allowance[other] = credit.AllowanceBytes
+	c.lastActivityAt = time.Now()
+	h.debugCircuitState(id, "credit", c)
 	return nil
 }
 func (h *routerHub) endCircuit(sender *routerSession, idBytes []byte, reset bool, reason wire.ResetReason) error {
 	id, c, side, err := h.findCircuit(sender, idBytes)
 	if err != nil {
-		if errors.Is(err, errCircuitClosed) {
+		if errors.Is(err, errCircuitIgnored) {
 			return nil
 		}
 		return err
@@ -498,6 +634,7 @@ func (h *routerHub) endCircuit(sender *routerSession, idBytes []byte, reset bool
 		peer = c.source
 	}
 	if reset {
+		c.discardQueued.Store(true)
 		h.send(peer, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitReset{CircuitReset: &wire.CircuitReset{CircuitId: idBytes, Reason: reason}}}, "", 0)
 	} else {
 		h.send(peer, &wire.WsEnvelope{Body: &wire.WsEnvelope_CircuitClose{CircuitClose: &wire.CircuitClose{CircuitId: idBytes}}}, "", 0)

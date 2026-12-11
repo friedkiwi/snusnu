@@ -256,8 +256,13 @@ func TestOrphanPrintFilesAreRemoved(t *testing.T) {
 	kept := testPrintJob(t, a, owner, "Kept", 0)
 	orphanSCS := filepath.Join(a.printDir, store.RandomUUID()+".scs")
 	orphanTmp := filepath.Join(a.printDir, store.RandomUUID()+".tmp")
-	unrelated := []string{filepath.Join(a.printDir, "notes.scs"), filepath.Join(a.printDir, "printer-1.partial"), filepath.Join(a.printDir, store.RandomUUID()+".pdf")}
-	for _, path := range append([]string{orphanSCS, orphanTmp}, unrelated...) {
+	// A cached PDF whose job is gone, and a PDF render's leftover file.
+	orphanPDF := filepath.Join(a.printDir, store.RandomUUID()+".pdf")
+	orphanPDFTmp := filepath.Join(a.printDir, store.RandomUUID()+".pdf-12345.tmp")
+	orphans := []string{orphanSCS, orphanTmp, orphanPDF, orphanPDFTmp}
+	unrelated := []string{filepath.Join(a.printDir, "notes.scs"), filepath.Join(a.printDir, "printer-1.partial"), filepath.Join(a.printDir, store.RandomUUID()+".pdf.bak"),
+		filepath.Join(a.printDir, kept.ID+".pdf")}
+	for _, path := range append(append([]string(nil), orphans...), unrelated...) {
 		if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -267,10 +272,10 @@ func TestOrphanPrintFilesAreRemoved(t *testing.T) {
 	if n, err := a.removeOrphanPrintFiles(ctx, time.Hour); err != nil || n != 0 {
 		t.Fatalf("sweep touched fresh files: %d %v", n, err)
 	}
-	if n, err := a.removeOrphanPrintFiles(ctx, 0); err != nil || n != 2 {
+	if n, err := a.removeOrphanPrintFiles(ctx, 0); err != nil || n != len(orphans) {
 		t.Fatalf("startup sweep removed %d: %v", n, err)
 	}
-	for _, path := range []string{orphanSCS, orphanTmp} {
+	for _, path := range orphans {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("orphan %s survived: %v", path, err)
 		}
@@ -325,6 +330,9 @@ func TestOrphanPrintFilesAreRemoved(t *testing.T) {
 	}
 	if row, file := printJobStored(t, a, kept.ID); row || file {
 		t.Fatalf("deleted user's job remains: row %v file %v", row, file)
+	}
+	if _, err := os.Stat(filepath.Join(a.printDir, kept.ID+".pdf")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted user's cached PDF remains: %v", err)
 	}
 	if row, file := printJobStored(t, a, bystander.ID); !row || !file {
 		t.Fatalf("other user's job removed: row %v file %v", row, file)

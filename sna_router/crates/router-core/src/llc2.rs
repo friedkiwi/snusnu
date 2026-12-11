@@ -16,7 +16,8 @@ const POLL_FINAL: u8 = 0x10;
 const RR: u8 = 0;
 const RNR: u8 = 1;
 const REJ: u8 = 2;
-const MAX_INFORMATION: usize = 1496; // 1500-byte 802.3 field minus 4-byte LLC2 header
+/// Largest LLC2 I-field: the 1500-byte 802.3 field minus the 4-byte LLC2 header.
+pub const MAX_INFORMATION: usize = 1496;
 const MAX_RETRIES: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

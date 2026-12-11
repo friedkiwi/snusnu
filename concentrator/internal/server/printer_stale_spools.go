@@ -33,8 +33,11 @@ func (a *App) removeStalePrinterSpools(minAge time.Duration) (int, error) {
 	defer s.mu.Unlock()
 	live := make(map[string]bool, len(s.circuits))
 	for _, c := range s.circuits {
-		if c.spool != nil && c.spool.spool.path != "" {
-			live[filepath.Clean(c.spool.spool.path)] = true
+		if c.spool == nil {
+			continue
+		}
+		if path := c.spool.spool.livePath(); path != "" {
+			live[filepath.Clean(path)] = true
 		}
 	}
 	matches, err := filepath.Glob(filepath.Join(a.printDir, "printer-*.partial"))

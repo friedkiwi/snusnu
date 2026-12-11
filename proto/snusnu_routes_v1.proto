@@ -14,6 +14,10 @@ message RouterWelcome {
   string display_name = 5; // Server-owned user-facing name, 1-80 characters.
   string allowed_netid = 6; // NETID owned by the authenticated router's user.
   SoftwareUpdateAvailable software_update_available = 7; // Present only for older first-party clients.
+  uint32 max_information_bytes = 8; // Largest sna_information or DLC type 1 information field (16384).
+  // Largest permitted circuit window, allowance_bytes minus bytes sent, in
+  // either direction; also the initial allowance limit on open (1048576).
+  uint64 max_circuit_window_bytes = 9;
 }
 
 message SoftwareUpdateAvailable {
@@ -63,7 +67,7 @@ message SnaName {
 
 message LuReachability {
   SnaName lu = 1;
-  SnaName hosting_cp = 2; // Optional when the owning CP is known.
+  SnaName hosting_cp = 2; // Required; Go ignores an LU export without its hosting CP.
   repeated LuType supported_types = 3; // Declared capability; empty means unknown.
 }
 
@@ -90,11 +94,21 @@ message RouteReference {
 
 // Server-stamped, downstream-only LLC address-book view. The Rust publisher
 // never includes a managed MAC in RouteSnapshot or RouteExport.
+//
+// One revision is a full replacement that may span several messages so that
+// each stays within max_message_bytes. Every part of a revision carries the
+// same schema_version, recipient_epoch and revision; parts arrive in order
+// with part = 0, 1, 2, ... The receiver accumulates the bindings and applies
+// the whole set atomically when the part with complete = true arrives. A part
+// with a different revision, an out-of-order part or a new connection
+// discards any incomplete accumulation.
 message ManagedCpBindingSnapshot {
-  uint32 schema_version = 1; // Exactly 1 for this message shape.
+  uint32 schema_version = 1; // Exactly 2 for this message shape.
   bytes recipient_epoch = 2; // Current recipient RouterWelcome epoch.
   uint64 revision = 3; // Increasing full-replacement revision for this recipient.
   repeated ManagedCpBinding bindings = 4;
+  uint32 part = 5; // Zero-based index of this message within the revision.
+  bool complete = 6; // True on the last part of the revision.
 }
 
 message ManagedCpBinding {

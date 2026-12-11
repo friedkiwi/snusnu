@@ -41,8 +41,9 @@ type localSNACircuit struct {
 	earlySession     []*wire.SessionEvent
 }
 
-// localSNAService is invoked by the hub's one local-delivery goroutine. Its
-// circuit map has the same lifetime as the registered local route origin.
+// localSNAService is not a concurrent local service: the registry serializes
+// its calls across circuit workers. Its circuit map has the same lifetime as
+// the registered local route origin.
 type localSNAService struct {
 	hub      *routerHub
 	circuits map[string]*localSNACircuit
@@ -74,8 +75,8 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 		localService{LU: "PING", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2},
 			AcceptSource: func(route *wire.RouteExport, _ wire.CircuitProfile) bool { return sourceLUSupports62(route) },
 			Handle:       aping.handle},
-		localService{LU: "PRINTER", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle},
-		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle})
+		localService{LU: "PRINTER", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true},
+		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true})
 }
 
 // StartLocalSNAPrinterProbe is for the QA binary's wire investigation. It
@@ -279,7 +280,7 @@ func (s *localSNAService) sendInformation(c *localSNACircuit, data []byte, ack f
 }
 
 func (s *localSNAService) grantInbound(c *localSNACircuit, size int) error {
-	if size <= 0 || c.inboundAllowance+uint64(size) > 1<<32 {
+	if size <= 0 {
 		return errLocalSNA
 	}
 	c.inboundAllowance += uint64(size)

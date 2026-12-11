@@ -162,7 +162,10 @@ force:
 		a.hub.resetCircuitBy(key.(string), wire.ResetReason_RESET_REASON_LOCAL_LINK, "system", "", "concentrator shutdown")
 		return true
 	})
-	a.hub.clients.Range(func(_, value any) bool { _ = value.(*routerSession).conn.Close(); return true })
+	a.hub.clients.Range(func(_, value any) bool {
+		value.(*routerSession).closeWith(closeServerDraining, "concentrator shutting down")
+		return true
+	})
 	done := make(chan struct{})
 	go func() { a.hub.sessionWG.Wait(); close(done) }()
 	select {

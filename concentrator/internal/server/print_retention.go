@@ -218,19 +218,45 @@ func (a *App) deletePrintJob(ctx context.Context, ownerID, id string) (bool, err
 	return true, nil
 }
 
-// removePrintFile deletes a job's spool file, tolerating one already gone.
+// removePrintFile deletes a job's spool file and cached PDF, tolerating
+// either already gone.
 func (a *App) removePrintFile(id string) {
 	if _, err := uuid.Parse(id); err != nil {
 		return
 	}
-	if err := os.Remove(filepath.Join(a.printDir, id+".scs")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("remove print file %s: %v", id, err)
+	for _, ext := range []string{".scs", ".pdf"} {
+		if err := os.Remove(filepath.Join(a.printDir, id+ext)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove print file %s%s: %v", id, ext, err)
+		}
 	}
 }
 
-// removeOrphanPrintFiles deletes <uuid>.scs files that have no job row and
-// leftover <uuid>.tmp files. Files modified within minAge are skipped, so a
-// sweep while the service runs cannot race savePrintJob.
+// printFileName splits a print directory entry into its job ID and kind:
+// "scs" (<uuid>.scs), "pdf" (<uuid>.pdf, a cached PDF) or "tmp" (<uuid>.tmp
+// from savePrintJob, <uuid>.pdf-*.tmp from a PDF render).
+func printFileName(name string) (id, kind string, ok bool) {
+	if len(name) < 36 {
+		return "", "", false
+	}
+	id, rest := name[:36], name[36:]
+	if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
+		return "", "", false
+	}
+	switch {
+	case rest == ".scs":
+		return id, "scs", true
+	case rest == ".pdf":
+		return id, "pdf", true
+	case rest == ".tmp", strings.HasPrefix(rest, ".pdf-") && strings.HasSuffix(rest, ".tmp"):
+		return id, "tmp", true
+	}
+	return "", "", false
+}
+
+// removeOrphanPrintFiles deletes <uuid>.scs and cached <uuid>.pdf files
+// that have no job row and leftover temporary files. Files modified within
+// minAge are skipped, so a sweep while the service runs cannot race
+// savePrintJob or a PDF render.
 func (a *App) removeOrphanPrintFiles(ctx context.Context, minAge time.Duration) (int, error) {
 	entries, err := os.ReadDir(a.printDir)
 	if err != nil {
@@ -239,12 +265,8 @@ func (a *App) removeOrphanPrintFiles(ctx context.Context, minAge time.Duration) 
 	removed := 0
 	for _, entry := range entries {
 		name := entry.Name()
-		ext := filepath.Ext(name)
-		if (ext != ".scs" && ext != ".tmp") || !entry.Type().IsRegular() {
-			continue
-		}
-		id := strings.TrimSuffix(name, ext)
-		if parsed, err := uuid.Parse(id); err != nil || parsed.String() != id {
+		id, kind, ok := printFileName(name)
+		if !ok || !entry.Type().IsRegular() {
 			continue
 		}
 		if minAge > 0 {
@@ -253,7 +275,7 @@ func (a *App) removeOrphanPrintFiles(ctx context.Context, minAge time.Duration) 
 				continue
 			}
 		}
-		if ext == ".scs" {
+		if kind != "tmp" {
 			exists, err := a.DB.PrintJobExists(ctx, id)
 			if err != nil {
 				return removed, err

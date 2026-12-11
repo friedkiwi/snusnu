@@ -94,6 +94,15 @@ func (s *Store) DeleteUser(ctx context.Context, userID string) error {
 // IDs of the print jobs its cascade removed, so the caller can delete their
 // spool files.
 func (s *Store) DeleteUserWithPrintJobs(ctx context.Context, userID string) ([]string, error) {
+	return s.deleteUser(ctx, userID, 0)
+}
+
+// deleteUser is the account deletion path shared by DeleteUserWithPrintJobs
+// and PurgeUnverifiedUsers. When unverifiedBefore is nonzero the account is
+// deleted only if, inside the transaction, it is still an unverified user
+// created before that time; otherwise sql.ErrNoRows is returned and nothing
+// changes.
+func (s *Store) deleteUser(ctx context.Context, userID string, unverifiedBefore int64) ([]string, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -123,7 +132,12 @@ func (s *Store) DeleteUserWithPrintJobs(ctx context.Context, userID string) ([]s
 	if err != nil {
 		return nil, err
 	}
-	result, err := tx.ExecContext(ctx, s.Q("DELETE FROM users WHERE id=?"), userID)
+	deleteQuery, deleteArgs := "DELETE FROM users WHERE id=?", []any{userID}
+	if unverifiedBefore != 0 {
+		deleteQuery += " AND verified_at=0 AND role='user' AND created_at<>0 AND created_at<?"
+		deleteArgs = append(deleteArgs, unverifiedBefore)
+	}
+	result, err := tx.ExecContext(ctx, s.Q(deleteQuery), deleteArgs...)
 	if err != nil {
 		return nil, err
 	}

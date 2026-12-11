@@ -38,6 +38,7 @@ type circuitView struct {
 	ID, SourceRouterID, SourceRouterName, SourceOwnerID  string
 	TargetRouterID, TargetRouterName, TargetOwnerID      string
 	Profile, State, CloseReason, ActorType, ActorID      string
+	ActorName                                            string // see circuitActorName
 	OpenedAt, ActivatedAt, ClosedAt, LastActivityAt      int64
 	SourceBytes, TargetBytes, SourceEvents, TargetEvents uint64
 	SourceAllowance, TargetAllowance, PeakQueuedBytes    uint64
@@ -205,10 +206,22 @@ func historyWhere(filter circuitHistoryPage, ownerID string, all bool) (string, 
 			}
 		} else {
 			like := "%" + strings.ToLower(filter.Search) + "%"
-			clauses = append(clauses, `(LOWER(h.id) LIKE ? OR LOWER(h.source_router_id) LIKE ? OR LOWER(h.source_router_name) LIKE ? OR LOWER(h.source_owner_id) LIKE ? OR LOWER(h.target_router_id) LIKE ? OR LOWER(h.target_router_name) LIKE ? OR LOWER(h.target_owner_id) LIKE ? OR LOWER(h.close_reason) LIKE ? OR LOWER(h.actor_id) LIKE ? OR LOWER(COALESCE(su.email,'')) LIKE ? OR LOWER(COALESCE(tu.email,'')) LIKE ?)`)
-			for i := 0; i < 11; i++ {
+			fields := []string{"h.id", "h.source_router_id", "h.source_router_name", "h.source_owner_id", "h.target_router_id", "h.target_router_name", "h.target_owner_id", "h.close_reason",
+				"COALESCE(su.username,'')", "COALESCE(tu.username,'')", "COALESCE(au.username,'')"}
+			if all {
+				// Only administrators may search by email address. Actor
+				// IDs of rows written before schema version 15 can still
+				// hold an address, so they are searched only here too.
+				fields = append(fields, "h.actor_id", "COALESCE(su.email,'')", "COALESCE(tu.email,'')", "COALESCE(au.email,'')")
+			} else {
+				fields = append(fields, "CASE WHEN h.actor_type IN ('user','admin') THEN '' ELSE h.actor_id END")
+			}
+			terms := make([]string, len(fields))
+			for i, field := range fields {
+				terms[i] = "LOWER(" + field + ") LIKE ?"
 				args = append(args, like)
 			}
+			clauses = append(clauses, "("+strings.Join(terms, " OR ")+")")
 		}
 	}
 	if value, err := time.Parse("2006-01-02", filter.From); err == nil {
@@ -226,7 +239,7 @@ func historyWhere(filter circuitHistoryPage, ownerID string, all bool) (string, 
 }
 
 func (a *App) circuitHistoryRows(ctx context.Context, ownerID string, all bool, page *circuitHistoryPage) error {
-	from := " FROM sna_circuit_history h LEFT JOIN users su ON su.id=h.source_owner_id LEFT JOIN users tu ON tu.id=h.target_owner_id"
+	from := " FROM sna_circuit_history h LEFT JOIN users su ON su.id=h.source_owner_id LEFT JOIN users tu ON tu.id=h.target_owner_id LEFT JOIN users au ON au.id=h.actor_id AND h.actor_type IN ('user','admin')"
 	where, args := historyWhere(*page, ownerID, all)
 	if page.CursorID != "" {
 		operator := "<"
@@ -245,7 +258,7 @@ func (a *App) circuitHistoryRows(ctx context.Context, ownerID string, all bool, 
 	if page.Direction == "newer" {
 		order = "ASC"
 	}
-	query := "SELECT h.id,h.source_router_id,h.source_router_name,h.source_owner_id,h.target_router_id,h.target_router_name,h.target_owner_id,h.profile,h.opened_at,h.activated_at,h.closed_at,h.state,h.close_reason,h.source_bytes,h.target_bytes,h.source_events,h.target_events,h.peak_queued_bytes,h.actor_type,h.actor_id" + from + where + " ORDER BY h.closed_at " + order + ",h.id " + order + " LIMIT ?"
+	query := "SELECT h.id,h.source_router_id,h.source_router_name,h.source_owner_id,h.target_router_id,h.target_router_name,h.target_owner_id,h.profile,h.opened_at,h.activated_at,h.closed_at,h.state,h.close_reason,h.source_bytes,h.target_bytes,h.source_events,h.target_events,h.peak_queued_bytes,h.actor_type,h.actor_id,au.id,COALESCE(au.username,''),COALESCE(au.first_name,''),COALESCE(au.last_name,''),COALESCE(au.email,'')" + from + where + " ORDER BY h.closed_at " + order + ",h.id " + order + " LIMIT ?"
 	queryArgs := append(append([]any{}, args...), page.PageSize+1)
 	rows, err := a.DB.Query(ctx, query, queryArgs...)
 	if err != nil {
@@ -254,9 +267,16 @@ func (a *App) circuitHistoryRows(ctx context.Context, ownerID string, all bool, 
 	defer rows.Close()
 	for rows.Next() {
 		var x circuitView
-		if err = rows.Scan(&x.ID, &x.SourceRouterID, &x.SourceRouterName, &x.SourceOwnerID, &x.TargetRouterID, &x.TargetRouterName, &x.TargetOwnerID, &x.Profile, &x.OpenedAt, &x.ActivatedAt, &x.ClosedAt, &x.State, &x.CloseReason, &x.SourceBytes, &x.TargetBytes, &x.SourceEvents, &x.TargetEvents, &x.PeakQueuedBytes, &x.ActorType, &x.ActorID); err != nil {
+		var actorUserID sql.NullString
+		var actorUsername, actorFirst, actorLast, actorEmail string
+		if err = rows.Scan(&x.ID, &x.SourceRouterID, &x.SourceRouterName, &x.SourceOwnerID, &x.TargetRouterID, &x.TargetRouterName, &x.TargetOwnerID, &x.Profile, &x.OpenedAt, &x.ActivatedAt, &x.ClosedAt, &x.State, &x.CloseReason, &x.SourceBytes, &x.TargetBytes, &x.SourceEvents, &x.TargetEvents, &x.PeakQueuedBytes, &x.ActorType, &x.ActorID, &actorUserID, &actorUsername, &actorFirst, &actorLast, &actorEmail); err != nil {
 			return err
 		}
+		var actor *store.User
+		if actorUserID.Valid {
+			actor = &store.User{ID: actorUserID.String, Username: actorUsername, FirstName: actorFirst, LastName: actorLast, Email: actorEmail}
+		}
+		x.ActorName = circuitActorName(x.ActorType, x.ActorID, actor, all)
 		x.Historical = true
 		x.Persistence = "persisted"
 		page.Items = append(page.Items, x)
@@ -309,6 +329,28 @@ func rValues(page circuitHistoryPage) url.Values {
 	return v
 }
 
+// circuitActorName is how a circuit history row shows who closed it. User and
+// admin actors are user IDs (email addresses in rows written before schema
+// version 15 that did not resolve to an account); they are shown by public
+// name, with the email address only to administrators. actor is the account
+// ActorID resolved to, or nil.
+func circuitActorName(actorType, actorID string, actor *store.User, all bool) string {
+	if actorType != "user" && actorType != "admin" {
+		return actorID
+	}
+	if actor == nil {
+		if all {
+			return actorID
+		}
+		return "former user"
+	}
+	name := store.PublicName(actor.Username, actor.FirstName, actor.LastName)
+	if all {
+		name += " (" + actor.Email + ")"
+	}
+	return name
+}
+
 func historyRecordView(record circuitHistoryRecord, persistence string) circuitView {
 	return circuitView{ID: record.ID, SourceRouterID: record.SourceRouterID, SourceRouterName: record.SourceRouterName, SourceOwnerID: record.SourceOwnerID, TargetRouterID: record.TargetRouterID, TargetRouterName: record.TargetRouterName, TargetOwnerID: record.TargetOwnerID, Profile: record.Profile, State: record.State, CloseReason: record.CloseReason, ActorType: record.ActorType, ActorID: record.ActorID, OpenedAt: record.OpenedAt, ActivatedAt: record.ActivatedAt, ClosedAt: record.ClosedAt, SourceBytes: record.SourceBytes, TargetBytes: record.TargetBytes, SourceEvents: record.SourceEvents, TargetEvents: record.TargetEvents, PeakQueuedBytes: record.PeakQueuedBytes, Historical: true, Persistence: persistence}
 }
@@ -340,12 +382,21 @@ func pendingMatches(record circuitHistoryRecord, ownerID string, all bool, filte
 
 func (a *App) pendingCircuitHistory(ownerID string, all bool, filter circuitHistoryPage) []circuitView {
 	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
 	items := make([]circuitView, 0, len(a.historyPending))
 	for _, pending := range a.historyPending {
 		if pendingMatches(pending.Record, ownerID, all, filter) {
 			items = append(items, historyRecordView(pending.Record, pending.Status))
 		}
+	}
+	a.historyMu.Unlock()
+	for i := range items {
+		var actor *store.User
+		if items[i].ActorType == "user" || items[i].ActorType == "admin" {
+			if u, err := a.DB.UserByID(context.Background(), items[i].ActorID); err == nil {
+				actor = &u
+			}
+		}
+		items[i].ActorName = circuitActorName(items[i].ActorType, items[i].ActorID, actor, all)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].ClosedAt > items[j].ClosedAt || items[i].ClosedAt == items[j].ClosedAt && items[i].ID > items[j].ID
@@ -396,7 +447,7 @@ func (a *App) resetCircuitFor(w http.ResponseWriter, r *http.Request, u store.Us
 			return "admin"
 		}
 		return "user"
-	}(), u.Email, "manual reset")
+	}(), u.ID, "manual reset")
 	return true
 }
 

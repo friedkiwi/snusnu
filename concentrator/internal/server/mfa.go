@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
+	"time"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	"github.com/go-webauthn/webauthn/protocol"
@@ -28,9 +28,23 @@ func (a *App) mfaTOTP(w http.ResponseWriter, r *http.Request, u store.User, s st
 		http.Error(w, "TOTP unavailable", 400)
 		return
 	}
-	key := store.Hash("mfa:" + s.ID)
-	if !a.allowed(r, []string{key}, 10) {
+	// The limits are per user, not per session, so signing in again with
+	// the password does not give a fresh budget. Each attempt is counted
+	// atomically before the code is checked, so parallel requests cannot
+	// exceed the limits either.
+	ctx := r.Context()
+	dayKey := mfaDailyKey(u.ID)
+	if n, err := a.attemptCount(ctx, dayKey); err != nil || n >= mfaDailyLimit {
+		http.Error(w, "too many incorrect codes; authenticator sign-in is locked for 24 hours", 429)
+		return
+	}
+	if _, over := a.overLimit(ctx, mfaKey(u.ID), mfaLimit, mfaWindow); over {
 		http.Error(w, "too many attempts; try later", 429)
+		return
+	}
+	day, over := a.overLimit(ctx, dayKey, mfaDailyLimit, mfaDailyWindow)
+	if over {
+		http.Error(w, "too many incorrect codes; authenticator sign-in is locked for 24 hours", 429)
 		return
 	}
 	secret, err := a.decrypt(u.TOTPSecret)
@@ -38,15 +52,24 @@ func (a *App) mfaTOTP(w http.ResponseWriter, r *http.Request, u store.User, s st
 		http.Error(w, "server error", 500)
 		return
 	}
-	if !totp.Validate(strings.TrimSpace(r.FormValue("code")), secret) {
-		if err = a.failed(r, []string{key}); err != nil {
+	step, ok := matchTOTP(secret, r.FormValue("code"), time.Now())
+	if ok {
+		// Accept each time step once: a code seen by someone else, or
+		// sent twice in parallel, cannot open a second session.
+		if ok, err = a.DB.AcceptTOTPStep(ctx, u.ID, step); err != nil {
 			dbError(w, err)
 			return
+		}
+	}
+	if !ok {
+		if day == mfaDailyLimit {
+			a.notifyMFALockout(u)
 		}
 		http.Error(w, "invalid code", 401)
 		return
 	}
-	a.clearFailures(r, []string{key})
+	a.refundAttempt(ctx, dayKey)
+	a.clearFailures(r, []string{mfaKey(u.ID)})
 	a.finishMFA(w, r, s)
 }
 func (a *App) mfaRemind(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
@@ -99,7 +122,12 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request, u store.User, s s
 		dbError(w, err)
 		return
 	}
-	a.render(w, "settings", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "PrintRetention": retention})
+	apiKeys, err := a.DB.ActiveAPIClients(r.Context(), u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	a.render(w, "settings", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "APIKeys": apiKeys, "PrintRetention": retention})
 }
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(r.FormValue("current_password"))) != nil {
@@ -116,11 +144,8 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u store.Use
 		http.Error(w, "server error", 500)
 		return
 	}
-	if _, err = a.DB.Exec(r.Context(), "UPDATE users SET password_hash=? WHERE id=?", string(hash), u.ID); err != nil {
-		dbError(w, err)
-		return
-	}
-	if _, err = a.DB.Exec(r.Context(), "DELETE FROM sessions WHERE user_id=? AND id<>?", u.ID, s.ID); err != nil {
+	// The settings form ticks "revoke API keys" by default.
+	if err = a.DB.ChangePassword(r.Context(), u.ID, s.ID, string(hash), r.FormValue("revoke_api_keys") == "1"); err != nil {
 		dbError(w, err)
 		return
 	}
@@ -157,11 +182,13 @@ func (a *App) totpFinish(w http.ResponseWriter, r *http.Request, u store.User, s
 		http.Error(w, "server error", 500)
 		return
 	}
-	if !totp.Validate(strings.TrimSpace(r.FormValue("code")), secret) {
+	step, ok := matchTOTP(secret, r.FormValue("code"), time.Now())
+	if !ok {
 		http.Error(w, "invalid code", 400)
 		return
 	}
-	if _, err = a.DB.Exec(r.Context(), "UPDATE users SET totp_secret=pending_totp,pending_totp='',remind_after=0 WHERE id=?", u.ID); err != nil {
+	// The enrollment code's step counts as used, so it cannot also sign in.
+	if _, err = a.DB.Exec(r.Context(), "UPDATE users SET totp_secret=pending_totp,pending_totp='',remind_after=0,totp_last_step=? WHERE id=?", step, u.ID); err != nil {
 		dbError(w, err)
 		return
 	}
@@ -174,7 +201,15 @@ func (a *App) totpRemove(w http.ResponseWriter, r *http.Request, u store.User, s
 		return
 	}
 	secret, err := a.decrypt(u.TOTPSecret)
-	if err != nil || !totp.Validate(strings.TrimSpace(r.FormValue("code")), secret) {
+	if err != nil {
+		http.Error(w, "invalid code", 401)
+		return
+	}
+	step, ok := matchTOTP(secret, r.FormValue("code"), time.Now())
+	if ok {
+		ok, err = a.DB.AcceptTOTPStep(r.Context(), u.ID, step)
+	}
+	if err != nil || !ok {
 		http.Error(w, "invalid code", 401)
 		return
 	}
@@ -322,11 +357,18 @@ func (a *App) passkeyLoginFinish(w http.ResponseWriter, r *http.Request, u store
 		http.Error(w, "ceremony expired", 400)
 		return
 	}
+	// Assertions are counted per user before they are checked, like TOTP
+	// codes, but against their own budget (see passkeyLimit).
+	if _, over := a.overLimit(r.Context(), passkeyKey(u.ID), passkeyLimit, passkeyWindow); over {
+		http.Error(w, "too many attempts; try later", 429)
+		return
+	}
 	c, err := a.webauthn.FinishLogin(wu, ceremony, r)
 	if err != nil {
 		http.Error(w, "passkey authentication failed", 401)
 		return
 	}
+	a.clearFailures(r, []string{passkeyKey(u.ID)})
 	b, err := json.Marshal(c)
 	if err != nil {
 		http.Error(w, "server error", 500)
