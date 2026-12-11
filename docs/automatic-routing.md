@@ -16,7 +16,9 @@ only after a positive BIND. A passive LLC peer that never dials out remains
 undiscovered. MPTN validates TCP62 management/BIND and tracks a lease on the
 adjacent peer. EE validates XID3, HPR control and RouteSetup/BIND; an XID CP
 alone does not prove every LU. Optional configured CP/LU names serve as
-candidate hints and become reachable only with the required live proof.
+candidate hints and become reachable only with the required live proof,
+except that an LLC guest's configured `local_cp` and `lus` are advertised
+on demand when a concentrator is configured (see below).
 
 The registry owns reachability, not carrier sockets or correlators. A route
 selection carries an attachment and a versioned lease; withdrawal or peer
@@ -50,10 +52,54 @@ them itself. A session the guest starts must name, as its partner LU, an
 LU 6.2 LU that the concentrator advertises under the CP the guest dialled,
 for example `SNUSNU.PING` under `SNUSNU.SVC`. Its own LU must be in the
 guest CP's NETID and is published when the session opens. A session the
-concentrator starts toward a guest LU joins the guest's live association.
-Without such an association, the router dials the guest as before.
-While a guest is linked to a concentrator CP, a local EE or MPTN session
-cannot borrow that association.
+concentrator starts toward a guest LU joins the guest's live association
+with the session's source CP. Without one, the router dials the guest (see
+below). While a guest is linked to a concentrator CP, a local EE or MPTN
+session cannot borrow that association.
+
+### Idle guests: on-demand state and dialling
+
+IBM i drops an idle switched LAN link about 30 seconds after its last
+session ends. The router keeps such a guest advertised: the CP its XID3
+proved and the LUs its BINDs proved stay published, in an on-demand state,
+after the link drops. A guest configured with `local_cp` (and `lus`) on
+`[[llc]]` is advertised the same way from startup. The remembered
+identity is written to a small state file and restored after a router
+restart. It expires `expiry_days` (default 7) after the last successful
+contact, a link that came up or a guest BIND; see
+[`[on_demand]`](router-config.md#on-demand-llc-guests). A verified XID3
+from the guest with another CP replaces the remembered identity and
+withdraws a configured `local_cp` that differs.
+
+A session the concentrator starts toward an idle guest makes the router
+dial it, as the calling station: TEST, then a null XID and its XID3, from
+the managed virtual MAC of the session's source CP and presenting that CP
+(fixed secondary), so the guest sees the source CP as its adjacent CP.
+One guest can therefore have several associations at once, one per
+partner MAC. The guest's XID3 must show the CP the router remembers;
+otherwise the link is dropped. The guest, primary after XID3, sends
+SABME. Sessions that arrive while the router dials are accepted and wait
+on their own circuits, then each gets its own session addresses once the
+link is up. When the dial fails (no answer, a refused or different XID3,
+or no link within 30 seconds), the waiting circuits are closed and the
+concentrator returns a negative BIND response to the session's
+originator.
+
+### IBM i settings for an idle guest
+
+To stay reachable while idle, an IBM i guest needs one of:
+
+- Keep the link up: `CHGCTLAPPC CTLD(name) SWTDSC(*NO)` on the APPC
+  controller whose `ADPTADR` is the concentrator CP's managed MAC. The
+  router then never has to dial.
+- Accept incoming calls: either a varied-on APPC controller per partner
+  CP, `LINKTYPE(*LAN)` with `ADPTADR` set to that CP's managed MAC and
+  `INLCNN(*DIAL)` (the default, which also answers) or `INLCNN(*ANS)`, or
+  `AUTOCRTCTL(*YES)` on the Ethernet line description so the system
+  creates an APPC controller for a new caller (from a model controller
+  with `MDLCTL(*YES)` when one exists). The guest must answer XID3 with
+  the CP it showed before.
+
 
 An AnyNet guest is handled the same way on its MPTN `gateway` listener.
 Each TCP62 association already carries one LU-LU session. When its Connect

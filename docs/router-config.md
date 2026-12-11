@@ -273,6 +273,25 @@ converter = "session_v1"
 
 Without the converter the route keeps the native DLC circuit.
 
+### On-demand LLC guests
+
+In automatic mode with a concentrator, an `[[llc]]` guest stays advertised
+after its link drops and is dialled when a concentrator session needs it
+(see [automatic routing](automatic-routing.md#idle-guests-on-demand-state-and-dialling)).
+The optional `[on_demand]` table sets how long and where:
+
+```toml
+[on_demand]
+expiry_days = 7                                   # 0: withdraw on link drop
+state_file = "/var/lib/snusnu-router/guests.json"
+```
+
+`expiry_days` counts from the last successful contact with the guest.
+Without `state_file` the state is kept beside the router config; for
+`router.toml` its name is `router.guests.json`. The directory is created
+when missing. When the file cannot be read or written the router logs a
+warning and keeps the state in memory only.
+
 ## HPR/IP support for Enterprise Extender peers
 
 `[[hpr_ip]]` is the router's HPR over IP attachment. It implements the Enterprise Extender (EE) IP-side link format; EE is the familiar name for this APPN/HPR transport over UDP, while HPR/IP names the protocol used by the attachment. Each entry binds UDP ports 12000–12004 on its `local_ip`, accepts datagrams only from `peer_ip`, and preserves the EE priority port. An HPR/IP link can be attached without any LLC peers. To relay two links, configure two distinct local addresses and route the two IDs together:
