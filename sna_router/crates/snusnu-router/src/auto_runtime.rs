@@ -14,8 +14,10 @@ use crate::{
     hpr_session_source::{SessionSource, SourceUpdate},
     llc_local_mptn_session::LlcLocalMptnSession,
     llc_proof_registry::{AssociationId, LlcProofRegistry},
+    llc_session_carrier::{LlcSessionMux, MuxConfig},
     llc_session_ws::LlcSessionWs,
     llc_source_ws::LlcSourceWs,
+    llc_target_identity::LlcTargetIdentity,
     local_status::LocalProxyMacStatus,
     mptn_local_llc_session::MptnLocalLlcSession,
     mptn_local_session::MptnLocalSession,
@@ -294,6 +296,42 @@ fn local_llc_to_mptn_identity(
         .map_err(io::Error::other)
 }
 
+/// Admit a guest BIND on an association with a concentrator CP: the source
+/// LU (BIND PLU) must be in the guest CP's NETID, and the target LU (SLU)
+/// must be advertised as an LU 6.2 SessionV1 resource hosted by the CP the
+/// guest linked to. Any LU pair and mode within those bounds is relayed,
+/// SNASVCMG included; the target LU, not the router, answers it.
+pub(crate) fn admit_llc_guest_session(
+    guest_cp: &QualifiedName,
+    target_cp: &QualifiedName,
+    hub: &AutoWsHub,
+    source: &QualifiedName,
+    target: &QualifiedName,
+) -> io::Result<()> {
+    if source.netid != guest_cp.netid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "LLC BIND source LU is outside the guest CP's NETID",
+        ));
+    }
+    let (target_ref, hosting_cp) = hub.resolve_lu(&wire_name(target))?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "LLC BIND target LU is not advertised",
+        )
+    })?;
+    if hosting_cp.as_ref() != Some(&wire_name(target_cp)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "LLC BIND target LU has a different hosting CP",
+        ));
+    }
+    let route = hub.remote_route(&target_ref).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "LLC BIND target LU route changed")
+    })?;
+    require_session_v1_target(&route)
+}
+
 fn require_session_v1_target(route: &wire::RouteExport) -> io::Result<()> {
     if matches!(route.resource.as_ref(), Some(wire::route_export::Resource::LogicalUnit(lu))
         if lu.supported_types.contains(&(wire::LuType::LuType62 as i32)))
@@ -355,6 +393,23 @@ struct ActiveUpstreamLlc {
     listener: usize,
     proxy_mac: [u8; 6],
     bridge: LlcSourceWs,
+}
+
+/// Establishment limit for an LLC association to a concentrator CP: XID3
+/// and LLC2 contact must complete within it.
+const LLC_MUX_ESTABLISHMENT: Duration = Duration::from_secs(30);
+
+/// A guest's LLC association with a concentrator-owned CP (its managed
+/// MAC). Every LU-LU session on it, SNASVCMG included and in either
+/// direction, is relayed end to end on its own SessionV1 circuit.
+struct UpstreamLlcMux {
+    attachment: PortId,
+    listener: usize,
+    proxy_mac: [u8; 6],
+    guest_cp: QualifiedName,
+    target_cp: QualifiedName,
+    mux: LlcSessionMux<crate::endpoint::Endpoint>,
+    establish_by: Instant,
 }
 
 /// Keep automatic mode separate from the explicit pair router. Each selected
@@ -533,6 +588,7 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     pending_llc_upstream: HashMap<u64, PendingUpstreamLlc>,
     leased_llc: HashMap<u64, PendingUpstreamLlc>,
     active_llc_upstream: HashMap<u64, ActiveUpstreamLlc>,
+    llc_muxes: HashMap<u64, UpstreamLlcMux>,
     unhandled_llc: Vec<(String, LlcIngressOffer)>,
     unhandled_mptn: Vec<(String, u64, IngressOffer)>,
     pending_mptn: Vec<PendingMptnOffer>,
@@ -662,6 +718,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
             pending_llc_upstream: HashMap::new(),
             leased_llc: HashMap::new(),
             active_llc_upstream: HashMap::new(),
+            llc_muxes: HashMap::new(),
             unhandled_llc: Vec::new(),
             unhandled_mptn: Vec::new(),
             pending_mptn: Vec::new(),
@@ -1081,6 +1138,22 @@ impl<'a> AutoLocalSessionRunner<'a> {
         {
             return Ok(OpenDisposition::Unhandled(open));
         }
+        if open.profile == wire::CircuitProfile::SessionV1 as i32 {
+            // A guest already linked to the source's CP takes the session
+            // as one more circuit on its association.
+            if let Ok(selection) = self.bridge.incoming_selection(connected, &open) {
+                if let Some((id, upstream)) = self.llc_muxes.iter_mut().find(|(_, upstream)| {
+                    upstream.attachment == selection.attachment
+                        && upstream.proxy_mac == selection.proxy_mac
+                        && upstream.mux.link_up()
+                }) {
+                    tracing::debug!(session = *id, attachment = %upstream.attachment.0,
+                        "concentrator session for an LLC guest joins its association");
+                    upstream.mux.incoming_open(connected, open)?;
+                    return Ok(OpenDisposition::Handled);
+                }
+            }
+        }
         let Self {
             config,
             bridge,
@@ -1213,6 +1286,14 @@ impl<'a> AutoLocalSessionRunner<'a> {
             }
         }
         let mut changed = HashSet::new();
+        // The guest keeps its LLC association and proofs; only the session
+        // circuits are gone (bound guest sessions get a cleanup UNBIND).
+        for (id, upstream) in &mut self.llc_muxes {
+            if let Err(error) = upstream.mux.close_circuits() {
+                tracing::warn!(session = *id, error = %error,
+                    "LLC session circuits could not close after concentrator loss");
+            }
+        }
         // Local LLC discovery belongs to the live carrier. Losing the
         // concentrator does not invalidate XID3 or its verified CP/LU proof.
         for (id, mut active) in self.active_llc_upstream.drain() {
@@ -1339,6 +1420,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
             pending_llc_upstream,
             leased_llc,
             active_llc_upstream,
+            llc_muxes,
             unhandled_llc,
             ee_llc_targets,
             ee_llc_handoffs,
@@ -2081,6 +2163,64 @@ impl<'a> AutoLocalSessionRunner<'a> {
             }
             Err(error) => return Err(error),
         };
+        for id in llc_muxes.keys().copied().collect::<Vec<_>>() {
+            let upstream = llc_muxes.get_mut(&id).unwrap();
+            let owner = association("llc_upstream", id);
+            let attachment = upstream.attachment.clone();
+            let guest_cp = upstream.guest_cp.clone();
+            let target_cp = upstream.target_cp.clone();
+            let mut admit = |connected: &mut AutoWsHub,
+                             source: &QualifiedName,
+                             target: &QualifiedName|
+             -> io::Result<bool> {
+                if let Err(error) =
+                    admit_llc_guest_session(&guest_cp, &target_cp, connected, source, target)
+                {
+                    tracing::warn!(session = id, plu = %source, slu = %target, error = %error,
+                        "LLC guest BIND not admitted");
+                    return Ok(false);
+                }
+                proofs.observe_lu62(&attachment, &owner, &source.to_string())?;
+                if reconcile_proofs(proofs, bridge, std::iter::once(attachment.clone()))? {
+                    refresh_local_addresses(fabric, bridge, config, proxies)?;
+                    exports_changed = true;
+                }
+                let (cps, lus) = publication_records(fabric.directory(), connected.allowed_netid());
+                connected.publish_local(&cps, &lus)?;
+                Ok(true)
+            };
+            let stepped = upstream.mux.step(hub.as_deref_mut(), &mut admit);
+            let retire = match stepped {
+                Ok(busy) => {
+                    active |= busy;
+                    if upstream.mux.link_lost() {
+                        tracing::info!(session = id, attachment = %upstream.attachment.0,
+                            "LLC association to concentrator CP ended");
+                        true
+                    } else if !upstream.mux.link_up() && Instant::now() >= upstream.establish_by {
+                        tracing::warn!(session = id, attachment = %upstream.attachment.0,
+                            "LLC association to concentrator CP not established in time");
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(session = id, attachment = %upstream.attachment.0,
+                        error = %error, "LLC association to concentrator CP failed");
+                    true
+                }
+            };
+            if retire {
+                let mut upstream = llc_muxes.remove(&id).unwrap();
+                let _ = upstream.mux.shutdown();
+                listeners[upstream.listener].release(upstream.proxy_mac);
+                if proofs.withdraw(&upstream.attachment, &owner) {
+                    changed_proofs.insert(upstream.attachment);
+                }
+                active = true;
+            }
+        }
         let closed_sessions = fabric.take_closed_sessions();
         for observation in fabric.take_identity_observations() {
             let Some(session) = sessions.get(&observation.session_id) else {
@@ -2403,24 +2543,42 @@ impl<'a> AutoLocalSessionRunner<'a> {
                                     "managed MAC has invalid hosting CP",
                                 )
                             })?;
-                        let source =
-                            LocalLlcIngress::from_offer(offer, target_cp.clone(), &ingress_id.0)?;
-                        pending_llc_upstream.insert(
+                        let guest_cp = QualifiedName::new(&source_cp.netid, &source_cp.name)
+                            .map_err(io::Error::other)?;
+                        let local_xid =
+                            LlcTargetIdentity::new(Some(&target_cp), &ingress_id.0)?.xid()?;
+                        let (endpoint, first_events, _) = offer.into_endpoint()?;
+                        let mut mux = LlcSessionMux::new(
+                            MuxConfig {
+                                id: ingress_id.0.clone(),
+                                presented_cp: target_cp.clone(),
+                                guest_cp: Some(guest_cp.clone()),
+                                default_target_lu: None,
+                                debug_delay: None,
+                                // As the native APPN port did: the guest,
+                                // primary after XID3, sends SABME.
+                                active_contact: false,
+                            },
+                            endpoint,
+                            local_xid,
+                        )?;
+                        mux.feed(first_events)?;
+                        llc_muxes.insert(
                             id,
-                            PendingUpstreamLlc {
+                            UpstreamLlcMux {
                                 attachment: ingress_id.clone(),
                                 listener: ingress,
                                 proxy_mac: ingress_proxy,
+                                guest_cp,
                                 target_cp: target_cp.clone(),
-                                source: Some(source),
-                                reject_pending: false,
-                                local_mptn: None,
-                                local_ee: None,
+                                mux,
+                                establish_by: Instant::now() + LLC_MUX_ESTABLISHMENT,
                             },
                         );
                         next_id = id;
                         tracing::info!(session = id, attachment = %ingress_id.0,
-                            target_cp = %target_cp, "LLC upstream CP verified; waiting for user BIND");
+                            target_cp = %target_cp,
+                            "LLC upstream CP verified; each session on this association gets its own circuit");
                         Ok(())
                     })();
                     if opened.is_err() {
@@ -3067,8 +3225,13 @@ impl<'a> AutoLocalSessionRunner<'a> {
             pending_llc_upstream,
             leased_llc,
             active_llc_upstream,
+            llc_muxes,
             ..
         } = self;
+        for (_, mut upstream) in llc_muxes.drain() {
+            let _ = upstream.mux.shutdown();
+            listeners[upstream.listener].release(upstream.proxy_mac);
+        }
         for (_, mut pending) in pending_llc_upstream.drain() {
             if let Some(source) = pending.source.as_mut() {
                 let _ = source.close();

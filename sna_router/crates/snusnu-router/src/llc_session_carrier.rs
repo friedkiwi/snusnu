@@ -276,12 +276,36 @@ struct LlcSession {
     cleanup_since: Option<Instant>,
 }
 
-/// The I/O-free part of the carrier plus its link and hub.
-pub(crate) struct LlcSessionCarrier<L: LlcLink> {
-    config: LlcSessionConfig,
+/// What the session multiplexer needs to know about its attachment.
+#[derive(Clone, Debug)]
+pub(crate) struct MuxConfig {
+    pub(crate) id: String,
+    /// The CP the router presents on the guest's LAN.
+    pub(crate) presented_cp: QualifiedName,
+    /// The guest CP, when configured; otherwise learned from its XID3.
+    pub(crate) guest_cp: Option<QualifiedName>,
+    /// Target for a guest BIND whose SLU name carries no NETID.
+    pub(crate) default_target_lu: Option<QualifiedName>,
+    pub(crate) debug_delay: Option<(String, Duration)>,
+    /// Send SABME after XID3 activation. Otherwise wait for the guest's,
+    /// as a secondary link station does.
+    pub(crate) active_contact: bool,
+}
+
+/// Decides whether a guest BIND (source LU, target LU) may open a circuit;
+/// it may publish the source LU first. `false` refuses with sense X'0806'.
+pub(crate) type GuestAdmission<'a> =
+    dyn FnMut(&mut AutoWsHub, &QualifiedName, &QualifiedName) -> io::Result<bool> + 'a;
+
+/// One LLC2 association with a guest, every LU-LU session on it relayed on
+/// its own SessionV1 circuit. The hub is lent per call, so an automatic
+/// runtime can share one concentrator connection between attachments.
+pub(crate) struct LlcSessionMux<L: LlcLink> {
+    config: MuxConfig,
     link: L,
-    hub: AutoWsHub,
     local_xid: Xid3,
+    observed_guest_cp: Option<QualifiedName>,
+    was_up: bool,
     activation: FixedRoleActivation,
     replied_after_ready: bool,
     peer_max_btu: usize,
@@ -292,17 +316,17 @@ pub(crate) struct LlcSessionCarrier<L: LlcLink> {
     next_session: u64,
 }
 
-impl<L: LlcLink> LlcSessionCarrier<L> {
-    pub(crate) fn new(config: LlcSessionConfig, mut link: L, hub: AutoWsHub) -> io::Result<Self> {
-        let local_xid = controller_xid3(&config.presented_cp)?;
+impl<L: LlcLink> LlcSessionMux<L> {
+    pub(crate) fn new(config: MuxConfig, mut link: L, local_xid: Xid3) -> io::Result<Self> {
         let activation = FixedRoleActivation::new(local_xid.clone())
             .map_err(|e| invalid(format!("local XID3: {e:?}")))?;
         link.set_connect_allowed(false)?;
         Ok(Self {
             config,
             link,
-            hub,
             local_xid,
+            observed_guest_cp: None,
+            was_up: false,
             activation,
             replied_after_ready: false,
             peer_max_btu: MAX_BTU,
@@ -319,14 +343,42 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         &mut self.link
     }
 
+    pub(crate) fn link_up(&self) -> bool {
+        self.link_up && self.link.state() == State::Connected
+    }
+
+    /// The association was established and has since gone down.
+    pub(crate) fn link_lost(&self) -> bool {
+        self.was_up && !self.link_up
+    }
+
     #[cfg(test)]
     pub(crate) fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
-    /// One iteration: link input, concentrator input, every circuit.
-    /// Returns whether anything happened.
-    pub(crate) fn step(&mut self) -> io::Result<bool> {
+    /// Process events already taken from the link (an offered first frame).
+    pub(crate) fn feed(&mut self, events: Vec<Event>) -> io::Result<()> {
+        self.link_events(events)
+    }
+
+    /// Close every circuit (the concentrator connection is gone); bound
+    /// guest sessions get a cleanup UNBIND, the link stays up.
+    pub(crate) fn close_circuits(&mut self) -> io::Result<()> {
+        for session in self.sessions.values_mut() {
+            session.relay.close()?;
+        }
+        self.pump_sessions().map(|_| ())
+    }
+
+    /// One iteration: link input and every circuit. Guest BINDs open their
+    /// circuits through `hub`, after `admit` approves them; without a hub
+    /// they are refused. Returns whether anything happened.
+    pub(crate) fn step(
+        &mut self,
+        mut hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+    ) -> io::Result<bool> {
         let mut busy = false;
         let can_accept = self
             .sessions
@@ -336,7 +388,7 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
             match self.link.poll(can_accept)? {
                 Some(events) => {
                     busy = true;
-                    self.link_events(events)?;
+                    self.link_events_with(events, hub.as_deref_mut(), admit)?;
                 }
                 None => break,
             }
@@ -344,24 +396,30 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         let events = self.link.tick()?;
         if !events.is_empty() {
             busy = true;
-            self.link_events(events)?;
-        }
-        while let Some(open) = self.hub.poll_incoming()? {
-            busy = true;
-            self.incoming_open(open)?;
+            self.link_events_with(events, hub, admit)?;
         }
         busy |= self.pump_sessions()?;
         Ok(busy)
     }
 
     fn link_events(&mut self, events: Vec<Event>) -> io::Result<()> {
+        self.link_events_with(events, None, &mut |_, _, _| Ok(false))
+    }
+
+    fn link_events_with(
+        &mut self,
+        events: Vec<Event>,
+        mut hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+    ) -> io::Result<()> {
         for event in events {
             match event {
                 Event::Type1(pdu) => self.type1(&pdu)?,
-                Event::Information(btu) => self.information(&btu)?,
+                Event::Information(btu) => self.information(&btu, hub.as_deref_mut(), admit)?,
                 Event::Connected => {
                     tracing::info!(attachment = %self.config.id, "LLC session carrier link connected");
                     self.link_up = true;
+                    self.was_up = true;
                 }
                 Event::Disconnected | Event::TimedOut => self.link_down()?,
             }
@@ -396,13 +454,31 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
                     self.activation.on_null_xid()
                 } else if info[0] == 0x32 {
                     if let Ok(peer) = Xid3::decode(info) {
-                        if let Ok(name) = peer.cp_name() {
-                            if name != self.config.guest_cp.to_string() {
+                        let Some(name) = peer
+                            .cp_name()
+                            .ok()
+                            .and_then(|name| name.parse::<QualifiedName>().ok())
+                        else {
+                            tracing::warn!(attachment = %self.config.id, "guest XID3 has no qualified CP; not answered");
+                            return Ok(());
+                        };
+                        if let Some(expected) = &self.config.guest_cp {
+                            if &name != expected {
                                 tracing::warn!(attachment = %self.config.id, observed = %name,
-                                    expected = %self.config.guest_cp, "guest XID3 CP differs; not answered");
+                                    expected = %expected, "guest XID3 CP differs; not answered");
                                 return Ok(());
                             }
                         }
+                        if self
+                            .observed_guest_cp
+                            .as_ref()
+                            .is_some_and(|seen| seen != &name)
+                        {
+                            tracing::warn!(attachment = %self.config.id, observed = %name,
+                                "guest XID3 CP changed on one association; not answered");
+                            return Ok(());
+                        }
+                        self.observed_guest_cp = Some(name);
                         self.peer_max_btu = usize::from(peer.max_receive_btu()).clamp(265, MAX_BTU);
                     }
                     self.activation.on_peer_xid(info)
@@ -426,10 +502,10 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
                     .is_ok_and(|phase| phase == Phase::ReadyForSabme)
                     && !self.link_up
                 {
-                    tracing::info!(attachment = %self.config.id, guest_cp = %self.config.guest_cp,
+                    tracing::info!(attachment = %self.config.id, guest_cp = ?self.observed_guest_cp,
                         presented_cp = %self.config.presented_cp, "XID3 activation complete");
                     self.link.set_connect_allowed(true)?;
-                    if self.link.state() == State::Disconnected {
+                    if self.config.active_contact && self.link.state() == State::Disconnected {
                         self.link.begin_connect_after(CONNECT_BARRIER);
                     }
                 }
@@ -476,7 +552,12 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         Ok(())
     }
 
-    fn information(&mut self, btu: &[u8]) -> io::Result<()> {
+    fn information(
+        &mut self,
+        btu: &[u8],
+        hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+    ) -> io::Result<()> {
         let whole = match self.reassembly.feed(btu) {
             Ok(Some(whole)) => whole,
             Ok(None) => return Ok(()),
@@ -506,7 +587,7 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
             }
         }
         match kind {
-            UnitKind::BindRequest => self.partner_bind(key, reduced),
+            UnitKind::BindRequest => self.partner_bind(key, reduced, hub, admit),
             UnitKind::UnbindRequest => {
                 // A session the router no longer knows: let the guest end it.
                 let response = vec![reduced[0], reduced[1], 0xeb, 0x80, 0x00, 0x32];
@@ -566,7 +647,13 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         }
     }
 
-    fn partner_bind(&mut self, key: Fid2Key, bind: Vec<u8>) -> io::Result<()> {
+    fn partner_bind(
+        &mut self,
+        key: Fid2Key,
+        bind: Vec<u8>,
+        hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+    ) -> io::Result<()> {
         let rh: [u8; 3] = bind[2..5].try_into().unwrap();
         let identity = match classify_reduced_bind(&rh, &bind[5..]) {
             Ok(Some(identity)) => identity,
@@ -584,10 +671,25 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         if self.sessions.len() >= MAX_SESSIONS {
             return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
         }
-        let port = match self
-            .hub
-            .open_session_lu(&wire_name(&target), &wire_name(&source))
-        {
+        let Some(hub) = hub else {
+            tracing::warn!(attachment = %self.config.id, plu = %source, slu = %target, %mode,
+                "guest BIND refused: concentrator disconnected");
+            return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
+        };
+        match admit(hub, &source, &target) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(attachment = %self.config.id, plu = %source, slu = %target, %mode,
+                    "guest BIND refused by route policy");
+                return self.refuse(key, &bind, SENSE_RESOURCE_UNKNOWN);
+            }
+            Err(error) => {
+                tracing::warn!(attachment = %self.config.id, plu = %source, slu = %target, %mode,
+                    error = %error, "guest BIND admission failed");
+                return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
+            }
+        }
+        let port = match hub.open_session_lu(&wire_name(&target), &wire_name(&source)) {
             Ok(Some(port)) => port,
             Ok(None) => {
                 tracing::warn!(attachment = %self.config.id, plu = %source, slu = %target, %mode,
@@ -642,41 +744,24 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         );
     }
 
-    fn incoming_open(&mut self, open: wire::IncomingOpen) -> io::Result<()> {
+    /// Accept a concentrator session toward the guest. The caller has
+    /// checked that the open targets an LU reached over this association.
+    pub(crate) fn incoming_open(
+        &mut self,
+        hub: &mut AutoWsHub,
+        open: wire::IncomingOpen,
+    ) -> io::Result<()> {
         if open.profile != wire::CircuitProfile::SessionV1 as i32 {
-            return self
-                .hub
-                .reject_incoming(&open, wire::OpenFailure::Unsupported);
+            return hub.reject_incoming(&open, wire::OpenFailure::Unsupported);
         }
-        let target_is_guest = open
-            .target
-            .as_ref()
-            .and_then(|target| self.hub.local_route(target))
-            .and_then(|route| match route.resource.as_ref() {
-                Some(wire::route_export::Resource::LogicalUnit(lu)) => lu.lu.clone(),
-                _ => None,
-            })
-            .is_some_and(|lu| {
-                self.config
-                    .guest_lus
-                    .iter()
-                    .any(|(name, _)| wire_name(name) == lu)
-            });
-        if !target_is_guest {
-            return self
-                .hub
-                .reject_incoming(&open, wire::OpenFailure::RouteGone);
-        }
-        if !self.link_up || self.link.state() != State::Connected {
+        if !self.link_up() {
             tracing::info!(attachment = %self.config.id, "concentrator session refused: guest link down");
-            return self
-                .hub
-                .reject_incoming(&open, wire::OpenFailure::RouteGone);
+            return hub.reject_incoming(&open, wire::OpenFailure::RouteGone);
         }
         if self.sessions.len() >= MAX_SESSIONS {
-            return self.hub.reject_incoming(&open, wire::OpenFailure::Busy);
+            return hub.reject_incoming(&open, wire::OpenFailure::Busy);
         }
-        let Some(port) = self.hub.accept_session_incoming(open)? else {
+        let Some(port) = hub.accept_session_incoming(open)? else {
             return Ok(());
         };
         tracing::info!(attachment = %self.config.id, "concentrator session circuit accepted");
@@ -705,7 +790,7 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
             .find(|candidate| !self.keys.contains_key(candidate))
     }
 
-    fn pump_sessions(&mut self) -> io::Result<bool> {
+    pub(crate) fn pump_sessions(&mut self) -> io::Result<bool> {
         let mut busy = false;
         let now = Instant::now();
         let accept = self.link.queued_information() < 32;
@@ -840,6 +925,110 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
         self.sessions.clear();
         self.keys.clear();
         self.link.disconnect()
+    }
+}
+
+/// The explicit-route carrier (`converter = "session_v1"`): one mux that
+/// owns its concentrator connection and serves the configured guest LUs.
+pub(crate) struct LlcSessionCarrier<L: LlcLink> {
+    mux: LlcSessionMux<L>,
+    hub: AutoWsHub,
+    guest_lus: Vec<wire::SnaName>,
+    /// Tests: admit guest BINDs as automatic mode does (guest CP, target CP).
+    #[cfg(test)]
+    automatic_admission: Option<(QualifiedName, QualifiedName)>,
+}
+
+impl<L: LlcLink> LlcSessionCarrier<L> {
+    pub(crate) fn new(config: LlcSessionConfig, link: L, hub: AutoWsHub) -> io::Result<Self> {
+        let local_xid = controller_xid3(&config.presented_cp)?;
+        let guest_lus = config
+            .guest_lus
+            .iter()
+            .map(|(lu, _)| wire_name(lu))
+            .collect();
+        let mux = LlcSessionMux::new(
+            MuxConfig {
+                id: config.id,
+                presented_cp: config.presented_cp,
+                guest_cp: Some(config.guest_cp),
+                default_target_lu: config.default_target_lu,
+                debug_delay: config.debug_delay,
+                active_contact: true,
+            },
+            link,
+            local_xid,
+        )?;
+        Ok(Self {
+            mux,
+            hub,
+            guest_lus,
+            #[cfg(test)]
+            automatic_admission: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link_mut(&mut self) -> &mut L {
+        self.mux.link_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.mux.session_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_automatic_admission(
+        &mut self,
+        guest_cp: QualifiedName,
+        target_cp: QualifiedName,
+    ) {
+        self.automatic_admission = Some((guest_cp, target_cp));
+    }
+
+    fn step_mux(&mut self) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some((guest_cp, target_cp)) = self.automatic_admission.clone() {
+            return self
+                .mux
+                .step(Some(&mut self.hub), &mut |hub, source, target| {
+                    Ok(crate::auto_runtime::admit_llc_guest_session(
+                        &guest_cp, &target_cp, hub, source, target,
+                    )
+                    .is_ok())
+                });
+        }
+        self.mux.step(Some(&mut self.hub), &mut |_, _, _| Ok(true))
+    }
+
+    /// One iteration: link input, concentrator input, every circuit.
+    pub(crate) fn step(&mut self) -> io::Result<bool> {
+        let mut busy = self.step_mux()?;
+        while let Some(open) = self.hub.poll_incoming()? {
+            busy = true;
+            let target_is_guest = open
+                .target
+                .as_ref()
+                .and_then(|target| self.hub.local_route(target))
+                .and_then(|route| match route.resource.as_ref() {
+                    Some(wire::route_export::Resource::LogicalUnit(lu)) => lu.lu.clone(),
+                    _ => None,
+                })
+                .is_some_and(|lu| self.guest_lus.contains(&lu));
+            if !target_is_guest {
+                self.hub
+                    .reject_incoming(&open, wire::OpenFailure::RouteGone)?;
+                continue;
+            }
+            self.mux.incoming_open(&mut self.hub, open)?;
+        }
+        busy |= self.mux.pump_sessions()?;
+        Ok(busy)
+    }
+
+    pub(crate) fn shutdown(&mut self) -> io::Result<()> {
+        self.mux.shutdown()
     }
 }
 

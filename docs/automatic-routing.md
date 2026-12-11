@@ -41,6 +41,20 @@ returns to discovery after the session. Distinct EE attachments use bounded
 The HPR LAN prototype and MPTN `relay` profile remain separate explicit
 configurations.
 
+An LLC guest that dials the managed MAC of a concentrator CP gets one LLC2
+association that carries all of its LU-LU sessions, in the same way as the
+[LLC session carrier](router-config.md#llc-session-carrier-session_v1).
+Each session, SNASVCMG and CNOS included and in any mode, is relayed end to
+end on its own SessionV1 circuit, and the router does not answer any of
+them itself. A session the guest starts must name, as its partner LU, an
+LU 6.2 LU that the concentrator advertises under the CP the guest dialled,
+for example `SNUSNU.PING` under `SNUSNU.SVC`. Its own LU must be in the
+guest CP's NETID and is published when the session opens. A session the
+concentrator starts toward a guest LU joins the guest's live association.
+Without such an association, the router dials the guest as before.
+While a guest is linked to a concentrator CP, a local EE or MPTN session
+cannot borrow that association.
+
 ## Verification status
 
 - V5R4 TCP62 → standalone Rust → V4R4 LLC2 reached remote Sign On at

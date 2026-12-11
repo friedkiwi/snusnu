@@ -760,3 +760,117 @@ fn debug_delay_holds_sessions_of_one_mode() {
     let host = guest_session(&mut h, 1, false);
     assert!(!host.is_empty());
 }
+
+/// Replace the SLU (length-prefixed, after the URC field) of a captured BIND.
+fn with_slu(piu: &[u8], old: &str, new: &str) -> Vec<u8> {
+    let encode = |name: &str| -> Vec<u8> {
+        let mut out = vec![name.len() as u8];
+        out.extend(name.bytes().map(|byte| match byte {
+            b'A'..=b'I' => 0xc1 + (byte - b'A'),
+            b'J'..=b'R' => 0xd1 + (byte - b'J'),
+            b'S'..=b'Z' => 0xe2 + (byte - b'S'),
+            b'0'..=b'9' => 0xf0 + (byte - b'0'),
+            b'.' => 0x4b,
+            _ => panic!("test LU name"),
+        }));
+        out
+    };
+    let (old, new) = (encode(old), encode(new));
+    let at = piu
+        .windows(old.len())
+        .rposition(|part| part == old.as_slice())
+        .expect("SLU in BIND");
+    [&piu[..at], new.as_slice(), &piu[at + old.len()..]].concat()
+}
+
+fn automatic_harness() -> Harness {
+    let mut h = Harness::new();
+    h.carrier
+        .set_automatic_admission(GUEST_CP.parse().unwrap(), "SNUSNU.SVC".parse().unwrap());
+    h
+}
+
+/// The guest sends a BIND; return the circuit it opened, or None if the
+/// router answered it negatively.
+fn guest_bind_outcome(h: &mut Harness, bind: &[u8]) -> Result<(Vec<u8>, Option<String>), Vec<u8>> {
+    h.guest_sends(bind.to_vec());
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(index) = h
+            .backlog
+            .iter()
+            .position(|seen| matches!(seen, Seen::Opened { .. }))
+        {
+            let Some(Seen::Opened {
+                circuit, target_lu, ..
+            }) = h.backlog.remove(index)
+            else {
+                unreachable!()
+            };
+            return Ok((circuit, target_lu));
+        }
+        if let Some(piu) = h.delivered.pop_front() {
+            return Err(piu);
+        }
+        assert!(Instant::now() < deadline, "guest BIND had no outcome");
+        h.step();
+        thread::sleep(Duration::from_micros(200));
+    }
+}
+
+#[test]
+fn automatic_snasvcmg_to_a_service_lu_is_relayed_on_its_own_circuit() {
+    // OS/400 runs SNASVCMG per LU pair: here to SNUSNU.PRINTER, an LU
+    // hosted by the linked CP SNUSNU.SVC (as SNUSNU.PING is for APING).
+    let mut h = automatic_harness();
+    let bind = with_slu(&unhex(HOST_SNASVCMG_BIND), "SNUSNU.SVC", "SNUSNU.PRINTER");
+    let (circuit, target) = guest_bind_outcome(&mut h, &bind).expect("relayed");
+    assert_eq!(target.as_deref(), Some("SNUSNU.PRINTER"));
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::BindRequest(reduced_of(&bind))
+    );
+}
+
+#[test]
+fn automatic_bind_to_a_foreign_netid_or_other_cp_is_refused() {
+    let mut h = automatic_harness();
+    for (daf, slu) in [(1, "OTHERNET.PING"), (2, "SOLNET.HOSTSVC")] {
+        let mut bind = with_slu(&unhex(HOST_SNASVCMG_BIND), "SNUSNU.SVC", slu);
+        bind[2] = daf;
+        let refused = guest_bind_outcome(&mut h, &bind).expect_err(slu);
+        // -RSP(BIND) X'0806' resource unknown, on the BIND's addresses.
+        assert_eq!(refused[2..4], [2, daf]);
+        assert_eq!(refused[6..13], [0xef, 0x90, 0, 0x08, 0x06, 0, 0]);
+    }
+    assert_eq!(h.carrier.session_count(), 0);
+}
+
+#[test]
+fn automatic_association_carries_parallel_sessions_in_several_modes_and_both_directions() {
+    let mut h = automatic_harness();
+    // Host SNASVCMG to the CP's LU and to a service LU, plus a QRMTWSC
+    // session, all at once on one association.
+    let svc = guest_session(&mut h, 1, false);
+    let mut service = with_slu(&unhex(HOST_SNASVCMG_BIND), "SNUSNU.SVC", "SNUSNU.PRINTER");
+    service[2] = 2;
+    let (service_circuit, _) = guest_bind_outcome(&mut h, &service).expect("relayed");
+    // IBM i's QRMTWSC device BIND from the minimal capture, on 0203.
+    let mut device = unhex("2d00010200006b800031001307b0b051330787c7c78707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f430000802d8d9d4e3e6e2c309030147ade7370d00001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047ade7370d0000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba940fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a01087bc3d6d5d5c5c3e3");
+    device[2] = 3;
+    let (device_circuit, target) = guest_bind_outcome(&mut h, &device).expect("relayed");
+    assert_eq!(target.as_deref(), Some("SNUSNU.SVC"));
+    assert_eq!(
+        h.wait_event(&device_circuit),
+        SessionEvent::BindRequest(reduced_of(&device))
+    );
+    // And a concentrator-initiated session toward the guest.
+    let incoming = h.concentrator_open(vec![0xc1; 16]);
+    let circuits = [svc, service_circuit, device_circuit, incoming];
+    for (i, a) in circuits.iter().enumerate() {
+        for b in &circuits[i + 1..] {
+            assert_ne!(a, b, "each session has its own circuit");
+        }
+    }
+    assert_eq!(h.carrier.session_count(), 4);
+}
