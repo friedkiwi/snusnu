@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 prost = "0.14"
-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 url = "2"
 socket2 = "0.6"
 
