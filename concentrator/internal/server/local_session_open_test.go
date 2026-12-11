@@ -35,7 +35,17 @@ func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testL
 		t.Fatal(err)
 	}
 	conn, welcome := connectTestRouterVersion(t, url, token, "snusnu.v2")
-	origin := expectTestBody(t, conn, "routes").GetOriginRoutes().Snapshot
+	// Routers of other owners are visible too, and their snapshots arrive in
+	// no fixed order: keep the services' own one.
+	var origin *wire.RouteSnapshot
+	for i := 0; origin == nil; i++ {
+		if i == 10 {
+			t.Fatal("no service route snapshot")
+		}
+		if routes := readTestEnvelope(t, conn).GetOriginRoutes(); routes != nil && uuidBytesString(routes.RouterId) == serviceRouterID {
+			origin = routes.Snapshot
+		}
+	}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
 		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}},
 		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: netID, Name: lu}, HostingCp: &wire.SnaName{Netid: netID, Name: cp}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
