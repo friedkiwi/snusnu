@@ -1067,6 +1067,12 @@ func (h *routerHub) handle(c *routerSession, e *wire.WsEnvelope) error {
 		if h.draining.Load() {
 			return &sessionError{code: closeServerDraining, reason: "service is draining"}
 		}
+		// An open may name a route from a snapshot that the publish rate
+		// limit still holds back; apply it first so the open sees what the
+		// router published before it.
+		if err := h.applyHeldPublish(c); err != nil {
+			return err
+		}
 		return h.open(c, body.OpenRequest)
 	case *wire.WsEnvelope_OpenDecision:
 		return h.decision(c, body.OpenDecision)
@@ -1125,16 +1131,39 @@ func (h *routerHub) publishRoutes(c *routerSession, snapshot *wire.RouteSnapshot
 	return h.applyPublish(c, snapshot)
 }
 
+// applyHeldPublish applies a snapshot the publish rate limit is holding
+// back, at once. Holding publishMu while taking it means a snapshot the
+// timer took is fully applied before this returns.
+func (h *routerHub) applyHeldPublish(c *routerSession) error {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	c.mu.Lock()
+	snapshot := c.publishPending
+	c.publishPending = nil
+	if snapshot != nil {
+		c.nextPublishAt = time.Now().Add(publishInterval)
+	}
+	c.mu.Unlock()
+	if snapshot == nil {
+		return nil
+	}
+	return h.applyPublishLocked(c, snapshot)
+}
+
 func (h *routerHub) flushPublish(c *routerSession) {
+	c.publishMu.Lock()
 	c.mu.Lock()
 	snapshot := c.publishPending
 	c.publishPending = nil
 	c.nextPublishAt = time.Now().Add(publishInterval)
 	c.mu.Unlock()
 	if snapshot == nil || !h.isCurrent(c) {
+		c.publishMu.Unlock()
 		return
 	}
-	if err := h.applyPublish(c, snapshot); err != nil {
+	err := h.applyPublishLocked(c, snapshot)
+	c.publishMu.Unlock()
+	if err != nil {
 		h.endSession(c, err)
 		h.detach(c)
 	}
@@ -1143,6 +1172,11 @@ func (h *routerHub) flushPublish(c *routerSession) {
 func (h *routerHub) applyPublish(c *routerSession, snapshot *wire.RouteSnapshot) error {
 	c.publishMu.Lock()
 	defer c.publishMu.Unlock()
+	return h.applyPublishLocked(c, snapshot)
+}
+
+// applyPublishLocked requires c.publishMu.
+func (h *routerHub) applyPublishLocked(c *routerSession, snapshot *wire.RouteSnapshot) error {
 	if !h.isCurrent(c) {
 		return store.ErrStaleEpoch
 	}
