@@ -287,7 +287,7 @@ func TestRoleAndClientVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	adminToken, adminSession, err := a.DB.NewSession(ctx, adminID, "full")
+	adminToken, _, err := a.DB.NewSession(ctx, adminID, "full")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,31 +295,20 @@ func TestRoleAndClientVisibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherConn, _ := store.Random()
-	a.DB.Exec(ctx, "INSERT INTO connections(id,owner_id,name,remote_site,created_at) VALUES(?,?,?,?,?)", otherConn, otherID, "other connection", "remote", store.Now())
-	myConn, _ := store.Random()
-	a.DB.Exec(ctx, "INSERT INTO connections(id,owner_id,name,remote_site,created_at) VALUES(?,?,?,?,?)", myConn, userID, "my connection", "remote", store.Now())
 	userCookie := &http.Cookie{Name: "snusnu_session", Value: userToken}
 	adminCookie := &http.Cookie{Name: "snusnu_session", Value: adminToken}
-	for _, tc := range []struct {
-		cookie       *http.Cookie
-		want, absent string
-	}{{userCookie, "my connection", "other connection"}, {adminCookie, "other connection", ""}} {
-		r := httptest.NewRequest("GET", "/connections", nil)
-		r.AddCookie(tc.cookie)
-		w := httptest.NewRecorder()
-		a.Handler().ServeHTTP(w, r)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), tc.want) || tc.absent != "" && strings.Contains(w.Body.String(), tc.absent) {
-			t.Fatalf("visibility: %d %s", w.Code, w.Body.String())
-		}
-	}
-	w := postForm(a, "/admin/directory", url.Values{"csrf": {userSession.CSRF}, "site": {"s"}, "mac": {"a"}, "sap": {"4"}}, userCookie)
+	w := postForm(a, "/admin/users/role", url.Values{"csrf": {userSession.CSRF}, "id": {userID}, "role": {"admin"}}, userCookie)
 	if w.Code != 403 {
 		t.Fatalf("normal user admin write: %d", w.Code)
 	}
-	w = postForm(a, "/admin/directory", url.Values{"csrf": {adminSession.CSRF}, "site": {"s"}, "mac": {"a"}, "sap": {"4"}}, adminCookie)
-	if w.Code != 303 {
-		t.Fatalf("admin write: %d %s", w.Code, w.Body.String())
+	for _, path := range []string{"/connections", "/planning-directory"} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.AddCookie(adminCookie)
+		w := httptest.NewRecorder()
+		a.Handler().ServeHTTP(w, r)
+		if w.Code == 200 || strings.Contains(w.Body.String(), "Planned connection") || strings.Contains(w.Body.String(), "Planning records") {
+			t.Fatalf("removed page %s still served: %d", path, w.Code)
+		}
 	}
 	otherRouter, _, err := a.DB.CreateRouter(ctx, otherID, "Other user's router")
 	if err != nil {
@@ -358,14 +347,7 @@ func TestRoleAndClientVisibility(t *testing.T) {
 	if len(token) != 2 {
 		t.Fatalf("client token missing: %s", w.Body.String())
 	}
-	r := httptest.NewRequest("GET", "/api/v1/connections", nil)
-	r.Header.Set("Authorization", "Bearer "+token[1])
-	w = httptest.NewRecorder()
-	a.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "my connection") || strings.Contains(w.Body.String(), "other connection") {
-		t.Fatalf("API visibility: %d %s", w.Code, w.Body.String())
-	}
-	r = httptest.NewRequest("GET", "/api/v1/flows?q=API_FLOW", nil)
+	r := httptest.NewRequest("GET", "/api/v1/flows?q=API_FLOW", nil)
 	r.Header.Set("Authorization", "Bearer "+token[1])
 	w = httptest.NewRecorder()
 	a.Handler().ServeHTTP(w, r)
@@ -385,10 +367,13 @@ func TestRoleAndClientVisibility(t *testing.T) {
 	}
 	spec := httptest.NewRecorder()
 	a.Handler().ServeHTTP(spec, httptest.NewRequest("GET", "/openapi.json", nil))
-	for _, want := range []string{`"openapi":"3.1.0"`, `"/api/v1/directory"`, `"/api/v1/connections"`, `"/api/v1/flows"`, `"bearerAuth"`} {
+	for _, want := range []string{`"openapi":"3.1.0"`, `"/api/v1/directory"`, `"/api/v1/flows"`, `"bearerAuth"`} {
 		if spec.Code != 200 || !strings.Contains(spec.Body.String(), want) {
 			t.Fatalf("OpenAPI spec missing %q: %d %s", want, spec.Code, spec.Body.String())
 		}
+	}
+	if strings.Contains(spec.Body.String(), "/api/v1/connections") {
+		t.Fatalf("OpenAPI spec still lists planned connections")
 	}
 	clientsPage := uiGet(t, a, "/clients", userCookie).Body.String()
 	if !strings.Contains(clientsPage, `href="/openapi.json"`) || !strings.Contains(clientsPage, "API keys") {

@@ -227,8 +227,6 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /clients", a.full(a.createClient))
 	m.HandleFunc("POST /clients/revoke", a.full(a.revokeClient))
 	m.HandleFunc("GET /directory", a.full(a.globalDirectory))
-	m.HandleFunc("GET /planning-directory", a.admin(a.directory))
-	m.HandleFunc("GET /connections", a.full(a.connections))
 	m.HandleFunc("GET /admin/users", a.admin(a.users))
 	m.HandleFunc("GET /admin/users/{id}/delete", a.admin(a.adminDeleteUserPage))
 	m.HandleFunc("POST /admin/users/{id}/delete", a.admin(a.adminDeleteUser))
@@ -241,12 +239,6 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /admin/users/role", a.admin(a.setRole))
 	m.HandleFunc("POST /admin/users/verify", a.admin(a.adminVerifyUser))
 	m.HandleFunc("POST /admin/users/reset-password", a.admin(a.adminResetPassword))
-	m.HandleFunc("POST /admin/directory", a.admin(a.createDirectory))
-	m.HandleFunc("POST /admin/directory/update", a.admin(a.updateDirectory))
-	m.HandleFunc("POST /admin/directory/delete", a.admin(a.deleteDirectory))
-	m.HandleFunc("POST /admin/connections", a.admin(a.createConnection))
-	m.HandleFunc("POST /admin/connections/update", a.admin(a.updateConnection))
-	m.HandleFunc("POST /admin/connections/delete", a.admin(a.deleteConnection))
 	for _, endpoint := range a.apiEndpoints() {
 		m.HandleFunc(endpoint.Method+" "+endpoint.Path, a.api(endpoint.Handler))
 	}

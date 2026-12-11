@@ -20,7 +20,6 @@ type apiEndpoint struct {
 func (a *App) apiEndpoints() []apiEndpoint {
 	return []apiEndpoint{
 		{Method: http.MethodGet, Path: "/api/v1/directory", OperationID: "listDirectory", Summary: "List live global SNA directory entries", ResponseModel: store.Export{}, Handler: a.apiDirectory},
-		{Method: http.MethodGet, Path: "/api/v1/connections", OperationID: "listConnections", Summary: "List planning connections visible to the API-key owner", ResponseModel: Connection{}, Handler: a.apiConnections},
 		{Method: http.MethodGet, Path: "/api/v1/flows", OperationID: "listFlows", Summary: "List flows visible to the API-key owner", ResponseModel: store.LogEntry{}, Handler: a.apiFlows, Searchable: true},
 	}
 }

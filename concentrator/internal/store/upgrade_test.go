@@ -56,9 +56,18 @@ func TestUpgradeFromVersion14WithData(t *testing.T) {
 	for id, actor := range actors {
 		exec(circuit, id, routerID, user, routerID, user, actor[0], actor[1])
 	}
+	// Planning placeholders that version 17 drops.
+	exec("INSERT INTO directory(id,site,mac,sap,description,owner_id) VALUES(?,?,?,?,?,?)", RandomUUID(), "Lab", "400000000001", "04", "planned", user)
+	exec("INSERT INTO connections(id,owner_id,name,remote_site,created_at) VALUES(?,?,?,?,?)", RandomUUID(), user, "planned link", "Remote", 1700000700)
 	old.DB.Close()
 
 	s := reopenTestStore(t, driver, dsn)
+	for _, table := range []string{"directory", "connections"} {
+		var n int
+		if err := s.Row(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err == nil {
+			t.Fatalf("table %s survived the upgrade", table)
+		}
+	}
 	var versions int
 	if err := s.Row(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&versions); err != nil || versions != len(migrations()) {
 		t.Fatalf("schema versions: %d %v, want %d", versions, err, len(migrations()))

@@ -353,7 +353,15 @@ func (s *Store) NewSessionWithRemember(ctx context.Context, userID, state string
 
 // migrations returns the schema versions in order; version n is element n-1.
 func migrations() [][]string {
-	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16}
+	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17}
+}
+
+// schemaV17 drops the manual planning directory and planned connection
+// records, early placeholders superseded by live router advertisements.
+var schemaV17 = []string{
+	`DROP INDEX IF EXISTS idx_connections_owner`,
+	`DROP TABLE IF EXISTS connections`,
+	`DROP TABLE IF EXISTS directory`,
 }
 
 // migrationLock is the PostgreSQL advisory lock key that serializes schema
