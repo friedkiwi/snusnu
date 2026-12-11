@@ -46,17 +46,70 @@ func (a *App) captchaScript() string {
 	return captchaClassicScript
 }
 
+// captcha checks the request's reCAPTCHA token for action and answers the
+// request with a plain error when it fails.
+func (a *App) captcha(w http.ResponseWriter, r *http.Request, action string) bool {
+	if status, message := a.checkCaptcha(r, action); status != 0 {
+		http.Error(w, message, status)
+		return false
+	}
+	return true
+}
+
+// checkCaptcha returns 0 when the token is accepted or reCAPTCHA is off,
+// otherwise an HTTP status and a message for the user.
+func (a *App) checkCaptcha(r *http.Request, action string) (int, string) {
+	if a.Config.CaptchaSiteKey == "" {
+		return 0, ""
+	}
+	token := r.FormValue("g-recaptcha-response")
+	if token == "" {
+		return http.StatusBadRequest, "Complete the reCAPTCHA to continue."
+	}
+	if a.Config.CaptchaAPIKey != "" {
+		return a.captchaAssessment(r, token, action)
+	}
+	return a.captchaSiteverify(r, token)
+}
+
+func (a *App) captchaSiteverify(r *http.Request, token string) (int, string) {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://www.google.com/recaptcha/api/siteverify", strings.NewReader(url.Values{"secret": {a.Config.CaptchaSecret}, "response": {token}}.Encode()))
+	if err != nil {
+		return http.StatusInternalServerError, "server error"
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		log.Printf("reCAPTCHA siteverify unavailable: %v", errors.Unwrap(err))
+		return http.StatusServiceUnavailable, "reCAPTCHA is unavailable; try again shortly."
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Success    bool     `json:"success"`
+		Hostname   string   `json:"hostname"`
+		ErrorCodes []string `json:"error-codes"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&result) != nil || !result.Success {
+		log.Printf("reCAPTCHA verification failed: status=%d errors=%v", resp.StatusCode, result.ErrorCodes)
+		return http.StatusForbidden, "reCAPTCHA failed; try again."
+	}
+	if result.Hostname != mustHost(a.Config.Origin) {
+		log.Printf("reCAPTCHA hostname mismatch: token for %q, origin %q", result.Hostname, mustHost(a.Config.Origin))
+		return http.StatusForbidden, "reCAPTCHA failed; try again."
+	}
+	return 0, ""
+}
+
 // captchaAssessment verifies a token with projects.assessments.create. The
 // API key travels in a header so it never appears in a URL or in an error.
-func (a *App) captchaAssessment(w http.ResponseWriter, r *http.Request, token, action string) bool {
+func (a *App) captchaAssessment(r *http.Request, token, action string) (int, string) {
 	body, err := json.Marshal(map[string]any{"event": map[string]string{
 		"token":          token,
 		"siteKey":        a.Config.CaptchaSiteKey,
 		"expectedAction": action,
 	}})
 	if err != nil {
-		http.Error(w, "server error", 500)
-		return false
+		return http.StatusInternalServerError, "server error"
 	}
 	base := a.captchaAPIOrigin
 	if base == "" {
@@ -64,16 +117,14 @@ func (a *App) captchaAssessment(w http.ResponseWriter, r *http.Request, token, a
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, base+"/v1/projects/"+url.PathEscape(a.Config.CaptchaProject)+"/assessments", bytes.NewReader(body))
 	if err != nil {
-		http.Error(w, "server error", 500)
-		return false
+		return http.StatusInternalServerError, "server error"
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Goog-Api-Key", a.Config.CaptchaAPIKey)
 	resp, err := a.client.Do(req)
 	if err != nil {
 		log.Printf("reCAPTCHA assessment unavailable: %v", errors.Unwrap(err))
-		http.Error(w, "reCAPTCHA unavailable", 503)
-		return false
+		return http.StatusServiceUnavailable, "reCAPTCHA is unavailable; try again shortly."
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -86,8 +137,7 @@ func (a *App) captchaAssessment(w http.ResponseWriter, r *http.Request, token, a
 		}
 		_ = json.Unmarshal(raw, &failure)
 		log.Printf("reCAPTCHA assessment refused: HTTP %d %s: %s", resp.StatusCode, failure.Error.Status, failure.Error.Message)
-		http.Error(w, "reCAPTCHA unavailable", 503)
-		return false
+		return http.StatusServiceUnavailable, "reCAPTCHA is unavailable; try again shortly."
 	}
 	var result struct {
 		TokenProperties struct {
@@ -99,8 +149,7 @@ func (a *App) captchaAssessment(w http.ResponseWriter, r *http.Request, token, a
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		log.Printf("reCAPTCHA assessment unreadable: %v", err)
-		http.Error(w, "reCAPTCHA unavailable", 503)
-		return false
+		return http.StatusServiceUnavailable, "reCAPTCHA is unavailable; try again shortly."
 	}
 	tp := result.TokenProperties
 	var problem string
@@ -114,8 +163,7 @@ func (a *App) captchaAssessment(w http.ResponseWriter, r *http.Request, token, a
 	}
 	if problem != "" {
 		log.Printf("reCAPTCHA verification failed: %s", problem)
-		http.Error(w, "reCAPTCHA failed", 403)
-		return false
+		return http.StatusForbidden, "reCAPTCHA failed; try again."
 	}
-	return true
+	return 0, ""
 }

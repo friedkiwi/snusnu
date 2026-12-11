@@ -585,14 +585,11 @@ func (a *App) sendMail(email, subject, body string) error {
 	return c.Quit()
 }
 func (a *App) verifyPage(w http.ResponseWriter, r *http.Request) {
-	a.render(w, "verify", map[string]any{"Email": r.URL.Query().Get("email"), "CaptchaKey": a.Config.CaptchaSiteKey})
+	a.render(w, "verify", map[string]any{"Email": r.URL.Query().Get("email")})
 }
 func (a *App) resendVerification(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", 400)
-		return
-	}
-	if !a.captcha(w, r, "RESEND_VERIFICATION") {
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
@@ -721,12 +718,32 @@ func (a *App) verify(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
-	a.render(w, "login", map[string]any{"CaptchaKey": a.Config.CaptchaSiteKey})
+	a.render(w, "login", map[string]any{"CaptchaKey": a.loginCaptchaKey(r, "")})
 }
-func (a *App) loginError(w http.ResponseWriter, status int, message, email string, remember bool) {
+
+// loginCaptchaKey is the site key when this sign-in needs reCAPTCHA: after a
+// failed attempt from the client's address or against the given address in
+// the current window. A first attempt goes without one.
+func (a *App) loginCaptchaKey(r *http.Request, email string) string {
+	if a.Config.CaptchaSiteKey == "" {
+		return ""
+	}
+	ipKey, emailKey := a.loginKeys(r, email)
+	keys := []string{ipKey}
+	if email != "" {
+		keys = append(keys, emailKey)
+	}
+	for _, key := range keys {
+		if n, err := a.attemptCount(r.Context(), key); err != nil || n > 0 {
+			return a.Config.CaptchaSiteKey
+		}
+	}
+	return ""
+}
+func (a *App) loginError(w http.ResponseWriter, r *http.Request, status int, message, email string, remember bool) {
 	w.WriteHeader(status)
 	a.render(w, "login", map[string]any{
-		"CaptchaKey": a.Config.CaptchaSiteKey,
+		"CaptchaKey": a.loginCaptchaKey(r, email),
 		"Error":      message,
 		"Email":      email,
 		"Remember":   remember,
@@ -737,11 +754,14 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	if !a.captcha(w, r, "LOGIN") {
-		return
-	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	remember := r.FormValue("remember") == "1"
+	if a.loginCaptchaKey(r, email) != "" {
+		if status, message := a.checkCaptcha(r, "LOGIN"); status != 0 {
+			a.loginError(w, r, status, message, email, remember)
+			return
+		}
+	}
 	// Each attempt is counted against the client IP and then the address
 	// before the password is checked, in one statement per key, so parallel
 	// guesses cannot exceed either limit. An attempt refused by the IP limit
@@ -749,13 +769,13 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	ipKey, emailKey := a.loginKeys(r, email)
 	for _, key := range []string{ipKey, emailKey} {
 		if _, over := a.overLimit(r.Context(), key, loginLimit, loginWindow); over {
-			a.loginError(w, http.StatusTooManyRequests, "Too many attempts; try again later.", email, remember)
+			a.loginError(w, r, http.StatusTooManyRequests, "Too many attempts; try again later.", email, remember)
 			return
 		}
 	}
 	u, err := a.DB.UserByEmail(r.Context(), email)
 	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(r.FormValue("password"))) != nil {
-		a.loginError(w, http.StatusUnauthorized, "The email address or password is incorrect.", email, remember)
+		a.loginError(w, r, http.StatusUnauthorized, "The email address or password is incorrect.", email, remember)
 		return
 	}
 	// A correct password clears only the address's counter. The client IP
@@ -765,7 +785,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	a.clearFailures(r, []string{emailKey})
 	a.refundAttempt(r.Context(), ipKey)
 	if u.VerifiedAt == 0 {
-		a.loginError(w, http.StatusForbidden, "Verify your email address before signing in.", email, remember)
+		a.loginError(w, r, http.StatusForbidden, "Verify your email address before signing in.", email, remember)
 		return
 	}
 	var count int
@@ -793,43 +813,6 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *App) captcha(w http.ResponseWriter, r *http.Request, action string) bool {
-	if a.Config.CaptchaSiteKey == "" {
-		return true
-	}
-	token := r.FormValue("g-recaptcha-response")
-	if token == "" {
-		http.Error(w, "complete reCAPTCHA", 400)
-		return false
-	}
-	if a.Config.CaptchaAPIKey != "" {
-		return a.captchaAssessment(w, r, token, action)
-	}
-	v := url.Values{"secret": {a.Config.CaptchaSecret}, "response": {token}}
-	resp, err := a.client.PostForm("https://www.google.com/recaptcha/api/siteverify", v)
-	if err != nil {
-		log.Printf("reCAPTCHA siteverify unavailable: %v", err)
-		http.Error(w, "reCAPTCHA unavailable", 503)
-		return false
-	}
-	defer resp.Body.Close()
-	var result struct {
-		Success    bool     `json:"success"`
-		Hostname   string   `json:"hostname"`
-		ErrorCodes []string `json:"error-codes"`
-	}
-	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&result) != nil || !result.Success {
-		log.Printf("reCAPTCHA verification failed: status=%d errors=%v", resp.StatusCode, result.ErrorCodes)
-		http.Error(w, "reCAPTCHA failed", 403)
-		return false
-	}
-	if result.Hostname != mustHost(a.Config.Origin) {
-		log.Printf("reCAPTCHA hostname mismatch: token for %q, origin %q", result.Hostname, mustHost(a.Config.Origin))
-		http.Error(w, "reCAPTCHA hostname mismatch", 403)
-		return false
-	}
-	return true
-}
 func mustHost(origin string) string { u, _ := url.Parse(origin); return u.Hostname() }
 
 func (a *App) api(h func(http.ResponseWriter, *http.Request, store.User)) http.HandlerFunc {
