@@ -203,7 +203,9 @@ impl SessionSwitch {
         event: SessionEvent,
     ) -> Result<(), SwitchError> {
         let id = self.lookup(adapter, handle)?;
-        self.fabric.submit(id, adapter, event)?;
+        self.fabric
+            .submit(id, adapter, event)
+            .map_err(|error| self.gone(adapter, handle, error))?;
         Ok(())
     }
 
@@ -218,7 +220,11 @@ impl SessionSwitch {
         if let Some(event) = self.leased.get(&(id, adapter)) {
             return Ok(Some(event.clone()));
         }
-        let Some(event) = self.fabric.poll(id, adapter)? else {
+        let polled = self
+            .fabric
+            .poll(id, adapter)
+            .map_err(|error| self.gone(adapter, handle, error))?;
+        let Some(event) = polled else {
             return Ok(None);
         };
         self.leased.insert((id, adapter), event.clone());
@@ -278,6 +284,23 @@ impl SessionSwitch {
             .get(&(adapter, handle))
             .copied()
             .ok_or(SwitchError::UnknownHandle)
+    }
+
+    /// The fabric removes a closed session once its last event is polled,
+    /// while the other carrier's handle lives until that carrier's
+    /// `mark_sent`. A carrier that polls or submits in that window sees the
+    /// session as ended (`UnknownHandle`), never as a link-level error.
+    fn gone(
+        &mut self,
+        adapter: AdapterId,
+        handle: CarrierHandle,
+        error: FabricError,
+    ) -> SwitchError {
+        if error != FabricError::UnknownSession {
+            return error.into();
+        }
+        self.handles.remove(&(adapter, handle));
+        SwitchError::UnknownHandle
     }
 
     fn reap(&mut self, id: FabricSessionId) {
@@ -483,6 +506,34 @@ mod tests {
             switch.next_delivery(AdapterId(2), 2).unwrap(),
             Some(SessionEvent::Information { .. })
         ));
+    }
+
+    #[test]
+    fn peer_polling_after_the_last_event_was_drained_sees_the_session_ended() {
+        let mut switch = switch();
+        let (id, egress) = switch
+            .open(AdapterId(1), 1, identity(), unit(0x31))
+            .unwrap();
+        switch.bind_egress(id, egress, 2).unwrap();
+        switch.submit(egress, 2, SessionEvent::Reset).unwrap();
+        // Draining the Reset removes the closed session from the fabric
+        // before the ingress confirms delivery with `mark_sent`.
+        assert_eq!(
+            switch.next_delivery(AdapterId(1), 1).unwrap(),
+            Some(SessionEvent::Reset)
+        );
+        assert_eq!(
+            switch.next_delivery(egress, 2),
+            Err(SwitchError::UnknownHandle)
+        );
+        assert_eq!(
+            switch.submit(egress, 2, SessionEvent::Reset),
+            Err(SwitchError::UnknownHandle)
+        );
+        switch.mark_sent(AdapterId(1), 1).unwrap();
+        assert_eq!(switch.session_count(), 0);
+        assert!(switch.lookup(AdapterId(1), 1).is_err());
+        assert!(switch.lookup(egress, 2).is_err());
     }
 
     #[test]
