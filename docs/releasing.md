@@ -28,7 +28,7 @@ A repository tag, `vX.Y.Z`, releases `sna_router` binaries from that commit. `X.
 - builds static musl binaries with `scripts/release-build.sh`;
 - creates the GitHub Release with the archives and `SHA256SUMS`.
 
-A failed tag can be deleted (`git push origin :refs/tags/v0.2.0`), fixed, and pushed again. Run `scripts/release-build.sh COMPONENT PLATFORM TAG OUTDIR` to build an archive locally; an x86-64 host cross-compiles the ARM routers with `clang`, `llvm-ar`, and `rust-lld`.
+A failed tag can be deleted (`git push origin :refs/tags/v0.2.0`), fixed, and pushed again. Run `scripts/release-build.sh COMPONENT PLATFORM TAG OUTDIR` to build an archive locally; an x86-64 host builds every router with `clang` and `llvm-ar` (the TLS library compiles C) and links the ARM routers with `rust-lld`.
 
 ## Assets
 

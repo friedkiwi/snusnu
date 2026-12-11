@@ -21,7 +21,7 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 asset="${component}-${tag}-${platform}.tar.gz"
 
 case "$platform" in
-  linux-amd64) rust_target=x86_64-unknown-linux-musl; clang_target= ;;
+  linux-amd64) rust_target=x86_64-unknown-linux-musl; clang_target=x86_64-linux-musl ;;
   linux-arm64) rust_target=aarch64-unknown-linux-musl; clang_target=aarch64-linux-musl ;;
   # 32-bit hard-float: ARMv7 for a 32-bit OS on Raspberry Pi 2/3/4/5, ARMv6
   # (VFPv2) for Raspberry Pi Zero/Zero W/1.
@@ -41,17 +41,21 @@ case "$component" in
     channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
     rustup toolchain install "$channel" --profile minimal --no-self-update
     rustup target add --toolchain "$channel" "$rust_target"
-    # Static musl binaries. ring compiles C and assembly for the target; an
-    # ARM build on an x86-64 host uses clang and rust-lld, which need no ARM
-    # sysroot (rustc ships musl's self-contained startup objects).
-    if [[ -n $clang_target && $(uname -m) == x86_64 ]]; then
+    # Static musl binaries. ring (TLS) compiles C and assembly for the
+    # target, so every target gets clang with an explicit --target: no
+    # musl-gcc or target sysroot is needed. An ARM build on an x86-64 host
+    # also links with rust-lld (rustc ships musl's self-contained startup
+    # objects); the native x86-64 build keeps the default linker.
+    if [[ $(uname -m) == x86_64 ]]; then
       env_target=${rust_target//-/_}
       cargo_target=$(tr '[:lower:]' '[:upper:]' <<<"$env_target")
       cc_var=CC_$env_target ar_var=AR_$env_target cflags_var=CFLAGS_$env_target linker_var=CARGO_TARGET_${cargo_target}_LINKER
       export "$cc_var=${!cc_var:-clang}"
       export "$ar_var=${!ar_var:-llvm-ar}"
       export "$cflags_var=--target=$clang_target ${!cflags_var:-}"
-      export "$linker_var=${!linker_var:-rust-lld}"
+      if [[ $platform != linux-amd64 ]]; then
+        export "$linker_var=${!linker_var:-rust-lld}"
+      fi
     fi
     CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked --target "$rust_target" -p snusnu-router
     cp "${CARGO_TARGET_DIR:-target}/$rust_target/release/snusnu-router" "$stage/snusnu-router"
