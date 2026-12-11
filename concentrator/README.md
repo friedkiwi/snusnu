@@ -32,7 +32,7 @@ If a user loses every MFA factor, an operator with database access can run `go r
 
 | Variable | Purpose |
 | --- | --- |
-| `SNUSNU_LISTEN` | HTTP listen address and port, default `:8080` (all interfaces); `-listen` overrides it |
+| `SNUSNU_LISTEN` | Listen address and port, default `:8080` (all interfaces); `-listen` overrides it. Serves HTTPS when TLS is configured (see [TLS and ACME](#tls-and-acme)), otherwise plain HTTP |
 | `SNUSNU_DB_DRIVER` | `sqlite` (default) or `postgres` |
 | `SNUSNU_DB_DSN` | SQLite filename (default `snusnu.db`) or PostgreSQL connection URL |
 | `SNUSNU_ORIGIN` | Public origin; HTTPS required outside development |
@@ -48,6 +48,17 @@ If a user loses every MFA factor, an operator with database access can run `go r
 | `SNUSNU_PRINT_RETENTION_DAYS` | Days a print job is kept for users who have not chosen their own retention, default `30`; `-1` means no automatic purge unless a user chooses one |
 | `SNUSNU_PRINT_RETENTION_MAX_DAYS` | Largest retention in days a user may choose, default `365`; `-1` means no upper limit, including "keep until deleted" |
 | `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` | Days a revoked or expired router credential is kept before the `revoked-router-credentials` task deletes it, default `7`; a number of days from 1 to 36500 |
+| `SNUSNU_RELEASE_BASE_URL` | Repository base for router download links on the onboarding and router pages, default `https://github.com/friedkiwi/snusnu`; links are `<base>/releases/download/v<version>/<asset>`, so a fork or mirror must keep that layout (see [Releasing](../docs/releasing.md)) |
+| `SNUSNU_TRUSTED_PROXIES` | Comma-separated IP addresses and CIDR prefixes of reverse proxies whose `X-Forwarded-For` header gives the client IP, for example `127.0.0.1,10.0.0.0/8`; default empty (trust none, use the TCP peer address). See [Running behind a reverse proxy](#running-behind-a-reverse-proxy) |
+| `SNUSNU_TLS_CERT_FILE`, `SNUSNU_TLS_KEY_FILE` | PEM certificate chain and private key; setting both serves HTTPS with them. Default empty |
+| `SNUSNU_ACME_ENABLE` | `true` to serve HTTPS with certificates obtained and renewed automatically over ACME; default `false` |
+| `SNUSNU_ACME_URL` | ACME directory URL, default Let's Encrypt production `https://acme-v02.api.letsencrypt.org/directory`; Let's Encrypt staging is `https://acme-staging-v02.api.letsencrypt.org/directory` |
+| `SNUSNU_ACME_EMAIL` | Optional ACME account contact address |
+| `SNUSNU_ACME_ACCEPT_TOS` | Must be `true` when ACME is enabled, to accept the certificate authority's terms of service; the concentrator refuses to start otherwise |
+| `SNUSNU_ACME_DIRECTORY` | Where the ACME account, certificates and keys are stored, default `acme` under `SNUSNU_DATA_DIR` |
+| `SNUSNU_ACME_CA_ROOT` | Optional PEM file of root certificates to trust for the ACME server's own HTTPS endpoint (private CAs, Pebble); default the system roots |
+| `SNUSNU_ACME_DOMAINS` | Optional comma-separated certificate names; default the `SNUSNU_ORIGIN` host, which the list must include |
+| `SNUSNU_REDIRECT_LISTEN` | Optional plain HTTP listen address, usually `:80`, that redirects to `SNUSNU_ORIGIN` and answers ACME HTTP-01 challenges; `-redirect-listen` overrides it. Default empty (no listener); requires TLS |
 
 ### Print retention
 
@@ -97,7 +108,7 @@ For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints 
 
 A run that a stopped process left marked as running is recorded as failed at the next startup, once the instance lease (below) is held and before the scheduler starts.
 
-The default listener binds all network interfaces on port 8080. Use `-listen 127.0.0.1:8080` for loopback only, `-listen 192.0.2.10:8443` for one interface, or set `SNUSNU_LISTEN` to either value. Use TLS at the reverse proxy and set `SNUSNU_ORIGIN` to its HTTPS origin. The app checks the configured origin for passkeys and sets Secure session cookies on HTTPS origins. SQLite is intentionally supported for development, testing, evaluation, and small deployments; its single-writer bottleneck is accepted in exchange for simple operation. PostgreSQL is the production database option and uses the same versioned migrations through pgx.
+The default listener binds all network interfaces on port 8080. Use `-listen 127.0.0.1:8080` for loopback only, `-listen 192.0.2.10:8443` for one interface, or set `SNUSNU_LISTEN` to either value. Either terminate TLS at a reverse proxy (see [Running behind a reverse proxy](#running-behind-a-reverse-proxy)) or let the concentrator serve HTTPS itself (see [TLS and ACME](#tls-and-acme)), and set `SNUSNU_ORIGIN` to the public HTTPS origin. The app checks the configured origin for passkeys and sets Secure session cookies on HTTPS origins. SQLite is intentionally supported for development, testing, evaluation, and small deployments; its single-writer bottleneck is accepted in exchange for simple operation. PostgreSQL is the production database option and uses the same versioned migrations through pgx.
 
 The concentrator is deliberately single-instance. At startup it acquires and continuously heartbeats an exclusive database lease; a second process using the same database refuses to start. Multi-instance operation is not supported. Startup clears stale live connection epochs and route advertisements only after acquiring that lease.
 
@@ -105,9 +116,66 @@ At startup the concentrator publishes its reserved `SNUSNU.SVC` control point an
 
 The database is a required runtime dependency. Brief asynchronous write failures are retried, but exhausted router-log or SNA-circuit-history writes, sustained heartbeat failure, or loss of the singleton lease make the process unready and trigger its bounded graceful shutdown. The process exits nonzero so its service supervisor can restart it. Production supervisors should use restart-on-failure with backoff while PostgreSQL is unavailable. Unpersisted operational records may be discarded when the shutdown deadline expires; the concentrator does not maintain a separate local durability spool.
 
+### TLS and ACME
+
+By default the concentrator serves plain HTTP and expects TLS to be terminated elsewhere, so development and QA setups are unchanged. It can instead serve HTTPS itself, so that a single binary runs directly on a public VM, as Gitea can. There are two ways:
+
+- **Certificate files.** Set `SNUSNU_TLS_CERT_FILE` and `SNUSNU_TLS_KEY_FILE`. The certificate must cover the `SNUSNU_ORIGIN` host. The files are read at startup; restart the concentrator after replacing them.
+- **ACME.** Set `SNUSNU_ACME_ENABLE=true` and `SNUSNU_ACME_ACCEPT_TOS=true`. Certificates are obtained from `SNUSNU_ACME_URL` (Let's Encrypt production by default) with [CertMagic](https://github.com/caddyserver/certmagic), the library Gitea uses, and renewed in the background. They are stored in `SNUSNU_ACME_DIRECTORY` (default `snusnu-data/acme`) and reused at the next start; keep that directory private and persistent. Use Let's Encrypt staging, `SNUSNU_ACME_URL=https://acme-staging-v02.api.letsencrypt.org/directory`, while trying a deployment out: its rate limits are generous, but browsers do not trust its certificates.
+
+The two cannot be combined. With either, `SNUSNU_LISTEN` (or `-listen`) is the HTTPS address, usually `:443`, and `SNUSNU_ORIGIN` must be an `https://` URL; the concentrator refuses to start otherwise. The web UI and the router WebSocket (`wss://<host>/router/v1/ws`) are both served on that listener. The UI may use HTTP/2; routers use HTTP/1.1 for the WebSocket upgrade.
+
+The certificate names are the `SNUSNU_ORIGIN` host, or `SNUSNU_ACME_DOMAINS` if set, which must then include that host. ACME needs DNS names that resolve to this machine; IP addresses and wildcards are rejected. The CA validates control of each name with one of two challenges:
+
+- **TLS-ALPN-01** on the HTTPS listener. It is always enabled, and needs the CA to reach the listener on port 443.
+- **HTTP-01** on the redirect listener. Set `SNUSNU_REDIRECT_LISTEN=:80` (or `-redirect-listen :80`) to enable it. The CA must reach it on port 80. That listener also redirects every other request to `SNUSNU_ORIGIN` with the same path and query (301 for GET and HEAD, 308 otherwise). It never uses the request's Host header.
+
+Ports 80 and 443 are privileged. Either run the binary with the `CAP_NET_BIND_SERVICE` capability (for systemd, `AmbientCapabilities=CAP_NET_BIND_SERVICE`) or forward the ports to unprivileged ones. When forwarding, listen on the forwarded ports: the challenges are answered on whatever ports the concentrator listens on.
+
+`SNUSNU_ACME_CA_ROOT` names a PEM file of roots to trust for the ACME server's own HTTPS endpoint. It is needed only for a private ACME CA or Pebble; Let's Encrypt uses the system roots. It does not change which certificates browsers or routers trust. If issuance fails, the concentrator keeps serving, logs the error from CertMagic and retries with backoff. Handshakes fail until a certificate is available. Graceful shutdown stops the HTTPS listener, the redirect listener and certificate maintenance together.
+
+A minimal ACME deployment on a VM whose DNS name `snusnu.example.org` points at it:
+
+```sh
+export SNUSNU_ORIGIN=https://snusnu.example.org
+export SNUSNU_LISTEN=:443
+export SNUSNU_REDIRECT_LISTEN=:80
+export SNUSNU_ACME_ENABLE=true
+export SNUSNU_ACME_ACCEPT_TOS=true
+export SNUSNU_ACME_EMAIL=ops@example.org
+```
+
+#### Testing ACME
+
+The automated test `TestPebbleACME` in `internal/webtls` gets certificates from a local [Pebble](https://github.com/letsencrypt/pebble) ACME server, once through HTTP-01 and once through TLS-ALPN-01. Pebble really validates each challenge against the test process on `localhost`. The test then loads the sign-in page and opens a router WebSocket over the issued certificate. Normal `go test ./...` runs skip it. To run it:
+
+```sh
+mkdir -p /tmp/pebble && cd /tmp/pebble
+GOBIN=$PWD/bin go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+cp -r "$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@v2.10.3/test/certs" certs && chmod -R u+w certs
+cd -   # back to concentrator/
+SNUSNU_PEBBLE=/tmp/pebble/bin/pebble SNUSNU_PEBBLE_CERTS=/tmp/pebble/certs go test ./internal/webtls -run TestPebbleACME -v
+```
+
+If the `go install` did not download the module, run `go mod download github.com/letsencrypt/pebble/v2@v2.10.3` first. Set `SNUSNU_PEBBLE_ALWAYS_VALID=1` to make Pebble skip validation (`PEBBLE_VA_ALWAYS_VALID=1`).
+
+To test against Let's Encrypt staging on the real VM before going live:
+
+1. Point the DNS name in `SNUSNU_ORIGIN` at the VM and allow inbound TCP 80 and 443.
+2. Start the concentrator with the settings above plus `SNUSNU_ACME_URL=https://acme-staging-v02.api.letsencrypt.org/directory`. Use a separate `SNUSNU_ACME_DIRECTORY` (for example `snusnu-data/acme-staging`) so that staging state is never mixed with production state.
+3. Within a minute the log shows `certificate obtained successfully`. Check with `curl -vk https://snusnu.example.org/login`: the issuer should be a Let's Encrypt staging intermediate (named with `(STAGING)`), and `curl -I http://snusnu.example.org/login` should return a 301 to the HTTPS origin. Connect a router to `wss://snusnu.example.org/router/v1/ws`; it does not trust staging certificates unless the staging root is added to its trust store, so expect a certificate error there unless you do.
+4. To repeat a challenge, stop the concentrator, delete the staging directory and start again. Disable one challenge by omitting `SNUSNU_REDIRECT_LISTEN` (TLS-ALPN-01 only) or by blocking port 443 from outside while it obtains the certificate (HTTP-01 only).
+5. Remove `SNUSNU_ACME_URL` (or set the production URL) and the staging directory setting, then restart for a trusted certificate.
+
+### Running behind a reverse proxy
+
+Behind a reverse proxy every request arrives from the proxy's address. By default the concentrator uses that address for the per-IP sign-in and password reset rate limits and as the source IP recorded for router connections. All users then share one rate limit, so one client making failed attempts can lock everyone else out. Set `SNUSNU_TRUSTED_PROXIES` to the proxy's address or network, for example `SNUSNU_TRUSTED_PROXIES=127.0.0.1,::1` for a proxy on the same host.
+
+When the TCP peer is a trusted proxy, the concentrator reads `X-Forwarded-For` (all header lines, in order) from right to left and skips trusted addresses. The first untrusted address is the client. It never takes the leftmost entry on trust, because a client can put any value there. A malformed entry stops the walk at the last trusted hop. Requests from untrusted peers keep their peer address whatever headers they send. `X-Real-IP` and `Forwarded` are ignored. Configure the proxy to append the address it received the connection from to `X-Forwarded-For`, as nginx's `$proxy_add_x_forwarded_for`, Caddy and HAProxy's `option forwardfor` do. List only proxies you control: trusting a network that clients can connect from lets them choose their address. An invalid entry stops the concentrator at startup. The proxy must pass WebSocket upgrades through to `/router/v1/ws`.
+
 ## Roles and current records
 
-New accounts have the `user` role and must verify email before login. An administrator can manually verify a pending account from **Admin → Users**; this invalidates its outstanding email verification code. The dashboard shows the user's named sna_router clients and their live CP/LU exports. Users can onboard a router, name it, pause or resume it, rotate its bearer credential, or remove it. Router credentials are separate from user API client credentials and are hashed at rest. The onboarding page shows the `wss://<host>/router/v1/ws` URL and the token once; router downloads are placeholders. Pausing and token rotation revoke the current connection epoch and withdraw its exports. The WebSocket service closes the affected socket on its next policy check.
+New accounts have the `user` role and must verify email before login. An administrator can manually verify a pending account from **Admin → Users**; this invalidates its outstanding email verification code. The dashboard shows the user's named sna_router clients and their live CP/LU exports. Users can onboard a router, name it, pause or resume it, rotate its bearer credential, or remove it. Router credentials are separate from user API client credentials and are hashed at rest. The onboarding page shows the `wss://<host>/router/v1/ws` URL and the token once, with download links for the sna_router release this concentrator was built to recommend (Linux amd64 and arm64, `SHA256SUMS`, and the release page). Pausing and token rotation revoke the current connection epoch and withdraw its exports. The WebSocket service closes the affected socket on its next policy check.
 
 Users can reset their own password from the sign-in page using a six-digit code sent to their verified email address. Codes expire after 10 minutes and allow five attempts; reset requests are rate limited and require reCAPTCHA when configured. Development mode logs the password reset code, as it does verification codes. Admins can reset a user's password from the Users page or profile: a random temporary password is displayed once to the admin. Both reset paths revoke the user's browser sessions, preserve enrolled MFA, and require the new password for the next sign-in. Admins always see user email addresses, even when a profile has private email visibility.
 

@@ -74,7 +74,7 @@ func (a *App) routerCreate(w http.ResponseWriter, r *http.Request, u store.User,
 		dbError(w, err)
 		return
 	}
-	a.render(w, "router_token", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "NetID": u.NetID})
+	a.render(w, "router_token", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "NetID": u.NetID})
 }
 func (a *App) routerDetails(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)
@@ -92,7 +92,7 @@ func (a *App) routerDetails(w http.ResponseWriter, r *http.Request, u store.User
 		dbError(w, err)
 		return
 	}
-	a.render(w, "router_details", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Exports": exports, "Logs": logs, "Search": q, "WebSocketURL": a.websocketURL()})
+	a.render(w, "router_details", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Exports": exports, "Logs": logs, "Search": q, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease()})
 }
 func (a *App) routerRename(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)
@@ -146,7 +146,7 @@ func (a *App) routerRotate(w http.ResponseWriter, r *http.Request, u store.User,
 		dbError(w, err)
 		return
 	}
-	a.render(w, "router_token", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Rotated": true, "NetID": u.NetID})
+	a.render(w, "router_token", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "Rotated": true, "NetID": u.NetID})
 }
 func (a *App) routerDelete(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)

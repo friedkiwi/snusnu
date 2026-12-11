@@ -11,3 +11,5 @@ Snusnu connects SNA sites with a Rust router and an optional Go concentrator. Ro
 - [LLC2](docs/llc-lab.md), [Enterprise Extender](docs/ee-lab.md), [AnyNet](docs/anynet-lab.md), and [cross-NETID gateway](docs/cross-netid-lab.md) lab records
 
 Enable the repository's staged-tree CI checks in a clone with `git config core.hooksPath .githooks`.
+
+Release binaries for Linux are published on GitHub Releases from `vX.Y.Z` tags; see [Releasing](docs/releasing.md).

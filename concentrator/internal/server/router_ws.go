@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log"
-	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -163,10 +162,7 @@ func (a *App) routerWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = conn.UnderlyingConn().SetDeadline(time.Time{})
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
+	host := a.clientIP(r)
 	epoch, err := a.DB.BeginRouterEpoch(r.Context(), router.ID, host)
 	if err != nil {
 		conn.Close()

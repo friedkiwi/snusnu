@@ -28,7 +28,7 @@ func (a *App) passwordResetRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid email", 400)
 		return
 	}
-	keys := []string{store.Hash("password-reset-email:" + email), store.Hash("password-reset-ip:" + loginKeys(r, "")[0])}
+	keys := []string{store.Hash("password-reset-email:" + email), store.Hash("password-reset-ip:" + a.loginKeys(r, "")[0])}
 	if !a.allowed(r, keys, 3) {
 		http.Error(w, "too many requests; try later", 429)
 		return

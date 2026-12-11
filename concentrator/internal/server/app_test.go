@@ -494,6 +494,16 @@ func TestRouterOnboardingProfileAndDirectory(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "/router/v1/ws") || !strings.Contains(w.Body.String(), "SOLNET") {
 		t.Fatalf("onboard: %d %s", w.Code, w.Body.String())
 	}
+	for _, link := range []string{
+		"https://github.com/friedkiwi/snusnu/releases/download/v" + latestSnaRouterVersion + "/snusnu-router-v" + latestSnaRouterVersion + "-linux-amd64.tar.gz",
+		"https://github.com/friedkiwi/snusnu/releases/download/v" + latestSnaRouterVersion + "/snusnu-router-v" + latestSnaRouterVersion + "-linux-arm64.tar.gz",
+		"https://github.com/friedkiwi/snusnu/releases/download/v" + latestSnaRouterVersion + "/SHA256SUMS",
+		"https://github.com/friedkiwi/snusnu/releases/tag/v" + latestSnaRouterVersion,
+	} {
+		if !strings.Contains(w.Body.String(), `href="`+link+`"`) {
+			t.Fatalf("onboarding page lacks download link %s", link)
+		}
+	}
 	var routerID string
 	if err = a.DB.Row(ctx, "SELECT id FROM routers WHERE owner_id=?", owner).Scan(&routerID); err != nil {
 		t.Fatal(err)

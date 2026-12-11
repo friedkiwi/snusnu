@@ -49,6 +49,12 @@ type Config struct {
 	// Tasks overrides scheduled task settings by task name (see
 	// TaskSettingsFromEnv); tasks not named keep their defaults.
 	Tasks map[string]TaskSettings
+	// TrustedProxies lists reverse proxies whose X-Forwarded-For header
+	// supplies the client IP (see ParseTrustedProxies). Empty trusts none.
+	TrustedProxies TrustedProxies
+	// ReleaseBaseURL is the repository base for router download links (see
+	// ParseReleaseBaseURL). Empty selects DefaultReleaseBaseURL.
+	ReleaseBaseURL string
 }
 type App struct {
 	DB                *store.Store
@@ -600,7 +606,7 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	remember := r.FormValue("remember") == "1"
-	keys := loginKeys(r, email)
+	keys := a.loginKeys(r, email)
 	if !a.allowed(r, keys, 10) {
 		a.loginError(w, http.StatusTooManyRequests, "Too many attempts; try again later.", email, remember)
 		return

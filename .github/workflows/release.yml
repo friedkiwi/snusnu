@@ -1,0 +1,103 @@
+name: Release
+# Push a vX.Y.Z tag to publish static Linux binaries of the router and the
+# concentrator from that commit. See docs/releasing.md.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check tag against Cargo and Go versions
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! $TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::tag $TAG is not vMAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          version=${TAG#v}
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' sna_router/crates/snusnu-router/Cargo.toml | head -n 1)
+          go_version=$(sed -n 's/^const latestSnaRouterVersion = "\(.*\)"$/\1/p' concentrator/internal/server/router_software.go)
+          echo "tag $version, Cargo $cargo_version, Go $go_version"
+          if [[ $cargo_version != "$version" ]]; then
+            echo "::error::tag $TAG does not match sna_router/crates/snusnu-router/Cargo.toml version $cargo_version"
+            exit 1
+          fi
+          if [[ $go_version != "$version" ]]; then
+            echo "::error::tag $TAG does not match latestSnaRouterVersion $go_version in concentrator/internal/server/router_software.go"
+            exit 1
+          fi
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: concentrator/go.mod
+          cache: false
+      - name: Check version sync and asset naming
+        working-directory: concentrator
+        run: go test ./internal/server -run 'TestCompiledRouterVersionMatchesCargoManifest|TestReleaseWorkflowMatchesDownloadLinks'
+
+  build:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        # Keep in step with releasePlatforms in
+        # concentrator/internal/server/router_release.go (a Go test checks).
+        include:
+          - { component: snusnu-router, platform: linux-amd64 }
+          - { component: snusnu-router, platform: linux-arm64 }
+          - { component: snusnu-concentrator, platform: linux-amd64 }
+          - { component: snusnu-concentrator, platform: linux-arm64 }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        if: matrix.component == 'snusnu-concentrator'
+        with:
+          go-version-file: concentrator/go.mod
+          cache: false
+      - name: Install clang and LLVM for aarch64 cross-compilation
+        if: matrix.component == 'snusnu-router' && matrix.platform == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
+      - name: Build archive
+        env:
+          COMPONENT: ${{ matrix.component }}
+          PLATFORM: ${{ matrix.platform }}
+          TAG: ${{ github.ref_name }}
+        run: scripts/release-build.sh "$COMPONENT" "$PLATFORM" "$TAG" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.component }}-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "snusnu $TAG" --generate-notes

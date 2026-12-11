@@ -15,6 +15,7 @@ import (
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/server"
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
+	"github.com/friedkiwi/snusnu/concentrator/internal/webtls"
 )
 
 func main() {
@@ -25,7 +26,8 @@ func main() {
 }
 
 func run() (runErr error) {
-	addr := flag.String("listen", env("SNUSNU_LISTEN", ":8080"), "HTTP listen address (host:port or :port for all interfaces)")
+	addr := flag.String("listen", env("SNUSNU_LISTEN", ":8080"), "HTTP listen address (host:port or :port for all interfaces); serves HTTPS when TLS is configured")
+	redirectAddr := flag.String("redirect-listen", os.Getenv("SNUSNU_REDIRECT_LISTEN"), "optional HTTP listen address (for example :80) that redirects to the HTTPS origin and answers ACME HTTP-01 challenges")
 	promote := flag.String("promote-email", "", "promote a verified user to admin and exit")
 	resetMFA := flag.String("reset-mfa-email", "", "clear a user's MFA factors and sessions, then exit")
 	flag.Parse()
@@ -102,7 +104,25 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, RouterCredentialGraceDays: credentialGrace, Tasks: tasks, Origin: env("SNUSNU_ORIGIN", "http://localhost:8080"), Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data")})
+	releaseBaseURL, err := server.ParseReleaseBaseURL(os.Getenv("SNUSNU_RELEASE_BASE_URL"))
+	if err != nil {
+		return err
+	}
+	trustedProxies, err := server.ParseTrustedProxies(os.Getenv("SNUSNU_TRUSTED_PROXIES"))
+	if err != nil {
+		return err
+	}
+	origin := env("SNUSNU_ORIGIN", "http://localhost:8080")
+	tlsSettings, err := webtls.FromEnv(os.Getenv, env("SNUSNU_DATA_DIR", "snusnu-data"), *redirectAddr)
+	if err != nil {
+		return err
+	}
+	srv := server.New(*addr)
+	web, err := webtls.New(tlsSettings, srv, origin)
+	if err != nil {
+		return err
+	}
+	app, err := server.NewApp(db, server.Config{PrintRetentionDays: printRetention, PrintRetentionMaxDays: printRetentionMax, RouterCredentialGraceDays: credentialGrace, Tasks: tasks, Origin: origin, TrustedProxies: trustedProxies, Development: os.Getenv("SNUSNU_DEV") == "1", SNADebug: os.Getenv("SNUSNU_SNA_DEBUG") == "1", MFAKey: key, MetricsKey: os.Getenv("SNUSNU_METRICS_KEY"), SMTPAddr: os.Getenv("SNUSNU_SMTP_ADDR"), SMTPFrom: os.Getenv("SNUSNU_SMTP_FROM"), SMTPUser: os.Getenv("SNUSNU_SMTP_USER"), SMTPPassword: os.Getenv("SNUSNU_SMTP_PASSWORD"), CaptchaSiteKey: os.Getenv("SNUSNU_RECAPTCHA_SITE_KEY"), CaptchaSecret: os.Getenv("SNUSNU_RECAPTCHA_SECRET"), DataDir: env("SNUSNU_DATA_DIR", "snusnu-data"), ReleaseBaseURL: releaseBaseURL})
 	if err != nil {
 		return err
 	}
@@ -114,10 +134,10 @@ func run() (runErr error) {
 	}
 	app.StartMaintenance(ctx)
 	app.StartInstanceHeartbeat(ctx, instanceID)
-	srv := server.New(*addr)
 	srv.Handler = app.Handler()
+	logListeners(*addr, tlsSettings, web, trustedProxies)
 	done := make(chan error, 1)
-	go func() { done <- srv.ListenAndServe() }()
+	go func() { done <- web.ListenAndServe() }()
 	var cause error
 	serverDone := false
 	select {
@@ -137,7 +157,7 @@ func run() (runErr error) {
 	}
 	drainCancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	if err := web.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP shutdown: %v", err)
 		if cause == nil {
 			cause = fmt.Errorf("HTTP shutdown: %w", err)
@@ -158,6 +178,23 @@ func run() (runErr error) {
 		}
 	}
 	return cause
+}
+
+func logListeners(addr string, tlsSettings webtls.Settings, web *webtls.Server, trustedProxies server.TrustedProxies) {
+	switch web.Mode() {
+	case webtls.ModeACME:
+		log.Printf("serving HTTPS on %s with ACME certificates for %v from %s", addr, web.Domains(), tlsSettings.ACMEURL)
+	case webtls.ModeFiles:
+		log.Printf("serving HTTPS on %s with certificate %s", addr, tlsSettings.CertFile)
+	default:
+		log.Printf("serving HTTP on %s", addr)
+	}
+	if tlsSettings.RedirectListen != "" {
+		log.Printf("redirecting HTTP on %s to HTTPS", tlsSettings.RedirectListen)
+	}
+	if trustedProxies.Enabled() {
+		log.Printf("trusting X-Forwarded-For from %s", trustedProxies)
+	}
 }
 
 func env(name, fallback string) string {

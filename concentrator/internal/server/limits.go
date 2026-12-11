@@ -2,19 +2,13 @@ package server
 
 import (
 	"database/sql"
-	"net"
 	"net/http"
-	"strings"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 )
 
-func loginKeys(r *http.Request, email string) []string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	host = strings.TrimSpace(host)
+func (a *App) loginKeys(r *http.Request, email string) []string {
+	host := a.clientIP(r)
 	return []string{store.Hash("login-ip:" + host), store.Hash("login-email:" + email)}
 }
 func (a *App) allowed(r *http.Request, keys []string, limit int) bool {
