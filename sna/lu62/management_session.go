@@ -33,7 +33,7 @@ type ManagementSession struct {
 	mode              string
 	maxSessions       uint16
 	standalone        bool
-	primaryWindow     byte
+	carrierPaced      bool
 	phase             ManagementPhase
 	bindRequest       []byte
 	bindResponse      []byte
@@ -67,19 +67,26 @@ func NewManagementSessionWithMode(remoteCP, localCP, mode string, maxSessions ui
 	if _, err := NewCNOSResponder(mode, maxSessions); err != nil {
 		return nil, err
 	}
-	return &ManagementSession{remoteCP: remoteCP, localCP: localCP, mode: mode, maxSessions: maxSessions, primaryWindow: 7}, nil
+	return &ManagementSession{remoteCP: remoteCP, localCP: localCP, mode: mode, maxSessions: maxSessions}, nil
 }
 
 // NewStandaloneManagementSession serves an application LU after the carrier
 // adapter has established CP control flow. The caller authorizes localLU;
-// this session is distinct from any later user session.
+// this session is distinct from any later user session. It is
+// carrier-paced: it serves a SessionV1 circuit.
 func NewStandaloneManagementSession(remoteCP, localLU string) (*ManagementSession, error) {
 	s, err := NewManagementSession(remoteCP, localLU)
 	if err != nil {
 		return nil, err
 	}
-	s.standalone = true
+	s.standalone, s.carrierPaced = true, true
 	return s, nil
+}
+
+// SetCarrierPaced makes the session receive as a SessionV1 circuit delivers
+// (FixedPacing). Call before the BIND.
+func (s *ManagementSession) SetCarrierPaced() {
+	s.carrierPaced = true
 }
 
 func (s *ManagementSession) Phase() ManagementPhase { return s.phase }
@@ -129,7 +136,7 @@ func (s *ManagementSession) AckBind() error {
 	if s.phase != ManagementAwaitBindAck {
 		return ErrManagementState
 	}
-	pacing, err := NewFixedPacing(s.primaryWindow, 1)
+	pacing, err := newBindPacing(s.bindRequest, s.bindResponse, false, s.carrierPaced)
 	if err != nil {
 		return err
 	}
@@ -140,7 +147,9 @@ func (s *ManagementSession) AckBind() error {
 }
 
 // PrepareCNOS validates one captured V4R4 CNOS Attach and returns the IPR
-// grant followed by its accepted-pending reply. Neither may be skipped.
+// grant its pacing indicator asks for, followed by its accepted-pending
+// reply. Neither may be skipped; a carrier-paced session has no grant for a
+// CNOS Attach without the indicator.
 func (s *ManagementSession) PrepareCNOS(request []byte) ([]byte, []byte, error) {
 	if s.phase != ManagementAwaitCNOS || len(request) < 9 || request[0]&2 != s.bindRequest[0]&2 ||
 		request[2] != s.bindRequest[2] || request[3] != s.bindRequest[3] {
@@ -162,7 +171,10 @@ func (s *ManagementSession) PrepareCNOS(request []byte) ([]byte, []byte, error) 
 	if err != nil || !pi || reply[7]&1 == 0 {
 		return nil, nil, ErrManagementState
 	}
-	ipr := []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	var ipr []byte
+	if trial.GrantPending() {
+		ipr = []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	}
 	s.cnosIPR = ipr
 	s.cnosReply = reply
 	s.cnosTH0 = request[0]
@@ -179,8 +191,10 @@ func (s *ManagementSession) MarkCNOSSent(ipr, reply []byte) error {
 	if err := s.cnos.MarkReplyTransmitted(reply); err != nil {
 		return err
 	}
-	if err := s.pacing.GrantReceiveWindow(); err != nil {
-		return err
+	if len(ipr) != 0 {
+		if err := s.pacing.GrantReceiveWindow(); err != nil {
+			return err
+		}
 	}
 	if err := s.pacing.MarkRequestSent(true); err != nil {
 		return err
@@ -189,12 +203,14 @@ func (s *ManagementSession) MarkCNOSSent(ipr, reply []byte) error {
 	return nil
 }
 
+// AckCNOS acknowledges the CNOS grant, when there is one, and the reply.
 func (s *ManagementSession) AckCNOS() error {
-	if s.phase != ManagementAwaitCNOSAck || s.cnosAcks >= 2 {
+	goal := 1 + uint8(len(s.cnosIPR)/9)
+	if s.phase != ManagementAwaitCNOSAck || s.cnosAcks >= goal {
 		return ErrManagementState
 	}
 	s.cnosAcks++
-	if s.cnosAcks == 2 {
+	if s.cnosAcks == goal {
 		s.cnosIPR, s.cnosReply = nil, nil
 		s.phase = ManagementCNOSComplete
 	}
@@ -208,7 +224,9 @@ func (s *ManagementSession) CNOSReset() bool {
 }
 
 func (s *ManagementSession) ReceiveIPR(data []byte) error {
-	if s.phase != ManagementAwaitCNOSAck && s.phase != ManagementCNOSComplete {
+	switch s.phase {
+	case ManagementAwaitCNOSAck, ManagementCNOSComplete, ManagementAwaitBISAck, ManagementBISComplete:
+	default:
 		return ErrManagementState
 	}
 	// V4R4 may return the IPR on the normal-flow TH used by CNOS,
@@ -224,18 +242,22 @@ func (s *ManagementSession) ReceiveIPR(data []byte) error {
 func (s *ManagementSession) PrepareBIS(request []byte, localSequence uint16, bracketFree bool) ([]byte, []byte, error) {
 	if s.phase != ManagementCNOSComplete || !bracketFree || localSequence == 0 || len(request) != 10 ||
 		request[0] != s.cnosTH0 || request[1] != 0 || request[2] != s.bindRequest[2] || request[3] != s.bindRequest[3] ||
-		request[4] == 0 && request[5] == 0 || !bytes.Equal(request[6:], []byte{0x4b, 0x91, 0, 0x70}) {
+		request[4] == 0 && request[5] == 0 ||
+		request[6] != 0x4b || request[7]&^byte(1) != 0x90 || request[8] != 0 || request[9] != 0x70 {
 		return nil, nil, ErrManagementState
 	}
 	trial := *s.pacing
-	if err := trial.ReceiveRequest(true); err != nil {
+	if err := trial.ReceiveRequest(request[7]&1 != 0); err != nil {
 		return nil, nil, err
 	}
 	pi, err := trial.PrepareSendRequest()
 	if err != nil {
 		return nil, nil, err
 	}
-	ipr := []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	var ipr []byte
+	if trial.GrantPending() {
+		ipr = []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	}
 	reply := []byte{s.cnosTH0, 0, s.bindRequest[3], s.bindRequest[2], byte(localSequence >> 8), byte(localSequence), 0x4b, 0xb0, 0, 0x70}
 	if pi {
 		reply[7] |= 1
@@ -250,8 +272,10 @@ func (s *ManagementSession) MarkBISSent(ipr, reply []byte) error {
 	if s.phase != ManagementBISPrepared || !bytes.Equal(ipr, s.bisIPR) || !bytes.Equal(reply, s.bisReply) {
 		return ErrManagementState
 	}
-	if err := s.pacing.GrantReceiveWindow(); err != nil {
-		return err
+	if len(ipr) != 0 {
+		if err := s.pacing.GrantReceiveWindow(); err != nil {
+			return err
+		}
 	}
 	if err := s.pacing.MarkRequestSent(s.bisPI); err != nil {
 		return err
@@ -260,12 +284,14 @@ func (s *ManagementSession) MarkBISSent(ipr, reply []byte) error {
 	return nil
 }
 
+// AckBIS acknowledges the BIS grant, when there is one, and the reply.
 func (s *ManagementSession) AckBIS() error {
-	if s.phase != ManagementAwaitBISAck || s.bisAcks >= 2 {
+	goal := 1 + uint8(len(s.bisIPR)/9)
+	if s.phase != ManagementAwaitBISAck || s.bisAcks >= goal {
 		return ErrManagementState
 	}
 	s.bisAcks++
-	if s.bisAcks == 2 {
+	if s.bisAcks == goal {
 		s.bisIPR, s.bisReply = nil, nil
 		s.phase = ManagementBISComplete
 	}

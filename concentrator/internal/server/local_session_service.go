@@ -17,6 +17,19 @@ import (
 const virtualFID2DAF = 1
 const virtualFID2OAF = 2
 
+// maxSessionCreditResponses bounds the pacing responses one pacing_credit
+// may stand for. Carriers send one per event (proto/snusnu_ws_v1.proto,
+// SessionPacingCredit); a window holds at most 63 requests.
+const maxSessionCreditResponses = 64
+
+// SessionV1 pacing (proto/snusnu_ws_v1.proto, SessionPacingCredit): units
+// arrive with the RH the partner sent, pacing indicator included, and are
+// passed to the LU 6.2 sessions unchanged. Those sessions are carrier-paced
+// (lu62.FixedPacing): their windows come from the BIND exchange, they owe one
+// pacing response for each request that carries the indicator, sent here as
+// pacing_credit{normal: 1}, and each pacing response in a pacing_credit
+// refills their send window.
+
 func virtualFID2(unit []byte, expedited bool) ([]byte, error) {
 	if len(unit) < 5 || len(unit) > 1492 {
 		return nil, errLocalSNA
@@ -63,6 +76,8 @@ func (s *localSNAService) sendSessionPIU(c *localSNACircuit, piu []byte, ack fun
 	return s.sendSession(c, &wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{Expedited: piu[0]&1 != 0, ReducedUnit: reduced}}}, ack)
 }
 
+// sendSessionGrant sends the pacing response a session prepared, if any, as
+// one pacing credit.
 func (s *localSNAService) sendSessionGrant(c *localSNACircuit, piu []byte) error {
 	if len(piu) == 0 {
 		return nil
@@ -195,19 +210,25 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 		}
 		return s.sessionInformation(c, request)
 	case *wire.SessionEvent_PacingCredit:
-		if value.PacingCredit.Expedited != 0 {
+		credit := value.PacingCredit
+		if credit.Expedited != 0 || credit.Normal == 0 || credit.Normal > maxSessionCreditResponses {
 			return errLocalSNA
 		}
-		if c.management.Phase() == lu62.ManagementAwaitCNOSAck || c.management.Phase() == lu62.ManagementCNOSComplete {
-			if value.PacingCredit.Normal != 7 {
-				return errLocalSNA
+		// Each pacing response refills the send window of this circuit's
+		// one session; the session rejects one it did not ask for.
+		receive := func([]byte) error { return errLocalSNA }
+		switch {
+		case c.management.Phase() != lu62.ManagementAwaitBind:
+			receive = c.management.ReceiveIPR
+		case c.user != nil:
+			receive = c.user.ReceiveIPR
+		}
+		for range credit.Normal {
+			if err := receive([]byte{0x2e, 0, virtualFID2DAF, virtualFID2OAF, 0, 0, 0x83, 1, 0}); err != nil {
+				return err
 			}
-			return c.management.ReceiveIPR([]byte{0x2e, 0, virtualFID2DAF, virtualFID2OAF, 0, 0, 0x83, 1, 0})
 		}
-		if c.user == nil || value.PacingCredit.Normal != 3 {
-			return errLocalSNA
-		}
-		return c.user.ReceiveIPR([]byte{0x2f, 0, virtualFID2DAF, virtualFID2OAF, 0, 0, 0x83, 1, 0})
+		return nil
 	case *wire.SessionEvent_Unbind:
 		request, err := virtualFID2(value.Unbind, true)
 		if err != nil {
@@ -247,14 +268,12 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 	}
 }
 
-// The neutral session wire omits the carrier's pacing-indicator bit. The
-// management responder uses a virtual FID2 PI to generate its local grant;
-// the router applies the actual carrier pacing on egress.
+// sessionCNOS answers the CNOS Attach on a SNASVCMG circuit. Its RH is the
+// partner's, pacing indicator included (see the SessionV1 pacing note above).
 func (s *localSNAService) sessionCNOS(c *localSNACircuit, request []byte) error {
 	if len(request) < 9 || request[6] != 0x0b || request[7]&^byte(1) != 0x90 || request[8] != 0x20 {
 		return errLocalSNA
 	}
-	request[7] |= 1
 	grant, response, err := c.management.PrepareCNOS(request)
 	if err != nil {
 		return err
@@ -268,14 +287,22 @@ func (s *localSNAService) sessionCNOS(c *localSNACircuit, request []byte) error 
 	if err := c.management.MarkCNOSSent(grant, response); err != nil {
 		return err
 	}
-	return c.management.AckCNOS()
+	return ackGrant(grant, c.management.AckCNOS)
+}
+
+// ackGrant acknowledges a sent pacing credit: it takes no circuit byte
+// credit, so its acknowledgement does not wait for the router.
+func ackGrant(grant []byte, ack func() error) error {
+	if len(grant) == 0 {
+		return nil
+	}
+	return ack()
 }
 
 func (s *localSNAService) sessionManagementBIS(c *localSNACircuit, request []byte) error {
 	if len(request) != 10 || request[6] != 0x4b || request[7]&^byte(1) != 0x90 || request[8] != 0 || request[9] != 0x70 {
 		return errLocalSNA
 	}
-	request[7] |= 1
 	grant, response, err := c.management.PrepareBIS(request, 2, true)
 	if err != nil {
 		return err
@@ -289,18 +316,17 @@ func (s *localSNAService) sessionManagementBIS(c *localSNACircuit, request []byt
 	if err := c.management.MarkBISSent(grant, response); err != nil {
 		return err
 	}
-	return c.management.AckBIS()
+	return ackGrant(grant, c.management.AckBIS)
 }
 
 func (s *localSNAService) sessionInformation(c *localSNACircuit, request []byte) error {
+	// Every RH below is checked with the pacing indicator (byte 7 bit 0
+	// here) masked: it is the partner's, and the session's pacing decides
+	// whether it owes a grant.
 	if c.user.Phase() == lu62.UserAwaitAttach {
-		// The HPR adapter carries pacing separately and clears the carrier PI
-		// bit. The first APINGD FMH-5 Attach starts a receive window, so
-		// restore PI only for the virtual FID2 parser and pacing state.
-		if len(request) < 9 || request[6] != 0x0a || request[7] != 0x90 || request[8] != 0 {
+		if len(request) < 9 || request[6] != 0x0a || request[7]&^byte(1) != 0x90 || request[8] != 0 {
 			return errLocalSNA
 		}
-		request[7] |= 1
 		attach, grant, err := c.user.PrepareAttach(request)
 		if err != nil || attach.TPName != "APINGD" {
 			return errLocalSNA
@@ -316,11 +342,7 @@ func (s *localSNAService) sessionInformation(c *localSNACircuit, request []byte)
 		return c.user.MarkAttachGrantSent(grant)
 	}
 	if c.user.Phase() == lu62.UserActive {
-		if len(request) >= 12 && request[6] == 0x4b && request[7] == 0xa0 && request[8] == 1 {
-			// The neutral wire carries the carrier's PI as pacing credit.
-			// CONFIRM is also a paced request: restore PI for the virtual
-			// FID2 responder so it grants the receive window before +RSP.
-			request[7] |= 1
+		if len(request) >= 12 && request[6] == 0x4b && request[7]&^byte(1) == 0xa0 && request[8] == 1 {
 			grant, reply, err := c.user.PrepareConfirm(request)
 			if err != nil {
 				return err
@@ -334,16 +356,13 @@ func (s *localSNAService) sessionInformation(c *localSNACircuit, request []byte)
 			if err := c.user.MarkConfirmSent(grant, reply); err != nil {
 				return err
 			}
-			if len(grant) != 0 {
-				return c.user.AckConfirm()
-			}
-			return nil
+			return ackGrant(grant, c.user.AckConfirm)
 		}
-		if len(request) < 10 || !((request[6] == 1 && (request[7] == 0x90 || request[7] == 0x94) && request[8] == 0x20) ||
-			(request[6] == 3 && ((request[7] == 0x90 && request[8] == 0x20) || (request[7] == 0xa0 && request[8] == 0)))) {
+		rh := request[7] &^ 1
+		if len(request) < 10 || !((request[6] == 1 && (rh == 0x90 || rh == 0x94) && request[8] == 0x20) ||
+			(request[6] == 3 && ((rh == 0x90 && request[8] == 0x20) || (rh == 0xa0 && request[8] == 0)))) {
 			return errLocalSNA
 		}
-		request[7] |= 1
 		var responseRU []byte
 		var err error
 		if !c.appVersioned {
@@ -375,16 +394,12 @@ func (s *localSNAService) sessionInformation(c *localSNACircuit, request []byte)
 		if err := c.user.MarkTurnSent(grant, reply); err != nil {
 			return err
 		}
-		if len(grant) != 0 {
-			return c.user.AckTurn()
-		}
-		return nil
+		return ackGrant(grant, c.user.AckTurn)
 	}
 	if c.user.Phase() == lu62.UserConfirmed {
-		if len(request) != 10 || request[6] != 0x4b || request[7] != 0x90 || request[8] != 0 || request[9] != 0x70 {
+		if len(request) != 10 || request[6] != 0x4b || request[7]&^byte(1) != 0x90 || request[8] != 0 || request[9] != 0x70 {
 			return errLocalSNA
 		}
-		request[7] |= 1
 		grant, reply, err := c.user.PrepareBIS(request)
 		if err != nil {
 			return err
@@ -398,7 +413,7 @@ func (s *localSNAService) sessionInformation(c *localSNACircuit, request []byte)
 		if err := c.user.MarkBISSent(grant, reply); err != nil {
 			return err
 		}
-		return c.user.AckBIS()
+		return ackGrant(grant, c.user.AckBIS)
 	}
 	return errors.New("session information in invalid APING phase")
 }

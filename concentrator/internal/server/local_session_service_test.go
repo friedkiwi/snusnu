@@ -68,8 +68,9 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 	}
 	outbound := uint64(len(bindResult.ReducedUnit))
 	ack(outbound)
-	attach := []byte{0, 1, 0x0a, 0x90, 0}
-	// Carrier-neutral form of the live V5R4 EE APINGD FMH-5 Attach.
+	// The live V5R4 EE APINGD FMH-5 Attach as the EE relay delivers it: the
+	// RH as the peer sent it, pacing indicator set (receive window 1).
+	attach := []byte{0, 1, 0x0a, 0x91, 0}
 	ru, _ := hex.DecodeString("2f0502ff0003d1004006c1d7c9d5c7c400140be2d6d3d5c5e34be2d5c1c2e385edf404aa000108b024ee8df83c8000")
 	attach = append(attach, ru...)
 	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: attach}}})
@@ -78,7 +79,7 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 	}
 	expectTestBody(t, conn, "credit")
 	version, _ := hex.DecodeString("000e12ff01022b0289f561d6e200")
-	request := append([]byte{0, 2, 1, 0x90, 0x20}, version...)
+	request := append([]byte{0, 2, 1, 0x91, 0x20}, version...)
 	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: request}}})
 	if grant := read().GetPacingCredit(); grant == nil || grant.Normal != 1 {
 		t.Fatalf("version grant: %+v", grant)
@@ -91,9 +92,10 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 	expectTestBody(t, conn, "credit")
 	outbound += uint64(len(reply.ReducedUnit))
 	ack(outbound)
-	send(&wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 3}}})
+	// The peer's IPR for the paced version reply: one pacing response.
+	send(&wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 1}}})
 	packet, _ := hex.DecodeString("001412ff00000000000000000000000000000000")
-	request = append([]byte{0, 3, 3, 0x90, 0x20}, packet...)
+	request = append([]byte{0, 3, 3, 0x91, 0x20}, packet...)
 	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: request}}})
 	if grant := read().GetPacingCredit(); grant == nil || grant.Normal != 1 {
 		t.Fatalf("echo grant: %+v", grant)
@@ -106,7 +108,7 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 	outbound += uint64(len(reply.ReducedUnit))
 	ack(outbound)
 	noEcho, _ := hex.DecodeString("000812ff00000000000812ff00000000")
-	request = append([]byte{0, 4, 3, 0xa0, 0}, noEcho...)
+	request = append([]byte{0, 4, 3, 0xa1, 0}, noEcho...)
 	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: request}}})
 	if grant := read().GetPacingCredit(); grant == nil || grant.Normal != 1 {
 		t.Fatalf("no-echo grant: %+v", grant)
@@ -118,7 +120,7 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 	expectTestBody(t, conn, "credit")
 	outbound += uint64(len(reply.ReducedUnit))
 	ack(outbound)
-	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: []byte{0, 5, 0x4b, 0xa0, 1, 4, 0, 6}}}})
+	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: []byte{0, 5, 0x4b, 0xa1, 1, 4, 0, 6}}}})
 	if grant := read().GetPacingCredit(); grant == nil || grant.Normal != 1 || grant.Expedited != 0 {
 		t.Fatalf("CONFIRM pacing grant: %+v", grant)
 	}
@@ -129,7 +131,7 @@ func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
 	expectTestBody(t, conn, "credit")
 	outbound += uint64(len(reply.ReducedUnit))
 	ack(outbound)
-	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: []byte{0, 6, 0x4b, 0x90, 0, 0x70}}}})
+	send(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: []byte{0, 6, 0x4b, 0x91, 0, 0x70}}}})
 	if grant := read().GetPacingCredit(); grant == nil || grant.Normal != 1 {
 		t.Fatalf("BIS grant: %+v", grant)
 	}
@@ -258,8 +260,8 @@ func TestLocalAPINGSessionAcceptsV5R4EESNASVCMGPingBind(t *testing.T) {
 	}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(len(response.ReducedUnit))}})
 	// The live V5R4 guest sends this CNOS control-operator Attach after the
-	// SNASVCMG BIND. The neutral wire has already removed the carrier PI bit.
-	cnos, err := hex.DecodeString("00010b90200c0502ff0003d000000206f100191210020000000000080004000400084040404040404040")
+	// SNASVCMG BIND, pacing indicator set as the EE relay delivers it.
+	cnos, err := hex.DecodeString("00010b91200c0502ff0003d000000206f100191210020000000000080004000400084040404040404040")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,9 +280,9 @@ func TestLocalAPINGSessionAcceptsV5R4EESNASVCMGPingBind(t *testing.T) {
 	outbound := uint64(len(response.ReducedUnit) + len(cnosReply.ReducedUnit))
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + outbound}})
 	// V5R4 acknowledges the accepted-pending CNOS response with an IPR
-	// before sending its bilateral shutdown request.
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 7}}}}}})
-	bis := []byte{0, 2, 0x4b, 0x90, 0, 0x70}
+	// before sending its bilateral shutdown request: one pacing response.
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 1}}}}}})
+	bis := []byte{0, 2, 0x4b, 0x91, 0, 0x70}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: bis}}}}}})
 	grant = expectTestBody(t, conn, "event").GetCircuitEvent().GetSessionEvent().GetPacingCredit()
 	if grant == nil || grant.Normal != 1 {

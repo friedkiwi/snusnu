@@ -71,7 +71,8 @@ func NewUserSession(remoteLU, localLU string, managementFQPCID []byte) (*UserSes
 
 // NewStandaloneUserSession admits an LU session after its carrier adapter
 // has completed CP/control-flow activation. Its BIND is still validated and
-// correlated, but it has no native SNASVCMG FQPCID to compare against.
+// correlated, but it has no native SNASVCMG FQPCID to compare against. The
+// session is carrier-paced (FixedPacing): it serves a SessionV1 circuit.
 func NewStandaloneUserSession(remoteLU, localLU string) (*UserSession, error) {
 	if _, err := encodeLUName(remoteLU); err != nil {
 		return nil, err
@@ -123,7 +124,7 @@ func (s *UserSession) AckBind() error {
 	if s.phase != UserAwaitBindAck {
 		return ErrUserState
 	}
-	pacing, err := NewFixedPacing(3, 1)
+	pacing, err := newBindPacing(s.bindRequest, s.bindResponse, false, s.standalone)
 	if err != nil {
 		return err
 	}
@@ -133,8 +134,9 @@ func (s *UserSession) AckBind() error {
 	return nil
 }
 
-// PrepareAttach validates the first FMH-5 and prepares an IPR for its
-// one-frame receive window. The adapter authorizes TPName before sending it.
+// PrepareAttach validates the first FMH-5 and prepares the IPR its pacing
+// indicator asks for (none when it carries none on a carrier-paced session).
+// The adapter authorizes TPName before sending it.
 func (s *UserSession) PrepareAttach(request []byte) (*Attach, []byte, error) {
 	if s.phase != UserAwaitAttach || len(request) < 9 || request[0]&2 != s.bindRequest[0]&2 {
 		return nil, nil, ErrUserState
@@ -147,7 +149,10 @@ func (s *UserSession) PrepareAttach(request []byte) (*Attach, []byte, error) {
 	if err := trial.ReceiveRequest(request[7]&1 != 0); err != nil {
 		return nil, nil, err
 	}
-	s.attachGrant = []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	s.attachGrant = nil
+	if trial.GrantPending() {
+		s.attachGrant = []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	}
 	s.attachTP = attach.TPName
 	s.pacing = &trial
 	s.phase = UserAttachGrantPrepared
@@ -158,8 +163,10 @@ func (s *UserSession) MarkAttachGrantSent(grant []byte) error {
 	if s.phase != UserAttachGrantPrepared || !bytes.Equal(grant, s.attachGrant) {
 		return ErrUserState
 	}
-	if err := s.pacing.GrantReceiveWindow(); err != nil {
-		return err
+	if len(grant) != 0 {
+		if err := s.pacing.GrantReceiveWindow(); err != nil {
+			return err
+		}
 	}
 	s.attachGrant = nil
 	s.remoteSequence = attachSequenceOne
@@ -260,8 +267,13 @@ func (s *UserSession) AckTurn() error {
 	return nil
 }
 
+// ReceiveIPR takes the partner's pacing response for this session's paced
+// sends. It may arrive while the conversation runs and after it has
+// confirmed; FixedPacing checks that one was awaited.
 func (s *UserSession) ReceiveIPR(data []byte) error {
-	if s.phase != UserActive && s.phase != UserAwaitTurnAck {
+	switch s.phase {
+	case UserActive, UserAwaitTurnAck, UserAwaitConfirmAck, UserConfirmed, UserAwaitBISAck, UserBISComplete:
+	default:
 		return ErrUserState
 	}
 	if !IsPacingResponse(data) || data[0]&^byte(1) != s.bindRequest[0]&^byte(1) || data[1] != 0 ||
@@ -329,11 +341,11 @@ func (s *UserSession) PrepareBIS(request []byte) ([]byte, []byte, error) {
 	if s.phase != UserConfirmed || len(request) != 10 || request[0]&2 != s.bindRequest[0]&2 || request[1] != 0 ||
 		request[2] != s.bindRequest[2] || request[3] != s.bindRequest[3] ||
 		uint16(request[4])<<8|uint16(request[5]) != s.remoteSequence+1 ||
-		!bytes.Equal(request[6:], []byte{0x4b, 0x91, 0, 0x70}) {
+		request[6] != 0x4b || request[7]&^byte(1) != 0x90 || request[8] != 0 || request[9] != 0x70 {
 		return nil, nil, ErrUserState
 	}
 	trial := *s.pacing
-	if err := trial.ReceiveRequest(true); err != nil {
+	if err := trial.ReceiveRequest(request[7]&1 != 0); err != nil {
 		return nil, nil, err
 	}
 	pi, err := trial.PrepareSendRequest()
@@ -341,7 +353,10 @@ func (s *UserSession) PrepareBIS(request []byte) ([]byte, []byte, error) {
 		return nil, nil, err
 	}
 	sequence := s.localSequence + 1
-	grant := []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	var grant []byte
+	if trial.GrantPending() {
+		grant = []byte{s.bindRequest[0], 0, s.bindRequest[3], s.bindRequest[2], 0, 0, 0x83, 1, 0}
+	}
 	reply := []byte{request[0], 0, s.bindRequest[3], s.bindRequest[2], byte(sequence >> 8), byte(sequence), 0x4b, 0xb0, 0, 0x70}
 	if pi {
 		reply[7] |= 1
@@ -356,8 +371,10 @@ func (s *UserSession) MarkBISSent(grant, reply []byte) error {
 	if s.phase != UserBISPrepared || !bytes.Equal(grant, s.bisGrant) || !bytes.Equal(reply, s.bisReply) {
 		return ErrUserState
 	}
-	if err := s.pacing.GrantReceiveWindow(); err != nil {
-		return err
+	if len(grant) != 0 {
+		if err := s.pacing.GrantReceiveWindow(); err != nil {
+			return err
+		}
 	}
 	if err := s.pacing.MarkRequestSent(s.bisPI); err != nil {
 		return err
@@ -368,12 +385,14 @@ func (s *UserSession) MarkBISSent(grant, reply []byte) error {
 	return nil
 }
 
+// AckBIS acknowledges the BIS grant, when there is one, and the reply.
 func (s *UserSession) AckBIS() error {
-	if s.phase != UserAwaitBISAck || s.bisAcks >= 2 {
+	goal := 1 + uint8(len(s.bisGrant)/9)
+	if s.phase != UserAwaitBISAck || s.bisAcks >= goal {
 		return ErrUserState
 	}
 	s.bisAcks++
-	if s.bisAcks == 2 {
+	if s.bisAcks == goal {
 		s.bisGrant, s.bisReply = nil, nil
 		s.phase = UserBISComplete
 	}

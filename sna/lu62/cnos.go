@@ -209,7 +209,9 @@ func (r *CNOSResponder) AcceptAttach(data []byte) ([]byte, error) {
 	attachLength := cnosAttachLength(p.RU)
 	if err != nil || attachLength == 0 || (p.TH[0] != 0x2c && p.TH[0] != 0x2e) || p.TH[1] != 0 ||
 		p.TH[3] == 0 ||
-		p.RH != [3]byte{0x0b, 0x91, 0x20} {
+		p.RH[0] != 0x0b || p.RH[1]&^byte(1) != 0x90 || p.RH[2] != 0x20 {
+		// The pacing indicator is the session pacing's to check: a SessionV1
+		// carrier without session pacing delivers the Attach without it.
 		return nil, ErrCNOS
 	}
 	c, err := ParseCNOS(p.RU[attachLength:])

@@ -1,0 +1,54 @@
+# SessionV1 APING user session as the LLC session carrier relays it
+# (sna_router llc_session_carrier.rs, CarrierPacing::Session) between IBM i
+# CYBER.SLONKY and the concentrator's SNUSNU.PING (mode blank).
+#
+# Format: one circuit event per line, in circuit order.
+#   > event   from the carrier to the concentrator
+#   < event   from the concentrator to the carrier
+# "pacing MODE R S" states what the BIND exchange negotiated: fixed or
+# adaptive, the concentrator's receive window R and send window S.
+# Events: bind_request HEX, bind_result HEX (accepted), information HEX
+# (normal flow), pacing_credit N, unbind HEX. HEX is a reduced unit:
+# SNF(2), RH(3), RU. Requests from IBM i carry the pacing indicator as it
+# sent them; each concentrator pacing_credit is one IPR toward IBM i and each
+# pacing_credit toward the concentrator is one IPR from IBM i.
+#
+# Live: the BIND through the PLU name and the whole Attach (2026-12-11). The
+# rest of the BIND follows the captured blank-mode layout with placeholder
+# instance values, and the conversation after the Attach follows the
+# captured APING shapes (docs/test-vectors/aping-v4r4.md).
+#
+# Read by concentrator/internal/server/local_session_vector_test.go (the
+# concentrator must answer exactly so) and by sna_router
+# router-core/src/session_pacing.rs (the carrier must map exactly so).
+source CYBER.SLONKY
+> bind_request 00006b800031001307b0b051330383c7c78303060200000000000000944340000cc3e8c2c5d94be2d3d6d5d2e82e0009024040404040404040090301b6e8b5055200010d04c3e8c2c5d94be2d3d6d5d2e80a1300e3b6e8b505520001000be2d5e4e2d5e44bd7c9d5c76015e3b6e8b5055200010cc3e8c2c5d94be2d3d6d5d2e82c0a00000000000000000000
+# Fixed pacing: concentrator receive window 1, send window 3 (bytes 8, 9,
+# 12, 13 = 03 01 81 03); the adaptive offer (byte 9 bit 0) is declined.
+pacing fixed 1 3
+< bind_result 0000eb8000 31001307b0b051330301c7c7810306020000000000000000234000001b00090240404040404040400203020c05e2d5e4e2d5e44bd7c9d5c700006015e3b6e8b5055200010cc3e8c2c5d94be2d3d6d5d2e8
+# APINGD Attach, pacing indicator set (RH 0A 91 00).
+> information 0001 0a9100 30 05 02 ff 00 03 d1 00 40 06 c1 d7 c9 d5 c7 c4 00 15 0c c3 e8 c2 c5 d9 4b e2 d3 d6 d5 d2 e8 e3 b6 e8 b5 05 52 00 01 08 b0 55 e2 5f 24 13 00 00
+< pacing_credit 1
+# Version exchange: the reply opens the concentrator's send window.
+> information 0002019120 000e12ff01022b0289f561d6e200
+< pacing_credit 1
+< information 0001039120 000e12ff01022b024f532f343030
+> pacing_credit 1
+# Echo.
+> information 0003039120 001412ff00000000000000000000000000000000
+< pacing_credit 1
+< information 0002039020 001412ff00000000000000000000000000000000
+# No-echo turn.
+> information 000403a100 000812ff00000000000812ff00000000
+< pacing_credit 1
+< information 800083a000
+# CONFIRM, then bilateral shutdown.
+> information 00054ba101 040006
+< pacing_credit 1
+< information 8000cba000 04
+> information 00064b9100 70
+< pacing_credit 1
+< information 00034bb000 70
+> unbind 00006b8000 320100000000 60 15 e3b6e8b505520001 0c c3e8c2c5d94be2d3d6d5d2e8
+< unbind 0000eb800032

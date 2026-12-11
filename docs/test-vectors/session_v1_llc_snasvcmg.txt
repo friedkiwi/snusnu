@@ -1,0 +1,29 @@
+# SessionV1 SNASVCMG session with CNOS as the LLC session carrier relays it
+# (sna_router llc_session_carrier.rs, CarrierPacing::Session) between IBM i
+# SOLNET.SNAB and the concentrator's SNUSNU.PING, on its own circuit before
+# the APING user session (session_v1_llc_aping.txt).
+#
+# Format as in session_v1_llc_aping.txt. The BIND and CNOS Attach are the
+# captured V5R4 ones (sna/lu62/testdata/v5r4_ee_snasvcmg_ping_bind.hex), with
+# the pacing indicators IBM i sets on a session it paces.
+#
+# Read by concentrator/internal/server/local_session_vector_test.go and by
+# sna_router router-core/src/session_pacing.rs.
+source SOLNET.SNAB
+> bind_request 00006b8000 31001307b0b05133078786868707060200000000000000944340000be2d6d3d5c5e34be2d5c1c22d000902e2d5c1e2e5c3d4c709030124e67713cf80000c04e2d6d3d5c5e34be2d5c1c20a1300b024e67713cf8000000be2d5e4e2d5e44bd7c9d5c76014cec370e7b283a29c0be2d6d3d5c5e34be2d5c1c22c0a04087bc3d6d5d5c5c3e3
+# Fixed pacing: concentrator receive window 1, send window 7 (bytes 8, 9,
+# 12, 13 = 07 01 81 07).
+pacing fixed 1 7
+< bind_result 0000eb8000 31001307b0b0513307018686810706020000000000000094434000001b000902e2d5c1e2e5c3d4c70203020c05e2d5e4e2d5e44bd7c9d5c700006014cec370e7b283a29c0be2d6d3d5c5e34be2d5c1c2
+# CNOS Attach, pacing indicator set (RH 0B 91 20).
+> information 00010b9120 0c0502ff0003d000000206f100191210020000000000080004000400084040404040404040
+< pacing_credit 1
+# Accepted-pending CNOS reply: the first request of the concentrator's window.
+< information 0001039101 001912100a0000000000080004000400084040404040404040
+> pacing_credit 1
+# Bilateral shutdown.
+> information 00024b9100 70
+< pacing_credit 1
+< information 00024bb000 70
+> unbind 00006b8000 320100000000 60 14 cec370e7b283a29c 0b e2d6d3d5c5e34be2d5c1c2
+< unbind 0000eb800032

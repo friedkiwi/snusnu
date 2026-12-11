@@ -61,7 +61,10 @@ func ParseFirstAttach(data []byte) (*Attach, error) {
 	if len(p.RU) < 2 || p.RU[1] != 5 {
 		return nil, nil
 	}
-	if p.RH != [3]byte{0x0a, 0x91, 0} || p.TH[4] != 0 || p.TH[5] != 1 ||
+	// The pacing indicator (RH byte 1 bit 7) is the session's pacing
+	// state's to check: a SessionV1 carrier without session pacing
+	// delivers the Attach without it.
+	if p.RH[0] != 0x0a || p.RH[1]&^byte(1) != 0x90 || p.RH[2] != 0 || p.TH[4] != 0 || p.TH[5] != 1 ||
 		len(p.RU) < 16 || int(p.RU[0]) > len(p.RU) || int(p.RU[0]) < 16 ||
 		p.RU[1] != 5 || p.RU[2] != 2 || p.RU[3] != 0xff || p.RU[4] != 0 || p.RU[5] != 3 || p.RU[6] != 0xd1 ||
 		p.RU[7] != 0 || p.RU[8] != 0x40 {
