@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
@@ -63,14 +64,25 @@ type printerCircuit struct {
 type localPrinterService struct {
 	mu       sync.Mutex
 	hub      *routerHub
-	circuits map[string]*printerCircuit
-	// Tests replace these to reproduce captured exchanges byte for byte.
-	rand io.Reader
-	now  func() time.Time
+	circuits map[string]*printerCircuit // native DLC circuits
+	// Session (SESSION_V1) controllers, their circuits by ID and their
+	// pending opens by request ID; see local_printer_session.go.
+	controllers     map[printerControllerKey]*printerController
+	sessionCircuits map[string]*printerController
+	sessionOpens    map[uint64]*printerController
+	// Tests replace these to reproduce captured exchanges byte for byte;
+	// newRand, when set, gives each session controller its own source.
+	rand    io.Reader
+	newRand func() io.Reader
+	now     func() time.Time
+	// manualTick stops the timer goroutine; tests then tick themselves.
+	manualTick atomic.Bool
 }
 
 func newLocalPrinterService(h *routerHub) *localPrinterService {
-	return &localPrinterService{hub: h, circuits: make(map[string]*printerCircuit)}
+	return &localPrinterService{hub: h, circuits: make(map[string]*printerCircuit),
+		controllers: make(map[printerControllerKey]*printerController), sessionCircuits: make(map[string]*printerController),
+		sessionOpens: make(map[uint64]*printerController)}
 }
 
 // printerCircuitSpool stores one circuit's files for its authenticated
@@ -109,7 +121,15 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 		return
 	}
 	if open := envelope.GetIncomingOpen(); open != nil {
+		if open.Profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 {
+			s.sessionOpen(open, source)
+			return
+		}
 		s.open(open, source)
+		return
+	}
+	if result := envelope.GetOpenResult(); result != nil {
+		s.sessionOpenResult(result)
 		return
 	}
 	var idBytes []byte
@@ -131,7 +151,12 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	}
 	s.mu.Lock()
 	c := s.circuits[id]
+	ctl := s.sessionCircuits[id]
 	s.mu.Unlock()
+	if ctl != nil {
+		s.sessionEnvelope(ctl, id, envelope)
+		return
+	}
 	if c == nil {
 		return
 	}
@@ -193,7 +218,7 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 		_ = s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Reason: reason})
 	}
 	s.mu.Lock()
-	full := len(s.circuits) >= maxPrinterCircuits
+	full := len(s.circuits)+len(s.sessionCircuits)+len(s.sessionOpens) >= maxPrinterCircuits
 	s.mu.Unlock()
 	if !ok || !source.SNAPeer().Valid() || source.RouterID == "" || open.Target == nil {
 		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
@@ -203,8 +228,6 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 		reject(wire.OpenFailure_OPEN_FAILURE_BUSY)
 		return
 	}
-	// AnyNet circuits carry the same LU 6.2 sessions but need a separate
-	// carrier adapter; only native DLC is served today.
 	if open.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC {
 		reject(wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED)
 		return
@@ -350,6 +373,10 @@ func (s *localPrinterService) run(ctx context.Context) {
 }
 
 func (s *localPrinterService) tick() {
+	if s.manualTick.Load() {
+		return
+	}
+	s.tickControllers()
 	s.mu.Lock()
 	circuits := make([]*printerCircuit, 0, len(s.circuits))
 	for _, c := range s.circuits {

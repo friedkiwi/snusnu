@@ -18,6 +18,11 @@ TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
   The IBM i APPC controller dials that MAC.
 - Over AnyNet, the router listens on TCP/UDP port 397 and relays each of
   IBM i's LU 6.2 sessions onto one circuit (see [AnyNet](#anynet) below).
+- The concentrator also accepts the carrier-neutral session profile
+  (`CIRCUIT_PROFILE_SESSION_V1`, one circuit per LU session; see the
+  [WebSocket protocol](websocket-protocol.md#session-circuits-to-the-printer-service)).
+  No router carries printer sessions that way yet; LLC and AnyNet printing
+  use the native profile described here.
 - Jobs belong to the authenticated router owner. Nothing in the print data
   selects the account. The device name shown with each job is
   `SNUSNU.SVC/01`; the IBM i device description name is not sent on the wire.

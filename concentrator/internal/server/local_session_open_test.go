@@ -20,6 +20,7 @@ type testLURouter struct {
 	welcome *wire.RouterWelcome
 	owner   string
 	route   *wire.RouteReference
+	origin  *wire.RouteSnapshot // the concentrator's service routes
 }
 
 func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testLURouter {
@@ -34,12 +35,12 @@ func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testL
 		t.Fatal(err)
 	}
 	conn, welcome := connectTestRouterVersion(t, url, token, "snusnu.v2")
-	expectTestBody(t, conn, "routes")
+	origin := expectTestBody(t, conn, "routes").GetOriginRoutes().Snapshot
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
 		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}},
 		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: netID, Name: lu}, HostingCp: &wire.SnaName{Netid: netID, Name: cp}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
 	}}})
-	r := &testLURouter{conn: conn, welcome: welcome, owner: owner,
+	r := &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin,
 		route: &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}}
 	// The snapshot is applied asynchronously; wait until the hub sees it.
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {

@@ -69,7 +69,8 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	}
 	go printers.run(ctx)
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
-		return profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC && sourceLUSupports62(route)
+		return (profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC || profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1) &&
+			sourceLUSupports62(route)
 	}
 	return a.hub.registerLocalServices(ctx,
 		localService{LU: "PING", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2},

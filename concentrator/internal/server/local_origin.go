@@ -298,6 +298,16 @@ func (s *localServiceRegistry) openWith(serviceRouteID uint64, target *wire.Rout
 	return requestID, nil
 }
 
+// routeIDFor returns the route ID of the service LU named lu, or 0.
+func (s *localServiceRegistry) routeIDFor(lu string) uint64 {
+	for id, service := range s.byRoute {
+		if service.LU == lu {
+			return id
+		}
+	}
+	return 0
+}
+
 // targetAllowed reports whether a service's open may reach route on
 // target: always for an open without an expected peer, otherwise only the
 // expected peer's own LU route.

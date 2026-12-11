@@ -47,6 +47,70 @@ address appears in the session event. The default profile remains the native
 DLC/PIU profile used by existing LLC routes. Rust emits HPR/IP session events
 only after a verified EE/RTP session.
 
+### Session circuits to the printer service
+
+The concentrator's 5494 printer controller (`SNUSNU.SVC`, with `SNUSNU.PRINTER`
+accepted for SNASVCMG) accepts `CIRCUIT_PROFILE_SESSION_V1` as well as the
+native DLC profile. No router carries printer sessions over it yet: the LLC,
+AnyNet and EE adapters still use the native profile or do not reach the
+printer, and are moved over one at a time. This section is the contract
+they implement.
+
+- **One circuit per LU-LU session.** IBM i's sessions (its SNASVCMG session
+  for `STRMOD`/`ENDMOD` and its QRMTWSC device session) arrive as circuits the
+  router opens from the IBM i LU route to `SNUSNU.SVC` or `SNUSNU.PRINTER`;
+  the first event is `bind_request`. SNASVCMG and CNOS are relayed end to end,
+  not answered by the router.
+- **Sessions the controller starts.** The controller opens its own SNASVCMG
+  and QRMTWSC controller sessions: Go sends the router an `IncomingOpen`
+  whose `source_route` is the `SNUSNU.SVC` service route and whose `target` is
+  the IBM i LU route that the controller's sessions came from, with
+  `source_receive_allowance_bytes` 65536. After the router accepts, the first
+  event Go sends is `bind_request`, and the router answers with
+  `bind_result`. Go opens only toward the same router, owner and LU as the
+  sessions IBM i started; the open needs a live route and counts against the
+  owner's service circuits (`SNUSNU_SERVICE_CIRCUITS_PER_OWNER`), like the
+  owner's own opens to the services. A refused open or a reset before the
+  BIND result counts as a refused controller attempt (retried after 5, 10
+  and 20 s, stopped after 6 in a row).
+- **One controller per owner and LU.** All circuits of one owner from one
+  IBM i LU (`NETID.LU` of the source route) share one controller; different
+  owners never share one, even with equal LU names. At most 4 controllers per
+  owner and 64 in all are kept; one without circuits for 10 minutes is
+  dropped, and the next `STRMOD` starts a new one.
+- **Units.** Every unit is the SNA unit as the session partner sent it
+  (SNF, RH, RU), RH bits unchanged, *including the pacing indicator*:
+
+  | Unit | Event |
+  | --- | --- |
+  | BIND request | `bind_request` |
+  | BIND response | `bind_result`, `accepted` unless negative |
+  | UNBIND request or response | `unbind` |
+  | Isolated pacing response (RH `83 01 00`) | `pacing_credit` |
+  | Any other unit | `information`, with its flow |
+
+  Inbound, Go treats `bind_request`, `bind_result` and `unbind` as expedited.
+  Each `pacing_credit` from the router is exactly one isolated pacing
+  response from IBM i (the counts are not used; send one event per pacing
+  response). Go sends `pacing_credit{normal: 1}` for each pacing response the
+  controller grants: the router sends IBM i the pacing response its
+  transport needs for the oldest request that carried the pacing indicator.
+  A pacing response IBM i piggybacks on a normal response stays in that
+  response's RH and is not repeated as credit. The controller relies on the
+  pacing indicator of IBM i's requests to grant windows; a router that paces
+  its own hop differently must still deliver IBM i's indicator.
+- **Ending a session.** After the `unbind` exchange completes in either
+  direction, Go closes the circuit (`CircuitClose`); a circuit whose UNBIND
+  is not answered within 30 s is closed too. A `CircuitClose` or
+  `CircuitReset` from the router without that exchange ends the session as
+  if the link to it had failed: a lost device session drops its partial
+  file, a lost controller session is retried. A BIND the controller does
+  not accept (for example a second SNASVCMG session while one is active)
+  and any malformed or out-of-place event reset that circuit only; a
+  controller protocol error resets all of that controller's circuits.
+- **Credit.** Go grants 65536 bytes on each session circuit and returns
+  credit as it consumes units.
+
 ## Pressure and failure
 
 Each direction has an absolute cumulative `allowance_bytes` for data bytes (`sna_information`, or the reduced units of session events) since circuit creation. The opening messages grant the initial allowance; the receiving router increases it with `CircuitCredit` after it has consumed data from bounded storage. A grant must strictly increase. There is no lifetime cap; instead the window, the allowance minus the bytes already sent in that direction, may never exceed `max_circuit_window_bytes`. Go resets the circuit with `RESET_REASON_CREDIT` for data beyond the allowance or a credit that does not increase or opens too large a window; the connection stays up. XID/TEST, link-ready, session pacing credit, `CircuitCredit`, close and reset are uncredited control messages with their own size, rate and queue bounds (below).

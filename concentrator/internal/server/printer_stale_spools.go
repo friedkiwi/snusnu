@@ -40,6 +40,11 @@ func (a *App) removeStalePrinterSpools(minAge time.Duration) (int, error) {
 			live[filepath.Clean(path)] = true
 		}
 	}
+	for _, ctl := range s.controllers {
+		if path := ctl.spool.spool.livePath(); path != "" {
+			live[filepath.Clean(path)] = true
+		}
+	}
 	matches, err := filepath.Glob(filepath.Join(a.printDir, "printer-*.partial"))
 	if err != nil {
 		return 0, err
