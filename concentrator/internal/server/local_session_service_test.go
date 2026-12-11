@@ -305,3 +305,75 @@ func TestLocalAPINGSessionAcceptsV5R4EESNASVCMGPingBind(t *testing.T) {
 	}
 	expectTestBody(t, conn, "credit")
 }
+
+// snasvcmgPingBindResult opens a SessionV1 circuit to SNUSNU.PING from the
+// LU route sourceLU (hosted by hostCP) and sends the live V5R4 SNASVCMG
+// BIND, whose PLU is SOLNET.SNAB. It reports whether the BIND was accepted
+// (a refused BIND resets the circuit).
+func snasvcmgPingBindResult(t *testing.T, hostCP, sourceLU string) bool {
+	t.Helper()
+	encoded, err := os.ReadFile("../../../sna/lu62/testdata/v5r4_ee_snasvcmg_ping_bind.hex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reduced, err := hex.DecodeString(strings.TrimSpace(string(encoded)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := testApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := a.StartLocalSNA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner := store.RandomUUID()
+	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "v5-location@example.com", "unused", store.Now(), "SOLNET"); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := a.DB.CreateRouter(ctx, owner, "V5 location router")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.Handler())
+	defer srv.Close()
+	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
+	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
+		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "SOLNET", Name: hostCP}}},
+		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "SOLNET", Name: sourceLU}, HostingCp: &wire.SnaName{Netid: "SOLNET", Name: hostCP}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
+	}}})
+	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
+	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500, Profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}})
+	result := expectTestBody(t, conn, "result").GetOpenResult()
+	if !result.Accepted {
+		t.Fatalf("SNASVCMG PING session open rejected: %+v", result)
+	}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_BindRequest{BindRequest: reduced}}}}})
+	for i := 0; i < 5; i++ {
+		envelope := readTestEnvelope(t, conn)
+		if envelope.GetCircuitReset() != nil {
+			return false
+		}
+		if response := envelope.GetCircuitEvent().GetSessionEvent().GetBindResult(); response != nil {
+			return response.Accepted
+		}
+	}
+	t.Fatal("no SNASVCMG BIND outcome")
+	return false
+}
+
+func TestLocalAPINGSessionAcceptsSNASVCMGFromLocationNameNotCP(t *testing.T) {
+	// OS/400 runs SNASVCMG per LU pair: the PLU is the location (here
+	// SOLNET.SNAB), hosted by a CP with another name.
+	if !snasvcmgPingBindResult(t, "CPX", "SNAB") {
+		t.Fatal("SNASVCMG from a location LU under another CP was refused")
+	}
+}
+
+func TestLocalAPINGSessionRefusesSNASVCMGFromAnotherSourceLU(t *testing.T) {
+	// The BIND PLU must still be the server-stamped source LU.
+	if snasvcmgPingBindResult(t, "SNAB", "OTHER") {
+		t.Fatal("SNASVCMG PLU differing from the circuit's source LU was accepted")
+	}
+}

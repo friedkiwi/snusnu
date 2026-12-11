@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
+	"github.com/friedkiwi/snusnu/sna"
 	"github.com/friedkiwi/snusnu/sna/lu62"
 	"github.com/friedkiwi/snusnu/sna/services/apingd"
 	"google.golang.org/protobuf/proto"
@@ -116,6 +117,15 @@ func (s *localSNAService) drainSessionEarly(c *localSNACircuit) error {
 	return nil
 }
 
+// sessionSourceLU is the network-qualified source LU the hub stamped on a
+// session circuit; a CP-only source route stands for its CP's own LU.
+func sessionSourceLU(peer sna.Peer) string {
+	if peer.LU != "" {
+		return peer.NetID + "." + peer.LU
+	}
+	return peer.NetID + "." + peer.CP
+}
+
 func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.SessionEvent) error {
 	switch value := event.Event.(type) {
 	case *wire.SessionEvent_BindRequest:
@@ -131,7 +141,10 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 			return errLocalSNA
 		}
 		if bind.Mode == "SNASVCMG" {
-			management, err := lu62.NewStandaloneManagementSession(c.peer.NetID+"."+c.peer.CP, "SNUSNU.PING")
+			// SNASVCMG is per LU pair: its PLU is the circuit's
+			// server-stamped source LU (an OS/400 location name can differ
+			// from its CP name), not necessarily the guest CP.
+			management, err := lu62.NewStandaloneManagementSession(sessionSourceLU(c.peer), "SNUSNU.PING")
 			if err != nil {
 				return err
 			}
