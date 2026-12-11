@@ -7,7 +7,11 @@ edition = "2021"
 prost = "0.14"
 tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
 url = "2"
-socket2 = "0.5"
+socket2 = "0.6"
+
+[dev-dependencies]
+# The keepalive getters used by the tests are behind the "all" feature.
+socket2 = { version = "0.6", features = ["all"] }
 
 [build-dependencies]
 prost-build = "0.14"

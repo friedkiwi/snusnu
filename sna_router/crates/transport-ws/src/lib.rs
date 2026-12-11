@@ -1314,4 +1314,19 @@ mod tests {
         );
         assert!(Error::Protocol(TRANSPORT_CLOSED).is_retryable());
     }
+
+    #[test]
+    fn keepalive_enables_probes_with_router_timings() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        enable_keepalive(&stream).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), TCP_KEEPALIVE_IDLE);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            TCP_KEEPALIVE_INTERVAL
+        );
+    }
 }
