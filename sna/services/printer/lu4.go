@@ -34,14 +34,17 @@ const (
 	LU4PrintSession    LU4Session = 3 // LU-LU, LSID bits 11
 )
 
-// ParseLU4PIU validates the IBM 5494 FID3 header and copies the RU.
+// ParseLU4PIU validates the IBM 5494 FID3 header and copies the RU. On the
+// LU-LU session it also admits single-element DFC requests and their
+// responses (RH 4B and CB), such as the CANCEL that ends a refused chain.
 // Station addresses are six bits; the enclosing controller application must
 // correlate the address with an authenticated printer device.
 func ParseLU4PIU(data []byte) (LU4PIU, error) {
 	if len(data) < 5 || len(data) > MaxFID3PIUBytes || (data[0] != 0x3c && data[0] != 0x3d) ||
 		(data[1]&0xc0 != 0x40 && data[1]&0xc0 != 0xc0 && data[1] != 0) ||
 		(data[2]&0x08 != 0 && data[2] != 0x6b && data[2] != 0xeb &&
-			!(data[1] == 0 && (data[2] == 0x0b || data[2] == 0x8b))) || data[4]&^byte(0x20) != 0 {
+			!(data[1] == 0 && (data[2] == 0x0b || data[2] == 0x8b)) &&
+			!(data[1]>>6 == byte(LU4PrintSession) && (data[2] == 0x4b || data[2] == 0xcb))) || data[4]&^byte(0x20) != 0 {
 		return LU4PIU{}, ErrLU4
 	}
 	if data[2]&0x80 != 0 && data[2]&3 != 3 {
@@ -57,7 +60,8 @@ func (p LU4PIU) Encode() ([]byte, error) {
 	if p.Address > 63 || (p.Session != LU4SystemSession && p.Session != LU4PrintSession &&
 		!(p.Session == LU4PhysicalSession && p.Address == 0)) ||
 		(p.RH[0]&0x08 != 0 && p.RH[0] != 0x6b && p.RH[0] != 0xeb &&
-			!(p.Session == LU4PhysicalSession && (p.RH[0] == 0x0b || p.RH[0] == 0x8b))) ||
+			!(p.Session == LU4PhysicalSession && (p.RH[0] == 0x0b || p.RH[0] == 0x8b)) &&
+			!(p.Session == LU4PrintSession && (p.RH[0] == 0x4b || p.RH[0] == 0xcb))) ||
 		p.RH[2]&^byte(0x20) != 0 || (p.Response && p.RH[0]&0x83 != 0x83) || len(p.RU) > MaxFID3PIUBytes-5 {
 		return nil, ErrLU4
 	}
@@ -169,4 +173,27 @@ func validPrinterBindRUSize(code byte) bool {
 
 func printerBindRUSize(code byte) int {
 	return int(code>>4) << (code & 0x0f)
+}
+
+// NegativeLU4Response prepares a negative response carrying sense data for
+// request: the sense-data-included and response-type bits set, then the
+// four sense bytes and up to three bytes of the request RU, as SNA defines
+// for a negative response. Any request that asks for a response, definite
+// or exception, may be answered negatively. pacing piggybacks a pacing
+// response on it.
+func NegativeLU4Response(request LU4PIU, sense uint32, pacing bool) (LU4PIU, error) {
+	if request.Response || request.RH[1]&0xa0 == 0 || sense>>24 == 0 {
+		return LU4PIU{}, ErrLU4
+	}
+	response := request
+	response.Response = true
+	response.RH[0] |= 0x87
+	response.RH[1] = request.RH[1]&0xa2 | 0x10
+	if pacing {
+		response.RH[1] |= 0x01
+	}
+	response.RH[2] = 0
+	ru := []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense)}
+	response.RU = append(ru, request.RU[:min(3, len(request.RU))]...)
+	return response, nil
 }

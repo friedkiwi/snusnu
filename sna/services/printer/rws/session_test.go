@@ -435,3 +435,28 @@ func TestSessionEnded(t *testing.T) {
 		t.Fatalf("unopened session: %v", err)
 	}
 }
+
+// A carrier closes a session's circuit after its UNBIND exchange; the
+// SessionEnded that follows must not count the ended session twice.
+func TestSessionEndedAfterUnbindIsNoop(t *testing.T) {
+	trace, steps := sessionTrace(t, "v5r4_llc_minimal.txt")
+	roles := sessionRoles(t, trace)
+	order := make([]int, len(trace))
+	for i := range order {
+		order[i] = i
+	}
+	c, _ := replaySessions(t, "minimal", steps, trace, order[:len(trace)-2])
+	var controller Session
+	for s, r := range roles {
+		if r == roleController {
+			controller = s
+		}
+	}
+	out, err := c.Receive(controller, Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: []byte{0x32, 1}})
+	if err != nil || len(out) != 1 || c.Phase() != AwaitControllerRetry || c.retryDelay != firstRetryDelay {
+		t.Fatalf("controller UNBIND: %v %v phase=%s delay=%s", out, err, c.Phase(), c.retryDelay)
+	}
+	if out, err := c.SessionEnded(controller); err != nil || out != nil || c.retryDelay != firstRetryDelay {
+		t.Fatalf("circuit closed after UNBIND: %v %v delay=%s", out, err, c.retryDelay)
+	}
+}

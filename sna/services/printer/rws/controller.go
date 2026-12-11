@@ -51,6 +51,19 @@ import (
 // state. The caller should end the circuit; Close discards any partial file.
 var ErrProtocol = errors.New("5494 controller protocol error")
 
+// ErrFileRefused, wrapped by a Spool error, refuses the current printer
+// file without ending the sessions.
+var ErrFileRefused = errors.New("printer file refused")
+
+// SenseFileRefused is the sense data of the negative response that refuses
+// a printer file: X'0812' Insufficient Resource ("receiver cannot act on
+// the request because of a temporary lack of resources", SNA Formats), no
+// specific code. The 5494 Functions Reference (SC30-3533, "SNA LU 4 and
+// LU 7 Negative Responses") lists no printer sense code for a full store;
+// its codes report device malfunctions, the Cancel key or data stream
+// errors, none of which describes this condition.
+const SenseFileRefused uint32 = 0x08120000
+
 // PrinterAddress is the single printer station this controller announces.
 const PrinterAddress = 1
 
@@ -65,6 +78,11 @@ const maxRUBytes = 1536
 // durable before it returns, because the controller acknowledges it next.
 // Commit publishes the appended data as one complete file. Discard drops any
 // uncommitted data and may be called at any time, including repeatedly.
+//
+// An error from Append or Commit that wraps ErrFileRefused refuses only the
+// current file (print storage full): the controller discards it, answers
+// IBM i with a negative response carrying SenseFileRefused, and keeps every
+// session. Any other error ends the controller.
 type Spool interface {
 	Append(scs []byte) error
 	Commit() error
@@ -189,7 +207,13 @@ type SessionController struct {
 	inChain                          bool
 	owedIPR                          *printer.LU4PIU // inner IPR owed until the host passes the outer turn
 	fileBytes                        int
-	files                            int
+	// refusing discards the rest of a refused file: until its last chain,
+	// a CANCEL or session control. negativeOwed says the negative
+	// response waits for the outer turn; refusedRequest is the request
+	// that was refused.
+	refusing, negativeOwed bool
+	refusedRequest         printer.LU4PIU
+	files                  int
 }
 
 // NewSessionController validates cfg and returns a controller waiting for
@@ -291,7 +315,9 @@ func (c *SessionController) SessionEnded(s Session) ([]Output, error) {
 		// The open failed or the session ended before IBM i answered the
 		// BIND: count it like a refused BIND, so retries back off and stop.
 		c.refused("controller session ended before its BIND response")
-	case s == c.controllerHandle && (c.phase == ControllerActive || c.phase == AwaitControllerRetry):
+	case s == c.controllerHandle && c.controllerBound && (c.phase == ControllerActive || c.phase == AwaitControllerRetry):
+		// Only a session still bound: one already unbound or refused has
+		// scheduled its retry, and its circuit closing adds nothing.
 		c.controllerBound = false
 		c.endController()
 	case s == c.sourceHandle && c.phase == AwaitSourceUnbindResponse:
@@ -968,6 +994,15 @@ func (c *SessionController) record(s Session, u Unit, record []byte) error {
 		c.ignoreBytes("non-D824 record", record)
 		return nil
 	}
+	if inner.RH[0]&0xe0 == 0x40 {
+		// Inner DFC requests: only CANCEL on the bound printer session
+		// is served (printerData).
+		if !c.isDevice(s) || !c.deviceAttached || inner.Address != PrinterAddress || inner.Expedited ||
+			c.device.Phase() != printer.DeviceBound || len(inner.RU) != 1 || inner.RU[0] != 0x83 {
+			c.ignoreBytes("inner DFC request", record)
+			return nil
+		}
+	}
 	switch {
 	case c.isDevice(s) && c.deviceAttached:
 		return c.printerRecord(s, u, inner)
@@ -1070,7 +1105,8 @@ func (c *SessionController) restart() {
 	*c = SessionController{cfg: c.cfg, out: c.out, files: c.files, nextLocal: c.nextLocal,
 		management: c.management, managementHandle: c.managementHandle,
 		deviceBound: c.deviceBound, deviceHandle: c.deviceHandle, deviceAttached: c.deviceAttached, device: c.device, devicePartial: c.devicePartial,
-		inChain: c.inChain, owedIPR: c.owedIPR, fileBytes: c.fileBytes}
+		inChain: c.inChain, owedIPR: c.owedIPR, fileBytes: c.fileBytes,
+		refusing: c.refusing, negativeOwed: c.negativeOwed, refusedRequest: c.refusedRequest}
 }
 
 func (c *SessionController) resetDevice() {
@@ -1081,6 +1117,7 @@ func (c *SessionController) resetDevice() {
 func (c *SessionController) discardFile() {
 	c.cfg.Spool.Discard()
 	c.inChain, c.owedIPR, c.fileBytes = false, nil, 0
+	c.refusing, c.negativeOwed, c.refusedRequest = false, false, printer.LU4PIU{}
 }
 
 // deviceAttach accepts the host's Attach to the 5494 device TP 30F0F6F3.
@@ -1312,7 +1349,7 @@ func (c *SessionController) printerControl(s Session, u Unit, inner printer.LU4P
 	if err != nil {
 		return err
 	}
-	if c.inChain || c.fileBytes != 0 {
+	if c.inChain || c.fileBytes != 0 || c.refusing {
 		// UNBIND or DACTLU ends the host's file; it is not complete.
 		c.discardFile()
 	}
@@ -1337,20 +1374,36 @@ func (c *SessionController) printerControl(s Session, u Unit, inner printer.LU4P
 // element is durable before any response, pacing response, or continuation
 // can acknowledge it. The host closes a file with a last-in-chain request
 // for definite response; its positive response follows the commit.
+//
+// A file the spool refuses (ErrFileRefused) is discarded and answered with
+// a negative response (SenseFileRefused) as soon as the host passes the
+// outer turn; the rest of that file is discarded as it arrives. IBM i, the
+// chain sender, owns the recovery: it ends the chain with CANCEL and holds
+// the spool file.
 func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU) error {
+	if inner.Session == printer.LU4PrintSession && inner.RH[0]&0xe0 == 0x40 && inner.RH[0]&3 == 3 &&
+		len(inner.RU) == 1 && inner.RU[0] == 0x83 {
+		return c.printerCancel(s, u, inner)
+	}
 	chain := inner.RH[0] & 3
 	first, last := chain&2 != 0, chain&1 != 0
 	if inner.Session != printer.LU4PrintSession || inner.RH[0]&0xe0 != 0 || len(inner.RU) == 0 ||
 		first == c.inChain || (last && inner.RH[1]&0xa0 == 0) {
 		return fmt.Errorf("%w: printer chain RH %x", ErrProtocol, inner.RH)
 	}
-	if len(inner.RU) > c.cfg.MaxFileBytes-c.fileBytes {
-		return fmt.Errorf("%w: printer file exceeds %d bytes", ErrProtocol, c.cfg.MaxFileBytes)
+	if !c.refusing {
+		if len(inner.RU) > c.cfg.MaxFileBytes-c.fileBytes {
+			return fmt.Errorf("%w: printer file exceeds %d bytes", ErrProtocol, c.cfg.MaxFileBytes)
+		}
+		if err := c.cfg.Spool.Append(inner.RU); err != nil {
+			if !errors.Is(err, ErrFileRefused) {
+				return err
+			}
+			c.refuseFile(inner, err)
+		} else {
+			c.fileBytes += len(inner.RU)
+		}
 	}
-	if err := c.cfg.Spool.Append(inner.RU); err != nil {
-		return err
-	}
-	c.fileBytes += len(inner.RU)
 	c.inChain = !last
 	// The host paces the inner LU 4 session separately from the outer
 	// session. A definite response piggybacks the pacing indicator; any
@@ -1361,6 +1414,9 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 		c.owedIPR = &owed
 	}
 	turn := u.RH[2]&0x20 != 0
+	if c.refusing {
+		return c.refusingData(s, u, inner, turn, last)
+	}
 	if c.owedIPR != nil && turn && (!last || inner.RH[1]&0x10 != 0) {
 		ipr, err := printer.IsolatedPacingResponse(*c.owedIPR)
 		if err != nil {
@@ -1383,7 +1439,12 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 	}
 	if printer.EndsPrintFile(inner) {
 		if err := c.cfg.Spool.Commit(); err != nil {
-			return err
+			if !errors.Is(err, ErrFileRefused) {
+				return err
+			}
+			c.refuseFile(inner, err)
+			c.refusing = false
+			return c.sendNegative(s, u, inner)
 		}
 		c.fileBytes = 0
 		c.files++
@@ -1392,6 +1453,76 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 		return nil // exception response only
 	}
 	response, err := printer.PositiveLU4Response(inner, nil)
+	if err != nil {
+		return err
+	}
+	return c.sendDeviceGDS(s, u, response)
+}
+
+// refuseFile drops the current file after the spool refused it.
+func (c *SessionController) refuseFile(inner printer.LU4PIU, err error) {
+	c.cfg.Notef("5494 controller refused printer file: %v; IBM i gets sense %08X", err, SenseFileRefused)
+	owed := c.owedIPR
+	c.discardFile()
+	c.owedIPR = owed
+	c.refusing, c.negativeOwed, c.refusedRequest = true, true, inner
+}
+
+// refusingData follows one element of a refused file. The negative
+// response goes out with the first turn the host passes, or at the end of
+// a chain; after it, the host still gets its pacing responses and turns,
+// and a chain end that asks for a definite response is refused again.
+func (c *SessionController) refusingData(s Session, u Unit, inner printer.LU4PIU, turn, last bool) error {
+	if last && printer.EndsPrintFile(inner) {
+		c.refusing = false
+	}
+	definite := last && inner.RH[1]&0x80 != 0 && inner.RH[1]&0x10 == 0
+	if c.negativeOwed && (turn || last) || definite {
+		return c.sendNegative(s, u, inner)
+	}
+	if c.owedIPR != nil && turn {
+		ipr, err := printer.IsolatedPacingResponse(*c.owedIPR)
+		if err != nil {
+			return err
+		}
+		c.owedIPR = nil
+		return c.sendDeviceGDS(s, u, ipr)
+	}
+	if turn && !last {
+		c.sendDevice(s, u, [3]byte{0x03, 0x91, 0x20}, continuationNotice)
+	}
+	return nil
+}
+
+// sendNegative answers the refused file with SenseFileRefused, on the
+// current request when it takes a response, otherwise on the refused one.
+// An owed pacing response rides on it.
+func (c *SessionController) sendNegative(s Session, u Unit, inner printer.LU4PIU) error {
+	request := inner
+	if request.RH[1]&0xa0 == 0 {
+		request = c.refusedRequest
+	}
+	pacing := c.owedIPR != nil || request.RH[1]&0x01 != 0
+	response, err := printer.NegativeLU4Response(request, SenseFileRefused, pacing)
+	if err != nil {
+		return err
+	}
+	c.owedIPR, c.negativeOwed = nil, false
+	return c.sendDeviceGDS(s, u, response)
+}
+
+// printerCancel ends the host's current chain: IBM i sends CANCEL after a
+// negative response to an element of an unfinished chain. The partial
+// file is dropped; a definite-response CANCEL gets its positive response.
+func (c *SessionController) printerCancel(s Session, u Unit, inner printer.LU4PIU) error {
+	if c.inChain || c.fileBytes != 0 {
+		c.cfg.Logf("5494 controller dropped a printer file the host cancelled")
+	}
+	c.discardFile()
+	if inner.RH[1]&0x80 == 0 || inner.RH[1]&0x10 != 0 {
+		return nil
+	}
+	response, err := printer.PositiveLU4Response(inner, inner.RU[:1])
 	if err != nil {
 		return err
 	}

@@ -83,13 +83,23 @@ type printerCircuitSpool struct {
 }
 
 func (s *printerCircuitSpool) Append(data []byte) error {
-	return s.spool.appendFor(s.a, s.source, data)
+	return refusal(s.spool.appendFor(s.a, s.source, data))
 }
 
 func (s *printerCircuitSpool) Commit() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return s.spool.finish(ctx, s.a, s.source, s.device)
+	return refusal(s.spool.finish(ctx, s.a, s.source, s.device))
+}
+
+// refusal marks a quota or disk-floor refusal as a refused file, which the
+// 5494 controller answers with a negative response instead of ending its
+// sessions.
+func refusal(err error) error {
+	if errors.Is(err, errPrintStorageFull) {
+		return fmt.Errorf("%w: %w", rws.ErrFileRefused, err)
+	}
+	return err
 }
 
 func (s *printerCircuitSpool) Discard() { s.spool.close() }

@@ -106,25 +106,34 @@ limits](../concentrator/README.md#print-storage-limits)). The **Prints** page
 shows your use against the limits and says when storage is full.
 
 The limits are checked as each part of a file arrives, before it is
-acknowledged to IBM i, and again when IBM i ends the file. The 5494
-controller cannot reject a single file, so when a file does not fit the
-concentrator ends the printer circuit, as if the link had dropped. Nothing
-of that file is stored. On IBM i:
+acknowledged to IBM i, and again when IBM i ends the file. When a file does
+not fit, the concentrator refuses that file only: it drops what it has
+received of it and answers IBM i on the printer's LU 4 session with a
+negative response, sense `08120000` (*Insufficient resource*: the receiver
+cannot act on the request because of a temporary lack of resources). The
+link, the 5494 controller and the printer device stay active, and the rest
+of the refused file is discarded as it arrives. Nothing of that file is
+stored, and the concentrator logs `5494 controller refused printer file`
+and `printer file refused` with the account and the limit that was reached.
+
+What IBM i is expected to do, following the SNA rules for a chain that is
+rejected (the sender ends the chain with `CANCEL` and owns the recovery):
 
 - The spool file stays on the output queue; it has not printed.
-- The writer loses the printer and waits on an inquiry message, normally
-  `CPA3387` (device not available), in `QSYSOPR`. The printer device and
-  the 5494 controller may show as failed or recovery pending.
+- The writer stops on an inquiry message in `QSYSOPR` (or the writer's
+  message queue) that reports the device error with sense data
+  `08120000`, and the spool file is held or left ready to print again,
+  depending on the reply.
 - Once you have deleted prints (or the administrator has freed space),
-  reply `R` to the inquiry, or end and start the writer. IBM i prints the
-  file again from the start once the controller and printer are active
-  again (vary them off and on if they do not recover by themselves).
+  reply to retry, or end and start the writer. IBM i sends the file again
+  from the start; there is no need to vary the controller or the printer.
 
-If you reply `R` while storage is still full, the same file is refused
-again. The concentrator logs `printer file refused` with the account and
-the limit that was reached. This behaviour follows the documented
-link-loss handling; a refusal has not yet been tried against a live IBM i
-system.
+If you retry while storage is still full, the same file is refused again.
+Other files of other accounts are not affected. This refusal has not yet
+been tried against a live IBM i system: the exact message, and whether
+IBM i holds the file or ends the writer, are still to be confirmed. Older
+concentrators ended the whole printer circuit instead, as if the link had
+dropped.
 
 ## IBM i configuration
 

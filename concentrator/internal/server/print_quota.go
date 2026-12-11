@@ -112,10 +112,11 @@ func (a *App) printQuota() PrintQuota {
 	return q
 }
 
-// errPrintStorageFull refuses print data. The printer controller treats
-// any refusal by its spool as fatal to the circuit: it resets it, the
-// host's file is not acknowledged, and IBM i keeps the spool file to print
-// again (see docs/printer.md, "When print storage is full").
+// errPrintStorageFull refuses print data. The printer service passes it to
+// the 5494 controller as rws.ErrFileRefused: the controller drops the file
+// and answers IBM i with a negative response (sense 0812), keeping its
+// sessions, and IBM i keeps the spool file to print again (see
+// docs/printer.md, "When print storage is full").
 var errPrintStorageFull = errors.New("print storage full")
 
 // printPendingUsage counts each owner's print files that are being received
