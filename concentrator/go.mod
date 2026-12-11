@@ -2,6 +2,8 @@ module github.com/friedkiwi/snusnu/concentrator
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/caddyserver/certmagic v0.25.6
 	github.com/friedkiwi/snusnu/sna v0.0.0
