@@ -170,7 +170,7 @@ func (a *App) globalDirectory(w http.ResponseWriter, r *http.Request, u store.Us
 		dbError(w, err)
 		return
 	}
-	a.render(w, "global_directory", map[string]any{"User": u, "CSRF": s.CSRF, "Exports": exports, "Avatars": avatars})
+	a.render(w, "global_directory", map[string]any{"User": u, "CSRF": s.CSRF, "Exports": exports, "Avatars": avatars, "ServiceOwnerID": serviceOwnerID})
 }
 
 func (a *App) liveDirectoryExports(ctx context.Context) ([]store.Export, error) {
