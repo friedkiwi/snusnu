@@ -22,23 +22,37 @@ const MaxPages = 1000
 const MaxJobBytes = 32 << 20
 
 // MaxCells bounds the character cells a job may allocate in total, so a
-// small stream cannot expand into a large in-memory image.
+// small stream cannot expand into a large in-memory image. A cell is one
+// byte. Callers that render on demand may pass a lower bound to
+// RenderSCSLimit.
 const MaxCells = 16 << 20
+
+// MaxFormatOrders bounds the multibyte (2B) orders one job may contain.
+// IBM i listings use a handful per page; a stream made almost entirely of
+// orders is not a print file and is not previewed.
+const MaxFormatOrders = 1 << 20
 
 const twipsPerInch = 1440
 
 // Page is a fixed-pitch image of one SCS page. Its size comes from the page
 // format in effect when the page started. Unused trailing cells and lines
 // are omitted when Lines is called.
+//
+// Every character the renderer places is Latin-1 (EBCDIC code page 037 and
+// printable ASCII transparency both decode into U+0000-U+00FF), so a cell
+// is one byte. Rows are allocated only when a character is placed on them,
+// and the row table only when the first character is placed on the page.
 type Page struct {
 	width, height int
-	rows          [][]rune
-	used          bool
+	rows          [][]byte
 }
 
 func newPage(width, height int) Page {
-	return Page{width: width, height: height, rows: make([][]rune, height)}
+	return Page{width: width, height: height}
 }
+
+// used reports whether a character has been placed on the page.
+func (p *Page) used() bool { return p.rows != nil }
 
 // Width is the page's print-position count per line.
 func (p Page) Width() int { return p.width }
@@ -58,11 +72,12 @@ func (p Page) Lines() []string {
 			last = row
 		}
 		var b strings.Builder
+		b.Grow(end)
 		for _, cell := range cells[:end] {
 			if cell == 0 {
 				b.WriteByte(' ')
 			} else {
-				b.WriteRune(cell)
+				b.WriteRune(rune(cell))
 			}
 		}
 		lines[row] = b.String()
@@ -194,10 +209,22 @@ func (f *pageFormat) apply(class byte, params []byte) error {
 // multibyte device-format orders are consumed without reproducing font,
 // forms, or graphics effects. Callers should retain the raw stream
 // alongside this text preview.
+//
+// Rendering is linear in the stream length: a format order only resizes
+// the current empty page in place, and storage is allocated only for rows
+// that receive characters, up to MaxCells cells in total.
 func RenderSCS(data []byte) ([]Page, error) {
+	return RenderSCSLimit(data, MaxCells)
+}
+
+// RenderSCSLimit is RenderSCS with a lower bound on the character cells the
+// pages may hold; a stream that needs more fails with ErrSCS. maxCells
+// above MaxCells is reduced to MaxCells.
+func RenderSCSLimit(data []byte, maxCells int) ([]Page, error) {
+	maxCells = min(maxCells, MaxCells)
 	format := defaultFormat()
 	pages := []Page{newPage(DefaultColumns, DefaultRows)}
-	row, col, cells := 0, 0, 0
+	row, col, cells, orders := 0, 0, 0, 0
 	page := func() *Page { return &pages[len(pages)-1] }
 	nextPage := func() error {
 		if len(pages) >= MaxPages {
@@ -213,17 +240,19 @@ func RenderSCS(data []byte) ([]Page, error) {
 	}
 	put := func(r rune) error {
 		p := page()
-		if col >= p.width {
+		if col >= p.width || r > 0xff {
 			return ErrSCS
 		}
+		if p.rows == nil {
+			p.rows = make([][]byte, p.height)
+		}
 		if p.rows[row] == nil {
-			if cells += p.width; cells > MaxCells {
+			if cells += p.width; cells > maxCells {
 				return ErrSCS
 			}
-			p.rows[row] = make([]rune, p.width)
+			p.rows[row] = make([]byte, p.width)
 		}
-		p.rows[row][col] = r
-		p.used = true
+		p.rows[row][col] = byte(r)
 		col++
 		return nil
 	}
@@ -269,6 +298,9 @@ func RenderSCS(data []byte) ([]Page, error) {
 			if i+2 > len(data) || data[i+1] == 0 || i+1+int(data[i+1]) > len(data) {
 				return nil, ErrSCS
 			}
+			if orders++; orders > MaxFormatOrders {
+				return nil, ErrSCS
+			}
 			class, params := data[i], data[i+2:i+1+int(data[i+1])]
 			i += 1 + int(data[i+1])
 			if err := format.apply(class, params); err != nil {
@@ -278,8 +310,10 @@ func RenderSCS(data []byte) ([]Page, error) {
 			if err != nil {
 				return nil, err
 			}
-			if p := page(); !p.used && (p.width != width || p.height != height) {
-				*p = newPage(width, height)
+			// An empty page holds no storage, so taking the new format is
+			// O(1) however many orders precede the first character.
+			if p := page(); !p.used() && (p.width != width || p.height != height) {
+				p.width, p.height = width, height
 				if row >= height || col >= width {
 					row, col = 0, 0
 				}
@@ -320,7 +354,7 @@ func RenderSCS(data []byte) ([]Page, error) {
 			}
 		}
 	}
-	if len(pages) > 1 && !page().used {
+	if len(pages) > 1 && !page().used() {
 		pages = pages[:len(pages)-1]
 	}
 	return pages, nil

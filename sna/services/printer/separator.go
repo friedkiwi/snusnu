@@ -43,6 +43,13 @@ var separatorLine = regexp.MustCompile(`^\s*\*\.(\S.*?)\s+((?:\.\s*)+):(.*)$`)
 // separator page. V4R4 prints eight and V5R4 eleven.
 const minSeparatorFields = 4
 
+// requiredSeparatorLabels are the English labels that every IBM i file
+// separator page (V4R4 and V5R4 alike) prints with a value. A page that
+// merely looks like one, such as a user's own form with "*.label . . :"
+// lines, must name the job and the spool file this way before it is taken
+// for a separator and withheld from the print queue.
+var requiredSeparatorLabels = []string{"job name", "user name", "job number", "file name"}
+
 var separatorLabels = map[string]func(*SeparatorInfo) *string{
 	"job name":        func(s *SeparatorInfo) *string { return &s.JobName },
 	"user name":       func(s *SeparatorInfo) *string { return &s.User },
@@ -62,8 +69,11 @@ var separatorLabels = map[string]func(*SeparatorInfo) *string{
 // page as its own print file just before the spool file it describes. A
 // separator file has at least one page, every page that is not blank is
 // made only of "*.label . . . : value" lines, and each such page has at
-// least four of them. With several separator pages (FILESEP greater than
-// 1) the first one is returned.
+// least four of them. The first such page must also carry the English Job
+// name, User name, Job number and File name lines with values, as IBM i
+// prints them; other national-language separator pages are therefore not
+// recognised and are stored as print files. With several separator pages
+// (FILESEP greater than 1) the first one is returned.
 func ParseSeparatorPage(pages []Page) (SeparatorInfo, bool) {
 	var info SeparatorInfo
 	found := false
@@ -77,10 +87,29 @@ func ParseSeparatorPage(pages []Page) (SeparatorInfo, bool) {
 		}
 		if !found {
 			info = separatorInfo(fields)
+			if !hasRequiredSeparatorLabels(fields) {
+				return SeparatorInfo{}, false
+			}
 			found = true
 		}
 	}
 	return info, found
+}
+
+func hasRequiredSeparatorLabels(fields []SeparatorField) bool {
+	for _, label := range requiredSeparatorLabels {
+		present := false
+		for _, field := range fields {
+			if strings.EqualFold(field.Label, label) && field.Value != "" {
+				present = true
+				break
+			}
+		}
+		if !present {
+			return false
+		}
+	}
+	return true
 }
 
 func separatorFields(lines []string) (fields []SeparatorField, blank, ok bool) {

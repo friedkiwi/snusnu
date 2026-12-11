@@ -81,8 +81,9 @@ func TestParseSeparatorPageRejectsListings(t *testing.T) {
 
 func pageOf(lines ...string) Page {
 	page := newPage(132, 66)
+	page.rows = make([][]byte, page.height)
 	for i, line := range lines {
-		page.rows[i] = []rune(line)
+		page.rows[i] = []byte(line)
 	}
 	return page
 }
@@ -93,11 +94,12 @@ func TestParseSeparatorPageLines(t *testing.T) {
 		"",
 		"     *.User name . . . . . :   QSECOFR   ",
 		"     *.Job number  . . . . :   003207",
+		"     *.File name . . . . . :   QPRTLIBL",
 		"     *.Time  . . . . . . . :   14:31:51",
 	}
 	t.Run("unknown labels are kept", func(t *testing.T) {
-		info, ok := ParseSeparatorPage([]Page{pageOf(append(separator[:4:4], "     *.Nom du fichier  . . :   QSYSPRT", "     *.Empty . . . . . . . :")...)})
-		if !ok || info.JobName != "DSP04" || info.FileName != "" ||
+		info, ok := ParseSeparatorPage([]Page{pageOf(append(separator[:5:5], "     *.Nom du fichier  . . :   QSYSPRT", "     *.Empty . . . . . . . :")...)})
+		if !ok || info.JobName != "DSP04" || info.FileName != "QPRTLIBL" ||
 			!reflect.DeepEqual(info.Extra, []SeparatorField{{"Nom du fichier", "QSYSPRT"}, {"Empty", ""}}) {
 			t.Fatalf("%v %+v", ok, info)
 		}
@@ -112,7 +114,11 @@ func TestParseSeparatorPageLines(t *testing.T) {
 	})
 	for name, pages := range map[string][]Page{
 		"too few fields":      {pageOf(separator[:3]...)},
-		"ordinary line":       {pageOf(append(separator[:4:4], "  QSYS        SYS        System Library")...)},
+		"ordinary line":       {pageOf(append(separator[:5:5], "  QSYS        SYS        System Library")...)},
+		"no file name":        {pageOf(append(separator[:4:4], separator[5])...)},
+		"empty job number":    {pageOf(separator[0], separator[2], "     *.Job number  . . . . :", separator[4], separator[5])},
+		"national language":   {pageOf("     *.Nom du travail  . . :   DSP04", "     *.Utilisateur . . . . :   QSECOFR", "     *.Numero du travail . :   003207", "     *.Nom du fichier  . . :   QSYSPRT")},
+		"user form":           {pageOf("     *.Customer  . . . . . :   ACME", "     *.Order number  . . . :   12345", "     *.Date  . . . . . . . :   12/11/26", "     *.Ship to . . . . . . :   Ghent", "     *.Amount  . . . . . . :   100.00")},
 		"no dotted leader":    {pageOf("*.Job name: A", "*.User name: B", "*.Job number: C", "*.Date: D")},
 		"no star prefix":      {pageOf("Job name  . . . . . :   A", "User name . . . . . :   B", "Job number  . . . . :   C", "Date  . . . . . . . :   D")},
 		"listing after page":  {pageOf(separator...), pageOf("  Library List")},
