@@ -81,6 +81,7 @@ func (a *App) savePrintJob(ctx context.Context, peer LocalPeer, device string, s
 		os.Remove(finalPath)
 		return store.PrintJob{}, err
 	}
+	a.queuePrintNotice(job)
 	return job, nil
 }
 

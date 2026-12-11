@@ -276,6 +276,35 @@ func (s *Store) SetPrintRetention(ctx context.Context, userID string, days int) 
 	return nil
 }
 
+// PrintNotify reports whether the user asked to be emailed when a print
+// arrives.
+func (s *Store) PrintNotify(ctx context.Context, userID string) (bool, error) {
+	var on int
+	err := s.Row(ctx, "SELECT notify_new_prints FROM users WHERE id=?", userID).Scan(&on)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return on != 0, err
+}
+
+// SetPrintNotify stores the user's new print email choice.
+func (s *Store) SetPrintNotify(ctx context.Context, userID string, on bool) error {
+	value := 0
+	if on {
+		value = 1
+	}
+	result, err := s.Exec(ctx, "UPDATE users SET notify_new_prints=? WHERE id=?", value, userID)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 type queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }

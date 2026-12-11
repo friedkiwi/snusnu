@@ -13,6 +13,7 @@ import (
 	"html/template"
 	"log"
 	"math/big"
+	"mime"
 	"net"
 	"net/http"
 	"net/mail"
@@ -24,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -98,6 +100,11 @@ type App struct {
 	historyRetries    atomic.Uint64
 	historyFailed     atomic.Uint64
 	recentAuth        recentAuth
+	printNoticeOnce   sync.Once
+	printNotices      chan store.PrintJob
+	printNoticeQueue  int // tests shrink the notice queue; 0 selects the default
+	// mailHook replaces SMTP delivery in tests.
+	mailHook func(email, subject, body string) error
 }
 
 func NewApp(db *store.Store, cfg Config) (*App, error) {
@@ -226,6 +233,7 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /settings/delete", a.full(a.deleteOwnAccount))
 	m.HandleFunc("POST /settings/password", a.full(a.changePassword))
 	m.HandleFunc("POST /settings/print-retention", a.full(a.setPrintRetention))
+	m.HandleFunc("POST /settings/print-notify", a.full(a.setPrintNotify))
 	m.HandleFunc("POST /settings/totp/begin", a.full(a.totpBegin))
 	m.HandleFunc("POST /settings/totp/finish", a.full(a.totpFinish))
 	m.HandleFunc("POST /settings/totp/remove", a.full(a.totpRemove))
@@ -537,6 +545,10 @@ func (a *App) sendEmailCode(email, code, purpose string) error {
 // sendMail sends a plain text message over SMTP with STARTTLS. In
 // development mode it writes the message to the log instead.
 func (a *App) sendMail(email, subject, body string) error {
+	subject = mailSubject(subject)
+	if a.mailHook != nil {
+		return a.mailHook(email, subject, body)
+	}
 	if a.Config.Development {
 		log.Printf("development email to %s: %s: %s", email, subject, body)
 		return nil
@@ -545,7 +557,8 @@ func (a *App) sendMail(email, subject, body string) error {
 	if from == "" {
 		return errors.New("SMTP_FROM missing")
 	}
-	msg := []byte("From: " + from + "\r\nTo: " + email + "\r\nSubject: " + subject + "\r\n\r\n" + body + "\r\n")
+	msg := []byte("From: " + from + "\r\nTo: " + email + "\r\nSubject: " + mime.QEncoding.Encode("utf-8", subject) +
+		"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n" + body + "\r\n")
 	host, _, err := net.SplitHostPort(a.Config.SMTPAddr)
 	if err != nil {
 		return err
@@ -591,6 +604,22 @@ func (a *App) sendMail(email, subject, body string) error {
 		return err
 	}
 	return c.Quit()
+}
+
+// mailSubject keeps a subject, which may carry text printed by a remote
+// host, to one line of printable characters.
+func mailSubject(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if runes := []rune(s); len(runes) > 150 {
+		s = string(runes[:150])
+	}
+	return s
 }
 func (a *App) verifyPage(w http.ResponseWriter, r *http.Request) {
 	a.render(w, "verify", map[string]any{"Email": r.URL.Query().Get("email")})

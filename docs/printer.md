@@ -66,6 +66,14 @@ but has not been verified against IBM i yet.
   **Admin → Operations → Scheduled tasks**. See the
   [concentrator README](../concentrator/README.md#print-retention) for the
   task settings.
+- **Email notification.** Turn on **Settings → Print notifications → Email
+  me when a new print arrives** to get an email for each stored print. It is
+  off by default and sent only to a verified address. The email links to the
+  print and lists the details known about it (title, spool file, job, source
+  LU and gateway, pages, size, time received); it never contains or attaches
+  the print itself. At most 2 emails per user are sent per minute; prints
+  beyond that are stored as usual without an email, and the skip is logged.
+  The option is disabled when the concentrator has no SMTP server configured.
 
 ## Job and spool file details
 
