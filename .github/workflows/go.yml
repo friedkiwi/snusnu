@@ -30,3 +30,38 @@ jobs:
           go vet ./...
           go test ./...
           go build ./...
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # The PostgreSQL major version Ubuntu 26.04 ships.
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SNUSNU_TEST_POSTGRES_DSN: postgres://snusnu:snusnu@localhost:5432/snusnu?sslmode=disable
+    defaults:
+      run:
+        working-directory: concentrator
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: concentrator/go.mod
+          cache: false
+      - name: Create a database owned by an unprivileged role
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE snusnu LOGIN PASSWORD 'snusnu' NOSUPERUSER NOCREATEDB NOCREATEROLE" \
+            -c "CREATE DATABASE snusnu OWNER snusnu"
+      - run: go test ./...
+      - run: go test -race ./internal/server ./internal/store

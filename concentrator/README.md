@@ -131,6 +131,43 @@ At startup the concentrator publishes its reserved `SNUSNU.SVC` control point an
 
 The database is a required runtime dependency. Brief asynchronous write failures are retried, but exhausted router-log or SNA-circuit-history writes, sustained heartbeat failure, or loss of the singleton lease make the process unready and trigger its bounded graceful shutdown. The process exits nonzero so its service supervisor can restart it. Production supervisors should use restart-on-failure with backoff while PostgreSQL is unavailable. Unpersisted operational records may be discarded when the shutdown deadline expires; the concentrator does not maintain a separate local durability spool.
 
+### PostgreSQL
+
+PostgreSQL 18, the major version Ubuntu 26.04 ships, is the supported version, and CI runs the full test suite against it. Older major versions are not tested.
+
+The concentrator's role needs no superuser, `CREATEDB` or `CREATEROLE` privilege. It must own the concentrator's database, which on PostgreSQL 15 and later also lets it create tables in the `public` schema. At startup the concentrator applies any pending schema migrations itself, one version per transaction under an advisory lock. For example, as a superuser:
+
+```sql
+CREATE ROLE snusnu LOGIN;
+CREATE DATABASE snusnu OWNER snusnu;
+```
+
+Set `SNUSNU_DB_DRIVER=postgres` and `SNUSNU_DB_DSN` to a [pgx connection string](https://pkg.go.dev/github.com/jackc/pgx/v5/pgconn#ParseConfig), for example:
+
+```sh
+# Local server over its Unix socket, with peer authentication
+SNUSNU_DB_DSN='postgres:///snusnu?host=/var/run/postgresql&user=snusnu&sslmode=disable'
+# Remote server over TLS, checking the server certificate and host name
+SNUSNU_DB_DSN='postgres://snusnu:PASSWORD@db.example.net:5432/snusnu?sslmode=verify-full&sslrootcert=/etc/snusnu/db-ca.pem'
+```
+
+Use `sslmode=disable` on a local Unix socket, where TLS does not apply, and `sslmode=verify-full` for a remote server. Without `sslmode`, pgx tries TLS but does not verify the server.
+
+The process opens at most 10 database connections. The `-promote-email` and `-reset-mfa-email` commands open their own while they run, so `max_connections` must leave room for those beyond the running concentrator.
+
+#### Running the tests against PostgreSQL
+
+`go test ./...` uses SQLite by default. Set `SNUSNU_TEST_POSTGRES_DSN` to run the `internal/store`, `internal/server` and `internal/webtls` tests against PostgreSQL instead. Each test creates its own schema in that database and drops it when it ends, so tests run in parallel; the role only needs to own the database. For example, with a throwaway container:
+
+```sh
+docker run -d --name snusnu-test-pg --rm -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:55432:5432 --tmpfs /var/lib/postgresql postgres:18
+docker exec snusnu-test-pg psql -U postgres -c "CREATE ROLE snusnu LOGIN PASSWORD 'snusnu'" -c "CREATE DATABASE snusnu OWNER snusnu"
+export SNUSNU_TEST_POSTGRES_DSN='postgres://snusnu:snusnu@127.0.0.1:55432/snusnu?sslmode=disable'
+go test ./...
+go test -race ./internal/server ./internal/store
+docker stop snusnu-test-pg
+```
+
 ### TLS and ACME
 
 By default the concentrator serves plain HTTP and expects TLS to be terminated elsewhere, so development and QA setups are unchanged. It can instead serve HTTPS itself, so that a single binary runs directly on a public VM, as Gitea can. There are two ways:
