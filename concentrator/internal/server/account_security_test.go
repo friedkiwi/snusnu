@@ -241,12 +241,12 @@ func TestLoginSuccessKeepsIPFailureCount(t *testing.T) {
 		t.Fatalf("login: %d", w.Code)
 	}
 	r := httptest.NewRequest("POST", "/login", nil)
-	keys := a.loginKeys(r, "ipcount@example.com")
+	ipKey, emailKey := a.loginKeys(r, "ipcount@example.com")
 	ctx := context.Background()
-	if n, err := a.attemptCount(ctx, keys[0]); err != nil || n != 4 {
+	if n, err := a.attemptCount(ctx, ipKey); err != nil || n != 4 {
 		t.Fatalf("IP failure count after a successful login: %d %v", n, err)
 	}
-	if n, err := a.attemptCount(ctx, keys[1]); err != nil || n != 0 {
+	if n, err := a.attemptCount(ctx, emailKey); err != nil || n != 0 {
 		t.Fatalf("email failure count after a successful login: %d %v", n, err)
 	}
 }

@@ -417,7 +417,7 @@ func TestTOTPEnrollmentAndLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	cookie := &http.Cookie{Name: "snusnu_session", Value: token}
-	w := postForm(a, "/settings/totp/begin", url.Values{"csrf": {s.CSRF}}, cookie)
+	w := postForm(a, "/settings/totp/begin", url.Values{"csrf": {s.CSRF}, "current_password": {password}}, cookie)
 	if w.Code != 200 {
 		t.Fatalf("start TOTP: %d %s", w.Code, w.Body.String())
 	}
@@ -468,6 +468,7 @@ func TestPasskeyCeremonyIsBoundToSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.markRecentAuth(s.ID) // as if just signed in
 	r := httptest.NewRequest("POST", "/settings/passkey/begin", nil)
 	r.AddCookie(&http.Cookie{Name: "snusnu_session", Value: token})
 	r.Header.Set("X-CSRF-Token", s.CSRF)

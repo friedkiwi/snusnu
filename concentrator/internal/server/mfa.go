@@ -101,6 +101,7 @@ func (a *App) finishMFA(w http.ResponseWriter, r *http.Request, s store.Session)
 		dbError(w, err)
 		return
 	}
+	a.markRecentAuth(s.ID)
 	http.Redirect(w, r, "/dashboard", 303)
 }
 func (a *App) settings(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
@@ -127,7 +128,7 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request, u store.User, s s
 		dbError(w, err)
 		return
 	}
-	a.render(w, "settings", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "APIKeys": apiKeys, "PrintRetention": retention})
+	a.render(w, "settings", map[string]any{"User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "APIKeys": apiKeys, "PrintRetention": retention, "RecentAuth": a.recentlyAuthenticated(s.ID)})
 }
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(r.FormValue("current_password"))) != nil {
@@ -149,11 +150,15 @@ func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u store.Use
 		dbError(w, err)
 		return
 	}
+	a.markRecentAuth(s.ID)
 	http.Redirect(w, r, "/settings", 303)
 }
 func (a *App) totpBegin(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if u.TOTPSecret != "" {
 		http.Error(w, "TOTP already enabled", 409)
+		return
+	}
+	if !a.reauthenticate(w, r, u, s) {
 		return
 	}
 	key, err := totp.Generate(totp.GenerateOpts{Issuer: "snusnu", AccountName: u.Email})
@@ -198,6 +203,9 @@ func (a *App) totpFinish(w http.ResponseWriter, r *http.Request, u store.User, s
 func (a *App) totpRemove(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if u.TOTPSecret == "" {
 		http.Error(w, "TOTP not enabled", 400)
+		return
+	}
+	if !a.reauthenticate(w, r, u, s) {
 		return
 	}
 	secret, err := a.decrypt(u.TOTPSecret)
@@ -272,6 +280,11 @@ func (a *App) takeCeremony(r *http.Request, s store.Session, kind string) (webau
 	return v, err
 }
 func (a *App) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
+	// The finish step needs the ceremony this step stores, so checking here
+	// covers the whole registration.
+	if !a.reauthenticate(w, r, u, s) {
+		return
+	}
 	wu, err := a.webUser(r, u)
 	if err != nil {
 		dbError(w, err)
@@ -382,9 +395,13 @@ func (a *App) passkeyLoginFinish(w http.ResponseWriter, r *http.Request, u store
 		dbError(w, err)
 		return
 	}
+	a.markRecentAuth(s.ID)
 	w.WriteHeader(204)
 }
 func (a *App) passkeyRemove(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
+	if !a.reauthenticate(w, r, u, s) {
+		return
+	}
 	res, err := a.DB.Exec(r.Context(), "DELETE FROM passkeys WHERE id=? AND user_id=?", r.FormValue("id"), u.ID)
 	if err != nil {
 		dbError(w, err)

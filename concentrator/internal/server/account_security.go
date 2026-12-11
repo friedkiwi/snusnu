@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net/http"
@@ -18,6 +21,12 @@ import (
 // auth_attempts under a hashed key. The 24-hour limits are per account, so
 // they hold however many sessions, addresses or codes an attacker uses.
 const (
+	// Sign-in attempts per client IP and per email address. A correct
+	// password clears the address's count but not the IP's.
+	loginLimit, loginWindow = 10, 15 * 60
+	// Password reset requests per address and per client IP.
+	resetRequestLimit, resetRequestWindow = 3, 15 * 60
+
 	// TOTP codes per user: a short limit, and a daily lockout after which
 	// the user is emailed and TOTP sign-in is refused until the window ends.
 	mfaLimit, mfaWindow           = 10, 15 * 60
@@ -89,8 +98,18 @@ func matchTOTP(secret, code string, now time.Time) (int64, bool) {
 // notice is informational and must not change the response.
 func (a *App) notify(email, subject, body string) {
 	if err := a.sendMail(email, subject, body); err != nil {
-		log.Printf("notice delivery failed for %s: %v", email, err)
+		log.Printf("notice delivery failed for address %s: %v", a.logAddress(email), err)
 	}
+}
+
+// logAddress identifies an email address in the log without revealing it: a
+// short HMAC under the MFA key, so the same address always gives the same
+// tag but the tag cannot be checked against a list of addresses without
+// the key.
+func (a *App) logAddress(email string) string {
+	m := hmac.New(sha256.New, a.Config.MFAKey)
+	m.Write([]byte("log-address:" + email))
+	return hex.EncodeToString(m.Sum(nil)[:6])
 }
 
 func (a *App) notifyMFALockout(u store.User) {

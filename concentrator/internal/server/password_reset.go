@@ -28,14 +28,14 @@ func (a *App) passwordResetRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid email", 400)
 		return
 	}
-	keys := []string{store.Hash("password-reset-email:" + email), store.Hash("password-reset-ip:" + a.loginKeys(r, "")[0])}
-	if !a.allowed(r, keys, 3) {
-		http.Error(w, "too many requests; try later", 429)
-		return
-	}
-	if err := a.failed(r, keys); err != nil {
-		dbError(w, err)
-		return
+	// Every request counts, atomically, against the address and the client
+	// IP before anything is sent.
+	ipKey, _ := a.loginKeys(r, "")
+	for _, key := range []string{store.Hash("password-reset-email:" + email), store.Hash("password-reset-ip:" + ipKey)} {
+		if _, over := a.overLimit(r.Context(), key, resetRequestLimit, resetRequestWindow); over {
+			http.Error(w, "too many requests; try later", 429)
+			return
+		}
 	}
 	u, err := a.DB.UserByEmail(r.Context(), email)
 	if err == nil && u.VerifiedAt != 0 {
@@ -55,7 +55,7 @@ func (a *App) passwordResetRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err = a.sendEmailCode(email, code, "password reset"); err != nil {
-			log.Printf("password reset delivery failed for %s: %v", email, err)
+			log.Printf("password reset delivery failed for user %s: %v", u.ID, err)
 		}
 	}
 	http.Redirect(w, r, "/password-reset?requested=1&email="+url.QueryEscape(email), 303)

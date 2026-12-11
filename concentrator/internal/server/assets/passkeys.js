@@ -25,7 +25,12 @@ function credentialJSON(credential, kind) {
 async function ceremony(kind) {
   if (!window.PublicKeyCredential) throw new Error('This browser does not support passkeys.');
   const prefix = kind === 'register' ? '/settings/passkey' : '/mfa/passkey';
-  const begin = await fetch(prefix + '/begin', {method: 'POST', headers: {'X-CSRF-Token': csrf}});
+  const beginRequest = {method: 'POST', headers: {'X-CSRF-Token': csrf}};
+  const password = document.getElementById('passkey-password');
+  if (kind === 'register' && password) {
+    beginRequest.body = new URLSearchParams({current_password: password.value});
+  }
+  const begin = await fetch(prefix + '/begin', beginRequest);
   if (!begin.ok) throw new Error(await begin.text());
   const options = (await begin.json()).publicKey;
   let credential;

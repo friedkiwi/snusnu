@@ -72,26 +72,27 @@ func TestClientIP(t *testing.T) {
 
 func TestLoginKeysUseForwardedClientOnlyFromTrustedProxy(t *testing.T) {
 	a := testApp(t)
-	request := func(remote, xff string) []string {
+	request := func(remote, xff string) string {
 		r := httptest.NewRequest("POST", "/login", nil)
 		r.RemoteAddr = remote
 		if xff != "" {
 			r.Header.Set("X-Forwarded-For", xff)
 		}
-		return a.loginKeys(r, "user@example.com")
+		ipKey, _ := a.loginKeys(r, "user@example.com")
+		return ipKey
 	}
 	// Default: behind a proxy every user shares the proxy's address.
-	if request("10.0.0.2:1", "198.51.100.1")[0] != request("10.0.0.2:2", "198.51.100.2")[0] {
+	if request("10.0.0.2:1", "198.51.100.1") != request("10.0.0.2:2", "198.51.100.2") {
 		t.Fatal("untrusted XFF changed the rate-limit key")
 	}
 	a.Config.TrustedProxies, _ = ParseTrustedProxies("10.0.0.2")
-	if request("10.0.0.2:1", "198.51.100.1")[0] == request("10.0.0.2:2", "198.51.100.2")[0] {
+	if request("10.0.0.2:1", "198.51.100.1") == request("10.0.0.2:2", "198.51.100.2") {
 		t.Fatal("clients behind a trusted proxy share a rate-limit key")
 	}
-	if request("10.0.0.2:1", "198.51.100.1")[0] != request("198.51.100.1:7", "")[0] {
+	if request("10.0.0.2:1", "198.51.100.1") != request("198.51.100.1:7", "") {
 		t.Fatal("a forwarded client and the same client connecting directly have different keys")
 	}
-	if request("203.0.113.9:1", "198.51.100.1")[0] != request("203.0.113.9:2", "198.51.100.2")[0] {
+	if request("203.0.113.9:1", "198.51.100.1") != request("203.0.113.9:2", "198.51.100.2") {
 		t.Fatal("untrusted peer chose its own rate-limit key")
 	}
 }

@@ -92,6 +92,7 @@ type App struct {
 	historyPersisted  atomic.Uint64
 	historyRetries    atomic.Uint64
 	historyFailed     atomic.Uint64
+	recentAuth        recentAuth
 }
 
 func NewApp(db *store.Store, cfg Config) (*App, error) {
@@ -170,7 +171,7 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /password-reset", a.passwordResetComplete)
 	m.HandleFunc("GET /login", a.loginPage)
 	m.HandleFunc("POST /login", a.login)
-	m.HandleFunc("POST /logout", a.full(a.logout))
+	m.HandleFunc("POST /logout", a.anySession(a.logout))
 	m.HandleFunc("GET /mfa", a.pending(a.mfaPage))
 	m.HandleFunc("POST /mfa/totp", a.pending(a.mfaTOTP))
 	m.HandleFunc("POST /mfa/remind", a.pending(a.mfaRemind))
@@ -313,6 +314,18 @@ func (a *App) full(h handler) http.HandlerFunc {
 		h(w, r, u, s)
 	}
 }
+
+// anySession admits a session in any state, including one still waiting for
+// its second factor. It still checks the CSRF token on POST.
+func (a *App) anySession(h handler) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, s, ok := a.auth(w, r)
+		if !ok {
+			return
+		}
+		h(w, r, u, s)
+	}
+}
 func (a *App) pending(h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, s, ok := a.auth(w, r)
@@ -346,8 +359,15 @@ func (a *App) clearSession(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: "snusnu_session", Path: "/", MaxAge: -1, HttpOnly: true})
 }
 func (a *App) home(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/dashboard", 303) }
+
+// logout ends the session whatever its state, so a sign-in waiting for its
+// second factor can be abandoned and the pending session revoked.
 func (a *App) logout(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
-	a.DB.Exec(r.Context(), "DELETE FROM sessions WHERE id=?", s.ID)
+	a.forgetRecentAuth(s.ID)
+	if _, err := a.DB.Exec(r.Context(), "DELETE FROM sessions WHERE id=?", s.ID); err != nil {
+		dbError(w, err)
+		return
+	}
 	a.clearSession(w)
 	http.Redirect(w, r, "/login", 303)
 }
@@ -451,7 +471,7 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = a.sendVerification(email, code); err != nil {
-		log.Printf("email delivery failed for %s: %v", email, err)
+		log.Printf("verification email delivery failed for user %s: %v", id, err)
 		http.Error(w, "email delivery failed", 500)
 		return
 	}
@@ -620,7 +640,7 @@ func (a *App) resendVerification(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err = a.sendVerification(email, code); err != nil {
-		log.Printf("email delivery failed for %s: %v", email, err)
+		log.Printf("verification email delivery failed for user %s: %v", u.ID, err)
 	}
 	done()
 }
@@ -716,24 +736,28 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	}
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
 	remember := r.FormValue("remember") == "1"
-	keys := a.loginKeys(r, email)
-	if !a.allowed(r, keys, 10) {
-		a.loginError(w, http.StatusTooManyRequests, "Too many attempts; try again later.", email, remember)
-		return
+	// Each attempt is counted against the client IP and then the address
+	// before the password is checked, in one statement per key, so parallel
+	// guesses cannot exceed either limit. An attempt refused by the IP limit
+	// is not counted against the address.
+	ipKey, emailKey := a.loginKeys(r, email)
+	for _, key := range []string{ipKey, emailKey} {
+		if _, over := a.overLimit(r.Context(), key, loginLimit, loginWindow); over {
+			a.loginError(w, http.StatusTooManyRequests, "Too many attempts; try again later.", email, remember)
+			return
+		}
 	}
 	u, err := a.DB.UserByEmail(r.Context(), email)
 	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(r.FormValue("password"))) != nil {
-		if err = a.failed(r, keys); err != nil {
-			dbError(w, err)
-			return
-		}
 		a.loginError(w, http.StatusUnauthorized, "The email address or password is incorrect.", email, remember)
 		return
 	}
-	// Clear only the address's counter. The client IP's counter stays, so
-	// signing in to an account of one's own does not reset the budget for
-	// guessing passwords of other accounts from the same address.
-	a.clearFailures(r, keys[1:])
+	// A correct password clears only the address's counter. The client IP
+	// keeps its failures, so signing in to an account of one's own does not
+	// reset the budget for guessing passwords of other accounts from the
+	// same address; the successful attempt itself is taken back.
+	a.clearFailures(r, []string{emailKey})
+	a.refundAttempt(r.Context(), ipKey)
 	if u.VerifiedAt == 0 {
 		a.loginError(w, http.StatusForbidden, "Verify your email address before signing in.", email, remember)
 		return
@@ -749,12 +773,13 @@ func (a *App) login(w http.ResponseWriter, r *http.Request) {
 	} else if u.RemindAfter <= store.Now() {
 		state = "enroll"
 	}
-	token, _, err := a.DB.NewSessionWithRemember(r.Context(), u.ID, state, remember)
+	token, session, err := a.DB.NewSessionWithRemember(r.Context(), u.ID, state, remember)
 	if err != nil {
 		http.Error(w, "server error", 500)
 		return
 	}
 	a.setSession(w, token, remember)
+	a.markRecentAuth(session.ID)
 	if state == "full" {
 		http.Redirect(w, r, "/dashboard", 303)
 	} else {
