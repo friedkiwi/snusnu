@@ -36,6 +36,7 @@ use router_core::{
     session_pacing::CarrierPacing,
     xid3::Xid3,
     xid3_activation::{FixedRoleActivation, Phase},
+    xid3_dial::Xid3Dialer,
 };
 use transport_ws::wire;
 
@@ -314,9 +315,100 @@ pub(crate) struct LlcSessionMux<L: LlcLink> {
     sessions: BTreeMap<u64, LlcSession>,
     keys: HashMap<Fid2Key, u64>,
     next_session: u64,
+    /// Set when the router dials the guest as the calling station.
+    dial: Option<Xid3Dialer>,
+    dial_failed: bool,
 }
 
 impl<L: LlcLink> LlcSessionMux<L> {
+    /// Dial the guest: TEST, XID3 as the calling station, then wait for the
+    /// guest's SABME. Concentrator sessions accepted meanwhile wait for the
+    /// link; the guest's XID3 must name `config.guest_cp`.
+    pub(crate) fn dial(config: MuxConfig, link: L, local_xid: Xid3) -> io::Result<Self> {
+        let dialer = Xid3Dialer::new(local_xid.clone())
+            .map_err(|e| invalid(format!("local XID3: {e:?}")))?;
+        let mut mux = Self::new(config, link, local_xid)?;
+        mux.dial = Some(dialer);
+        Ok(mux)
+    }
+
+    /// Dialling and not yet failed or connected.
+    pub(crate) fn dialling(&self) -> bool {
+        self.dial.is_some() && !self.dial_failed && !self.was_up
+    }
+
+    /// The dial ended without a link: no answer, a refused XID3 or a guest
+    /// CP other than the expected one.
+    pub(crate) fn dial_failed(&self) -> bool {
+        self.dial_failed
+    }
+
+    fn fail_dial(&mut self, reason: &str) -> io::Result<()> {
+        tracing::warn!(attachment = %self.config.id, reason, sessions = self.sessions.len(),
+            "LLC dial to the guest failed; its waiting sessions are closed");
+        self.dial_failed = true;
+        self.link_down()?;
+        self.link.disconnect()
+    }
+
+    fn dial_step(&mut self) -> io::Result<bool> {
+        if !self.dialling() || self.link_up {
+            return Ok(false);
+        }
+        let polled = self.dial.as_mut().unwrap().poll(Instant::now());
+        match polled {
+            Ok(Some(frame)) => {
+                self.link.send_type1(&frame)?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(error) => {
+                self.fail_dial(&error.to_string())?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn dial_type1(&mut self, pdu: &[u8]) -> io::Result<()> {
+        if self.dial_failed {
+            return Ok(());
+        }
+        let dialer = self.dial.as_mut().unwrap();
+        let was_ready = dialer.ready();
+        let answer = dialer.on_pdu(pdu, Instant::now());
+        let peer = dialer.peer_name().map(|name| name.parse::<QualifiedName>());
+        let ready = dialer.ready();
+        let peer_btu = dialer.peer_xid().map(|xid| xid.max_receive_btu());
+        let frame = match answer {
+            Ok(frame) => frame,
+            Err(error) => return self.fail_dial(&error.to_string()),
+        };
+        match (peer, &self.config.guest_cp) {
+            (Some(Ok(name)), Some(expected)) if &name != expected => {
+                tracing::warn!(attachment = %self.config.id, observed = %name, expected = %expected,
+                    "dialled guest XID3 shows another CP; link dropped");
+                return self.fail_dial("guest XID3 CP differs");
+            }
+            (Some(Err(_)), _) => return self.fail_dial("guest XID3 CP is not qualified"),
+            (Some(Ok(name)), _) => self.observed_guest_cp = Some(name),
+            (None, _) => {}
+        }
+        if let Some(frame) = frame {
+            self.link.send_type1(&frame)?;
+        }
+        if ready && !was_ready {
+            if let Some(btu) = peer_btu {
+                self.peer_max_btu = usize::from(btu).clamp(265, MAX_BTU);
+            }
+            tracing::info!(attachment = %self.config.id, guest_cp = ?self.observed_guest_cp,
+                presented_cp = %self.config.presented_cp, "dialled XID3 activation complete");
+            self.link.set_connect_allowed(true)?;
+            if self.config.active_contact && self.link.state() == State::Disconnected {
+                self.link.begin_connect_after(CONNECT_BARRIER);
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn new(config: MuxConfig, mut link: L, local_xid: Xid3) -> io::Result<Self> {
         let activation = FixedRoleActivation::new(local_xid.clone())
             .map_err(|e| invalid(format!("local XID3: {e:?}")))?;
@@ -335,12 +427,19 @@ impl<L: LlcLink> LlcSessionMux<L> {
             sessions: BTreeMap::new(),
             keys: HashMap::new(),
             next_session: 1,
+            dial: None,
+            dial_failed: false,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn link_mut(&mut self) -> &mut L {
         &mut self.link
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link_ref(&self) -> &L {
+        &self.link
     }
 
     pub(crate) fn link_up(&self) -> bool {
@@ -379,7 +478,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
         mut hub: Option<&mut AutoWsHub>,
         admit: &mut GuestAdmission<'_>,
     ) -> io::Result<bool> {
-        let mut busy = false;
+        let mut busy = self.dial_step()?;
         let can_accept = self
             .sessions
             .values()
@@ -431,6 +530,9 @@ impl<L: LlcLink> LlcSessionMux<L> {
     fn type1(&mut self, pdu: &[u8]) -> io::Result<()> {
         if pdu.len() < 3 {
             return Ok(());
+        }
+        if self.dial.is_some() {
+            return self.dial_type1(pdu);
         }
         let response = pdu[1] & 1 != 0;
         let control = pdu[2];
@@ -754,7 +856,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
         if open.profile != wire::CircuitProfile::SessionV1 as i32 {
             return hub.reject_incoming(&open, wire::OpenFailure::Unsupported);
         }
-        if !self.link_up() {
+        if !self.link_up() && !self.dialling() {
             tracing::info!(attachment = %self.config.id, "concentrator session refused: guest link down");
             return hub.reject_incoming(&open, wire::OpenFailure::RouteGone);
         }
@@ -793,7 +895,8 @@ impl<L: LlcLink> LlcSessionMux<L> {
     pub(crate) fn pump_sessions(&mut self) -> io::Result<bool> {
         let mut busy = false;
         let now = Instant::now();
-        let accept = self.link.queued_information() < 32;
+        // While dialling, accepted sessions wait on their circuits.
+        let accept = self.link_up() && self.link.queued_information() < 32;
         let ids: Vec<u64> = self.sessions.keys().copied().collect();
         for id in ids {
             let session = self.sessions.get_mut(&id).unwrap();
@@ -971,6 +1074,44 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
     #[cfg(test)]
     pub(crate) fn link_mut(&mut self) -> &mut L {
         self.mux.link_mut()
+    }
+
+    /// Tests: a carrier that dials the guest, as automatic mode does.
+    #[cfg(test)]
+    pub(crate) fn new_dialling(
+        config: LlcSessionConfig,
+        link: L,
+        hub: AutoWsHub,
+        local_xid: Xid3,
+    ) -> io::Result<Self> {
+        let guest_lus = config
+            .guest_lus
+            .iter()
+            .map(|(lu, _)| wire_name(lu))
+            .collect();
+        let mux = LlcSessionMux::dial(
+            MuxConfig {
+                id: config.id,
+                presented_cp: config.presented_cp,
+                guest_cp: Some(config.guest_cp),
+                default_target_lu: config.default_target_lu,
+                debug_delay: config.debug_delay,
+                active_contact: false,
+            },
+            link,
+            local_xid,
+        )?;
+        Ok(Self {
+            mux,
+            hub,
+            guest_lus,
+            automatic_admission: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mux(&self) -> &LlcSessionMux<L> {
+        &self.mux
     }
 
     #[cfg(test)]

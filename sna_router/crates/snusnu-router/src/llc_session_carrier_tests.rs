@@ -104,6 +104,24 @@ impl Harness {
     }
 
     fn with_delay(debug_delay: Option<(String, Duration)>) -> Self {
+        let mut harness = Self::build(debug_delay, None);
+        harness.bring_up();
+        harness
+    }
+
+    /// A carrier that dials the guest from the presented CP's MAC.
+    fn dialling() -> Self {
+        let local = crate::llc_target_identity::LlcTargetIdentity::new(
+            Some(&"SNUSNU.SVC".parse().unwrap()),
+            "printer-v5-llc",
+        )
+        .unwrap()
+        .xid()
+        .unwrap();
+        Self::build(None, Some(local))
+    }
+
+    fn build(debug_delay: Option<(String, Duration)>, dial: Option<Xid3>) -> Self {
         let server = FakeConcentrator::start("SOLNET");
         let guest_lu: QualifiedName = GUEST_LU.parse().unwrap();
         let config = LlcSessionConfig {
@@ -136,16 +154,19 @@ impl Harness {
             assert!(Instant::now() < deadline, "service routes not received");
             thread::sleep(Duration::from_millis(1));
         }
-        let carrier = LlcSessionCarrier::new(config, FakeGuest::default(), hub).unwrap();
-        let mut harness = Self {
+        let carrier = match dial {
+            Some(local) => {
+                LlcSessionCarrier::new_dialling(config, FakeGuest::default(), hub, local).unwrap()
+            }
+            None => LlcSessionCarrier::new(config, FakeGuest::default(), hub).unwrap(),
+        };
+        Self {
             carrier,
             server,
             backlog: VecDeque::new(),
             reassembly: Reassembler::default(),
             delivered: VecDeque::new(),
-        };
-        harness.bring_up();
-        harness
+        }
     }
 
     fn step(&mut self) {
@@ -873,4 +894,131 @@ fn automatic_association_carries_parallel_sessions_in_several_modes_and_both_dir
         }
     }
     assert_eq!(h.carrier.session_count(), 4);
+}
+
+fn guest_xid3_as(cp: &str, state: ExchangeState, role: Role) -> Vec<u8> {
+    let mut xid = LocalLlcProfile {
+        cp_name: cp.into(),
+        station_name: "SVC".into(),
+        node_id: [0x00, 0x0a, 0xbc, 0xde],
+        tg_number: 1,
+        max_receive_btu: 1496,
+        max_iframes_before_ack: 7,
+        role: Role::Primary,
+    }
+    .build()
+    .unwrap();
+    xid.set_role(role);
+    xid.set_exchange_state(state);
+    xid.encode().unwrap()
+}
+
+fn xid_response(info: Vec<u8>) -> Vec<u8> {
+    let mut pdu = vec![4, 5, 0xbf];
+    pdu.extend(info);
+    pdu
+}
+
+/// Answer the router's dial as IBM i does: TEST, then its XID3s.
+fn answer_dial(h: &mut Harness, cp: &str) {
+    h.wait_until("TEST command", |h| {
+        h.carrier.mux().dialling() && !h.carrier_sent().is_empty()
+    });
+    assert_eq!(
+        h.carrier_sent()[0],
+        [4, 4, 0xf3],
+        "the dial starts with TEST"
+    );
+    h.type1(vec![4, 5, 0xf3]);
+    h.wait_until("null XID", |h| h.carrier_sent().len() >= 2);
+    assert_eq!(h.carrier_sent()[1], [4, 4, 0xbf]);
+    h.type1(xid_response(guest_xid3_as(
+        cp,
+        ExchangeState::Prenegotiation,
+        Role::Negotiable,
+    )));
+    h.settle();
+    if h.carrier.mux().dial_failed() {
+        return;
+    }
+    let ours = Xid3::decode(&h.carrier_sent()[2][3..]).unwrap();
+    assert_eq!(ours.cp_name().unwrap(), "SNUSNU.SVC");
+    h.type1(xid_response(guest_xid3_as(
+        cp,
+        ExchangeState::NegotiationProceeding,
+        Role::Primary,
+    )));
+    h.settle();
+}
+
+impl Harness {
+    fn carrier_sent(&self) -> Vec<Vec<u8>> {
+        self.carrier.mux().link_ref().type1_out.clone()
+    }
+
+    /// The guest, primary after XID3, sets LLC2 mode.
+    fn guest_sabme(&mut self) {
+        assert!(self.carrier.link_mut().connect_allowed, "SABME before XID3");
+        self.carrier.link_mut().connected = true;
+        self.carrier.link_mut().inbox.push_back(Event::Connected);
+    }
+}
+
+#[test]
+fn dial_completes_xid3_and_delivers_queued_concentrator_sessions() {
+    let mut h = Harness::dialling();
+    // Two sessions arrive before the link exists; both are accepted.
+    let first = h.concentrator_open(vec![0xd1; 16]);
+    let second = h.concentrator_open(vec![0xd2; 16]);
+    let bind = unhex("2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f46013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3");
+    h.server
+        .event(&first, SessionEvent::BindRequest(reduced_of(&bind)));
+    h.server
+        .event(&second, SessionEvent::BindRequest(reduced_of(&bind)));
+    answer_dial(&mut h, GUEST_CP);
+    assert!(h.delivered.is_empty(), "BIND sent before LLC2 contact");
+    h.guest_sabme();
+    let mut keys = vec![];
+    for _ in 0..2 {
+        let piu = h.wait_delivered();
+        assert_eq!(classify(&reduced_of(&piu)), UnitKind::BindRequest);
+        keys.push(guest_key(&piu, false));
+    }
+    assert_ne!(keys[0], keys[1], "each session has its own addresses");
+    assert!(h.carrier.mux().link_up());
+    assert_eq!(h.carrier.session_count(), 2);
+}
+
+#[test]
+fn dialled_guest_with_another_cp_is_dropped_and_its_sessions_closed() {
+    let mut h = Harness::dialling();
+    let circuit = h.concentrator_open(vec![0xd3; 16]);
+    answer_dial(&mut h, "SOLNET.OTHER");
+    assert!(h.carrier.mux().dial_failed());
+    let Seen::Closed {
+        circuit: closed, ..
+    } = h.wait_seen("close", |s| matches!(s, Seen::Closed { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(closed, circuit);
+    assert_eq!(h.carrier.session_count(), 0);
+    assert!(!h.carrier.link_mut().connect_allowed);
+}
+
+#[test]
+fn dial_refused_by_the_guest_xid3_fails() {
+    let mut h = Harness::dialling();
+    h.concentrator_open(vec![0xd4; 16]);
+    h.wait_until("TEST command", |h| !h.carrier_sent().is_empty());
+    h.type1(vec![4, 5, 0xf3]);
+    h.wait_until("null XID", |h| h.carrier_sent().len() >= 2);
+    // A fixed secondary cannot pair with the router's fixed secondary.
+    h.type1(xid_response(guest_xid3_as(
+        GUEST_CP,
+        ExchangeState::Prenegotiation,
+        Role::Secondary,
+    )));
+    h.wait_seen("close", |s| matches!(s, Seen::Closed { .. }));
+    assert!(h.carrier.mux().dial_failed());
 }
