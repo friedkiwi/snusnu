@@ -10,7 +10,7 @@ func init() {
 var portalPages = map[string]string{
 	"admin_routers": `{{define "content"}}<h1>All routers</h1><table class="table table-striped"><thead><tr><th>Router</th><th>Owner</th><th>Status</th><th>Last seen</th></tr></thead><tbody>{{range .Routers}}<tr><td><a href="/routers/{{.ID}}">{{.DisplayName}}</a></td><td><a href="/profiles/{{.OwnerID}}">View profile</a></td><td>{{if .Paused}}Paused{{else if .Connected}}Connected{{else}}Offline{{end}}</td><td>{{date .LastSeenAt}}</td></tr>{{else}}<tr><td colspan="4">No routers.</td></tr>{{end}}</tbody></table>{{end}}`,
 	"portal_dashboard": `{{define "content"}}
-<div class="d-flex justify-content-between align-items-center mb-3"><h1>My sna_routers</h1><a class="btn btn-primary" href="/routers/new">Onboard a local gateway</a></div>
+<div class="d-flex justify-content-between align-items-center mb-3"><h1>My gateways</h1><a class="btn btn-primary" href="/routers/new">Onboard a local gateway</a></div>
 {{if not .User.Username}}<div class="alert alert-info">Choose a <a href="/profile/edit">username for your profile</a> so peers can recognize you in the directory.</div>{{end}}
 <table class="table table-striped"><thead><tr><th>Router</th><th>Status</th><th>Last seen</th></tr></thead><tbody>
 {{range .Routers}}<tr><td><a href="/routers/{{.ID}}">{{.DisplayName}}</a></td><td>{{if .Paused}}Paused{{else if .Connected}}Connected{{else}}Offline{{end}}</td><td>{{date .LastSeenAt}}</td></tr>{{else}}<tr><td colspan="3">No routers onboarded yet.</td></tr>{{end}}
