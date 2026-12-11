@@ -572,7 +572,7 @@ func TestRouterOnboardingProfileAndDirectory(t *testing.T) {
 		t.Fatalf("dashboard: %d %s", w.Code, w.Body.String())
 	}
 	details := uiGet(t, a, "/routers/"+routerID, cookie).Body.String()
-	if !strings.Contains(details, ">Remove gateway</button>") || !strings.Contains(details, "Download the gateway software") || strings.Contains(details, "Remove router") {
+	if !strings.Contains(details, ">Remove gateway</a>") || !strings.Contains(details, "Download the gateway software") || strings.Contains(details, "Remove router") {
 		t.Fatalf("gateway page labels: %s", details)
 	}
 	w = postForm(a, "/routers/"+routerID+"/pause", url.Values{"csrf": {s.CSRF}, "paused": {"1"}}, cookie)

@@ -151,9 +151,22 @@ func (a *App) routerRotate(w http.ResponseWriter, r *http.Request, u store.User,
 	data := map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "Rotated": true, "NetID": u.NetID}
 	a.renderRouterToken(w, data, item.DisplayName, u.NetID, token)
 }
+
+// routerRemovePage asks for confirmation before a gateway is removed.
+func (a *App) routerRemovePage(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
+	item, ok := a.routerForUser(w, r, u)
+	if !ok {
+		return
+	}
+	a.render(w, "router_remove", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item})
+}
 func (a *App) routerDelete(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)
 	if !ok {
+		return
+	}
+	if r.FormValue("confirm") != "yes" {
+		http.Redirect(w, r, "/routers/"+item.ID+"/remove", 303)
 		return
 	}
 	if err := a.revokeRouter(item.ID, func() error { return a.DB.DeleteRouter(r.Context(), item.ID) }); err != nil {
