@@ -12,20 +12,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
+	"github.com/friedkiwi/snusnu/concentrator/internal/testdb"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
 )
 
 func testApp(t *testing.T) *App {
 	t.Helper()
-	db, err := store.Open(context.Background(), "sqlite", filepath.Join(t.TempDir(), "test.db"))
+	driver, dsn := testdb.Target(t)
+	db, err := store.Open(context.Background(), driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,9 +2,10 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/friedkiwi/snusnu/concentrator/internal/testdb"
 )
 
 func TestServiceNetIDCannotBeClaimed(t *testing.T) {
@@ -12,8 +13,8 @@ func TestServiceNetIDCannotBeClaimed(t *testing.T) {
 		t.Fatal("service namespace validation")
 	}
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "reserved.db")
-	s, err := Open(ctx, "sqlite", path)
+	driver, dsn := testdb.Target(t)
+	s, err := Open(ctx, driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +25,10 @@ func TestServiceNetIDCannotBeClaimed(t *testing.T) {
 	if err := s.DB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(ctx, "sqlite", path); err == nil || !strings.Contains(err.Error(), "reserved") {
+	if reopened, err := Open(ctx, driver, dsn); err == nil {
+		reopened.DB.Close()
+		t.Fatal("expected startup conflict")
+	} else if !strings.Contains(err.Error(), "reserved") {
 		t.Fatalf("expected startup conflict: %v", err)
 	}
 }

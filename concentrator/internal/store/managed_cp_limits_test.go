@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"testing"
 )
 
@@ -24,11 +23,8 @@ func advertiseCPs(t *testing.T, s *Store, routerID, epoch string, revision uint6
 func openLimitStore(t *testing.T) (*Store, string, string, string) {
 	t.Helper()
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "limits.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.DB.Close() })
+	s := openTestStore(t)
+	var err error
 	owner := addMACUser(t, s, "limits@example.com")
 	router, _, err := s.CreateRouter(ctx, owner, "limits")
 	if err != nil {

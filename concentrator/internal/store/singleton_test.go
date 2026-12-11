@@ -3,17 +3,12 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 )
 
 func TestInstanceLeaseRejectsSecondProcess(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "singleton.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { s.DB.Close() })
+	s := openTestStore(t)
 	first, second := RandomUUID(), RandomUUID()
 	if err := s.AcquireInstance(ctx, first); err != nil {
 		t.Fatal(err)

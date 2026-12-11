@@ -3,17 +3,13 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 )
 
 func TestPasswordResetAttemptLimitAndSessionRevocation(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "reset.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	user := addMACUser(t, s, "reset@example.com")
 	if err := s.IssuePasswordReset(ctx, user, "123456"); err != nil {
 		t.Fatal(err)
@@ -46,11 +42,7 @@ func TestPasswordResetAttemptLimitAndSessionRevocation(t *testing.T) {
 
 func TestVerifiedFifthResetAttemptCanComplete(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "fifth-reset.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
 	user := addMACUser(t, s, "fifth-reset@example.com")
 	if err := s.IssuePasswordReset(ctx, user, "123456"); err != nil {
 		t.Fatal(err)

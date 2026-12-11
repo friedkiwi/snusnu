@@ -24,6 +24,7 @@ import (
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/server"
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
+	"github.com/friedkiwi/snusnu/concentrator/internal/testdb"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
@@ -154,7 +155,8 @@ func freePort(t *testing.T) int {
 func testConcentrator(t *testing.T, origin string) (http.Handler, string) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(ctx, "sqlite", filepath.Join(t.TempDir(), "test.db"))
+	driver, dsn := testdb.Target(t)
+	db, err := store.Open(ctx, driver, dsn)
 	if err != nil {
 		t.Fatal(err)
 	}

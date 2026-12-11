@@ -2,18 +2,14 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestCleanupRouterCredentialsKeepsCurrentAndRecent(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "credentials.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	owner := RandomUUID()
 	if _, err = s.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at) VALUES(?,?,?,'user',?)", owner, "owner@example.com", "hash", Now()); err != nil {
 		t.Fatal(err)
@@ -78,11 +74,8 @@ func TestCleanupRouterCredentialsKeepsCurrentAndRecent(t *testing.T) {
 
 func TestFailInterruptedMaintenanceRuns(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "runs.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	if _, err = s.Exec(ctx, "INSERT INTO maintenance_runs(task_name,started_at,status,trigger_kind) VALUES('crashed',?,'running','scheduled'),('done',?,'success','manual')", Now()-10, Now()-10); err != nil {
 		t.Fatal(err)
 	}

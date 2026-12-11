@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/friedkiwi/snusnu/concentrator/internal/testdb"
 )
 
 func addMACUser(t *testing.T, s *Store, email string) string {
@@ -20,11 +21,9 @@ func addMACUser(t *testing.T, s *Store, email string) string {
 
 func TestManagedMACAllocationRetentionAndRetirement(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "mac.db")
-	s, err := Open(ctx, "sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	driver, dsn := testdb.Target(t)
+	s := reopenTestStore(t, driver, dsn)
+	var err error
 	owner := addMACUser(t, s, "owner@example.com")
 	const count = 48
 	results := make(chan ManagedCP, count)
@@ -83,11 +82,7 @@ func TestManagedMACAllocationRetentionAndRetirement(t *testing.T) {
 		t.Fatalf("retired CP reallocated: %v", err)
 	}
 	s.DB.Close()
-	s, err = Open(ctx, "sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s = reopenTestStore(t, driver, dsn)
 	retired, err := s.ManagedCPByID(ctx, first.ID)
 	if err != nil || retired.RetiredAt == 0 || retired.Suffix != first.Suffix {
 		t.Fatalf("tombstone lost: %+v %v", retired, err)
@@ -103,11 +98,8 @@ func TestManagedMACAllocationRetentionAndRetirement(t *testing.T) {
 
 func TestManagedBindingAuthorizationAndPublication(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "bindings.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	owner := addMACUser(t, s, "target@example.com")
 	recipientOwner := addMACUser(t, s, "llc@example.com")
 	origin, _, err := s.CreateRouter(ctx, owner, "CP origin")

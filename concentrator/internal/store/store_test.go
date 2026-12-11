@@ -2,37 +2,19 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
+
+	"github.com/friedkiwi/snusnu/concentrator/internal/testdb"
 )
 
 func TestUpgradeFromVersionOne(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "upgrade.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.ExecContext(ctx, "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY)"); err != nil {
-		t.Fatal(err)
-	}
-	for _, stmt := range schema {
-		if _, err = db.ExecContext(ctx, stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err = db.ExecContext(ctx, "INSERT INTO schema_migrations(version) VALUES(1)"); err != nil {
-		t.Fatal(err)
-	}
-	db.Close()
-	s, err := Open(ctx, "sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	driver, dsn := testdb.Target(t)
+	db := oldSchemaStore(t, driver, dsn, 1)
+	var err error
+	db.DB.Close()
+	s := reopenTestStore(t, driver, dsn)
 	var version int
 	if err = s.Row(ctx, "SELECT version FROM schema_migrations WHERE version=12").Scan(&version); err != nil || version != 12 {
 		t.Fatalf("migration version: %d %v", version, err)
@@ -51,11 +33,8 @@ func TestUpgradeFromVersionOne(t *testing.T) {
 
 func TestRouterCredentialsPauseAndBlocks(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "routers.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	owner := RandomUUID()
 	peer := RandomUUID()
 	for _, x := range []struct{ id, email string }{{owner, "owner@example.com"}, {peer, "peer@example.com"}} {
@@ -125,11 +104,8 @@ func TestRouterCredentialsPauseAndBlocks(t *testing.T) {
 
 func TestRouterLogsAndInboundFlowSearch(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "logs.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	owner := RandomUUID()
 	peer := RandomUUID()
 	for _, x := range []struct{ id, email string }{{owner, "owner@example.com"}, {peer, "peer@example.com"}} {
@@ -160,11 +136,8 @@ func TestRouterLogsAndInboundFlowSearch(t *testing.T) {
 
 func TestRouterSnapshotEpochFencing(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "snapshots.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	owner := RandomUUID()
 	if _, err = s.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at) VALUES(?,?,?,'user',?)", owner, "owner@example.com", "hash", Now()); err != nil {
 		t.Fatal(err)
@@ -225,11 +198,8 @@ func TestRouterSnapshotEpochFencing(t *testing.T) {
 
 func TestUserNETIDIsUniqueValidatedAndFencesRouters(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(ctx, "sqlite", filepath.Join(t.TempDir(), "netid.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.DB.Close()
+	s := openTestStore(t)
+	var err error
 	first, second := RandomUUID(), RandomUUID()
 	for _, user := range []struct{ id, email string }{{first, "first@example.com"}, {second, "second@example.com"}} {
 		if _, err = s.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at) VALUES(?,?,?,'user',?)", user.id, user.email, "hash", Now()); err != nil {
@@ -280,17 +250,9 @@ func TestUserNETIDIsUniqueValidatedAndFencesRouters(t *testing.T) {
 }
 
 func TestBackends(t *testing.T) {
-	cases := []struct{ name, dsn string }{{"sqlite", filepath.Join(t.TempDir(), "store.db")}}
-	if dsn := os.Getenv("SNUSNU_TEST_POSTGRES_DSN"); dsn != "" {
-		cases = append(cases, struct{ name, dsn string }{"postgres", dsn})
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := Open(context.Background(), tc.name, tc.dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.DB.Close()
+	for _, tc := range []string{"selected"} {
+		t.Run(tc, func(t *testing.T) {
+			s := openTestStore(t)
 			id, err := Random()
 			if err != nil {
 				t.Fatal(err)
