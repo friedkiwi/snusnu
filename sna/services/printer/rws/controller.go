@@ -135,6 +135,9 @@ const (
 	// (the 5494 controller description is varied off). The controller
 	// waits for a new host BIND.
 	EventStopped
+	// EventRefused: IBM i refused one controller attempt (a negative BIND
+	// response, a nonzero D822 status or an FMH-7).
+	EventRefused
 )
 
 func (e Event) String() string {
@@ -147,6 +150,8 @@ func (e Event) String() string {
 		return "established"
 	case EventStopped:
 		return "stopped"
+	case EventRefused:
+		return "refused"
 	}
 	return fmt.Sprintf("event-%d", e)
 }
@@ -370,6 +375,24 @@ func (c *SessionController) SessionEnded(s Session) ([]Output, error) {
 		c.scheduleRetry()
 	}
 	return c.finish(err)
+}
+
+// OpenFailed reports that the carrier could not open session s, which an
+// Output asked for: the route to IBM i is gone, or policy or a limit
+// refused the circuit. IBM i never saw the BIND, so unlike SessionEnded a
+// failed controller session is not counted as a refusal; it is retried
+// after the backoff.
+func (c *SessionController) OpenFailed(s Session) ([]Output, error) {
+	if c.phase == Failed {
+		return nil, ErrProtocol
+	}
+	if s == c.controllerHandle && c.phase == AwaitControllerBindResponse {
+		c.out = nil
+		c.cfg.Notef("5494 controller session could not be opened toward IBM i (not refused by IBM i)")
+		c.scheduleRetry()
+		return c.finish(nil)
+	}
+	return c.SessionEnded(s)
 }
 
 func (c *SessionController) finish(err error) ([]Output, error) {
@@ -748,6 +771,7 @@ func (c *SessionController) refused(reason string) {
 	c.refusals++
 	c.refusalReason = reason
 	c.cfg.Notef("5494 controller refused by IBM i (%d of %d): %s", c.refusals, maxRefusals, reason)
+	c.event(EventRefused)
 	if c.refusals < maxRefusals {
 		c.scheduleRetry()
 		return

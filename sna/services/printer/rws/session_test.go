@@ -430,6 +430,17 @@ func TestSessionEnded(t *testing.T) {
 		c.refusals != 1 || c.retryDelay != 2*firstRetryDelay {
 		t.Fatalf("failed open: %v %v phase=%s refusals=%d delay=%s", out, err, c.Phase(), c.refusals, c.retryDelay)
 	}
+	// An open the carrier could not make is not IBM i's refusal: retried
+	// after the backoff, not counted.
+	c.cfg.Now = func() time.Time { return now.Add(time.Hour) }
+	c.cfg.Rand = bytes.NewReader(bytes.Repeat([]byte{0x5b}, 8))
+	out, err = c.Tick()
+	if err != nil || len(out) != 1 || out[0].Open == nil {
+		t.Fatalf("second retry: %v %v", out, err)
+	}
+	if out, err := c.OpenFailed(out[0].Session); err != nil || out != nil || c.Phase() != AwaitControllerRetry || c.refusals != 1 {
+		t.Fatalf("open failed: %v %v phase=%s refusals=%d", out, err, c.Phase(), c.refusals)
+	}
 	// Units for a local session the controller never opened are refused.
 	if _, err := c.Receive(Session{Initiator: LocalInitiated, Number: 99}, Unit{RH: [3]byte{0x83, 1, 0}}); !errors.Is(err, ErrProtocol) || c.Phase() != Failed {
 		t.Fatalf("unopened session: %v", err)
