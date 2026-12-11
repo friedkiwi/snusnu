@@ -655,6 +655,8 @@ func TestControllerStopsAfterRefusalsAndResumesOnHostBind(t *testing.T) {
 	spool := &testSpool{}
 	c, now := newReplay(t, steps, spool)
 	c.cfg.Rand = io.MultiReader(bytes.NewReader(randomFrom(t, steps)), bytes.NewReader(bytes.Repeat([]byte{0x5a}, 256)))
+	var events []Event
+	c.cfg.OnEvent = func(e Event) { events = append(events, e) }
 	replay(t, "minimal", c, now, steps)
 	expectOut(t, c, mustHex(t, "2f00020100006b80003201"), mustHex(t, "2f0001020000eb800032"))
 	at := *now
@@ -675,8 +677,8 @@ func TestControllerStopsAfterRefusalsAndResumesOnHostBind(t *testing.T) {
 			t.Fatalf("retry delays %v, want %v", delays, want)
 		}
 	}
-	if c.Phase() != ControllerStopped || c.refusals != maxRefusals {
-		t.Fatalf("after %d refusals: phase=%s", maxRefusals, c.Phase())
+	if c.Phase() != ControllerStopped || c.refusals != maxRefusals || events[len(events)-1] != EventStopped {
+		t.Fatalf("after %d refusals: phase=%s events=%v", maxRefusals, c.Phase(), events)
 	}
 	*now = at.Add(time.Hour)
 	if out, err := c.Tick(); out != nil || err != nil {

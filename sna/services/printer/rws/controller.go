@@ -112,6 +112,43 @@ type Config struct {
 	// The host's SNASVCMG session then owes a pacing response only for a
 	// request that carries the indicator (lu62.FixedPacing).
 	CarrierPaced bool
+	// OnEvent, if set, is called synchronously, from within the call that
+	// caused it, for each Event.
+	OnEvent func(Event)
+}
+
+// Event reports a change in the controller's relation with IBM i that an
+// embedding service may want to remember across a lost link or a restart.
+type Event uint8
+
+const (
+	// EventModeStarted: IBM i started mode QRMTWSC toward the controller
+	// (a CNOS with session limits on its SNASVCMG session: STRMOD).
+	EventModeStarted Event = iota + 1
+	// EventModeReset: IBM i reset the mode (a CNOS reset: ENDMOD). The
+	// host has deliberately stopped the controller.
+	EventModeReset
+	// EventEstablished: IBM i accepted the controller conversation and
+	// the printer PSID reply; it binds the device session next.
+	EventEstablished
+	// EventStopped: IBM i refused maxRefusals controller attempts in a row
+	// (the 5494 controller description is varied off). The controller
+	// waits for a new host BIND.
+	EventStopped
+)
+
+func (e Event) String() string {
+	switch e {
+	case EventModeStarted:
+		return "mode-started"
+	case EventModeReset:
+		return "mode-reset"
+	case EventEstablished:
+		return "established"
+	case EventStopped:
+		return "stopped"
+	}
+	return fmt.Sprintf("event-%d", e)
 }
 
 type Phase uint8
@@ -482,6 +519,9 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 		}
 		if c.management.CNOSReset() {
 			c.endMode()
+			c.event(EventModeReset)
+		} else {
+			c.event(EventModeStarted)
 		}
 		return nil
 	case lu62.ManagementCNOSComplete:
@@ -532,6 +572,26 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 	}
 	c.ignore("management record", s, u)
 	return nil
+}
+
+// Initiate starts the controller's sessions toward IBM i without a host
+// trigger, as a 5494 does at power on: its source SNASVCMG session with the
+// QRMTWSC CNOS, then the controller session. A carrier uses it to resume a
+// controller whose sessions were lost while the mode was started. Only a
+// new controller, still waiting for the host's management session, can be
+// initiated.
+func (c *SessionController) Initiate() ([]Output, error) {
+	if c.phase != AwaitHostManagement || c.management != nil || c.nextLocal != 0 {
+		return nil, fmt.Errorf("%w: initiate in %s", ErrProtocol, c.phase)
+	}
+	c.out = nil
+	return c.finish(c.beginSource())
+}
+
+func (c *SessionController) event(e Event) {
+	if c.cfg.OnEvent != nil {
+		c.cfg.OnEvent(e)
+	}
 }
 
 func (c *SessionController) beginSource() error {
@@ -698,6 +758,7 @@ func (c *SessionController) refused(reason string) {
 	}
 	c.phase = ControllerStopped
 	c.endController()
+	c.event(EventStopped)
 }
 
 // conversationEnded follows a host end of bracket on the controller
@@ -1173,6 +1234,7 @@ func (c *SessionController) psidRecord(inner printer.LU4PIU) error {
 	case ack && c.psid == psidAwaitPrinterAck:
 		// IBM i now binds the device session; nothing else is needed.
 		c.psid = psidDone
+		c.event(EventEstablished)
 		return nil
 	case inner.Response:
 		c.ignoreBytes("SS-PU response", inner.RU)

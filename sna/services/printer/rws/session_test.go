@@ -460,3 +460,100 @@ func TestSessionEndedAfterUnbindIsNoop(t *testing.T) {
 		t.Fatalf("circuit closed after UNBIND: %v %v delay=%s", out, err, c.retryDelay)
 	}
 }
+
+// A controller that lost its sessions starts them again itself, as a 5494
+// does at power on: Initiate opens the source SNASVCMG session with the
+// BIND the host's STRMOD would have led to, and the rest of the captured
+// exchange, without the host's management session, then prints the file.
+func TestInitiateResumesWithoutHostManagement(t *testing.T) {
+	trace, steps := sessionTrace(t, "v5r4_llc_minimal.txt")
+	roles := sessionRoles(t, trace)
+	source := -1
+	for j, s := range trace {
+		for _, o := range s.out {
+			if o.Open != nil && o.Open.Mode == "SNASVCMG" {
+				source = j
+			}
+		}
+		if source >= 0 {
+			break
+		}
+	}
+	if source < 0 {
+		t.Fatal("capture lacks the source BIND")
+	}
+	spool := &testSpool{}
+	var events []Event
+	now := trace[source].at
+	c, err := NewSessionController(Config{ControllerLU: "SNUSNU.SVC", ManagementLUs: []string{"SNUSNU.PRINTER"}, HostLU: "SOLNET.S1054504",
+		Spool: spool, Rand: bytes.NewReader(randomFrom(t, steps)), Now: func() time.Time { return now }, Logf: func(string, ...any) {},
+		OnEvent: func(e Event) { events = append(events, e) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.Initiate()
+	var want []Output
+	for _, o := range trace[source].out {
+		if o.Session.Initiator == LocalInitiated {
+			want = append(want, o)
+		}
+	}
+	if err != nil || len(out) != len(want) || !equalOutput(out[0], want[0]) || c.Phase() != AwaitSourceBindResponse {
+		t.Fatalf("initiate: %v %v, want %v", out, err, want)
+	}
+	if _, err := c.Initiate(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("second initiate: %v", err)
+	}
+	for j := source + 1; j < len(trace); j++ {
+		s := trace[j]
+		if roles[s.in.Session] == roleHostManagement {
+			continue
+		}
+		now = s.at
+		out, err := c.Receive(s.in.Session, s.in.Unit.clone())
+		if err != nil || len(out) != len(s.out) {
+			t.Fatalf("line %d: %v %v, want %v", s.line, out, err, s.out)
+		}
+		for i := range out {
+			if !equalOutput(out[i], s.out[i]) {
+				t.Fatalf("line %d output %d:\n got %v\nwant %v", s.line, i, out[i], s.out[i])
+			}
+		}
+	}
+	if len(spool.files) != 1 || fmt.Sprint(events) != fmt.Sprint([]Event{EventEstablished}) {
+		t.Fatalf("files=%d events=%v", len(spool.files), events)
+	}
+}
+
+// The events follow the host's STRMOD and ENDMOD and the established
+// controller conversation.
+func TestSessionControllerEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want []Event
+	}{
+		{"v5r4_llc_minimal.txt", []Event{EventModeStarted, EventEstablished}},
+		{"v5r4_llc_endmod.txt", []Event{EventModeStarted, EventEstablished, EventModeReset, EventModeStarted, EventEstablished}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trace, steps := sessionTrace(t, tc.name)
+			var events []Event
+			now := trace[0].at
+			c, err := NewSessionController(Config{ControllerLU: "SNUSNU.SVC", ManagementLUs: []string{"SNUSNU.PRINTER"}, HostLU: "SOLNET.S1054504",
+				Spool: &testSpool{}, Rand: bytes.NewReader(randomFrom(t, steps)), Now: func() time.Time { return now }, Logf: func(string, ...any) {},
+				OnEvent: func(e Event) { events = append(events, e) }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range trace {
+				now = s.at
+				if _, err := c.Receive(s.in.Session, s.in.Unit.clone()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if fmt.Sprint(events) != fmt.Sprint(tc.want) {
+				t.Fatalf("events %v, want %v", events, tc.want)
+			}
+		})
+	}
+}
