@@ -1,6 +1,6 @@
 name: Release
-# Push a vX.Y.Z tag to publish static Linux binaries of the router and the
-# concentrator from that commit. See docs/releasing.md.
+# Push a vX.Y.Z tag to publish static Linux binaries of sna_router from that
+# commit. See docs/releasing.md.
 on:
   push:
     tags: ['v*']
@@ -53,15 +53,8 @@ jobs:
         include:
           - { component: snusnu-router, platform: linux-amd64 }
           - { component: snusnu-router, platform: linux-arm64 }
-          - { component: snusnu-concentrator, platform: linux-amd64 }
-          - { component: snusnu-concentrator, platform: linux-arm64 }
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
-        if: matrix.component == 'snusnu-concentrator'
-        with:
-          go-version-file: concentrator/go.mod
-          cache: false
       - name: Install clang and LLVM for aarch64 cross-compilation
         if: matrix.component == 'snusnu-router' && matrix.platform == 'linux-arm64'
         run: |
@@ -100,4 +93,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "snusnu $TAG" --generate-notes
+        run: gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "sna_router $TAG" --generate-notes

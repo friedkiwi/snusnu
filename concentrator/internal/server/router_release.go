@@ -7,20 +7,17 @@ import (
 )
 
 // DefaultReleaseBaseURL is the repository whose GitHub Releases host the
-// router and concentrator binaries. SNUSNU_RELEASE_BASE_URL overrides it for
+// sna_router binaries. SNUSNU_RELEASE_BASE_URL overrides it for
 // forks and mirrors that keep GitHub's /releases/download/<tag>/<asset> layout.
 const DefaultReleaseBaseURL = "https://github.com/friedkiwi/snusnu"
 
 // releaseChecksumAsset is the sha256sum(1) manifest attached to every release.
 const releaseChecksumAsset = "SHA256SUMS"
 
-// Release components and platforms. .github/workflows/release.yml builds the
+// Release component and platforms. .github/workflows/release.yml builds the
 // same set and names the archives with the same pattern; a test parses the
 // workflow so the two cannot drift.
-const (
-	routerReleaseComponent       = "snusnu-router"
-	concentratorReleaseComponent = "snusnu-concentrator"
-)
+const routerReleaseComponent = "snusnu-router"
 
 type releasePlatform struct {
 	ID    string // asset name suffix, <os>-<arch>
@@ -32,8 +29,7 @@ var releasePlatforms = []releasePlatform{
 	{ID: "linux-arm64", Label: "Linux ARM64 (aarch64)"},
 }
 
-// releaseTag is the repository tag for a version: one vX.Y.Z tag covers the
-// router and the concentrator built from the same commit.
+// releaseTag is the repository tag for an sna_router version.
 func releaseTag(version string) string { return "v" + version }
 
 // releaseAssetName is the deterministic archive name for one component,

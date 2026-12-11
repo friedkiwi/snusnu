@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build one release archive into OUTDIR:
 #   scripts/release-build.sh COMPONENT PLATFORM TAG OUTDIR
-# COMPONENT is snusnu-router or snusnu-concentrator, PLATFORM is linux-amd64 or
+# COMPONENT is snusnu-router, PLATFORM is linux-amd64 or
 # linux-arm64 and TAG is the release tag (vX.Y.Z). .github/workflows/release.yml
 # runs this once per matrix entry; it also works locally for a dry run.
 # The archive name below is mirrored by the concentrator's download links
@@ -21,8 +21,8 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 asset="${component}-${tag}-${platform}.tar.gz"
 
 case "$platform" in
-  linux-amd64) goarch=amd64 rust_target=x86_64-unknown-linux-musl ;;
-  linux-arm64) goarch=arm64 rust_target=aarch64-unknown-linux-musl ;;
+  linux-amd64) rust_target=x86_64-unknown-linux-musl ;;
+  linux-arm64) rust_target=aarch64-unknown-linux-musl ;;
   *) echo "unsupported platform: $platform" >&2; exit 2 ;;
 esac
 
@@ -49,12 +49,6 @@ case "$component" in
     CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --release --locked --target "$rust_target" -p snusnu-router
     cp "${CARGO_TARGET_DIR:-target}/$rust_target/release/snusnu-router" "$stage/snusnu-router"
     binary=snusnu-router
-    ;;
-  snusnu-concentrator)
-    cd "$repo_root/concentrator"
-    # modernc.org/sqlite and pgx are pure Go, so the binary is fully static.
-    CGO_ENABLED=0 GOOS=linux GOARCH=$goarch go build -trimpath -ldflags="-s -w -buildid=" -o "$stage/snusnu-concentrator" ./cmd/snusnu-concentrator
-    binary=snusnu-concentrator
     ;;
   *) echo "unknown component: $component" >&2; exit 2 ;;
 esac

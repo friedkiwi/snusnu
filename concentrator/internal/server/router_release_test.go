@@ -21,8 +21,8 @@ func TestReleaseURLs(t *testing.T) {
 	if !slices.Equal(links.Downloads, want) {
 		t.Fatalf("downloads: %+v", links.Downloads)
 	}
-	mirror := componentReleaseLinks("https://mirror.example/snusnu/", concentratorReleaseComponent, "0.4.0")
-	if mirror.Page != "https://mirror.example/snusnu/releases/tag/v0.4.0" || mirror.Downloads[1].URL != "https://mirror.example/snusnu/releases/download/v0.4.0/snusnu-concentrator-v0.4.0-linux-arm64.tar.gz" {
+	mirror := componentReleaseLinks("https://mirror.example/snusnu/", routerReleaseComponent, "0.4.0")
+	if mirror.Page != "https://mirror.example/snusnu/releases/tag/v0.4.0" || mirror.Downloads[1].URL != "https://mirror.example/snusnu/releases/download/v0.4.0/snusnu-router-v0.4.0-linux-arm64.tar.gz" {
 		t.Fatalf("mirror links: %+v", mirror)
 	}
 }
@@ -77,7 +77,7 @@ func TestReleaseWorkflowMatchesDownloadLinks(t *testing.T) {
 	for _, p := range releasePlatforms {
 		platforms = append(platforms, p.ID)
 	}
-	for _, component := range []string{routerReleaseComponent, concentratorReleaseComponent} {
+	for _, component := range []string{routerReleaseComponent} {
 		if !slices.Equal(built[component], platforms) {
 			t.Fatalf("workflow builds %s for %v, Go links %v", component, built[component], platforms)
 		}
@@ -88,7 +88,7 @@ func TestReleaseWorkflowMatchesDownloadLinks(t *testing.T) {
 			}
 		}
 	}
-	if len(built) != 2 {
+	if len(built) != 1 {
 		t.Fatalf("unexpected workflow components: %v", built)
 	}
 }
