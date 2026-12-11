@@ -32,13 +32,12 @@ func (s *Store) ListRouters(ctx context.Context, ownerID string) ([]Router, erro
 	var items []Router
 	for rows.Next() {
 		var r Router
-		var paused, connected, llcFacing int
-		if err = rows.Scan(&r.ID, &r.OwnerID, &r.DisplayName, &paused, &r.CreatedAt, &r.LastSeenAt, &r.LastIP, &llcFacing, &connected); err != nil {
+		var paused, connected int
+		if err = rows.Scan(&r.ID, &r.OwnerID, &r.DisplayName, &paused, &r.CreatedAt, &r.LastSeenAt, &r.LastIP, &connected); err != nil {
 			return nil, err
 		}
 		r.Paused = paused != 0
 		r.Connected = connected != 0
-		r.LLCFacing = llcFacing != 0
 		items = append(items, r)
 	}
 	return items, rows.Err()

@@ -62,6 +62,10 @@ func TestUpgradeFromVersion14WithData(t *testing.T) {
 	old.DB.Close()
 
 	s := reopenTestStore(t, driver, dsn)
+	// Version 18 drops the LLC-facing flag; the router row itself survives.
+	if err := s.Row(ctx, "SELECT llc_facing FROM routers WHERE id=?", routerID).Scan(new(int)); err == nil {
+		t.Fatal("routers.llc_facing survived the upgrade")
+	}
 	for _, table := range []string{"directory", "connections"} {
 		var n int
 		if err := s.Row(ctx, "SELECT COUNT(*) FROM "+table).Scan(&n); err == nil {
@@ -109,7 +113,7 @@ func TestUpgradeFromVersion14WithData(t *testing.T) {
 		t.Fatalf("session after upgrade: %+v %v", session, err)
 	}
 	router, err := s.RouterByToken(ctx, "router-token")
-	if err != nil || router.ID != routerID || !router.LLCFacing || router.Paused {
+	if err != nil || router.ID != routerID || router.Paused {
 		t.Fatalf("router after upgrade: %+v %v", router, err)
 	}
 	if logs, err := s.SearchRouterLogs(ctx, routerID, `c:\sna`); err != nil || len(logs) != 1 {

@@ -56,9 +56,9 @@ id = "upstream"
 	b.WriteString(`
 # Without [[route]] entries the router routes automatically: it discovers the
 # node when it dials out, and publishes its verified CP and LUs to the
-# concentrator. For the IBM i to reach the concentrator over LLC, enable
-# "Local LLC-facing router" on this gateway's page, then point the IBM i's
-# remote controller at the adapter address the concentrator shows there.
+# concentrator. For the IBM i to reach the concentrator over LLC, point the
+# IBM i's remote controller at the adapter address shown in the global
+# directory or on this gateway's page.
 `)
 	return b.String()
 }

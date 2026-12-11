@@ -156,9 +156,6 @@ func TestBindingSnapshotsSplitAndRelevant(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
 	attacker, offline, victim := hardenUser(t, a, "ATTACK"), hardenUser(t, a, "OFFLINE"), hardenUser(t, a, "VICTIM")
-	if err := a.DB.SetRouterLLCFacing(ctx, victim.router, true); err != nil {
-		t.Fatal(err)
-	}
 	const n = 3000
 	for i := 0; i < n; i++ {
 		if _, err := a.DB.Exec(ctx, "INSERT INTO managed_cp_addresses(id,owner_id,netid,cp_name,mac_suffix,enabled,created_at) VALUES(?,?,?,?,?,1,?)", store.RandomUUID(), attacker.owner, "ATTACK", fmt.Sprintf("C%06d", i), i+1, store.Now()); err != nil {
@@ -183,7 +180,7 @@ func TestBindingSnapshotsSplitAndRelevant(t *testing.T) {
 	for {
 		_, payload, err := cv.ReadMessage()
 		if err != nil {
-			t.Fatalf("victim LLC router: %v after %d parts", err, len(parts))
+			t.Fatalf("victim router: %v after %d parts", err, len(parts))
 		}
 		if len(payload) > maxWSMessage {
 			t.Fatalf("message of %d bytes", len(payload))
@@ -311,11 +308,7 @@ func TestPublishReloadsPolicyOnlyForNewCP(t *testing.T) {
 // bindings.
 func TestBindingsHonourBlockDenials(t *testing.T) {
 	a := testApp(t)
-	ctx := context.Background()
 	origin, recipient := hardenUser(t, a, "SOLNET"), hardenUser(t, a, "LLCNET")
-	if err := a.DB.SetRouterLLCFacing(ctx, recipient.router, true); err != nil {
-		t.Fatal(err)
-	}
 	url := hardenServer(t, a)
 	llc, _ := connectTestRouter(t, url, recipient.token)
 	co, wo := connectTestRouter(t, url, origin.token)

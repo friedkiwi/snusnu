@@ -195,7 +195,6 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /routers/{id}/pause", a.full(a.routerPause))
 	m.HandleFunc("POST /routers/{id}/rotate", a.full(a.routerRotate))
 	m.HandleFunc("POST /routers/{id}/delete", a.full(a.routerDelete))
-	m.HandleFunc("POST /routers/{id}/llc-facing", a.full(a.routerLLCFacing))
 	m.HandleFunc("GET /llc-macs", http.NotFound)
 	m.HandleFunc("POST /llc-macs", http.NotFound)
 	m.HandleFunc("POST /llc-macs/{id}/enabled", http.NotFound)

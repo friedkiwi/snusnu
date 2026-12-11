@@ -468,7 +468,7 @@ func (h *routerHub) policyCloseCode(c *routerSession) int {
 	if _, ok := value.credentials[store.Hash(c.token)]; !ok {
 		return closeAuthRevoked
 	}
-	// Epoch ended or LLC-facing setting changed: reconnecting fixes it.
+	// Epoch ended: reconnecting fixes it.
 	return closeStaleEpoch
 }
 
@@ -763,9 +763,7 @@ func (h *routerHub) reconcileOrigin(c *routerSession) {
 	for _, recipient := range h.sessions() {
 		if recipient != c {
 			h.reconcilePairLocked(recipient, c.router.ID, origin)
-			if recipient.routerSnapshot().LLCFacing {
-				h.refreshBindings(recipient, origins, h.policy.Load())
-			}
+			h.refreshBindings(recipient, origins, h.policy.Load())
 		}
 	}
 	h.invalidateCircuitsLocked(c, "")
@@ -786,14 +784,10 @@ func (h *routerHub) reconcileConnect(c *routerSession) {
 	for _, recipient := range h.sessions() {
 		if recipient != c {
 			h.reconcilePairLocked(recipient, c.router.ID, publishedRoutes{})
-			if recipient.routerSnapshot().LLCFacing {
-				h.refreshBindings(recipient, origins, h.policy.Load())
-			}
+			h.refreshBindings(recipient, origins, h.policy.Load())
 		}
 	}
-	if c.routerSnapshot().LLCFacing {
-		h.refreshBindings(c, origins, h.policy.Load())
-	}
+	h.refreshBindings(c, origins, h.policy.Load())
 }
 
 func (h *routerHub) reconcileDisconnect(c *routerSession) {
@@ -803,9 +797,7 @@ func (h *routerHub) reconcileDisconnect(c *routerSession) {
 	origins := h.publishedLocked()
 	for _, recipient := range h.sessions() {
 		h.reconcilePairLocked(recipient, c.router.ID, publishedRoutes{})
-		if recipient.routerSnapshot().LLCFacing {
-			h.refreshBindings(recipient, origins, h.policy.Load())
-		}
+		h.refreshBindings(recipient, origins, h.policy.Load())
 	}
 }
 
@@ -829,9 +821,7 @@ func (h *routerHub) reconcileOwnerPair(ownerA, ownerB string) {
 				h.reconcilePairLocked(recipient, origin.router.ID, origins[origin.router.ID])
 			}
 		}
-		if recipient.routerSnapshot().LLCFacing {
-			h.refreshBindings(recipient, origins, policy)
-		}
+		h.refreshBindings(recipient, origins, policy)
 	}
 	h.circuits.Range(func(key, value any) bool {
 		id, circuit := key.(string), value.(*wsCircuit)
@@ -902,7 +892,6 @@ func (h *routerHub) refreshLocked() {
 		for id, version := range recipient.sent {
 			sent[id] = version
 		}
-		llcFacing := recipient.router.LLCFacing
 		recipient.mu.Unlock()
 		for id, version := range sent {
 			origin, exists := origins[id]
@@ -917,9 +906,7 @@ func (h *routerHub) refreshLocked() {
 				recipient.mu.Unlock()
 			}
 		}
-		if llcFacing {
-			h.refreshBindings(recipient, origins, h.policy.Load())
-		}
+		h.refreshBindings(recipient, origins, h.policy.Load())
 	}
 	h.circuits.Range(func(key, value any) bool {
 		id, circuit := key.(string), value.(*wsCircuit)
@@ -932,7 +919,7 @@ func (h *routerHub) refreshLocked() {
 	})
 }
 
-// refreshBindings sends an LLC-facing recipient the managed CP bindings it
+// refreshBindings sends an authorized recipient the managed CP bindings it
 // can use: those of other owners that currently have a live route origin the
 // recipient may reach, and the concentrator's own SNUSNU.SVC. A snapshot
 // larger than one message is split into ordered parts; the last part has

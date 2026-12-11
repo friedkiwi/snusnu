@@ -54,6 +54,22 @@ func readTestEnvelope(t *testing.T, conn *websocket.Conn) *wire.WsEnvelope {
 	}
 	return &envelope
 }
+
+// expectTestClose reports whether the server closes conn within a second.
+// Managed CP binding snapshots, which every router receives, are skipped.
+func expectTestClose(conn *websocket.Conn) bool {
+	conn.SetReadDeadline(time.Now().Add(time.Second))
+	for {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			return true
+		}
+		var envelope wire.WsEnvelope
+		if proto.Unmarshal(payload, &envelope) != nil || envelope.GetManagedCpBindings() == nil {
+			return false
+		}
+	}
+}
 func sendTestEnvelope(t *testing.T, conn *websocket.Conn, body any) {
 	t.Helper()
 	envelope := &wire.WsEnvelope{}
@@ -259,7 +275,8 @@ func TestRouterWebSocketManagedBindingsAndRevocation(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
 	owner, recipientOwner := store.RandomUUID(), store.RandomUUID()
-	for _, x := range []struct{ id, email, netid string }{{owner, "cp-owner@example.com", "SOLNET"}, {recipientOwner, "llc-owner@example.com", "LLCNET"}} {
+	observerOwner := store.RandomUUID()
+	for _, x := range []struct{ id, email, netid string }{{owner, "cp-owner@example.com", "SOLNET"}, {recipientOwner, "llc-owner@example.com", "LLCNET"}, {observerOwner, "observer@example.com", "OBSNET"}} {
 		if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", x.id, x.email, "unused", store.Now(), x.netid); err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +289,8 @@ func TestRouterWebSocketManagedBindingsAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.DB.SetRouterLLCFacing(ctx, recipient.ID, true); err != nil {
+	_, observerToken, err := a.DB.CreateRouter(ctx, observerOwner, "Observer")
+	if err != nil {
 		t.Fatal(err)
 	}
 	cp, err := a.DB.AllocateManagedCP(ctx, owner, "SOLNET", "SNAB")
@@ -300,6 +318,13 @@ func TestRouterWebSocketManagedBindingsAndRevocation(t *testing.T) {
 	if string(entry.AddressId) != string(uuidBytes(cp.ID)) || string(entry.VirtualMac) != string(mac[:]) || len(entry.Candidates) != 1 || string(entry.Candidates[0].RouterId) != string(uuidBytes(origin.ID)) {
 		t.Fatalf("incorrect binding %+v", entry)
 	}
+	// Every authorized router receives the bindings, not only those with LLC
+	// ports; a router without LLC ports ignores them.
+	observer, _ := connectTestRouter(t, url, observerToken)
+	readUntil(t, observer, "observer binding", func(e *wire.WsEnvelope) bool {
+		b := e.GetManagedCpBindings()
+		return b != nil && b.Complete && len(b.Bindings) == 1 && string(b.Bindings[0].AddressId) == string(uuidBytes(cp.ID))
+	})
 	if err := a.setBlock(ctx, recipientOwner, owner, true); err != nil {
 		t.Fatal(err)
 	}
@@ -314,8 +339,7 @@ func TestRouterWebSocketManagedBindingsAndRevocation(t *testing.T) {
 	if err := a.hub.refreshPolicyAndRoutes(ctx); err != nil {
 		t.Fatal(err)
 	}
-	llc.SetReadDeadline(time.Now().Add(time.Second))
-	if _, _, err := llc.ReadMessage(); err == nil {
+	if !expectTestClose(llc) {
 		t.Fatal("revoked router socket remained open")
 	}
 	if _, err := a.DB.RouterByToken(ctx, recipientToken); err == nil {
@@ -344,8 +368,7 @@ func TestRouterWebSocketRejectsRetargetWithoutGeneration(t *testing.T) {
 	}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: makeSnapshot(1, "SNAA")})
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: makeSnapshot(2, "SNAB")})
-	conn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, _, err := conn.ReadMessage(); err == nil {
+	if !expectTestClose(conn) {
 		t.Fatal("retargeted route accepted without new generation")
 	}
 }
@@ -369,8 +392,7 @@ func TestRouterWebSocketRejectsUnownedNETID(t *testing.T) {
 		t.Fatalf("welcome NETID: %q", welcome.AllowedNetid)
 	}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "OTHER", Name: "SNAA"}}}}}})
-	conn.SetReadDeadline(time.Now().Add(time.Second))
-	if _, _, err := conn.ReadMessage(); err == nil {
+	if !expectTestClose(conn) {
 		t.Fatal("unowned NETID publication kept connection open")
 	}
 	var count int

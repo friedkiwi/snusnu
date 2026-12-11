@@ -15,7 +15,7 @@ but has not been verified against IBM i yet.
 
 - The concentrator advertises the CP `SNUSNU.SVC` and, under it, the LU
   `SNUSNU.SVC` (the 5494 controller) and `SNUSNU.PRINTER` (an alias).
-- Over LLC, your router is LLC-facing on the IBM i LAN and presents a managed
+- Over LLC, your router faces the IBM i LAN and presents a managed
   virtual MAC for `SNUSNU.SVC` (see [managed virtual MACs](virtual-llc-mac.md)).
   The IBM i APPC controller dials that MAC.
 - Over AnyNet, the router listens on TCP/UDP port 397 and relays each of

@@ -13,7 +13,7 @@ import (
 
 type liveRouterPolicy struct {
 	ownerID, netID, displayName, epoch string
-	paused, llcFacing                  bool
+	paused                             bool
 	credentials                        map[string]struct{}
 }
 
@@ -64,7 +64,7 @@ func (h *routerHub) loadPolicy(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, h.a.DB.Q(`SELECT r.id,r.owner_id,r.display_name,r.paused,r.llc_facing,u.netid,COALESCE(e.epoch,'')
+	rows, err := tx.QueryContext(ctx, h.a.DB.Q(`SELECT r.id,r.owner_id,r.display_name,r.paused,u.netid,COALESCE(e.epoch,'')
 		FROM routers r JOIN users u ON u.id=r.owner_id LEFT JOIN router_epochs e ON e.router_id=r.id`))
 	if err != nil {
 		return false, err
@@ -72,12 +72,12 @@ func (h *routerHub) loadPolicy(ctx context.Context) (bool, error) {
 	for rows.Next() {
 		var id string
 		var value liveRouterPolicy
-		var paused, llcFacing int
-		if err = rows.Scan(&id, &value.ownerID, &value.displayName, &paused, &llcFacing, &value.netID, &value.epoch); err != nil {
+		var paused int
+		if err = rows.Scan(&id, &value.ownerID, &value.displayName, &paused, &value.netID, &value.epoch); err != nil {
 			rows.Close()
 			return false, err
 		}
-		value.paused, value.llcFacing = paused != 0, llcFacing != 0
+		value.paused = paused != 0
 		value.credentials = make(map[string]struct{})
 		next.routers[id] = value
 	}
@@ -157,7 +157,7 @@ func policySnapshotsEqual(a, b *routerPolicySnapshot) bool {
 	}
 	for id, left := range a.routers {
 		right, ok := b.routers[id]
-		if !ok || left.ownerID != right.ownerID || left.netID != right.netID || left.displayName != right.displayName || left.epoch != right.epoch || left.paused != right.paused || left.llcFacing != right.llcFacing || len(left.credentials) != len(right.credentials) {
+		if !ok || left.ownerID != right.ownerID || left.netID != right.netID || left.displayName != right.displayName || left.epoch != right.epoch || left.paused != right.paused || len(left.credentials) != len(right.credentials) {
 			return false
 		}
 		for hash := range left.credentials {
@@ -191,7 +191,7 @@ func (h *routerHub) current(c *routerSession) bool {
 		return false
 	}
 	c.mu.Lock()
-	routerID, ownerID, displayName, wasLLCFacing := c.router.ID, c.router.OwnerID, c.router.DisplayName, c.router.LLCFacing
+	routerID, ownerID, displayName := c.router.ID, c.router.OwnerID, c.router.DisplayName
 	c.mu.Unlock()
 	value, ok := policy.routers[routerID]
 	if !ok || value.paused || value.ownerID != ownerID || value.netID != c.allowedNetID || value.epoch != c.epoch {
@@ -200,18 +200,12 @@ func (h *routerHub) current(c *routerSession) bool {
 	if _, ok = value.credentials[store.Hash(c.token)]; !ok {
 		return false
 	}
-	if wasLLCFacing && !value.llcFacing {
-		return false
-	}
 	if value.displayName != displayName {
 		c.mu.Lock()
 		c.router.DisplayName = value.displayName
 		c.mu.Unlock()
 		h.send(c, &wire.WsEnvelope{Body: &wire.WsEnvelope_IdentityUpdate{IdentityUpdate: &wire.RouterIdentityUpdate{DisplayName: value.displayName}}}, "", 0)
 	}
-	c.mu.Lock()
-	c.router.LLCFacing = value.llcFacing
-	c.mu.Unlock()
 	return true
 }
 

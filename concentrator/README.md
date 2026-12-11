@@ -262,7 +262,7 @@ The global directory and `/api/v1/directory` list live exports, including `SNUSN
 
 The concentrator automatically allocates managed virtual addresses from `02:53:4E:00:00:01` through `02:53:4E:FF:FF:FE` when user CPs are advertised. `02:53:4E:FF:FF:FF` belongs to `SNUSNU.SVC`. Users cannot select or retire these addresses. The global directory shows the assigned MAC and SAP for CPs and hosted LUs; administrators have a read-only allocation view. Assignments survive route withdrawal and disconnect. The `02:53:4E` prefix validates an address format, not the identity of a router.
 
-The router detail page has an explicit **LLC-facing** setting. The WebSocket service sends versioned, server-stamped binding snapshots to active, authorized LLC-facing recipients only; the snapshots omit blocked peers and withdrawn routes. Rust-published route snapshots remain MAC-free. The two-V4R4 WebSocket test used configured MACs independently of this address book.
+The WebSocket service sends versioned, server-stamped binding snapshots to every active, authorized router; the snapshots omit blocked peers and withdrawn routes. A router uses them only for the LLC endpoints it configures, so a router without LLC ports ignores them. Rust-published route snapshots remain MAC-free. The two-V4R4 WebSocket test used configured MACs independently of this address book.
 
 Router detail pages and the Flows page search the most recent 100 diagnostic entries by event, node, summary or source IP. The WebSocket relay records bounded event summaries, timestamps, direction, peer identity and source IP; records expire after 30 days. Local LLC packet decoding remains with Rust. Live route snapshots are validated and replaced atomically by epoch and revision.
 

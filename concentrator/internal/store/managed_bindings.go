@@ -5,7 +5,7 @@ import (
 	"errors"
 )
 
-var ErrBindingRecipient = errors.New("router is not an active LLC-facing binding recipient")
+var ErrBindingRecipient = errors.New("router is not an active binding recipient")
 
 type ManagedRouteReference struct {
 	RouterID, Epoch     string
@@ -24,7 +24,7 @@ type ManagedBindingSnapshot struct {
 }
 
 // BuildManagedBindingSnapshot is the server-stamped downstream projection for
-// one authenticated LLC-facing recipient. The future WebSocket publisher
+// one authenticated recipient. The future WebSocket publisher
 // serializes it as ManagedCpBindingSnapshot and owns revision sequencing.
 func (s *Store) BuildManagedBindingSnapshot(ctx context.Context, recipientID, recipientEpoch string, revision uint64) (ManagedBindingSnapshot, error) {
 	result := ManagedBindingSnapshot{SchemaVersion: 1, RecipientEpoch: recipientEpoch, Revision: revision}
@@ -35,7 +35,7 @@ func (s *Store) BuildManagedBindingSnapshot(ctx context.Context, recipientID, re
 	if err != nil {
 		return result, err
 	}
-	if recipient.Paused || !recipient.Connected || !recipient.LLCFacing {
+	if recipient.Paused || !recipient.Connected {
 		return result, ErrBindingRecipient
 	}
 	var currentEpoch string

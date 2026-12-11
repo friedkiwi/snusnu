@@ -114,7 +114,8 @@ func TestManagedBindingAuthorizationAndPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.SetRouterLLCFacing(ctx, recipient.ID, true); err != nil {
+	offline, _, err := s.CreateRouter(ctx, recipientOwner, "Offline edge")
+	if err != nil {
 		t.Fatal(err)
 	}
 	originEpoch, err := s.BeginRouterEpoch(ctx, origin.ID, "192.0.2.10")
@@ -147,8 +148,12 @@ func TestManagedBindingAuthorizationAndPublication(t *testing.T) {
 	if b.AddressID != cp.ID || b.MAC != cp.MACBytes() || b.CPName != "SNAB" || len(b.Candidates) != 1 || b.Candidates[0].RouterID != origin.ID {
 		t.Fatalf("incorrect server-stamped binding: %+v", b)
 	}
-	if _, err = s.BuildManagedBindingSnapshot(ctx, ipOnly.ID, ipEpoch, 1); !errors.Is(err, ErrBindingRecipient) {
-		t.Fatalf("IP-only recipient accepted: %v", err)
+	// Every connected router receives bindings; one without LLC ports ignores them.
+	if other, err := s.BuildManagedBindingSnapshot(ctx, ipOnly.ID, ipEpoch, 1); err != nil || len(other.Bindings) != 1 || other.Bindings[0].AddressID != cp.ID {
+		t.Fatalf("second connected recipient: %+v %v", other, err)
+	}
+	if _, err = s.BuildManagedBindingSnapshot(ctx, offline.ID, ipEpoch, 1); !errors.Is(err, ErrBindingRecipient) {
+		t.Fatalf("offline recipient accepted: %v", err)
 	}
 	if err = s.SetBlock(ctx, recipientOwner, owner, true); err != nil {
 		t.Fatal(err)
