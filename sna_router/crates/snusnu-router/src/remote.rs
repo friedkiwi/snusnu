@@ -11,6 +11,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tracing::{debug, info, warn};
@@ -749,15 +750,32 @@ impl WsRoutePort {
         self.inbound_open.take()
     }
 
+    #[cfg(test)]
     pub(crate) fn connect(config: Config) -> io::Result<Self> {
-        Ok(Self::connect_many_with_mode(vec![config], vec![], false, None, false)?.remove(0))
+        Ok(ConnectPlan::new(vec![config], vec![], false, None, false)?
+            .connect()?
+            .remove(0))
     }
 
+    /// Start [`WsRoutePort::connect`] on a worker thread.
+    pub(crate) fn start(config: Config) -> io::Result<PendingWsPorts> {
+        ConnectPlan::new(vec![config], vec![], false, None, false).map(ConnectPlan::start)
+    }
+
+    #[cfg(test)]
     pub(crate) fn connect_many(
         configs: Vec<Config>,
         logical_units: Vec<wire::LuReachability>,
     ) -> io::Result<Vec<Self>> {
-        Self::connect_many_with_mode(configs, logical_units, true, None, false)
+        ConnectPlan::new(configs, logical_units, true, None, false)?.connect()
+    }
+
+    /// Start [`WsRoutePort::connect_many`] on a worker thread.
+    pub(crate) fn start_many(
+        configs: Vec<Config>,
+        logical_units: Vec<wire::LuReachability>,
+    ) -> io::Result<PendingWsPorts> {
+        ConnectPlan::new(configs, logical_units, true, None, false).map(ConnectPlan::start)
     }
 
     /// One virtual native gateway circuit. The source LU must be a locally
@@ -767,14 +785,32 @@ impl WsRoutePort {
         logical_units: Vec<wire::LuReachability>,
         source_lu: wire::SnaName,
     ) -> io::Result<Self> {
-        Ok(Self::connect_many_with_mode(
+        Ok(Self::gateway_v2_plan(config, logical_units, source_lu)?
+            .connect()?
+            .remove(0))
+    }
+
+    /// Start [`WsRoutePort::connect_gateway_v2`] on a worker thread.
+    pub(crate) fn start_gateway_v2(
+        config: Config,
+        logical_units: Vec<wire::LuReachability>,
+        source_lu: wire::SnaName,
+    ) -> io::Result<PendingWsPorts> {
+        Self::gateway_v2_plan(config, logical_units, source_lu).map(ConnectPlan::start)
+    }
+
+    fn gateway_v2_plan(
+        config: Config,
+        logical_units: Vec<wire::LuReachability>,
+        source_lu: wire::SnaName,
+    ) -> io::Result<ConnectPlan> {
+        ConnectPlan::new(
             vec![config],
             logical_units,
             false,
             Some(vec![Some(source_lu)]),
             false,
-        )?
-        .remove(0))
+        )
     }
 
     /// Publish one hosted LU while opening separate v2 circuits to several
@@ -820,17 +856,27 @@ impl WsRoutePort {
             ));
         }
         let source_lus = vec![Some(source_lu); configs.len()];
-        Self::connect_many_with_mode(configs, logical_units, false, Some(source_lus), true)
+        ConnectPlan::new(configs, logical_units, false, Some(source_lus), true)?.connect()
     }
 
     /// A single hosted LU with separate circuit and credit owners for each
     /// initiation direction. Both ports share the WebSocket and publication;
-    /// only the second port can accept an authenticated IncomingOpen.
-    pub(crate) fn connect_gateway_duplex_v2(
+    /// only the second port can accept an authenticated IncomingOpen. The
+    /// attempt runs on a worker thread; split its ports with
+    /// [`WsRoutePort::duplex_ports`].
+    pub(crate) fn start_gateway_duplex_v2(
         config: Config,
         logical_units: Vec<wire::LuReachability>,
         source_lu: wire::SnaName,
-    ) -> io::Result<(Self, Self)> {
+    ) -> io::Result<PendingWsPorts> {
+        Self::duplex_plan(config, logical_units, source_lu).map(ConnectPlan::start)
+    }
+
+    fn duplex_plan(
+        config: Config,
+        logical_units: Vec<wire::LuReachability>,
+        source_lu: wire::SnaName,
+    ) -> io::Result<ConnectPlan> {
         if config.target_lu.is_none()
             || logical_units.len() != 1
             || logical_units[0].lu.as_ref() != Some(&source_lu)
@@ -841,19 +887,27 @@ impl WsRoutePort {
                 "duplex gateway requires one hosted LU and a target LU",
             ));
         }
-        let ports = Self::connect_many_with_mode(
+        ConnectPlan::new(
             vec![config.clone(), config],
             logical_units,
             false,
             Some(vec![Some(source_lu.clone()), Some(source_lu)]),
             true,
-        )?;
+        )
+    }
+
+    /// Split the two ports of a duplex gateway connection and reserve the
+    /// second one for concentrator-initiated circuits.
+    pub(crate) fn duplex_ports(ports: Vec<Self>) -> io::Result<(Self, Self)> {
+        if ports.len() != 2 {
+            return Err(protocol("duplex gateway requires two ports"));
+        }
         ports[0]
             .shared
             .borrow_mut()
             .gateway_inbound
             .as_mut()
-            .expect("shared gateway created")
+            .ok_or_else(|| protocol("duplex gateway has no shared inbound state"))?
             .inbound_owner = Some(1);
         let mut ports = ports.into_iter();
         Ok((ports.next().unwrap(), ports.next().unwrap()))
@@ -861,21 +915,68 @@ impl WsRoutePort {
 
     /// LLC-facing v2 ports may receive source-LU authenticated opens while
     /// still requiring the managed CP address binding on their local link.
-    pub(crate) fn connect_many_v2(
+    /// The attempt runs on a worker thread.
+    pub(crate) fn start_many_v2(
         configs: Vec<Config>,
         logical_units: Vec<wire::LuReachability>,
         source_lus: Vec<Option<wire::SnaName>>,
-    ) -> io::Result<Vec<Self>> {
-        Self::connect_many_with_mode(configs, logical_units, true, Some(source_lus), false)
+    ) -> io::Result<PendingWsPorts> {
+        ConnectPlan::new(configs, logical_units, true, Some(source_lus), false)
+            .map(ConnectPlan::start)
+    }
+}
+
+/// A concentrator connection attempt running on its own thread, so the
+/// owning loop keeps servicing its local links and honours STOP. The
+/// arguments were validated when the attempt started.
+pub(crate) struct PendingWsPorts {
+    plan: Option<ConnectPlan>,
+    connect: transport_ws::PendingConnect,
+}
+
+impl PendingWsPorts {
+    /// `None` while the attempt is still running. A completed attempt
+    /// publishes the local routes and returns the ports.
+    pub(crate) fn try_take(&mut self) -> Option<io::Result<Vec<WsRoutePort>>> {
+        let result = self.connect.try_take()?;
+        let plan = self.plan.take()?;
+        Some(plan.finish(result))
     }
 
-    fn connect_many_with_mode(
+    /// Wait for the attempt; `Ok(None)` once `stop` is set. The worker
+    /// thread is abandoned and ends at its own handshake deadline.
+    pub(crate) fn wait(mut self, stop: &AtomicBool) -> io::Result<Option<Vec<WsRoutePort>>> {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if let Some(result) = self.try_take() {
+                return result.map(Some);
+            }
+            std::thread::sleep(CONNECT_POLL);
+        }
+    }
+}
+
+const CONNECT_POLL: Duration = Duration::from_millis(10);
+
+/// Validated arguments of one concentrator connection.
+struct ConnectPlan {
+    configs: Vec<Config>,
+    logical_units: Vec<wire::LuReachability>,
+    require_managed_binding: bool,
+    source_lus: Option<Vec<Option<wire::SnaName>>>,
+    shared_local_cp: bool,
+}
+
+impl ConnectPlan {
+    fn new(
         configs: Vec<Config>,
         logical_units: Vec<wire::LuReachability>,
         require_managed_binding: bool,
         source_lus: Option<Vec<Option<wire::SnaName>>>,
         shared_local_cp: bool,
-    ) -> io::Result<Vec<Self>> {
+    ) -> io::Result<Self> {
         let primary = configs
             .first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no remote routes"))?;
@@ -907,22 +1008,54 @@ impl WsRoutePort {
                 ));
             }
         }
-        let (mut client, welcome) = if source_lus.is_some() {
-            WsClient::connect_v2_with_identity(
-                &primary.url,
-                &primary.bearer,
-                "sna_router",
-                env!("CARGO_PKG_VERSION"),
-            )
+        Ok(Self {
+            configs,
+            logical_units,
+            require_managed_binding,
+            source_lus,
+            shared_local_cp,
+        })
+    }
+
+    fn options(&self) -> transport_ws::ConnectOptions {
+        let options = if self.source_lus.is_some() {
+            transport_ws::ConnectOptions::v2()
         } else {
-            WsClient::connect_with_identity(
-                &primary.url,
-                &primary.bearer,
-                "sna_router",
-                env!("CARGO_PKG_VERSION"),
-            )
+            transport_ws::ConnectOptions::v1()
+        };
+        options.with_identity("sna_router", env!("CARGO_PKG_VERSION"))
+    }
+
+    fn connect(self) -> io::Result<Vec<WsRoutePort>> {
+        let primary = &self.configs[0];
+        let connected =
+            WsClient::connect_with_options(&primary.url, &primary.bearer, &self.options());
+        self.finish(connected)
+    }
+
+    fn start(self) -> PendingWsPorts {
+        let primary = &self.configs[0];
+        let connect =
+            transport_ws::PendingConnect::spawn(&primary.url, &primary.bearer, self.options());
+        PendingWsPorts {
+            plan: Some(self),
+            connect,
         }
-        .map_err(|error| {
+    }
+
+    fn finish(
+        self,
+        connected: Result<transport_ws::Connected, transport_ws::Error>,
+    ) -> io::Result<Vec<WsRoutePort>> {
+        let Self {
+            configs,
+            logical_units,
+            require_managed_binding,
+            source_lus,
+            shared_local_cp,
+        } = self;
+        let primary = &configs[0];
+        let (mut client, welcome) = connected.map_err(|error| {
             if let Some(status) = crate::status() {
                 status.set_concentrator(Some(ConcentratorStatus {
                     state: "disconnected".into(),
@@ -1010,15 +1143,14 @@ impl WsRoutePort {
                     .position(|config| config.local_cp == *cp)
                     .ok_or_else(|| protocol("exported CP has no remote port"))?,
                 Some(wire::route_export::Resource::LogicalUnit(lu)) => {
-                    let host = lu.hosting_cp.as_ref();
-                    match host {
-                        Some(host) => configs
-                            .iter()
-                            .position(|config| config.local_cp == *host)
-                            .ok_or_else(|| protocol("LU hosting CP has no remote port"))?,
-                        None if configs.len() == 1 => 0,
-                        None => return Err(protocol("LU hosting CP required with multiple ports")),
-                    }
+                    let host = lu
+                        .hosting_cp
+                        .as_ref()
+                        .ok_or_else(|| protocol("LU export missing hosting CP"))?;
+                    configs
+                        .iter()
+                        .position(|config| config.local_cp == *host)
+                        .ok_or_else(|| protocol("LU hosting CP has no remote port"))?
                 }
                 None => return Err(protocol("route export missing resource")),
             };
@@ -1086,7 +1218,7 @@ impl WsRoutePort {
             .into_iter()
             .zip(local_route_ids)
             .enumerate()
-            .map(|(index, (config, local_route_ids))| Self {
+            .map(|(index, (config, local_route_ids))| WsRoutePort {
                 shared: shared.clone(),
                 index,
                 welcome: welcome.clone(),
@@ -1119,7 +1251,9 @@ impl WsRoutePort {
             })
             .collect())
     }
+}
 
+impl WsRoutePort {
     fn send_body(&mut self, body: wire::ws_envelope::Body) -> io::Result<()> {
         self.shared
             .borrow_mut()
@@ -2132,6 +2266,39 @@ fn validate_name(name: &wire::SnaName) -> io::Result<()> {
     }
 }
 
+/// The only way the router builds an LU route export. The concentrator
+/// drops an LU export without its hosting CP, so the CP is a required
+/// argument: a caller that does not yet know it has nothing to export.
+pub(crate) fn lu_export(
+    lu: wire::SnaName,
+    hosting_cp: wire::SnaName,
+    supported_types: Vec<i32>,
+) -> wire::LuReachability {
+    wire::LuReachability {
+        lu: Some(lu),
+        hosting_cp: Some(hosting_cp),
+        supported_types,
+    }
+}
+
+/// Snapshot builders are the last check before an LU reaches the wire. An
+/// LU whose hosting CP is still unknown is withheld until a later snapshot
+/// carries it, and logged once per LU rather than on every publication.
+fn withhold_unhosted_lu(lu: &wire::SnaName) {
+    static WARNED: std::sync::Mutex<Option<HashSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned
+        .get_or_insert_with(HashSet::new)
+        .insert((lu.netid.clone(), lu.name.clone()))
+    {
+        warn!(local_lu = %format_cp(lu),
+            "local LU withheld from concentrator announcement until its hosting CP is known");
+    }
+}
+
 /// Build a complete local reachability snapshot. The primary CP keeps route
 /// ID 1 for the existing single-peer adapter. Additional CP and LU IDs are
 /// derived from their resource names, so inserting another export does not
@@ -2186,13 +2353,15 @@ pub(crate) fn local_route_snapshot(
         if name.netid != primary_cp.netid {
             return Err(protocol("local LU export outside assigned NETID"));
         }
-        if let Some(host) = &lu.hosting_cp {
-            validate_name(host)?;
-            if host.netid != primary_cp.netid
-                || !identities.contains(&(host.netid.clone(), host.name.clone(), false))
-            {
-                return Err(protocol("LU hosting CP is not an exported local CP"));
-            }
+        let Some(host) = &lu.hosting_cp else {
+            withhold_unhosted_lu(name);
+            continue;
+        };
+        validate_name(host)?;
+        if host.netid != primary_cp.netid
+            || !identities.contains(&(host.netid.clone(), host.name.clone(), false))
+        {
+            return Err(protocol("LU hosting CP is not an exported local CP"));
         }
         if !identities.insert((name.netid.clone(), name.name.clone(), true)) {
             return Err(protocol("duplicate local LU export"));
@@ -2280,14 +2449,16 @@ pub(crate) fn automatic_route_snapshot(
                 "local LU excluded from concentrator announcement: NETID mismatch");
             continue;
         }
-        if let Some(host) = &lu.hosting_cp {
-            validate_name(host)?;
-            if !identities.contains(&(host.netid.clone(), host.name.clone(), false)) {
-                warn!(local_lu = %format_cp(name), hosting_cp = %format_cp(host),
-                    assigned_netid = allowed_netid,
-                    "local LU excluded from concentrator announcement: hosting CP unavailable");
-                continue;
-            }
+        let Some(host) = &lu.hosting_cp else {
+            withhold_unhosted_lu(name);
+            continue;
+        };
+        validate_name(host)?;
+        if !identities.contains(&(host.netid.clone(), host.name.clone(), false)) {
+            warn!(local_lu = %format_cp(name), hosting_cp = %format_cp(host),
+                assigned_netid = allowed_netid,
+                "local LU excluded from concentrator announcement: hosting CP unavailable");
+            continue;
         }
         if !identities.insert((name.netid.clone(), name.name.clone(), true)) {
             return Err(protocol("duplicate local LU export"));
@@ -5313,11 +5484,7 @@ mod tests {
     #[test]
     fn local_snapshot_rejects_duplicate_or_invalid_exports() {
         let primary = name("SOLNET", "SNAA");
-        let lu = wire::LuReachability {
-            lu: Some(name("SOLNET", "USER1")),
-            hosting_cp: None,
-            supported_types: Vec::new(),
-        };
+        let lu = lu_export(name("SOLNET", "USER1"), primary.clone(), Vec::new());
         assert!(local_route_snapshot(&[0; 15], 1, &primary, &[], &[]).is_err());
         assert!(local_route_snapshot(&[0; 16], 0, &primary, &[], &[]).is_err());
         assert!(
@@ -5376,6 +5543,116 @@ mod tests {
             }]
         )
         .is_err());
+    }
+
+    #[test]
+    fn pending_gateway_connect_honours_stop() {
+        // A listener that accepts and never answers the upgrade.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        });
+        let local = name("SOLNET", "SNAA");
+        let source = name("SOLNET", "USER1");
+        let pending = WsRoutePort::start_gateway_v2(
+            Config {
+                url: format!("ws://{address}/router/v1/ws"),
+                bearer: String::new(),
+                local_cp: local.clone(),
+                target_cp: name("SOLNET", "SNAB"),
+                target_lu: Some(name("SOLNET", "USER2")),
+            },
+            vec![lu_export(source.clone(), local, Vec::new())],
+            source,
+        )
+        .unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = std::thread::spawn({
+            let stop = stop.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(200));
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        let started = Instant::now();
+        assert!(pending.wait(&stop).unwrap().is_none());
+        // Well inside the 15 s handshake deadline of an inline connect.
+        assert!(started.elapsed() < Duration::from_secs(3));
+        setter.join().unwrap();
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// The concentrator drops an LU export without its hosting CP. Both
+    /// snapshot builders withhold such an LU instead of publishing it.
+    fn assert_every_lu_hosted(snapshot: &wire::RouteSnapshot) {
+        for route in &snapshot.routes {
+            if let Some(wire::route_export::Resource::LogicalUnit(lu)) = &route.resource {
+                let host = lu
+                    .hosting_cp
+                    .as_ref()
+                    .expect("LU export carries hosting_cp");
+                validate_name(host).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn every_exported_lu_carries_its_hosting_cp() {
+        let primary = name("SOLNET", "SNAA");
+        let hosted = lu_export(
+            name("SOLNET", "USER1"),
+            primary.clone(),
+            vec![wire::LuType::LuType62 as i32],
+        );
+        assert_eq!(hosted.hosting_cp, Some(primary.clone()));
+        let unhosted = wire::LuReachability {
+            lu: Some(name("SOLNET", "USER2")),
+            hosting_cp: None,
+            supported_types: Vec::new(),
+        };
+        let lus = [hosted.clone(), unhosted.clone()];
+        let local = local_route_snapshot(&[1; 16], 1, &primary, &[], &lus).unwrap();
+        assert_every_lu_hosted(&local);
+        let exported_lus = |snapshot: &wire::RouteSnapshot| {
+            snapshot
+                .routes
+                .iter()
+                .filter_map(|route| match &route.resource {
+                    Some(wire::route_export::Resource::LogicalUnit(lu)) => lu.lu.clone(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(exported_lus(&local), vec![name("SOLNET", "USER1")]);
+        let automatic =
+            automatic_route_snapshot(&[1; 16], 1, "SOLNET", std::slice::from_ref(&primary), &lus)
+                .unwrap();
+        assert_every_lu_hosted(&automatic);
+        assert_eq!(exported_lus(&automatic), vec![name("SOLNET", "USER1")]);
+        // Withheld, not fatal: a later snapshot with the CP publishes it.
+        let later = automatic_route_snapshot(
+            &[1; 16],
+            2,
+            "SOLNET",
+            std::slice::from_ref(&primary),
+            &[lu_export(
+                name("SOLNET", "USER2"),
+                primary.clone(),
+                Vec::new(),
+            )],
+        )
+        .unwrap();
+        assert_every_lu_hosted(&later);
+        assert_eq!(exported_lus(&later), vec![name("SOLNET", "USER2")]);
+        // An LU alone with no hosting CP leaves only the CP route.
+        let only_cp =
+            local_route_snapshot(&[1; 16], 1, &primary, &[], std::slice::from_ref(&unhosted))
+                .unwrap();
+        assert_eq!(only_cp.routes.len(), 1);
     }
 
     #[test]

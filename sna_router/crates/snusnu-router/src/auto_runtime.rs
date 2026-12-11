@@ -3225,11 +3225,7 @@ fn refresh_mptn_exports(
                 key,
                 (
                     cp.clone(),
-                    wire::LuReachability {
-                        lu: Some(source),
-                        hosting_cp: Some(cp),
-                        supported_types: vec![wire::LuType::LuType62 as i32],
-                    },
+                    crate::remote::lu_export(source, cp, vec![wire::LuType::LuType62 as i32]),
                 ),
             );
             next_owner.insert((lu.netid.clone(), lu.name.clone()), gateway_id.clone());
@@ -3263,15 +3259,15 @@ fn publication_records(
                     "local LU withheld from concentrator: hosting CP is not advertised");
                 continue;
             }
-            lus.push(wire::LuReachability {
-                lu: Some(wire_name(&lu)),
-                hosting_cp: Some(wire_name(&hosting_cp)),
-                supported_types: export
+            lus.push(crate::remote::lu_export(
+                wire_name(&lu),
+                wire_name(&hosting_cp),
+                export
                     .supported_types
                     .into_iter()
                     .map(wire_lu_type)
                     .collect(),
-            });
+            ));
         }
     }
     (cps, lus)
@@ -4143,6 +4139,9 @@ mod session_profile_tests {
             .resolve_lu(&PortId::new("source"), &lu)
             .is_ok());
         assert_eq!(exports.len(), 1);
+        for (cp, export) in exports.values() {
+            assert_eq!(export.hosting_cp.as_ref(), Some(cp));
+        }
 
         discovery.withdraw_all().unwrap();
         learned.insert(
@@ -4403,6 +4402,7 @@ mod session_profile_tests {
         assert_eq!(cps, vec![wire_name(&local_cp)]);
         assert_eq!(lus.len(), 1);
         assert_eq!(lus[0].lu, Some(wire_name(&local_lu)));
+        assert!(lus[0].hosting_cp.is_some());
         assert_eq!(lus[0].supported_types, vec![wire::LuType::LuType7 as i32]);
         assert!(runner.exports("REMOTE").0.is_empty());
         assert_eq!(
@@ -4483,6 +4483,7 @@ mod session_profile_tests {
         assert_eq!(cps, vec![wire_name(&local_cp)]);
         assert_eq!(lus.len(), 1);
         assert_eq!(lus[0].lu, Some(wire_name(&local_lu)));
+        assert!(lus[0].hosting_cp.is_some());
         assert_eq!(lus[0].supported_types, vec![wire::LuType::LuType7 as i32]);
         assert_eq!(publication_records(&directory, "OTHER"), (vec![], vec![]));
     }

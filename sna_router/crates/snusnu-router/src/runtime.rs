@@ -12,7 +12,7 @@ use crate::{
     mptn_llc_reverse::{self, ReverseLlcConfig},
     mptn_relay_gateway::{self, RelayGatewayConfig},
     mptn_ws_reverse::{self, ReverseWsConfig},
-    remote::{Config as RemoteConfig, WsRoutePort},
+    remote::{Config as RemoteConfig, PendingWsPorts, WsRoutePort},
     routing::{PortId, RouteAddress, RoutePort, RoutedUnit, Router, RouterEvent},
 };
 use router_core::llc2::State;
@@ -21,7 +21,7 @@ use std::{
     cell::RefCell,
     io,
     rc::Rc,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -358,6 +358,7 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
         return crate::mptn_ws_gateway_lab::run_config(config, false);
     }
     let mut backoff = Backoff::connection();
+    let mut next_connect = Instant::now();
     while !crate::STOP.load(Ordering::Relaxed) {
         let mut registry = EndpointRegistry::default();
         for peer in &config.llc {
@@ -415,85 +416,10 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
                 )?),
             )?;
         }
-        // Opening the WebSocket publishes local CP/LU routes immediately.
-        // Keep that publication behind successful local port initialization.
-        let remote_ports = if let Some(remote) = config.remote.first() {
-            let options = config
-                .remote
-                .iter()
-                .map(|entry| {
-                    let peer = concentrator_llc(config, entry)?;
-                    Ok(RemoteConfig {
-                        url: entry.url.clone(),
-                        bearer: entry.bearer_token()?,
-                        local_cp: config::parse_cp(peer.local_cp.as_deref().ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::InvalidInput, "LLC peer has no local CP")
-                        })?)?,
-                        target_cp: config::parse_cp(entry.target_cp.as_deref().ok_or_else(
-                            || {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidInput,
-                                    "concentrator has no target CP",
-                                )
-                            },
-                        )?)?,
-                        target_lu: entry
-                            .target_lu
-                            .as_deref()
-                            .map(config::parse_cp)
-                            .transpose()?,
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let mut logical_units = Vec::new();
-            for entry in &config.remote {
-                let peer = concentrator_llc(config, entry)?;
-                let hosting_cp = config::parse_cp(peer.local_cp.as_deref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "LLC peer has no local CP")
-                })?)?;
-                for name in &peer.lus {
-                    logical_units.push(transport_ws::wire::LuReachability {
-                        lu: Some(config::parse_cp(name)?),
-                        hosting_cp: Some(hosting_cp.clone()),
-                        supported_types: peer
-                            .lu_types
-                            .get(name)
-                            .into_iter()
-                            .flatten()
-                            .map(|lu_type| lu_type.wire_value())
-                            .collect(),
-                    });
-                }
-            }
-            let connected = if config.remote[0].target_lu.is_some() {
-                let source_lus = config
-                    .remote
-                    .iter()
-                    .map(|entry| {
-                        let peer = concentrator_llc(config, entry)?;
-                        peer.lus.first().map(|lu| config::parse_cp(lu)).transpose()
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                WsRoutePort::connect_many_v2(options, logical_units, source_lus)
-            } else {
-                WsRoutePort::connect_many(options, logical_units)
-            };
-            match connected {
-                Ok(ports) => Some(ports),
-                Err(error) => {
-                    let delay = remote_retry(&mut backoff, &error, &remote.url).ok_or(error)?;
-                    wait_or_stop(delay);
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-        let connected_at = Instant::now();
-        if let Some(remote_ports) = remote_ports {
-            for (remote, port) in config.remote.iter().zip(remote_ports) {
-                router.register_port(PortId::new(&remote.id), Box::new(port))?;
-            }
+        // Stand-ins keep the configured routes valid while the concentrator
+        // connection is pending, so the local links stay serviced.
+        for remote in &config.remote {
+            router.register_port(PortId::new(&remote.id), Box::new(PendingRemotePort))?;
         }
         for route in &config.route {
             let source = PortId::new(&route.from);
@@ -503,18 +429,100 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
                 install_config_route(&mut router, config, &target, &source)?;
             }
         }
+        let Some(remote) = config.remote.first() else {
+            return router.run();
+        };
+        router.validate_routes()?;
+        // Opening the WebSocket publishes local CP/LU routes immediately.
+        // Keep that publication behind successful local port initialization.
+        let options = config
+            .remote
+            .iter()
+            .map(|entry| {
+                let peer = concentrator_llc(config, entry)?;
+                Ok(RemoteConfig {
+                    url: entry.url.clone(),
+                    bearer: entry.bearer_token()?,
+                    local_cp: config::parse_cp(peer.local_cp.as_deref().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "LLC peer has no local CP")
+                    })?)?,
+                    target_cp: config::parse_cp(entry.target_cp.as_deref().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "concentrator has no target CP")
+                    })?)?,
+                    target_lu: entry
+                        .target_lu
+                        .as_deref()
+                        .map(config::parse_cp)
+                        .transpose()?,
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut logical_units = Vec::new();
+        for entry in &config.remote {
+            let peer = concentrator_llc(config, entry)?;
+            let hosting_cp = config::parse_cp(peer.local_cp.as_deref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "LLC peer has no local CP")
+            })?)?;
+            for name in &peer.lus {
+                logical_units.push(crate::remote::lu_export(
+                    config::parse_cp(name)?,
+                    hosting_cp.clone(),
+                    peer.lu_types
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .map(|lu_type| lu_type.wire_value())
+                        .collect(),
+                ));
+            }
+        }
+        let source_lus = if remote.target_lu.is_some() {
+            Some(
+                config
+                    .remote
+                    .iter()
+                    .map(|entry| {
+                        let peer = concentrator_llc(config, entry)?;
+                        peer.lus.first().map(|lu| config::parse_cp(lu)).transpose()
+                    })
+                    .collect::<io::Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        let Some(remote_ports) = connect_serving(
+            &mut router,
+            &mut backoff,
+            &remote.url,
+            &mut next_connect,
+            &crate::STOP,
+            || match &source_lus {
+                Some(source_lus) => WsRoutePort::start_many_v2(
+                    options.clone(),
+                    logical_units.clone(),
+                    source_lus.clone(),
+                ),
+                None => WsRoutePort::start_many(options.clone(), logical_units.clone()),
+            },
+        )?
+        else {
+            return Ok(());
+        };
+        let connected_at = Instant::now();
+        for (remote, port) in config.remote.iter().zip(remote_ports) {
+            router.replace_port(&PortId::new(&remote.id), Box::new(port))?;
+        }
         match router.run() {
             Ok(()) => return Ok(()),
-            Err(error) if !config.remote.is_empty() && remote_error_class(&error).is_some() => {
+            Err(error) if remote_error_class(&error).is_some() => {
                 for peer in &config.llc {
                     router.disconnect_port(&PortId::new(&peer.id))?;
                 }
                 if connected_at.elapsed() >= crate::backoff::CONNECT_CAP {
                     backoff.reset();
                 }
-                let url = &config.remote.first().expect("checked").url;
-                let delay = remote_retry(&mut backoff, &error, url).ok_or(error)?;
-                wait_or_stop(delay);
+                let delay = remote_retry(&mut backoff, &error, &remote.url).ok_or(error)?;
+                next_connect = Instant::now() + delay;
             }
             Err(error) => return Err(error),
         }
@@ -724,24 +732,30 @@ pub(crate) fn run(a: LlcPeer<'_>, b: LlcPeer<'_>) -> io::Result<()> {
 
 pub(crate) fn run_remote(local: LlcPeer<'_>, config: RemoteConfig) -> io::Result<()> {
     let mut backoff = Backoff::connection();
+    let mut next_connect = Instant::now();
     tracing::info!(interface = local.interface, guest_mac = %format_mac(local.guest_mac), proxy_mac = %format_mac(local.proxy_mac), local_cp = %format!("{}.{}", config.local_cp.netid, config.local_cp.name), target_cp = %format!("{}.{}", config.target_cp.netid, config.target_cp.name), upstream = upstream_authority(&config.url), "remote LLC route starting");
     while !crate::STOP.load(Ordering::Relaxed) {
-        let remote = match WsRoutePort::connect(config.clone()) {
-            Ok(port) => port,
-            Err(error) => {
-                let delay = remote_retry(&mut backoff, &error, &config.url).ok_or(error)?;
-                wait_or_stop(delay);
-                continue;
-            }
-        };
-        let connected_at = Instant::now();
         let local_id = PortId::new("local-llc");
         let remote_id = PortId::new("concentrator");
         let mut router = Router::new();
         router.register_port(local_id.clone(), Box::new(LlcPort::open(local)?))?;
-        router.register_port(remote_id.clone(), Box::new(remote))?;
+        router.register_port(remote_id.clone(), Box::new(PendingRemotePort))?;
         router.add_route(&local_id, &remote_id)?;
         router.add_route(&remote_id, &local_id)?;
+        router.validate_routes()?;
+        let Some(mut remote) = connect_serving(
+            &mut router,
+            &mut backoff,
+            &config.url,
+            &mut next_connect,
+            &crate::STOP,
+            || WsRoutePort::start(config.clone()),
+        )?
+        else {
+            return Ok(());
+        };
+        let connected_at = Instant::now();
+        router.replace_port(&remote_id, Box::new(remote.remove(0)))?;
         match router.run() {
             Ok(()) => return Ok(()),
             Err(error) => {
@@ -752,11 +766,95 @@ pub(crate) fn run_remote(local: LlcPeer<'_>, config: RemoteConfig) -> io::Result
                     backoff.reset();
                 }
                 let delay = remote_retry(&mut backoff, &error, &config.url).ok_or(error)?;
-                wait_or_stop(delay);
+                next_connect = Instant::now() + delay;
             }
         }
     }
     Ok(())
+}
+
+/// Stands in for a concentrator port while its connection is pending. It
+/// accepts nothing, so local ingress stays busy; Type 1 frames such as XID
+/// polls are dropped, as they would be with no route, and the peer retries.
+struct PendingRemotePort;
+
+impl RoutePort for PendingRemotePort {
+    fn poll(&mut self, _: bool) -> io::Result<Option<Vec<RouterEvent>>> {
+        Ok(None)
+    }
+
+    fn tick(&mut self) -> io::Result<Vec<RouterEvent>> {
+        Ok(Vec::new())
+    }
+
+    fn send(&mut self, unit: RoutedUnit) -> io::Result<bool> {
+        match unit {
+            RoutedUnit::DlcType1(_) => {
+                tracing::trace!("Type 1 frame dropped while the concentrator connects");
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn has_capacity(&self) -> bool {
+        false
+    }
+
+    fn set_ingress_busy(&mut self, _: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn on_peer_ready(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn on_managed_mac(&mut self, _: [u8; 6]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn disconnect(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Service `router` until a concentrator connection completes. Each attempt
+/// runs on its own thread; a failed one is retried after its backoff while
+/// the local links stay serviced. `None` once `stop` is set.
+fn connect_serving(
+    router: &mut Router,
+    backoff: &mut Backoff,
+    url: &str,
+    next_connect: &mut Instant,
+    stop: &AtomicBool,
+    mut start: impl FnMut() -> io::Result<PendingWsPorts>,
+) -> io::Result<Option<Vec<WsRoutePort>>> {
+    let mut pending: Option<PendingWsPorts> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if pending.is_none() && Instant::now() >= *next_connect {
+            pending = Some(start()?);
+        }
+        if let Some(result) = pending.as_mut().and_then(PendingWsPorts::try_take) {
+            pending = None;
+            match result {
+                Ok(ports) => return Ok(Some(ports)),
+                Err(error) => {
+                    let delay = remote_retry(backoff, &error, url).ok_or(error)?;
+                    *next_connect = Instant::now() + delay;
+                }
+            }
+        }
+        if !router.poll_once()? {
+            thread::sleep(router.idle_delay());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -835,6 +933,158 @@ mod reconnect_tests {
             io::ErrorKind::Unsupported,
             "MPTN abort compensation unavailable"
         )));
+    }
+
+    /// A local port that counts how often the router services it.
+    struct CountingPort(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl RoutePort for CountingPort {
+        fn poll(&mut self, _: bool) -> io::Result<Option<Vec<RouterEvent>>> {
+            self.0.set(self.0.get() + 1);
+            Ok(None)
+        }
+        fn tick(&mut self) -> io::Result<Vec<RouterEvent>> {
+            Ok(Vec::new())
+        }
+        fn send(&mut self, _: RoutedUnit) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn has_capacity(&self) -> bool {
+            true
+        }
+        fn set_ingress_busy(&mut self, _: bool) -> io::Result<()> {
+            Ok(())
+        }
+        fn on_peer_ready(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn disconnect(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn pending_router(polls: std::rc::Rc<std::cell::Cell<usize>>) -> Router {
+        let local = PortId::new("local");
+        let remote = PortId::new("concentrator");
+        let mut router = Router::new();
+        router
+            .register_port(local.clone(), Box::new(CountingPort(polls)))
+            .unwrap();
+        router
+            .register_port(remote.clone(), Box::new(PendingRemotePort))
+            .unwrap();
+        router.add_route(&local, &remote).unwrap();
+        router.add_route(&remote, &local).unwrap();
+        router.validate_routes().unwrap();
+        router
+    }
+
+    fn remote_config(address: std::net::SocketAddr) -> RemoteConfig {
+        let cp = |name: &str| transport_ws::wire::SnaName {
+            netid: "SOLNET".into(),
+            name: name.into(),
+        };
+        RemoteConfig {
+            url: format!("ws://{address}/router/v1/ws"),
+            bearer: String::new(),
+            local_cp: cp("SNAA"),
+            target_cp: cp("SNAB"),
+            target_lu: None,
+        }
+    }
+
+    fn stop_after(delay: Duration) -> (std::sync::Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let setter = thread::spawn({
+            let stop = stop.clone();
+            move || {
+                thread::sleep(delay);
+                stop.store(true, Ordering::Relaxed);
+            }
+        });
+        (stop, setter)
+    }
+
+    #[test]
+    fn pending_connect_keeps_local_ports_serviced_and_honours_stop() {
+        // A listener that accepts and never answers the upgrade.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(20));
+        });
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut router = pending_router(polls.clone());
+        let config = remote_config(address);
+        let mut attempts = 0;
+        let mut next_connect = Instant::now();
+        let (stop, setter) = stop_after(Duration::from_millis(300));
+        let started = Instant::now();
+        let connected = connect_serving(
+            &mut router,
+            &mut Backoff::connection(),
+            &config.url,
+            &mut next_connect,
+            &stop,
+            || {
+                attempts += 1;
+                WsRoutePort::start(config.clone())
+            },
+        )
+        .unwrap();
+        assert!(connected.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(attempts, 1, "the attempt was still pending");
+        assert!(polls.get() > 10, "local port polled {} times", polls.get());
+        setter.join().unwrap();
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_connect_retries_while_local_ports_stay_serviced() {
+        // Nothing listens on this port, so each attempt is refused.
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut router = pending_router(polls.clone());
+        let config = remote_config(address);
+        let mut attempts = 0;
+        let mut next_connect = Instant::now();
+        let (stop, setter) = stop_after(Duration::from_millis(1500));
+        let connected = connect_serving(
+            &mut router,
+            &mut Backoff::connection(),
+            &config.url,
+            &mut next_connect,
+            &stop,
+            || {
+                attempts += 1;
+                WsRoutePort::start(config.clone())
+            },
+        )
+        .unwrap();
+        assert!(connected.is_none());
+        assert!(attempts >= 2, "only {attempts} attempt(s)");
+        assert!(next_connect > Instant::now() - Duration::from_secs(1));
+        assert!(polls.get() > 10, "local port polled {} times", polls.get());
+        setter.join().unwrap();
+    }
+
+    #[test]
+    fn pending_remote_port_drops_type1_and_refuses_information() {
+        let mut port = PendingRemotePort;
+        assert!(!port.has_capacity());
+        assert!(port.send(RoutedUnit::DlcType1(vec![4, 4, 0xbf])).unwrap());
+        assert!(!port.send(RoutedUnit::SnaInformation(vec![1])).unwrap());
+        assert!(port.poll(true).unwrap().is_none());
     }
 
     #[test]

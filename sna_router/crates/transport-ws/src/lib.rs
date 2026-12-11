@@ -124,8 +124,8 @@ impl std::error::Error for Error {}
 /// Assumption (documented in docs/websocket-protocol.md): every private-use
 /// code 4000-4999 and 1008 (policy violation) means the server deliberately
 /// refused this router, for example because its credential was revoked or it
-/// was paused. Transient server conditions use the standard 1001, 1011, 1012
-/// or 1013 codes instead.
+/// was paused. Transient server conditions use the standard 1001, 1002,
+/// 1011, 1012 or 1013 codes instead.
 pub fn close_code_is_administrative(code: u16) -> bool {
     code == 1008 || (4000..=4999).contains(&code)
 }
@@ -1259,6 +1259,26 @@ mod tests {
             assert_eq!(error.retry_class(), class);
             drop(client);
             server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn close_codes_follow_the_concentrator_table() {
+        // docs/websocket-protocol.md: 4000 revoked, 4001 paused, 4002
+        // replaced and 1008 wait long; 1001 stale epoch, 1002 protocol
+        // violation, 1011, 1012 and 1013 retry promptly with backoff.
+        let class = |code: u16| {
+            Error::Closed {
+                code,
+                reason: String::new(),
+            }
+            .retry_class()
+        };
+        for code in [4000, 4001, 4002, 1008] {
+            assert_eq!(class(code), RetryClass::Rejected, "close code {code}");
+        }
+        for code in [1001, 1002, 1011, 1012, 1013] {
+            assert_eq!(class(code), RetryClass::Transient, "close code {code}");
         }
     }
 

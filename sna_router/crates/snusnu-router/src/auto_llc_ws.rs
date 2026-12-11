@@ -305,14 +305,14 @@ impl AutoLlcWsBridge {
                         format!("local LU {netid}.{name} is observed on multiple LLC attachments"),
                     ));
                 }
-                lus.push(wire::LuReachability {
-                    lu: Some(wire::SnaName {
+                lus.push(crate::remote::lu_export(
+                    wire::SnaName {
                         netid: netid.clone(),
                         name: name.clone(),
-                    }),
-                    hosting_cp: Some(cp.clone()),
-                    supported_types: types.clone(),
-                });
+                    },
+                    cp.clone(),
+                    types.clone(),
+                ));
             }
         }
         cps.sort_by(|a, b| (&a.netid, &a.name).cmp(&(&b.netid, &b.name)));

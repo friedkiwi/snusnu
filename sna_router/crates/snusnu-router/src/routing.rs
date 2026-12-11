@@ -553,6 +553,22 @@ impl Router {
         Ok(())
     }
 
+    /// Swap the adapter behind a registered port, keeping its routes. Used
+    /// to replace a stand-in once a pending concentrator connection is up.
+    pub(crate) fn replace_port(&mut self, id: &PortId, port: Box<dyn RoutePort>) -> io::Result<()> {
+        let slot = self.ports.get_mut(id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("router port {} is absent", id.0),
+            )
+        })?;
+        *slot = port;
+        self.failures.remove(id);
+        self.retired.remove(id);
+        tracing::info!(port = %id.0, "router port replaced");
+        Ok(())
+    }
+
     /// Register a circuit as two private ports. Credit and delivery
     /// completion then stay within this circuit even when many circuits use
     /// the same physical listener or upstream connection.
@@ -768,7 +784,7 @@ impl Router {
             .is_some_and(|state| state.retry_at > Instant::now())
     }
 
-    fn idle_delay(&self) -> Duration {
+    pub(crate) fn idle_delay(&self) -> Duration {
         if self.order.iter().all(|source| self.is_quarantined(source)) {
             let now = Instant::now();
             self.failures
@@ -857,7 +873,7 @@ impl Router {
 
     /// Completion counts and credit belong to one source/target association.
     /// Reject fan-in until the egress adapter exposes separate circuit ports.
-    fn validate_routes(&self) -> io::Result<()> {
+    pub(crate) fn validate_routes(&self) -> io::Result<()> {
         let mut upstreams = HashMap::<&PortId, &PortId>::new();
         for source in &self.order {
             let target = self.target(source)?;

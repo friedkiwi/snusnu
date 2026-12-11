@@ -2000,10 +2000,12 @@ impl<'a> DirectHprRuntime<'a> {
         hub.publish_local(
             &cps.iter().map(as_wire_name).collect::<Vec<_>>(),
             &lus.iter()
-                .map(|(lu, cp)| wire::LuReachability {
-                    lu: Some(as_wire_name(lu)),
-                    hosting_cp: Some(as_wire_name(cp)),
-                    supported_types: vec![wire::LuType::LuType62 as i32],
+                .map(|(lu, cp)| {
+                    crate::remote::lu_export(
+                        as_wire_name(lu),
+                        as_wire_name(cp),
+                        vec![wire::LuType::LuType62 as i32],
+                    )
                 })
                 .collect::<Vec<_>>(),
         )

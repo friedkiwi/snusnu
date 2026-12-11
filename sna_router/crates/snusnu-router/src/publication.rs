@@ -70,16 +70,17 @@ impl PublicationSnapshot {
             .into_iter()
             .filter_map(|(lu, claim)| {
                 let claim = claim?;
-                cps.contains(&claim.hosting_cp)
-                    .then(|| wire::LuReachability {
-                        lu: Some(wire_name(&lu)),
-                        hosting_cp: Some(wire_name(&claim.hosting_cp)),
-                        supported_types: claim
+                cps.contains(&claim.hosting_cp).then(|| {
+                    crate::remote::lu_export(
+                        wire_name(&lu),
+                        wire_name(&claim.hosting_cp),
+                        claim
                             .supported_types
                             .into_iter()
                             .map(wire_lu_type)
                             .collect(),
-                    })
+                    )
+                })
             })
             .collect::<Vec<_>>();
         wire_lus.sort_by(|a, b| {
@@ -222,6 +223,8 @@ mod tests {
         assert_eq!(lus.len(), 2);
         assert_eq!(lus[0].supported_types, vec![wire::LuType::LuType62 as i32]);
         assert_eq!(lus[1].supported_types, vec![wire::LuType::LuType7 as i32]);
+        assert_eq!(lus[0].hosting_cp, Some(wire_name(&name("NETA.EECP"))));
+        assert_eq!(lus[1].hosting_cp, Some(wire_name(&name("NETA.LLCCP"))));
     }
 
     #[test]

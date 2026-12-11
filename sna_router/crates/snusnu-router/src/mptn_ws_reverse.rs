@@ -385,15 +385,21 @@ pub(crate) fn run_once(config: &ReverseWsConfig) -> io::Result<()> {
     let socket = UdpSocket::bind(SocketAddr::new(config.endpoint.local_ip, 397))?;
     socket.set_nonblocking(true)?;
     let hosted = parse_cp(&config.hosted_lu)?;
-    let port = WsRoutePort::connect_gateway_v2(
+    // Connect on a worker thread so STOP is honoured while it is pending.
+    let Some(mut ports) = WsRoutePort::start_gateway_v2(
         config.remote.clone(),
-        vec![wire::LuReachability {
-            lu: Some(hosted.clone()),
-            hosting_cp: Some(config.remote.local_cp.clone()),
-            supported_types: vec![wire::LuType::LuType62 as i32],
-        }],
+        vec![crate::remote::lu_export(
+            hosted.clone(),
+            config.remote.local_cp.clone(),
+            vec![wire::LuType::LuType62 as i32],
+        )],
         hosted,
-    )?;
+    )?
+    .wait(&STOP)?
+    else {
+        return Ok(());
+    };
+    let port = ports.remove(0);
     let mut native = WsNativeResponder::new(
         port,
         config.local_xid()?,

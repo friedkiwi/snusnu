@@ -229,13 +229,19 @@ pub(crate) fn run_once(config: &BidirectionalGatewayConfig<'_>) -> io::Result<()
     let gateway = config.gateway;
     let reverse = &config.reverse;
     let hosted = config::parse_cp(&gateway.source_lu)?;
-    let export = wire::LuReachability {
-        lu: Some(hosted.clone()),
-        hosting_cp: Some(config::parse_cp(&gateway.local_cp)?),
-        supported_types: vec![wire::LuType::LuType62 as i32],
+    let export = crate::remote::lu_export(
+        hosted.clone(),
+        config::parse_cp(&gateway.local_cp)?,
+        vec![wire::LuType::LuType62 as i32],
+    );
+    // Connect on a worker thread so STOP is honoured while it is pending.
+    let Some(ports) =
+        WsRoutePort::start_gateway_duplex_v2(reverse.remote.clone(), vec![export], hosted)?
+            .wait(&STOP)?
+    else {
+        return Ok(());
     };
-    let (outbound_port, inbound_port) =
-        WsRoutePort::connect_gateway_duplex_v2(reverse.remote.clone(), vec![export], hosted)?;
+    let (outbound_port, inbound_port) = WsRoutePort::duplex_ports(ports)?;
     let mut responder = WsNativeResponder::new(
         inbound_port,
         LocalLlcProfile {

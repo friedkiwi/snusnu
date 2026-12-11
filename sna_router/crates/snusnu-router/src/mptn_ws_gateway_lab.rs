@@ -137,11 +137,11 @@ pub(crate) fn run_config(config: &config::RouterConfig, experimental: bool) -> i
         target_cp: config::parse_cp(&gateway.peer_cp)?,
         target_lu: Some(config::parse_cp(&gateway.destination_lu)?),
     };
-    let source = wire::LuReachability {
-        lu: Some(source_lu.clone()),
-        hosting_cp: Some(route.local_cp.clone()),
-        supported_types: vec![wire::LuType::LuType62 as i32],
-    };
+    let source = crate::remote::lu_export(
+        source_lu.clone(),
+        route.local_cp.clone(),
+        vec![wire::LuType::LuType62 as i32],
+    );
     let ws = WsRoutePort::connect_gateway_v2(route, vec![source], source_lu)?;
     let mut virtual_port = VirtualWsPort::new(ws, local_xid, &gateway.local_cp, &gateway.peer_cp)?;
     let mut random = [0u8; 14];
@@ -482,11 +482,11 @@ fn run_multi_target(config: &config::RouterConfig) -> io::Result<()> {
         });
         destinations.push((*destination).to_owned());
     }
-    let export = wire::LuReachability {
-        lu: Some(source_lu.clone()),
-        hosting_cp: Some(local_cp),
-        supported_types: vec![wire::LuType::LuType62 as i32],
-    };
+    let export = crate::remote::lu_export(
+        source_lu.clone(),
+        local_cp,
+        vec![wire::LuType::LuType62 as i32],
+    );
     let ws_ports = WsRoutePort::connect_gateway_targets_v2(ws_configs, vec![export], source_lu)?;
     let mut targets = Vec::with_capacity(ws_ports.len());
     for ((ws, destination_lu), (_, route)) in ws_ports.into_iter().zip(destinations).zip(

@@ -521,12 +521,18 @@ impl<P: RoutePort> RelayGateway<P> {
 pub(crate) fn run_once(config: &RelayGatewayConfig) -> io::Result<()> {
     config.validate()?;
     let hosted = parse_cp(&config.source_lu)?;
-    let export = wire::LuReachability {
-        lu: Some(hosted.clone()),
-        hosting_cp: Some(parse_cp(&config.local_cp)?),
-        supported_types: vec![wire::LuType::LuType62 as i32],
+    let export = crate::remote::lu_export(
+        hosted.clone(),
+        parse_cp(&config.local_cp)?,
+        vec![wire::LuType::LuType62 as i32],
+    );
+    // Connect on a worker thread so STOP is honoured while it is pending.
+    let Some(mut ports) =
+        WsRoutePort::start_gateway_v2(config.remote.clone(), vec![export], hosted)?.wait(&STOP)?
+    else {
+        return Ok(());
     };
-    let port = WsRoutePort::connect_gateway_v2(config.remote.clone(), vec![export], hosted)?;
+    let port = ports.remove(0);
     let mut listener = MptnGatewayPort::bind(GatewayConfig {
         local: SocketAddr::new(config.local_ip, 397),
         peer_ip: config.peer_ip,
