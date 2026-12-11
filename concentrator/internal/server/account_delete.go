@@ -16,7 +16,7 @@ func (a *App) deleteOwnAccount(w http.ResponseWriter, r *http.Request, u store.U
 		http.Error(w, "confirmation or password is incorrect", 403)
 		return
 	}
-	if err := a.revokeOwnerRouters(u.ID, func() error { return a.DB.DeleteUser(r.Context(), u.ID) }); err != nil {
+	if err := a.revokeOwnerRouters(u.ID, func() error { return a.deleteUserAccount(r.Context(), u.ID) }); err != nil {
 		accountDeleteError(w, err)
 		return
 	}
@@ -45,7 +45,7 @@ func (a *App) adminDeleteUser(w http.ResponseWriter, r *http.Request, u store.Us
 		http.Error(w, "confirmation or password is incorrect", 403)
 		return
 	}
-	if err := a.revokeOwnerRouters(id, func() error { return a.DB.DeleteUser(r.Context(), id) }); err != nil {
+	if err := a.revokeOwnerRouters(id, func() error { return a.deleteUserAccount(r.Context(), id) }); err != nil {
 		accountDeleteError(w, err)
 		return
 	}

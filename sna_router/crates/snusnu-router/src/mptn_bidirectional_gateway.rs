@@ -187,6 +187,12 @@ pub(crate) fn run_mptn_initiated(
                             pending_udp = Some((sequence, reduced, true));
                         }
                     }
+                    GatewayEvent::OutboundResponse(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "relay-only TCP62 Connect response",
+                        ));
+                    }
                     GatewayEvent::OutboundUdpAbortAcknowledged => {
                         virtual_port.complete_udp_abort_response()?
                     }

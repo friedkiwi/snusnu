@@ -3,7 +3,8 @@
 
 use crate::{
     mptn_llc_reverse::ReverseLlcConfig, mptn_outbound_port::OutboundEndpoint,
-    mptn_ws_reverse::ReverseWsConfig, native_probe::parse_tp, remote::Config as WsConfig,
+    mptn_relay_gateway::RelayGatewayConfig, mptn_ws_reverse::ReverseWsConfig,
+    native_probe::parse_tp, remote::Config as WsConfig,
 };
 use router_core::xid3::Role;
 use serde::{Deserialize, Deserializer};
@@ -225,6 +226,9 @@ pub(crate) struct BidirectionalGatewayConfig<'a> {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RouteConverter {
     MptnLu62,
+    /// Per-session relay of every TCP62 association onto one native
+    /// circuit. BINDs, SNASVCMG included, are relayed end to end.
+    MptnLu62Relay,
 }
 
 #[derive(Deserialize)]
@@ -487,6 +491,78 @@ impl RouterConfig {
             return Ok(None);
         };
         self.reverse_ws_for_route(route).map(Some)
+    }
+
+    /// Resolve the per-session MPTN relay: one TCP62 gateway and one
+    /// concentrator joined by a `mptn_lu62_relay` route. The gateway's
+    /// local CP and source LU identify the guest on the native circuit.
+    pub(crate) fn relay_gateway_config(&self) -> io::Result<Option<RelayGatewayConfig>> {
+        let Some(route) = self
+            .route
+            .iter()
+            .find(|route| matches!(route.converter, Some(RouteConverter::MptnLu62Relay)))
+        else {
+            return Ok(None);
+        };
+        if !self.llc.is_empty()
+            || !self.ee.is_empty()
+            || !self.anynet.is_empty()
+            || !self.hpr_lan.is_empty()
+            || self.remote.len() != 1
+            || self.mptn_gateway.len() != 1
+            || self.route.len() != 1
+            || !route.bidirectional
+            || route.from != self.mptn_gateway[0].id
+            || route.to != self.remote[0].id
+            || route.proxy_mac.is_some()
+            || route.destination_lu.is_some()
+            || route.user_tp_hex.is_some()
+            || route.user_mode.is_some()
+            || route.timeout_seconds.is_some()
+        {
+            return Err(invalid(
+                "mptn_lu62_relay requires one gateway -> concentrator route without proxy_mac, destination_lu, user_tp_hex, user_mode or timeout_seconds, and no other peers",
+            ));
+        }
+        let remote = &self.remote[0];
+        let gateway = &self.mptn_gateway[0];
+        if gateway.local_cp.is_empty() || gateway.peer_cp.is_empty() {
+            return Err(invalid(
+                "mptn_lu62_relay requires gateway local_cp and peer_cp",
+            ));
+        }
+        let target_cp = remote.target_cp.as_deref().unwrap_or(&gateway.peer_cp);
+        let target_lu = remote
+            .target_lu
+            .as_deref()
+            .unwrap_or(&gateway.destination_lu);
+        if target_cp != gateway.peer_cp || target_lu != gateway.destination_lu {
+            return Err(invalid(
+                "mptn_lu62_relay concentrator target must match gateway peer_cp and destination_lu",
+            ));
+        }
+        let config = RelayGatewayConfig {
+            remote: WsConfig {
+                url: remote.url.clone(),
+                bearer: remote.bearer_token()?,
+                local_cp: parse_cp(&gateway.local_cp)?,
+                target_cp: parse_cp(target_cp)?,
+                target_lu: Some(parse_cp(target_lu)?),
+            },
+            local_ip: gateway.local_ip,
+            peer_ip: gateway.peer_ip,
+            local_cp: gateway.local_cp.clone(),
+            peer_cp: gateway.peer_cp.clone(),
+            source_lu: gateway.source_lu.clone(),
+            destination_lu: gateway.destination_lu.clone(),
+            local_station: gateway.local_station.clone(),
+            local_node_id: u32::from_str_radix(&gateway.local_node_id, 16)
+                .map_err(|_| invalid("invalid TCP62 gateway local_node_id"))?
+                .to_be_bytes(),
+            tg_number: gateway.tg_number,
+        };
+        config.validate()?;
+        Ok(Some(config))
     }
 
     /// Select the same physical gateway and WebSocket hop for initiation on
@@ -994,6 +1070,17 @@ impl RouterConfig {
                 }
             }
             if let Some(converter) = route.converter {
+                if matches!(converter, RouteConverter::MptnLu62Relay) {
+                    if (source_kind, target_kind) != ("mptn_gateway", "remote") {
+                        return Err(invalid(format!(
+                            "converter mptn_lu62_relay requires a TCP62 gateway -> concentrator route, not {} -> {}",
+                            route.from, route.to
+                        )));
+                    }
+                    self.relay_gateway_config()?;
+                    add_directed(&mut directed, &route.to, &route.from)?;
+                    continue;
+                }
                 if matches!((source_kind, target_kind), ("llc", "mptn_gateway"))
                     && matches!(converter, RouteConverter::MptnLu62)
                 {
@@ -2111,6 +2198,58 @@ converter = "mptn_lu62"
             .contains("unsupported route"));
         assert!(toml::from_str::<RouterConfig>(
             &gateway.replace("converter = \"mptn_lu62\"", "converter = \"unknown\"")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn printer_lab_relay_config_parses_and_resolves_one_circuit() {
+        let config = include_str!("../../../examples/prtguest-anynet-relay.toml");
+        let parsed = parse(config);
+        parsed.validate().unwrap();
+        assert!(parsed.bidirectional_gateway_config().unwrap().is_none());
+        assert!(parsed.reverse_ws_config().unwrap().is_none());
+        let relay = parsed.relay_gateway_config().unwrap().unwrap();
+        assert_eq!(relay.local_ip, "10.99.4.11".parse::<IpAddr>().unwrap());
+        assert_eq!(relay.peer_ip, "10.99.4.2".parse::<IpAddr>().unwrap());
+        assert_eq!(relay.local_cp, "SOLNET.PRTGUEST");
+        assert_eq!(relay.peer_cp, "SNUSNU.SVC");
+        assert_eq!(relay.source_lu, "SOLNET.S1054504");
+        assert_eq!(relay.destination_lu, "SNUSNU.SVC");
+        assert_eq!(relay.local_station, "PRTGUEST");
+        assert_eq!(relay.local_node_id, [0x05, 0xd0, 0, 1]);
+        assert_eq!(relay.remote.url, "ws://127.0.0.1:8085/router/v1/ws");
+        assert_eq!(relay.remote.bearer, "qa-alice-router-token-1234567890");
+        assert_eq!(relay.remote.local_cp, parse_cp("SOLNET.PRTGUEST").unwrap());
+        assert_eq!(
+            relay.remote.target_lu,
+            Some(parse_cp("SNUSNU.SVC").unwrap())
+        );
+        // No user TP is needed: BINDs are relayed end to end.
+        for bad in [
+            config.replace(
+                "converter = \"mptn_lu62_relay\"",
+                "converter = \"mptn_lu62_relay\"\nuser_tp_hex = \"30f0f0f5\"",
+            ),
+            config.replace(
+                "converter = \"mptn_lu62_relay\"",
+                "converter = \"mptn_lu62_relay\"\nbidirectional = false",
+            ),
+            config.replace("target_lu = \"SNUSNU.SVC\"", "target_lu = \"SNUSNU.OTHER\""),
+            config.replace(
+                "local_node_id = \"05D00001\"",
+                "local_node_id = \"05D00000\"",
+            ),
+            config.replace(
+                "from = \"prtguest-anynet\"\nto = \"upstream\"",
+                "from = \"upstream\"\nto = \"prtguest-anynet\"",
+            ),
+        ] {
+            assert_ne!(bad, config);
+            assert!(parse(&bad).validate().is_err(), "accepted {bad}");
+        }
+        assert!(toml::from_str::<RouterConfig>(
+            &config.replace("mptn_lu62_relay", "mptn_lu62_relays")
         )
         .is_err());
     }

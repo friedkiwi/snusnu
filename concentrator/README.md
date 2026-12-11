@@ -44,6 +44,58 @@ If a user loses every MFA factor, an operator with database access can run `go r
 | `SNUSNU_SMTP_FROM` | Verified sender address, required outside development |
 | `SNUSNU_SMTP_USER`, `SNUSNU_SMTP_PASSWORD` | SMTP credentials, when required by the server |
 | `SNUSNU_RECAPTCHA_SITE_KEY`, `SNUSNU_RECAPTCHA_SECRET` | Optional reCAPTCHA v2 checkbox keys; supply both or neither |
+| `SNUSNU_DATA_DIR` | Directory for stored data, default `snusnu-data`; print spool files are kept in its `prints` subdirectory |
+| `SNUSNU_PRINT_RETENTION_DAYS` | Days a print job is kept for users who have not chosen their own retention, default `30`; `-1` means no automatic purge unless a user chooses one |
+| `SNUSNU_PRINT_RETENTION_MAX_DAYS` | Largest retention in days a user may choose, default `365`; `-1` means no upper limit, including "keep until deleted" |
+| `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` | Days a revoked or expired router credential is kept before the `revoked-router-credentials` task deletes it, default `7`; a number of days from 1 to 36500 |
+
+### Print retention
+
+Each user can choose in **Settings → Print retention** to follow the concentrator default, to delete prints after a number of days, or, only when `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1`, to keep them until they delete them. The **Prints** page states the retention that applies. Both variables accept `-1` or a number of days from 1 to 36500; `0` and other values stop the concentrator at startup.
+
+| `SNUSNU_PRINT_RETENTION_DAYS` | `SNUSNU_PRINT_RETENTION_MAX_DAYS` | Effect |
+| --- | --- | --- |
+| `30` (default) | `365` (default) | Prints are deleted after 30 days; users may choose 1 to 365 days. |
+| `N` | `-1` | Prints are deleted after N days; users may choose any number of days or keep prints until they delete them. |
+| `-1` | `-1` | Nothing is purged automatically; a user who chooses a number of days has their prints purged after it. |
+| `-1` | `M` | Rejected at startup: a default of "keep" cannot be within a finite maximum. |
+| `N` greater than `M` | `M` | Rejected at startup. |
+
+Lowering `SNUSNU_PRINT_RETENTION_MAX_DAYS` does not rewrite users' saved choices. The purge clamps them instead: a saved choice longer than the new maximum, including "keep until deleted", is treated as the maximum, and Settings tells the user so. If the maximum is raised again, the saved choice applies again (prints purged in the meantime are gone).
+
+Two scheduled tasks (below) apply retention. **Purge expired prints** (`purge-expired-prints`) deletes each expired job's database row and then its spool file, tolerating a file that is already missing. **Print orphan files** (`print-orphan-files`) removes spool files (`<uuid>.scs` and leftover `<uuid>.tmp`) that have no job, once they are ten minutes old so that a print being saved is never touched. Both run at startup and hourly by default. Deleting an account deletes its print jobs and their spool files immediately.
+
+A printer file that is still arriving is kept in a `printer-*.partial` file in the same directory until the host ends it. At startup, before any printer can connect, the concentrator deletes every such file left by an earlier process; the host must resend those files. **Stale printer spools** (`printer-stale-spools`, hourly) deletes any later leftover, for example after a failed removal, but never a file that a connected printer circuit is writing and never one modified within the last hour.
+
+A print's title and its IBM i job and spool file details come only from the file separator page IBM i sends before each spool file, so start the IBM i writer with `FILESEP(1)` (see [Printing from IBM i](../docs/printer.md#job-and-spool-file-details)). The separator page is not stored as a job or in the spool file. Prints without one are shown as *Untitled print* with instructions. Schema version 14 adds the nullable metadata columns to `print_jobs` and clears the titles that earlier versions derived from print contents.
+
+### Scheduled tasks
+
+Periodic work runs as named background tasks, in the manner of Gitea's cron tasks. The scheduler runs under the process lifecycle and stops on shutdown. It never runs two instances of the same task at once: a run that is still going when the task falls due again is skipped. A task's error or panic is logged and recorded as a failed run; it does not stop the process or other tasks. **Admin → Operations → Scheduled tasks** shows each task's schedule, next run, and its last run's time, trigger, duration, result and error, and has a **Run now** button (administrators only).
+
+Each task is configured with three optional variables, where `<TASK>` is the task name in upper case with `-` replaced by `_`:
+
+| Variable | Purpose |
+| --- | --- |
+| `SNUSNU_TASK_<TASK>_SCHEDULE` | `@every <duration>` (Go duration, at least `1m`, for example `@every 30m` or `@every 6h`), `@hourly`, `@daily` (or `@midnight`) or `@weekly`; times are UTC |
+| `SNUSNU_TASK_<TASK>_ENABLED` | `true` or `false`; a disabled task runs only through **Run now** |
+| `SNUSNU_TASK_<TASK>_RUN_AT_START` | `true` to also run the task when the concentrator starts |
+
+| Task | Default schedule | Run at start |
+| --- | --- | --- |
+| `purge-expired-prints` | `@every 1h` | yes |
+| `print-orphan-files` | `@every 1h` | yes |
+| `expired-records` | `@every 1h` | no |
+| `router-log-retention` | `@every 1h` | no |
+| `sna-circuit-history` | `@every 1h` | no |
+| `printer-stale-spools` | `@every 1h` | no |
+| `revoked-router-credentials` | `@daily` | no |
+
+For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints once a day. The task schedule decides when the purge runs; the retention variables above decide what it deletes. With `SNUSNU_PRINT_RETENTION_DAYS=-1` and `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1` the purge task still runs, but deletes only the prints of users who chose a number of days. Disabling `purge-expired-prints` stops automatic purging for everyone, whatever the retention settings, and the **Prints** page still states the configured retention. An invalid schedule, flag value or retention value stops the concentrator at startup.
+
+**Revoked router credentials** (`revoked-router-credentials`) deletes router credential rows that were revoked (for example by token rotation) or expired more than `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` days ago. Authentication already ignores those rows; a router's current credential is never deleted. No page lists past credentials, so the grace period only keeps recently replaced rows for diagnosis.
+
+A run that a stopped process left marked as running is recorded as failed at the next startup, once the instance lease (below) is held and before the scheduler starts.
 
 The default listener binds all network interfaces on port 8080. Use `-listen 127.0.0.1:8080` for loopback only, `-listen 192.0.2.10:8443` for one interface, or set `SNUSNU_LISTEN` to either value. Use TLS at the reverse proxy and set `SNUSNU_ORIGIN` to its HTTPS origin. The app checks the configured origin for passkeys and sets Secure session cookies on HTTPS origins. SQLite is intentionally supported for development, testing, evaluation, and small deployments; its single-writer bottleneck is accepted in exchange for simple operation. PostgreSQL is the production database option and uses the same versioned migrations through pgx.
 

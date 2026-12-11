@@ -1,0 +1,278 @@
+# Printing from IBM i
+
+The concentrator emulates an IBM 5494 remote workstation controller with one
+IBM 3812 printer. An IBM i system that defines a 5494 controller pointing at
+it can print to that printer; each spool file appears in the print queue of
+the account that owns the router (**Prints** in the web UI, `/prints`), with
+a greenbar preview and a PDF download. Print data is stored as raw SCS.
+
+Verified with IBM i V5R4 over native LLC and over AnyNet (SNA over TCP/IP,
+TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
+
+## How it fits together
+
+- The concentrator advertises the CP `SNUSNU.SVC` and, under it, the LU
+  `SNUSNU.SVC` (the 5494 controller) and `SNUSNU.PRINTER` (an alias).
+- Over LLC, your router is LLC-facing on the IBM i LAN and presents a managed
+  virtual MAC for `SNUSNU.SVC` (see [managed virtual MACs](virtual-llc-mac.md)).
+  The IBM i APPC controller dials that MAC.
+- Over AnyNet, the router listens on TCP/UDP port 397 and relays each of
+  IBM i's LU 6.2 sessions onto one circuit (see [AnyNet](#anynet) below).
+- Jobs belong to the authenticated router owner. Nothing in the print data
+  selects the account. The device name shown with each job is
+  `SNUSNU.SVC/01`; the IBM i device description name is not sent on the wire.
+- A file is stored only when IBM i closes it. If the link drops mid-file,
+  the partial data is discarded and IBM i prints the file again from the
+  start once the writer restarts.
+
+## Managing prints
+
+- **Read and unread.** A new job is unread: it is shown in bold with an
+  "unread" badge, and the **Prints** menu link shows how many unread jobs
+  you have. Opening the preview or downloading the PDF or the raw SCS marks
+  a job read. Select jobs with their checkboxes and use **Mark selected
+  read** or **Mark selected unread** to change it yourself.
+- **Deleting.** **Delete…** on a job's page, **Delete selected…** on the
+  list, or **Delete all read prints…** removes the jobs and their print data
+  after a confirmation page. You can only delete your own jobs.
+- **Retention.** Jobs are deleted automatically after a number of days. The
+  concentrator sets the default and the maximum
+  (`SNUSNU_PRINT_RETENTION_DAYS`, default 30, and
+  `SNUSNU_PRINT_RETENTION_MAX_DAYS`, default 365); choose your own in
+  **Settings → Print retention**. The **Prints** page states what applies
+  ("Prints are deleted after N days" or "Prints are kept until you delete
+  them").
+  - `SNUSNU_PRINT_RETENTION_DAYS=-1`: no automatic purge for users who have
+    not chosen a retention. It requires `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1`.
+  - `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1`: no upper limit; users may also
+    choose to keep prints until they delete them.
+  - If the administrator lowers the maximum, saved choices above it,
+    including "keep until deleted", are clamped to the new maximum when jobs
+    are purged; the saved choice itself is not changed.
+
+  The purge is the `purge-expired-prints` scheduled task, which runs at
+  startup and hourly by default; administrators can see it and run it from
+  **Admin → Operations → Scheduled tasks**. See the
+  [concentrator README](../concentrator/README.md#print-retention) for the
+  task settings.
+
+## Job and spool file details
+
+The concentrator names a print and records its IBM i job and spool file from
+the file separator page that IBM i prints before each spool file. IBM i
+sends that page as a print file of its own, immediately before the spool
+file; the concentrator does not store it as a job, attaches its details to
+the next file on the same printer circuit, and stores only the spool file's
+SCS. The job page shows the spool file name and number, the qualified job
+(number/user/name), the user, the job's system and the spool file's creation
+date and time (V5R1 and later print the last two), plus every separator line
+as printed. The list shows the spool file and job, and search matches the
+spool file name and the qualified job, for example `003207/QSECOFR`.
+
+A print is titled `QPRTLIBL (job 003207/QSECOFR/DSP04, file 6)`; a second or
+later copy adds `, copy 2`.
+
+Separator pages are off unless you turn them on. Either start the writer
+with `STRPRTWTR DEV(SVCPRT01) FILESEP(1)` and reply `G` to the inquiry
+`Print 1 separator pages for writer SVCPRT01. (G C 0-9)`, or set
+`FILESEP(1)` on the printer file (`CHGPRTF` or `OVRPRTF`) and start the
+writer with its default `FILESEP(*FILE)`. Separator pages for files are set
+on the printer file or the writer; the output queue's `JOBSEP` job
+separators and a device's `SEPPGM` separator program are different pages
+and are not read.
+
+Without a separator page a print has no title: it is listed as *Untitled
+print*, and its page and the list explain how to turn separators on. The
+concentrator does not derive a title from the print contents. Details are
+dropped if another separator page arrives first (the later one is used) or
+if the circuit, device session or file ends before the next file is
+complete. Each separator applies to one file; when IBM i prints several
+copies with a separator before each, every copy gets its own. The
+separator is recognised by its layout (`*.label . . . : value` lines);
+English labels are mapped to the fields above, and lines with other labels,
+such as those of other national languages, are kept and shown as printed.
+Jobs stored before this feature have no details and are shown as untitled.
+
+## IBM i configuration
+
+The names `LLCPRT`, `SNUPRT` and `ETHLINE` are examples. The commands
+summarize values entered through the V5R4 prompts; prompt them (F4) to
+confirm parameters on other releases.
+
+1. Make sure automatic configuration is on (`WRKSYSVAL QAUTOCFG`, value
+   `1`). IBM i creates the printer device itself when the controller reports
+   it.
+
+2. Create an APPC controller on the Ethernet line that targets the
+   concentrator's control point. `ADPTADR` is the managed virtual MAC your
+   router presents for `SNUSNU.SVC` (the lab used `02534EFFFFFF`):
+
+   ```text
+   CRTCTLAPPC CTLD(LLCPRT) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
+              RMTNETID(SNUSNU) RMTCPNAME(SVC) ADPTADR(02534EFFFFFF)
+   ```
+
+   An APPC device `SVC` (remote location `SVC`, remote network `SNUSNU`)
+   must be attached to it; IBM i normally creates it automatically. If your
+   system uses an APPN remote configuration list, it needs an entry for
+   remote location `SVC` in network `SNUSNU` with control point `SVC`:
+
+   ```text
+   ADDCFGLE TYPE(*APPNRMT) APPNRMTE((SVC SNUSNU *NETATR SVC SNUSNU *NONE *NO))
+   ```
+
+3. Create the 5494 remote workstation controller. Its remote location is the
+   5494's LU, `SNUSNU.SVC`:
+
+   ```text
+   CRTCTLRWS CTLD(SNUPRT) TYPE(5494) MODEL(1) LINKTYPE(*NONE)
+             RMTLOCNAME(SVC) RMTNETID(SNUSNU)
+   ```
+
+4. Vary both controllers on:
+
+   ```text
+   VRYCFG CFGOBJ(LLCPRT) CFGTYPE(*CTL) STATUS(*ON)
+   VRYCFG CFGOBJ(SNUPRT) CFGTYPE(*CTL) STATUS(*ON)
+   ```
+
+5. Start the `QRMTWSC` mode toward the controller. V5R4 does not do this
+   by itself on this link; `RMTNETID` is required (without it `STRMOD`
+   reports a route-selection error):
+
+   ```text
+   STRMOD RMTLOCNAME(SVC) DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)
+   ```
+
+   The concentrator then brings the controller up. Within a few seconds
+   IBM i creates printer device `SVCPRT01` (3812 model 1, class `*RMT`,
+   address 01) under `SNUPRT` and varies it on. `WRKCFGSTS CFGTYPE(*CTL)
+   CFGD(SNUPRT)` shows the controller and `SVCPRT01` active.
+
+6. Start a writer with file separator pages and print:
+
+   ```text
+   STRPRTWTR DEV(SVCPRT01) FILESEP(1)
+   DSPLIB LIB(QGPL) OUTPUT(*PRINT)
+   ```
+
+   The writer first asks to load form type `*STD`; reply `G`, or start it
+   with `STRPRTWTR DEV(SVCPRT01) FORMTYPE(*ALL *NOMSG) FILESEP(1)` to skip
+   that inquiry. It then asks `Print 1 separator pages for writer SVCPRT01.
+   (G C 0-9)`; reply `G`. Spool files on the `SVCPRT01` output queue then
+   print one after another; each becomes a separate job in **Prints**,
+   named from its separator page (see [Job and spool file
+   details](#job-and-spool-file-details)).
+
+To stop, end the writer (`ENDWTR SVCPRT01`). `ENDMOD RMTLOCNAME(SVC)
+DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)` resets the mode; the concentrator
+accepts the reset, ends its controller session and keeps the link and the
+printer's device session, so a later `STRMOD` brings the printer back; IBM i
+reuses the existing device session for the next file (verified live on
+V5R4, 2026-11-30). Varying `LLCPRT` off and on also works.
+
+## AnyNet
+
+Use this instead of the LLC APPC controller when IBM i reaches the router
+over IP. Only one APPC path to `SNUSNU.SVC` may be active, so vary any LLC
+controller for it off first.
+
+1. On IBM i, allow AnyNet and create an AnyNet APPC controller. AnyNet finds
+   the partner through the TCP/IP host table name `LU.NETID.SNA.IBM.COM`;
+   use the router's address:
+
+   ```text
+   CHGNETA ALWANYNET(*YES)
+   CRTCTLAPPC CTLD(ANYSVC) LINKTYPE(*ANYNW) RMTNETID(SNUSNU) RMTCPNAME(SVC)
+   ADDTCPHTE INTNETADR('10.99.4.11') HOSTNAME((SVC.SNUSNU.SNA.IBM.COM))
+   VRYCFG CFGOBJ(ANYSVC) CFGTYPE(*CTL) STATUS(*ON)
+   ```
+
+   `QAPPCTCP` (APPC over TCP/IP) must be running in `QSYSWRK`; it starts
+   when AnyNet is allowed and TCP/IP is active. The 5494 controller
+   (step 3 above) is unchanged.
+
+2. Run the router with a per-session MPTN relay route. `local_*` names the
+   IBM i system the router stands in for, `peer_*` the concentrator's
+   controller; `local_ip` must be assigned to a host interface that reaches
+   IBM i, and binding port 397 needs root or `CAP_NET_BIND_SERVICE`. The
+   lab file is `sna_router/examples/prtguest-anynet-relay.toml`:
+
+   ```toml
+   [[mptn]]
+   profile = "gateway"
+   id = "prtguest-anynet"
+   local_ip = "10.99.4.11"
+   peer_ip = "10.99.4.2"
+   local_cp = "SOLNET.PRTGUEST"
+   peer_cp = "SNUSNU.SVC"
+   source_lu = "SOLNET.S1054504"
+   destination_lu = "SNUSNU.SVC"
+   local_station = "PRTGUEST"
+   local_node_id = "05D00001"
+   tg_number = 1
+
+   [[concentrator]]
+   id = "upstream"
+   url = "wss://concentrator.example/router/v1/ws"
+   token = "your-router-token"
+   target_cp = "SNUSNU.SVC"
+   target_lu = "SNUSNU.SVC"
+
+   [[route]]
+   from = "prtguest-anynet"
+   to = "upstream"
+   converter = "mptn_lu62_relay"
+   ```
+
+3. Start the mode as over LLC; the APPC device is the one AnyNet created
+   (`SVC00` in the lab), so name only the remote location:
+
+   ```text
+   STRMOD RMTLOCNAME(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)
+   ```
+
+Over AnyNet IBM i negotiates 1536-byte printer RUs instead of the 1408 it
+uses over LLC; the concentrator handles both.
+
+## Troubleshooting
+
+- `SNUPRT`/`SVCPRT01` stay **VARY ON PENDING**: the link is up but
+  `STRMOD` (step 5) has not run, or ran without `RMTNETID(SNUSNU)`.
+- Varying `SNUPRT` off and on (mode left started): on vary-off IBM i asks
+  the controller for its maintenance statistics (REQMS), which the
+  concentrator answers, and keeps the controller session; on vary-on it
+  ends the old controller conversation and the concentrator starts a new
+  one 5 s later. When IBM i instead ends the controller session, the
+  concentrator retries it after 5 s, 10 s and then
+  every 20 s, so the printer returns soon after the vary-on without
+  `STRMOD`. Each refused attempt makes IBM i start a `QND5MAIN` job that
+  ends with `CPF9357` reason 1 and a job log, so after 6 refusals in a row
+  the concentrator stops and logs *5494 controller stopped*, with the
+  `D822` status and the failing job. Vary `SNUPRT` on, then run `ENDMOD`
+  and `STRMOD` for `QRMTWSC` (a new host BIND resumes the retries).
+- IBM i drops an LLC link that has carried no sessions for a while: the
+  APPC controller's `DSCTMR(170 30)` default disconnects about 30 s after
+  the last session ends once the link has been up for 170 s. The retry
+  delays stay below 30 s for that reason, and the concentrator keeps the
+  controller session bound while IBM i refuses its conversation.
+- Never restart the router or the concentrator, or end the LLC link, while
+  `SNUPRT` has active sessions. Vary `SNUPRT` off first; otherwise IBM i
+  keeps controller state for sessions that no longer exist.
+- IBM i's controller state is wedged when `VRYCFG SNUPRT *OFF` takes a
+  minute or more, or `QSYSOPR` keeps receiving `CPF9357` reason 1 (the
+  concentrator logs `D822 status 8912`). Recover in this order, stopping
+  when the printer returns: answer outstanding inquiries; end any
+  `QND5MAIN` jobs (`WRKACTJOB`); vary `SNUPRT` off and on; vary `LLCPRT`
+  off and on; run `STRMOD` again; IPL as a last resort.
+- `STRMOD` reports *Mode QRMTWSC already started* after an earlier failure:
+  vary `LLCPRT` off and on, then repeat step 5.
+- A writer started before `SVCPRT01` became active waits on *Device
+  SVCPRT01 not available (C R)*; once the device is active, reply `R`.
+- The writer reports `CPA3387` (device not available): check that the
+  router is connected and that `SVCPRT01` is active, then reply `R`.
+- The concentrator logs `printer circuit open` when the link reaches it and
+  `printer file stored` for each file. Run it with `SNUSNU_SNA_DEBUG=1` to
+  log every PIU.
+
+The protocol and the lab history are in the [printer lab record](printer-lab.md).

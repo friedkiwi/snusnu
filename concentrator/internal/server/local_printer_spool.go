@@ -10,22 +10,35 @@ import (
 	"github.com/friedkiwi/snusnu/sna/services/printer"
 )
 
-// probePrinterSpool holds uncommitted printer output while the host still owns
-// the printer turn. Each accepted chain is synced before its SNA response is
-// sent. The probe treats CD as a candidate job boundary; a real 5494 writer
-// trace must establish how consecutive spool files are separated.
-type probePrinterSpool struct {
-	file *os.File
-	path string
-	size int
+// printerSpool holds one uncommitted printer file in a private temporary
+// file. Each append is synced before it returns, because the caller then
+// acknowledges that data to the host. A file ends at the host's closing
+// definite-response chain (printer.EndsPrintFile); finish publishes it.
+//
+// A writer started with FILESEP sends each spool file's IBM i separator page
+// as its own complete file just before the spool file. finish keeps such a
+// page's metadata, instead of storing it, and attaches it to the next file
+// this spool (one circuit's printer device) completes. A later separator
+// replaces an unused one, and close (circuit end, device reset or an
+// abandoned file) drops it, so metadata never reaches a file it was not
+// sent with. The stored SCS is only the spool file itself.
+type printerSpool struct {
+	file      *os.File
+	path      string
+	size      int
+	separator *printer.SeparatorInfo
 }
 
-func (s *probePrinterSpool) append(dir string, data []byte) error {
+// maxSeparatorBytes bounds the files examined for a separator page. The
+// V4R4 and V5R4 separators are under 1 KiB.
+const maxSeparatorBytes = 16 << 10
+
+func (s *printerSpool) append(dir string, data []byte) error {
 	if len(data) == 0 || len(data) > printer.MaxJobBytes-s.size {
 		return errors.New("printer spool size limit exceeded")
 	}
 	if s.file == nil {
-		file, err := os.CreateTemp(dir, "printer-probe-*.partial")
+		file, err := os.CreateTemp(dir, "printer-*.partial")
 		if err != nil {
 			return err
 		}
@@ -66,7 +79,7 @@ func (s *probePrinterSpool) append(dir string, data []byte) error {
 	return nil
 }
 
-func (s *probePrinterSpool) finish(ctx context.Context, a *App, source LocalPeer) error {
+func (s *printerSpool) finish(ctx context.Context, a *App, source LocalPeer, device string) error {
 	if s.file == nil || s.size == 0 {
 		return errors.New("empty printer spool")
 	}
@@ -81,22 +94,48 @@ func (s *probePrinterSpool) finish(ctx context.Context, a *App, source LocalPeer
 	if len(data) != s.size {
 		return errors.New("printer spool size changed")
 	}
-	job, err := a.savePrintJob(ctx, source, "SNUPRT01", "Print job", data)
+	if info, ok := separatorPage(data); ok {
+		if s.separator != nil {
+			log.Printf("printer separator replaced before use: source=%s.%s/%s device=%s file=%s", source.NetID, source.CP, source.LU, device, s.separator.FileName)
+		}
+		s.separator = &info
+		a.debugSNA("printer separator held: source=%s.%s/%s device=%s job=%s/%s/%s file=%s number=%s copy=%s", source.NetID, source.CP, source.LU, device,
+			info.JobNumber, info.User, info.JobName, info.FileName, info.FileNumber, info.CopyNumber)
+		os.Remove(s.path)
+		s.path, s.size = "", 0
+		return nil
+	}
+	separator := s.separator
+	s.separator = nil
+	job, err := a.savePrintJob(ctx, source, device, separator, data)
 	if err != nil {
 		return err
 	}
-	log.Printf("printer probe spool stored: job=%s owner=%s source=%s.%s/%s bytes=%d pages=%d", job.ID, job.OwnerID, job.SourceNetID, job.SourceCP, job.SourceLU, job.ByteCount, job.PageCount)
+	log.Printf("printer file stored: job=%s owner=%s source=%s.%s/%s device=%s bytes=%d pages=%d separator=%t", job.ID, job.OwnerID, job.SourceNetID, job.SourceCP, job.SourceLU, device, job.ByteCount, job.PageCount, job.Spool != nil)
 	os.Remove(s.path)
 	s.path, s.size = "", 0
 	return nil
 }
 
-func (s *probePrinterSpool) close() {
+// separatorPage reports whether a complete file is an IBM i separator page.
+func separatorPage(data []byte) (printer.SeparatorInfo, bool) {
+	if len(data) > maxSeparatorBytes {
+		return printer.SeparatorInfo{}, false
+	}
+	pages, err := printer.RenderSCS(data)
+	if err != nil {
+		return printer.SeparatorInfo{}, false
+	}
+	return printer.ParseSeparatorPage(pages)
+}
+
+// close drops the partial file and any held separator metadata.
+func (s *printerSpool) close() {
 	if s.file != nil {
 		s.file.Close()
 	}
 	if s.path != "" {
 		os.Remove(s.path)
 	}
-	*s = probePrinterSpool{}
+	*s = printerSpool{}
 }

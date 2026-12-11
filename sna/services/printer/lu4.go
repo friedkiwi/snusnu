@@ -5,9 +5,14 @@ import "errors"
 // ErrLU4 means an encapsulated 5494 LU 4 PIU is malformed or unsupported.
 var ErrLU4 = errors.New("invalid 5494 LU 4 PIU")
 
-// MaxFID3PIUBytes admits the 1408-byte device records negotiated by V5R4.
-// Four bytes remain for the D824 GDS header within a 1536-byte outer RU.
-const MaxFID3PIUBytes = 1532
+// MaxFID3PIUBytes admits a 1536-byte inner RU, which V5R4 negotiates over
+// AnyNet (BIND RU sizes C7/C7); over LLC it asks for 1408 bytes (B7/B7).
+// The D824 GDS around such a PIU is 1545 bytes and so spans two outer RUs.
+const MaxFID3PIUBytes = 5 + 1536
+
+// MaxPrinterRUSize is the largest inner LU 4 RU size code accepted in a
+// printer BIND (C7: 12 x 2^7 = 1536 bytes).
+const MaxPrinterRUSize = 0xc7
 
 // LU4PIU is the FID3 PIU carried inside a 5494 LU 6.2 controller session.
 // The enclosing APPC GDS is deliberately outside this type: its private
@@ -99,6 +104,27 @@ func PositiveLU4Response(request LU4PIU, responseRU []byte) (LU4PIU, error) {
 	response.RH[2] = 0
 	response.RU = append([]byte(nil), responseRU...)
 	return response, nil
+}
+
+// NeedsIsolatedPacingResponse reports whether request carries a session-level
+// pacing indicator that no positive response will piggyback. A definite
+// response to a complete chain preserves the indicator and paces the sender;
+// exception-response requests and non-final chain elements get no response.
+func NeedsIsolatedPacingResponse(request LU4PIU) bool {
+	if request.Response || request.Expedited || request.RH[1]&0x01 == 0 {
+		return false
+	}
+	chainEnd := request.RH[0]&1 != 0
+	return !chainEnd || request.RH[1]&0x10 != 0 || request.RH[1]&0xa0 == 0
+}
+
+// IsolatedPacingResponse builds the FID3 IPR (RH 83 01 00, no RU) that lets
+// the host send its next pacing window on the inner LU-LU session.
+func IsolatedPacingResponse(request LU4PIU) (LU4PIU, error) {
+	if !NeedsIsolatedPacingResponse(request) {
+		return LU4PIU{}, ErrLU4
+	}
+	return LU4PIU{Address: request.Address, Session: request.Session, Response: true, RH: [3]byte{0x83, 0x01, 0}}, nil
 }
 
 // CandidatePrinterBindResponseRU negotiates the IBM-defined base 3812 LU 4

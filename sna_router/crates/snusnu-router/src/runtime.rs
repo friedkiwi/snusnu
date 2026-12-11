@@ -9,6 +9,7 @@ use crate::{
     local_status::{now_ms, LocalPeerStatus},
     mptn_bidirectional_gateway,
     mptn_llc_reverse::{self, ReverseLlcConfig},
+    mptn_relay_gateway::{self, RelayGatewayConfig},
     mptn_ws_reverse::{self, ReverseWsConfig},
     remote::{Config as RemoteConfig, WsRoutePort},
     routing::{PortId, RouteAddress, RoutePort, RoutedUnit, Router, RouterEvent},
@@ -338,6 +339,9 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
     if config.automatic() {
         return crate::auto_runtime::run(config);
     }
+    if let Some(relay) = config.relay_gateway_config()? {
+        return run_relay_gateway(relay);
+    }
     if let Some(duplex) = config.bidirectional_gateway_config()? {
         return run_bidirectional_gateway(duplex);
     }
@@ -513,6 +517,32 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
                 tracing::warn!(upstream = upstream_authority(url), error = %error, retry_ms = delay.as_millis(), "concentrator link lost");
                 wait_or_stop(delay);
                 delay = delay.saturating_mul(2).min(MAX_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The per-session MPTN relay owns one native circuit for all TCP62
+/// sessions of its guest. Reconnect after the circuit or listener fails.
+fn run_relay_gateway(config: RelayGatewayConfig) -> io::Result<()> {
+    let mut delay = Duration::from_millis(500);
+    tracing::info!(
+        local_ip = %config.local_ip,
+        peer_ip = %config.peer_ip,
+        guest_lu = %config.source_lu,
+        remote_lu = %config.destination_lu,
+        upstream = %upstream_authority(&config.remote.url),
+        "MPTN session relay starting"
+    );
+    while !crate::STOP.load(Ordering::Relaxed) {
+        match mptn_relay_gateway::run_once(&config) {
+            Ok(()) => return Ok(()),
+            Err(error) if retryable_reverse_error(&error) || retryable_remote_error(&error) => {
+                tracing::warn!(peer_ip = %config.peer_ip, upstream = %upstream_authority(&config.remote.url), error = %error, retry_ms = delay.as_millis(), "MPTN session relay circuit failed");
+                wait_or_stop(delay);
+                delay = delay.saturating_mul(2).min(Duration::from_secs(30));
             }
             Err(error) => return Err(error),
         }

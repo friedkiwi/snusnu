@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"sync"
@@ -14,54 +15,90 @@ import (
 )
 
 type maintenanceDefinition struct {
-	Name, Title, Description, Schedule string
-	Run                                func(context.Context) (string, error)
+	Name, Title, Description string
+	// Settings are the effective schedule settings; schedule is their parse.
+	Settings TaskSettings
+	schedule taskSchedule
+	Run      func(context.Context) (string, error)
 }
 
 type maintenanceRun struct {
 	Name, Title, Description, Schedule   string
-	StartedAt, FinishedAt                int64
+	Enabled, RunAtStart                  bool
+	StartedAt, FinishedAt, DurationMS    int64
+	NextRun                              int64
 	Status, Trigger, TriggeredBy, Result string
+	Error                                string
 }
 
 type maintenanceManager struct {
 	a       *App
 	mu      sync.Mutex
 	running map[string]bool
+	next    map[string]time.Time
 	tasks   map[string]maintenanceDefinition
+	// now and after are the scheduler's clock; tests replace them.
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
 }
 
-func newMaintenanceManager(a *App) *maintenanceManager {
-	m := &maintenanceManager{a: a, running: make(map[string]bool), tasks: make(map[string]maintenanceDefinition)}
-	m.tasks["expired-records"] = maintenanceDefinition{
-		Name: "expired-records", Title: "Expired authentication records", Schedule: "Hourly",
-		Description: "Remove expired sessions, verification and password-reset tokens, WebAuthn ceremonies, and rate-limit records.",
-		Run: func(ctx context.Context) (string, error) {
-			n, err := a.DB.CleanupExpired(ctx)
-			return fmt.Sprintf("Deleted %d expired records.", n), err
-		},
+func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenanceManager, error) {
+	m := &maintenanceManager{a: a, running: make(map[string]bool), next: make(map[string]time.Time), tasks: make(map[string]maintenanceDefinition), now: time.Now, after: time.After}
+	for _, def := range []maintenanceDefinition{
+		{Name: "expired-records", Title: "Expired authentication records",
+			Description: "Remove expired sessions, verification and password-reset tokens, WebAuthn ceremonies, and rate-limit records.",
+			Run: func(ctx context.Context) (string, error) {
+				n, err := a.DB.CleanupExpired(ctx)
+				return fmt.Sprintf("Deleted %d expired records.", n), err
+			}},
+		{Name: "router-log-retention", Title: "Router log retention",
+			Description: "Delete router flow and operational log records older than 30 days.",
+			Run: func(ctx context.Context) (string, error) {
+				n, err := a.DB.CleanupRouterLogs(ctx)
+				return fmt.Sprintf("Deleted %d expired router log records.", n), err
+			}},
+		{Name: "sna-circuit-history", Title: "SNA circuit history retention",
+			Description: "Delete completed SNA circuit summaries older than 90 days.",
+			Run: func(ctx context.Context) (string, error) {
+				n, err := a.DB.CleanupCircuitHistory(ctx)
+				return fmt.Sprintf("Deleted %d expired SNA circuit summaries.", n), err
+			}},
+		{Name: "purge-expired-prints", Title: "Purge expired prints",
+			Description: "Delete print jobs older than each owner's print retention, with their spool files.",
+			Run:         a.purgeExpiredPrintsTask},
+		{Name: "print-orphan-files", Title: "Print orphan files",
+			Description: "Delete print spool files that have no print job and leftover temporary files, once they are ten minutes old.",
+			Run:         a.printOrphanFilesTask},
+		{Name: "printer-stale-spools", Title: "Stale printer spools",
+			Description: "Delete partial printer files that no connected printer circuit owns, once they are an hour old. The host must resend those files.",
+			Run:         a.printerStaleSpoolsTask},
+		{Name: "revoked-router-credentials", Title: "Revoked router credentials",
+			Description: "Delete router credentials that were revoked or expired more than the grace period (SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS) ago. Current credentials are never deleted.",
+			Run:         a.revokedRouterCredentialsTask},
+	} {
+		def.Settings = defaultTaskSettings[def.Name]
+		if configured, ok := settings[def.Name]; ok {
+			def.Settings = configured
+		}
+		schedule, err := parseTaskSchedule(def.Settings.Schedule)
+		if err != nil {
+			return nil, fmt.Errorf("task %s: %w", def.Name, err)
+		}
+		def.schedule = schedule
+		m.tasks[def.Name] = def
 	}
-	m.tasks["router-log-retention"] = maintenanceDefinition{
-		Name: "router-log-retention", Title: "Router log retention", Schedule: "Hourly",
-		Description: "Delete router flow and operational log records older than 30 days.",
-		Run: func(ctx context.Context) (string, error) {
-			n, err := a.DB.CleanupRouterLogs(ctx)
-			return fmt.Sprintf("Deleted %d expired router log records.", n), err
-		},
+	for name := range settings {
+		if _, ok := m.tasks[name]; !ok {
+			return nil, fmt.Errorf("unknown scheduled task %q", name)
+		}
 	}
-	m.tasks["sna-circuit-history"] = maintenanceDefinition{
-		Name: "sna-circuit-history", Title: "SNA circuit history retention", Schedule: "Hourly",
-		Description: "Delete completed SNA circuit summaries older than 90 days.",
-		Run: func(ctx context.Context) (string, error) {
-			n, err := a.DB.CleanupCircuitHistory(ctx)
-			return fmt.Sprintf("Deleted %d expired SNA circuit summaries.", n), err
-		},
-	}
-	return m
+	return m, nil
 }
 
-// StartMaintenance runs the same registered tasks exposed in the admin panel.
-// Calling it more than once is harmless only when the caller owns one App.
+// StartMaintenance starts the persistence workers and the task scheduler,
+// which runs the tasks shown in the admin panel on their configured schedules
+// until ctx ends. Calling it more than once is harmless only when the caller
+// owns one App.
 func (a *App) StartMaintenance(ctx context.Context) {
 	a.workersOnce.Do(func() {
 		a.workersRunning.Store(true)
@@ -74,20 +111,7 @@ func (a *App) StartMaintenance(ctx context.Context) {
 		a.workersWG.Add(1)
 		go func() {
 			defer a.workersWG.Done()
-			ticker := time.NewTicker(time.Hour)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-schedulerCtx.Done():
-					return
-				case <-ticker.C:
-					for name := range a.maintenance.tasks {
-						runCtx, cancel := context.WithTimeout(schedulerCtx, 10*time.Minute)
-						_, _ = a.maintenance.run(runCtx, name, "scheduled", "")
-						cancel()
-					}
-				}
-			}
+			a.maintenance.schedule(schedulerCtx)
 		}()
 	})
 }
@@ -139,7 +163,7 @@ func (m *maintenanceManager) run(ctx context.Context, name, trigger, actor strin
 	started := store.Now()
 	claim, err := m.a.DB.Exec(ctx, `INSERT INTO maintenance_runs(task_name,started_at,finished_at,status,trigger_kind,triggered_by,result)
 		VALUES(?,?,0,'running',?,?,'')
-		ON CONFLICT(task_name) DO UPDATE SET started_at=excluded.started_at,finished_at=0,status='running',trigger_kind=excluded.trigger_kind,triggered_by=excluded.triggered_by,result=''
+		ON CONFLICT(task_name) DO UPDATE SET started_at=excluded.started_at,finished_at=0,status='running',trigger_kind=excluded.trigger_kind,triggered_by=excluded.triggered_by,result='',duration_ms=0,error=''
 		WHERE maintenance_runs.status<>'running' OR maintenance_runs.started_at<?`, name, started, trigger, actor, started-3600)
 	if err != nil {
 		return "", err
@@ -151,28 +175,40 @@ func (m *maintenanceManager) run(ctx context.Context, name, trigger, actor strin
 	if claimed == 0 {
 		return "", errMaintenanceRunning
 	}
-	result, runErr := def.Run(ctx)
-	status := "success"
+	begun := time.Now()
+	result, runErr := runRecovered(ctx, def.Run)
+	duration := time.Since(begun)
+	status, errText := "success", ""
 	if runErr != nil {
-		status = "failed"
-		if result != "" {
-			result += " "
-		}
-		result += runErr.Error()
+		status, errText = "failed", runErr.Error()
+		log.Printf("task %s failed after %s: %v", name, duration.Round(time.Millisecond), runErr)
+	} else {
+		log.Printf("task %s (%s) finished in %s: %s", name, trigger, duration.Round(time.Millisecond), result)
 	}
 	// Use a fresh bounded context so cancellation of the task does not leave a
 	// permanently displayed running state.
 	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, finishErr := m.a.DB.Exec(finishCtx, "UPDATE maintenance_runs SET finished_at=?,status=?,result=? WHERE task_name=?", store.Now(), status, result, name)
+	_, finishErr := m.a.DB.Exec(finishCtx, "UPDATE maintenance_runs SET finished_at=?,status=?,result=?,duration_ms=?,error=? WHERE task_name=?", store.Now(), status, result, duration.Milliseconds(), errText, name)
 	if runErr != nil {
 		return result, runErr
 	}
 	return result, finishErr
 }
 
+// runRecovered runs a task, turning a panic into an error so that one
+// failing task cannot stop the process or the scheduler.
+func runRecovered(ctx context.Context, run func(context.Context) (string, error)) (result string, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return run(ctx)
+}
+
 func (m *maintenanceManager) list(ctx context.Context) ([]maintenanceRun, error) {
-	rows, err := m.a.DB.Query(ctx, "SELECT task_name,started_at,finished_at,status,trigger_kind,triggered_by,result FROM maintenance_runs")
+	rows, err := m.a.DB.Query(ctx, "SELECT task_name,started_at,finished_at,status,trigger_kind,triggered_by,result,duration_ms,error FROM maintenance_runs")
 	if err != nil {
 		return nil, err
 	}
@@ -180,13 +216,13 @@ func (m *maintenanceManager) list(ctx context.Context) ([]maintenanceRun, error)
 	byName := make(map[string]maintenanceRun)
 	for rows.Next() {
 		var run maintenanceRun
-		if err = rows.Scan(&run.Name, &run.StartedAt, &run.FinishedAt, &run.Status, &run.Trigger, &run.TriggeredBy, &run.Result); err != nil {
+		if err = rows.Scan(&run.Name, &run.StartedAt, &run.FinishedAt, &run.Status, &run.Trigger, &run.TriggeredBy, &run.Result, &run.DurationMS, &run.Error); err != nil {
 			return nil, err
 		}
 		if run.Status == "running" && run.StartedAt < store.Now()-3600 {
 			run.Status = "failed"
 			run.FinishedAt = store.Now()
-			run.Result = "The previous run did not complete; its worker may have stopped."
+			run.Error = "The previous run did not complete; its worker may have stopped."
 		}
 		byName[run.Name] = run
 	}
@@ -196,7 +232,11 @@ func (m *maintenanceManager) list(ctx context.Context) ([]maintenanceRun, error)
 	result := make([]maintenanceRun, 0, len(m.tasks))
 	for name, def := range m.tasks {
 		run := byName[name]
-		run.Name, run.Title, run.Description, run.Schedule = name, def.Title, def.Description, def.Schedule
+		run.Name, run.Title, run.Description = name, def.Title, def.Description
+		run.Schedule, run.Enabled, run.RunAtStart = def.Settings.Schedule, def.Settings.Enabled, def.Settings.RunAtStart
+		if next := m.nextRun(name); !next.IsZero() {
+			run.NextRun = next.Unix()
+		}
 		result = append(result, run)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Title < result[j].Title })

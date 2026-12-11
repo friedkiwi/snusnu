@@ -1,0 +1,30 @@
+# Per-session MPTN relay for the V5R4 5494 printer lab (docs/router-config.md,
+# "Per-session MPTN relay"). The IBM i guest SOLNET.PRTGUEST is at 10.99.4.2
+# on TAP sol10; add the router address first:
+#   ip addr add 10.99.4.11/32 dev sol10
+# Binding TCP/UDP 397 needs root or CAP_NET_BIND_SERVICE.
+
+[[mptn]]
+profile = "gateway"
+id = "prtguest-anynet"
+local_ip = "10.99.4.11"
+peer_ip = "10.99.4.2"
+local_cp = "SOLNET.PRTGUEST"
+peer_cp = "SNUSNU.SVC"
+source_lu = "SOLNET.S1054504"
+destination_lu = "SNUSNU.SVC"
+local_station = "PRTGUEST"
+local_node_id = "05D00001"
+tg_number = 1
+
+[[concentrator]]
+id = "upstream"
+url = "ws://127.0.0.1:8085/router/v1/ws"
+token = "qa-alice-router-token-1234567890"
+target_cp = "SNUSNU.SVC"
+target_lu = "SNUSNU.SVC"
+
+[[route]]
+from = "prtguest-anynet"
+to = "upstream"
+converter = "mptn_lu62_relay"

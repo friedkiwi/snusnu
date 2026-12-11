@@ -119,3 +119,36 @@ func TestManagementSessionNegotiates5494Mode(t *testing.T) {
 		t.Fatalf("negotiated QRMTWSC: %+v %v", accepted, err)
 	}
 }
+
+// IBM i sends this CNOS for ENDMOD of QRMTWSC (V5R4 over LLC, 2026-11-30):
+// every limit zero, with drain/responsibility bytes 02 10.
+func TestManagementSessionAcceptsQRMTWSCReset(t *testing.T) {
+	bind, _ := hex.DecodeString("2d00010200006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147abbd93e780001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047abbd93e78000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba8f0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3")
+	reset, _ := hex.DecodeString("2c00010200010b91200c0502ff0003d000000206f10018121002000210000000000000000007d8d9d4e3e6e2c3")
+	s, err := NewManagementSessionWithMode("SOLNET.S1054504", "SNUSNU.SVC", "QRMTWSC", 57)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := s.PrepareBind(bind)
+	if err != nil || s.MarkBindSent(response) != nil || s.AckBind() != nil {
+		t.Fatalf("bind: %x %v", response, err)
+	}
+	ipr, reply, err := s.PrepareCNOS(reset)
+	want, _ := hex.DecodeString("2c0002010001039101001812100a000210000000000000000007d8d9d4e3e6e2c3")
+	if err != nil || !bytes.Equal(ipr, []byte{0x2d, 0, 2, 1, 0, 0, 0x83, 1, 0}) || !bytes.Equal(reply, want) {
+		t.Fatalf("reset CNOS: %x %x %v", ipr, reply, err)
+	}
+	if err := s.MarkCNOSSent(ipr, reply); err != nil || s.AckCNOS() != nil || s.AckCNOS() != nil || !s.CNOSReset() {
+		t.Fatalf("reset CNOS completion: %v reset=%t", err, s.CNOSReset())
+	}
+	parsed, err := ParseCNOS(reset[21:])
+	if err != nil || !parsed.IsReset() || parsed.Control != [2]byte{2, 0x10} {
+		t.Fatalf("parsed reset: %+v %v", parsed, err)
+	}
+	// Drain bytes are only meaningful in a reset.
+	bad := append([]byte(nil), reset[21:]...)
+	bad[10] = 1
+	if _, err := ParseCNOS(bad); err == nil {
+		t.Fatal("accepted drain indicators with a nonzero limit")
+	}
+}

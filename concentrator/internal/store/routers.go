@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var ErrPaused = errors.New("router paused")
@@ -95,6 +96,25 @@ func (s *Store) RotateRouterToken(ctx context.Context, id string) (string, error
 	}
 	return token, tx.Commit()
 }
+
+// CleanupRouterCredentials deletes router credentials that were revoked, or
+// that expired, more than grace before now. Authentication already ignores
+// such rows (see RouterByToken and the router policy snapshot); a credential
+// with revoked_at=0 that has no expiry or has not yet expired is never
+// deleted. No page lists past credentials, so grace only keeps recently
+// replaced rows available for diagnosis.
+func (s *Store) CleanupRouterCredentials(ctx context.Context, now time.Time, grace time.Duration) (int64, error) {
+	if grace < 0 {
+		return 0, fmt.Errorf("router credential grace period must not be negative")
+	}
+	cutoff := now.Unix() - int64(grace/time.Second)
+	result, err := s.Exec(ctx, "DELETE FROM router_credentials WHERE (revoked_at<>0 AND revoked_at<?) OR (expires_at<>0 AND expires_at<?)", cutoff, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 func (s *Store) SetRouterPaused(ctx context.Context, id string, paused bool) error {
 	value := 0
 	if paused {

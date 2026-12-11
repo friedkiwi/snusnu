@@ -38,6 +38,17 @@ type Config struct {
 	MFAKey                                             []byte
 	Development                                        bool
 	SNADebug                                           bool
+	// PrintRetentionDays and PrintRetentionMaxDays are the default and the
+	// largest per-user print retention in days; -1 means keep and unlimited
+	// respectively (see ParsePrintRetention). Zero selects the default.
+	PrintRetentionDays, PrintRetentionMaxDays int
+	// RouterCredentialGraceDays is how long revoked or expired router
+	// credentials are kept (see ParseRouterCredentialGrace). Zero selects
+	// the default.
+	RouterCredentialGraceDays int
+	// Tasks overrides scheduled task settings by task name (see
+	// TaskSettingsFromEnv); tasks not named keep their defaults.
+	Tasks map[string]TaskSettings
 }
 type App struct {
 	DB                *store.Store
@@ -46,6 +57,7 @@ type App struct {
 	client            *http.Client
 	hub               *routerHub
 	printerProbe      *localPrinterProbe
+	printerService    *localPrinterService
 	maintenance       *maintenanceManager
 	circuitHistory    *dynamicQueue[circuitHistoryRecord]
 	routerLogs        *dynamicQueue[store.LogEntry]
@@ -94,13 +106,30 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 	if len(cfg.MFAKey) != 32 {
 		return nil, errors.New("MFA encryption key must be 32 bytes")
 	}
+	if cfg.PrintRetentionDays == 0 {
+		cfg.PrintRetentionDays = DefaultPrintRetentionDays
+	}
+	if cfg.PrintRetentionMaxDays == 0 {
+		cfg.PrintRetentionMaxDays = DefaultPrintRetentionMaxDays
+	}
+	if err := validatePrintRetention(cfg.PrintRetentionDays, cfg.PrintRetentionMaxDays); err != nil {
+		return nil, err
+	}
+	if cfg.RouterCredentialGraceDays == 0 {
+		cfg.RouterCredentialGraceDays = DefaultRouterCredentialGraceDays
+	}
+	if cfg.RouterCredentialGraceDays < 1 {
+		return nil, errors.New("router credential grace period must be at least one day")
+	}
 	w, err := webauthn.New(&webauthn.Config{RPID: u.Hostname(), RPDisplayName: "snusnu", RPOrigins: []string{cfg.Origin}})
 	if err != nil {
 		return nil, err
 	}
 	a := &App{DB: db, Config: cfg, webauthn: w, client: &http.Client{Timeout: 5 * time.Second}, circuitHistory: newDynamicQueue[circuitHistoryRecord](4096, 0, nil), routerLogs: newDynamicQueue[store.LogEntry](65536, 64<<20, func(x store.LogEntry) int { return len(x.Summary) + len(x.DetailsJSON) + 256 }), fatal: make(chan error, 1), historyPending: make(map[string]pendingCircuitHistory), printDir: printDir}
 	a.hub = newRouterHub(a)
-	a.maintenance = newMaintenanceManager(a)
+	if a.maintenance, err = newMaintenanceManager(a, cfg.Tasks); err != nil {
+		return nil, err
+	}
 	return a, nil
 }
 
@@ -152,6 +181,11 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("GET /prints", a.full(a.printJobs))
 	m.HandleFunc("GET /prints/{id}", a.full(a.printJob))
 	m.HandleFunc("GET /prints/{id}/pdf", a.full(a.printJobPDF))
+	m.HandleFunc("GET /prints/{id}/scs", a.full(a.printJobSCS))
+	m.HandleFunc("POST /prints/mark", a.full(a.printJobsMark))
+	m.HandleFunc("POST /prints/delete", a.full(a.printJobsDelete))
+	m.HandleFunc("GET /prints/delete-read", a.full(a.printJobsDeleteReadPage))
+	m.HandleFunc("POST /prints/delete-read", a.full(a.printJobsDeleteRead))
 	m.HandleFunc("GET /circuits", a.full(a.snaCircuits))
 	m.HandleFunc("POST /circuits/{id}/reset", a.full(a.resetSNACircuit))
 	m.HandleFunc("GET /blocks", a.full(a.blocks))
@@ -168,6 +202,7 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("GET /settings/delete", a.full(a.deleteOwnAccountPage))
 	m.HandleFunc("POST /settings/delete", a.full(a.deleteOwnAccount))
 	m.HandleFunc("POST /settings/password", a.full(a.changePassword))
+	m.HandleFunc("POST /settings/print-retention", a.full(a.setPrintRetention))
 	m.HandleFunc("POST /settings/totp/begin", a.full(a.totpBegin))
 	m.HandleFunc("POST /settings/totp/finish", a.full(a.totpFinish))
 	m.HandleFunc("POST /settings/totp/remove", a.full(a.totpRemove))
@@ -678,7 +713,7 @@ func dbError(w http.ResponseWriter, err error) {
 func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 	pageLayout := strings.Replace(layout, `<a class="nav-link" href="/llc-macs">LLC MACs</a>`, "", 1)
 	pageLayout = strings.Replace(pageLayout, `<a class="nav-link" href="/clients">API clients</a>`, "", 1)
-	pageLayout = strings.Replace(pageLayout, `<a class="nav-link" href="/flows">Flows</a>`, `<a class="nav-link" href="/flows">Flows</a><a class="nav-link" href="/circuits">SNA circuits</a><a class="nav-link" href="/prints">Prints</a>`, 1)
+	pageLayout = strings.Replace(pageLayout, `<a class="nav-link" href="/flows">Flows</a>`, `<a class="nav-link" href="/flows">Flows</a><a class="nav-link" href="/circuits">SNA circuits</a><a class="nav-link" href="/prints">Prints{{if .PrintUnread}} <span class="badge rounded-pill text-bg-light">{{.PrintUnread}}<span class="visually-hidden"> unread</span></span>{{end}}</a>`, 1)
 	pageLayout = strings.Replace(pageLayout, `>All MACs</a>`, `>LLC allocations</a>`, 1)
 	pageLayout = strings.Replace(pageLayout, `<a class="dropdown-item" href="/admin/routers">All routers</a>`, `<a class="dropdown-item" href="/admin/routers">All routers</a><a class="dropdown-item" href="/admin/router-sessions">Router sessions</a><a class="dropdown-item" href="/admin/circuits">All SNA circuits</a><a class="dropdown-item" href="/admin/operations">Operations</a>`, 1)
 	pageLayout = strings.Replace(pageLayout, `<a class="dropdown-item" href="/settings">Settings</a>`, `<a class="dropdown-item" href="/settings">Settings</a><a class="dropdown-item" href="/clients">API keys</a>`, 1)
@@ -687,11 +722,20 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 			return "Never"
 		}
 		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }}).Parse(pageLayout + nodeAddressTemplate + pages[name])
+	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printMetadataTemplate + pages[name])
 	if err != nil {
 		log.Print(err)
 		http.Error(w, "template error", 500)
 		return
+	}
+	if u, ok := data["User"].(store.User); ok && u.ID != "" {
+		if _, set := data["PrintUnread"]; !set {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if n, err := a.DB.CountUnreadPrintJobs(ctx, u.ID); err == nil {
+				data["PrintUnread"] = n
+			}
+			cancel()
+		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err = t.Execute(w, data); err != nil {

@@ -19,6 +19,7 @@ const (
 	DeviceBound
 	DeviceAwaitDataAck
 	DeviceAwaitUnbindAck
+	DeviceAwaitDACTLUAck
 )
 
 // LU4Device handles the architected ACTLU and printer BIND inside one 5494
@@ -101,19 +102,30 @@ func (d *LU4Device) Prepare(input []byte) ([]byte, error) {
 		return nil, ErrDeviceState
 	}
 	var ru []byte
+	next := DeviceAwaitUnbindAck
 	switch d.phase {
+	case DeviceAwaitBind, DeviceBound:
+		// DACTLU ends the printer's LU-LU readiness from either state; a
+		// bound session is implicitly unbound and the host must ACTLU again.
+		if p.Session == LU4SystemSession && p.Expedited && len(p.RU) == 1 && p.RU[0] == 0x0e {
+			ru, next = []byte{0x0e}, DeviceAwaitDACTLUAck
+			break
+		}
+		if d.phase == DeviceAwaitBind {
+			ru, err = CandidatePrinterBindResponseRU(p, d.maxRU)
+			next = DeviceAwaitBindAck
+			break
+		}
+		if p.Session != LU4PrintSession || !p.Expedited || len(p.RU) < 2 || p.RU[0] != 0x32 {
+			return nil, ErrDeviceState
+		}
+		ru = []byte{0x32}
 	case DeviceAwaitACTLU:
 		if p.Session != LU4SystemSession || !p.Expedited {
 			return nil, ErrDeviceState
 		}
 		ru, err = ACTLUResponseRU(p.RU)
-	case DeviceAwaitBind:
-		ru, err = CandidatePrinterBindResponseRU(p, d.maxRU)
-	case DeviceBound:
-		if p.Session != LU4PrintSession || !p.Expedited || len(p.RU) < 2 || p.RU[0] != 0x32 {
-			return nil, ErrDeviceState
-		}
-		ru = []byte{0x32}
+		next = DeviceAwaitACTLUAck
 	default:
 		return nil, ErrDeviceState
 	}
@@ -129,13 +141,7 @@ func (d *LU4Device) Prepare(input []byte) ([]byte, error) {
 		return nil, err
 	}
 	d.pending = encoded
-	if d.phase == DeviceAwaitACTLU {
-		d.phase = DeviceAwaitACTLUAck
-	} else if d.phase == DeviceAwaitBind {
-		d.phase = DeviceAwaitBindAck
-	} else {
-		d.phase = DeviceAwaitUnbindAck
-	}
+	d.phase = next
 	return append([]byte(nil), encoded...), nil
 }
 
@@ -152,6 +158,8 @@ func (d *LU4Device) MarkSent(response []byte) error {
 		d.phase = DeviceBound
 	case DeviceAwaitUnbindAck:
 		d.phase = DeviceAwaitBind
+	case DeviceAwaitDACTLUAck:
+		d.phase = DeviceAwaitACTLU
 	default:
 		return ErrDeviceState
 	}

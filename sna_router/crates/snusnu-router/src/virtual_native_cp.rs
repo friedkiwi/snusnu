@@ -2,8 +2,10 @@
 //!
 //! The remote LLC port owns Ethernet, LLC2, SABME and retransmission. This
 //! endpoint owns its configured CP identity and initiates the XID3 exchange
-//! as a fixed secondary with an answering V4 primary. It cannot mark a
-//! circuit ready until the remote port reports LinkReady.
+//! with a fixed role: secondary toward an answering V4 primary, or primary
+//! when it stands in for a guest that is primary on its own LLC link (the
+//! MPTN session relay toward the secondary concentrator QA probe). It cannot
+//! mark a circuit ready until the remote port reports LinkReady.
 
 use crate::native_type1::{NativeType1, OutboundType1};
 use router_core::{
@@ -24,14 +26,16 @@ pub(crate) struct VirtualNativeCp {
 impl VirtualNativeCp {
     /// `local_xid` is a locally constructed capability profile. In particular,
     /// its node ID and control vectors must describe this router, not a copy
-    /// of a captured OS/400 peer. The passive V4 LLC station becomes primary.
+    /// of a captured OS/400 peer. The role must be fixed: with a secondary
+    /// XID the passive V4 LLC station becomes primary, and with a primary
+    /// XID the answering peer must be secondary.
     pub(crate) fn new(local_xid: Xid3, local_cp: &str, expected_peer_cp: &str) -> io::Result<Self> {
         if local_cp == expected_peer_cp
             || local_xid.cp_name().ok().as_deref() != Some(local_cp)
-            || local_xid.role() != Ok(Role::Secondary)
+            || !matches!(local_xid.role(), Ok(Role::Secondary | Role::Primary))
         {
             return Err(invalid(
-                "virtual CP requires its own fixed-secondary XID3 identity",
+                "virtual CP requires its own fixed-role XID3 identity",
             ));
         }
         Ok(Self {
@@ -53,7 +57,7 @@ impl VirtualNativeCp {
         self.type1.peer_name()
     }
 
-    #[cfg(test)]
+    /// Both proceeding XID3s were exchanged and no Type1 send is pending.
     pub(crate) fn xid_ready(&self) -> bool {
         self.pending.is_none() && self.type1.phase() == Phase::ReadyForSabme
     }
@@ -201,6 +205,79 @@ mod tests {
         assert_eq!(virtual_cp.peer_cp(), Some("QAALICE.SNAA"));
         assert_eq!(virtual_cp.local_cp(), "QABOB.SNAB");
         assert!(!virtual_cp.ready());
+        virtual_cp.receive_link_ready().unwrap();
+        assert!(virtual_cp.ready());
+    }
+
+    #[test]
+    fn active_virtual_primary_activates_with_passive_secondary_probe() {
+        let mut virtual_cp = VirtualNativeCp::new(
+            xid("SOLNET.PRTGUEST", Role::Primary, [0x05, 0xd0, 0, 1]),
+            "SOLNET.PRTGUEST",
+            "SNUSNU.SVC",
+        )
+        .unwrap();
+        let mut probe =
+            NativeType1::new(xid("SNUSNU.SVC", Role::Secondary, [0xff, 0xf1, 0x23, 0x46])).unwrap();
+        let mut next = virtual_cp.prepare_active_null_xid().unwrap();
+        virtual_cp.confirm_sent(&next).unwrap();
+        for _ in 0..8 {
+            let reply = probe.on_pdu(&next).unwrap().unwrap();
+            probe.confirm_sent(&reply).unwrap();
+            let Some(response) = virtual_cp.receive_type1(&reply.pdu).unwrap() else {
+                break;
+            };
+            virtual_cp.confirm_sent(&response).unwrap();
+            next = response;
+            if probe.phase() == Phase::ReadyForSabme
+                && virtual_cp.type1.phase() == Phase::ReadyForSabme
+            {
+                break;
+            }
+        }
+        assert_eq!(virtual_cp.type1.local_role(), Role::Primary);
+        assert_eq!(probe.phase(), Phase::ReadyForSabme);
+        assert!(virtual_cp.xid_ready());
+        virtual_cp.receive_link_ready().unwrap();
+        assert!(virtual_cp.ready());
+        assert!(VirtualNativeCp::new(
+            xid("SOLNET.PRTGUEST", Role::Negotiable, [0x05, 0xd0, 0, 1]),
+            "SOLNET.PRTGUEST",
+            "SNUSNU.SVC",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn virtual_primary_completes_against_captured_production_5494_xid() {
+        fn hex(value: &str) -> Vec<u8> {
+            (0..value.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&value[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        // `rws.XID` replies of the production printer service (secondary,
+        // SNUSNU.SVC, 5494 product set ID), captured live on 2026-11-30.
+        let null_reply = hex("0405bf3249fff123460000b08800000000000001010b400005d80000000001000e0bf4e2d5e4e2d5e44be2e5c30e04f7e2e5c3101700161101130012f5f4f9f4f0f0f2f0f0f0f0f0f0f0f0f1");
+        let xid_reply = hex("0405bf3249fff123460000b08400000000000001010b400005d80000000001000e0bf4e2d5e4e2d5e44be2e5c30e04f7e2e5c3101700161101130012f5f4f9f4f0f0f2f0f0f0f0f0f0f0f0f1");
+        let mut virtual_cp = VirtualNativeCp::new(
+            xid("SOLNET.PRTGUEST", Role::Primary, [0x05, 0xd0, 0, 1]),
+            "SOLNET.PRTGUEST",
+            "SNUSNU.SVC",
+        )
+        .unwrap();
+        let null = virtual_cp.prepare_active_null_xid().unwrap();
+        virtual_cp.confirm_sent(&null).unwrap();
+        let first = virtual_cp.receive_type1(&null_reply).unwrap().unwrap();
+        assert_eq!(first[..3], [4, 4, 0xbf]);
+        virtual_cp.confirm_sent(&first).unwrap();
+        assert!(!virtual_cp.xid_ready());
+        assert!(virtual_cp.receive_link_ready().is_err());
+        let second = virtual_cp.receive_type1(&xid_reply).unwrap().unwrap();
+        virtual_cp.confirm_sent(&second).unwrap();
+        // The service sends no LinkReady: the relay reports its own now.
+        assert!(virtual_cp.xid_ready());
+        assert_eq!(virtual_cp.peer_cp(), Some("SNUSNU.SVC"));
         virtual_cp.receive_link_ready().unwrap();
         assert!(virtual_cp.ready());
     }

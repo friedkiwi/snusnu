@@ -1,0 +1,102 @@
+/* Greenbar continuous-form preview for spooled SCS print jobs.
+   A sheet is half-inch tractor strips around a print area whose green and
+   white bands are three lines (half an inch at 6 lpi) deep. Sizes are in
+   em and ch so the sheet scales with zoom. Lines are 1.2em apart, a little
+   more open than 12pt Courier at 6 lpi (1em), for screen legibility. */
+.greenbar {
+  --paper: #fdfdf7;
+  --bar: #d3ebd3;
+  --rule: #74a874;
+  --ink: #212126;
+  --strip: #f6f6f0;
+  --hole: #c9ced3;
+  --hole-edge: #a9b0b6;
+  --perf: #b3b3b3;
+  --lh: 1.2em;
+  --band: calc(3 * var(--lh));
+  --strip-w: 3em;
+  margin: 0 0 1.5rem;
+}
+@media (prefers-color-scheme: dark) {
+  .greenbar {
+    --paper: #26292a;
+    --bar: #213b2a;
+    --rule: #3e6b4b;
+    --ink: #e4ebe2;
+    --strip: #1f2223;
+    --hole: #101213;
+    --hole-edge: #4a5054;
+    --perf: #555b5f;
+  }
+}
+[data-bs-theme="dark"] .greenbar {
+  --paper: #26292a;
+  --bar: #213b2a;
+  --rule: #3e6b4b;
+  --ink: #e4ebe2;
+  --strip: #1f2223;
+  --hole: #101213;
+  --hole-edge: #4a5054;
+  --perf: #555b5f;
+}
+.greenbar figcaption {
+  font-size: 0.875rem;
+  margin-bottom: 0.25rem;
+}
+/* Narrow screens scroll the sheet sideways rather than wrapping lines. */
+.greenbar-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 0.25rem;
+}
+.greenbar-sheet {
+  font: 600 13px/1 "Courier New", Courier, "Nimbus Mono PS", "Liberation Mono", monospace;
+  color: var(--ink);
+  display: flex;
+  width: max-content;
+  margin-inline: auto;
+  background: var(--paper);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+.greenbar-strip {
+  flex: 0 0 var(--strip-w);
+  background:
+    radial-gradient(circle at 50% calc(var(--band) / 2), var(--hole) 0 0.42em, var(--hole-edge) 0.43em 0.5em, transparent 0.51em) 0 0 / 100% var(--band) repeat-y,
+    var(--strip);
+}
+.greenbar-strip:first-child {
+  border-right: 1px dashed var(--perf);
+}
+.greenbar-strip:last-child {
+  border-left: 1px dashed var(--perf);
+}
+.greenbar-paper {
+  flex: 1 0 auto;
+  padding: 0 2.5em;
+  border-inline: 1px solid var(--rule);
+  margin-inline: 0.5em;
+  background:
+    repeating-linear-gradient(to bottom,
+      var(--rule) 0 1px,
+      transparent 1px var(--band)),
+    repeating-linear-gradient(to bottom,
+      var(--bar) 0 var(--band),
+      var(--paper) var(--band) calc(2 * var(--band))),
+    var(--paper);
+}
+.greenbar-paper pre {
+  margin: 0;
+  padding: 0;
+  overflow: visible;
+  font: inherit;
+  color: inherit;
+  line-height: var(--lh);
+  white-space: pre;
+  tab-size: 8;
+  width: calc(var(--cols, 132) * 1ch);
+  min-height: calc(var(--rows, 66) * var(--lh));
+}
+@media print {
+  .greenbar-scroll { overflow: visible; }
+  .greenbar { break-inside: avoid; }
+}

@@ -132,7 +132,7 @@ func TestRegistrationVerificationAndMFAEnrollmentReminder(t *testing.T) {
 }
 func TestAssetsAreEmbedded(t *testing.T) {
 	a := testApp(t)
-	for _, path := range []string{"/assets/bootstrap.min.css", "/assets/bootstrap.bundle.min.js", "/assets/passkeys.js"} {
+	for _, path := range []string{"/assets/bootstrap.min.css", "/assets/bootstrap.bundle.min.js", "/assets/passkeys.js", "/assets/print.css"} {
 		w := httptest.NewRecorder()
 		a.Handler().ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 200 || w.Body.Len() < 100 {
@@ -166,7 +166,7 @@ func TestAdminOperationsRunsAndReportsMaintenance(t *testing.T) {
 	cookie := &http.Cookie{Name: "snusnu_session", Value: token}
 
 	page := uiGet(t, a, "/admin/operations", cookie)
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Maintenance tasks") || !strings.Contains(page.Body.String(), "Never run") || strings.Contains(page.Body.String(), "No routers are connected to this concentrator instance") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Scheduled tasks") || !strings.Contains(page.Body.String(), "Never run") || strings.Contains(page.Body.String(), "No routers are connected to this concentrator instance") {
 		t.Fatalf("operations page: %d %s", page.Code, page.Body.String())
 	}
 	page = uiGet(t, a, "/admin/router-sessions", cookie)

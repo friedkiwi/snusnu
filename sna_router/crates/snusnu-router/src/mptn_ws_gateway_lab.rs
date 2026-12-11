@@ -325,6 +325,12 @@ pub(crate) fn run_config(config: &config::RouterConfig, experimental: bool) -> i
                         pending_udp_input = Some((sequence, reduced, true));
                     }
                 }
+                GatewayEvent::OutboundResponse(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "relay-only TCP62 Connect response",
+                    ));
+                }
                 GatewayEvent::OutboundUdpAbortAcknowledged => {
                     virtual_port.complete_udp_abort_response()?;
                     tracing::info!("native UNBIND acknowledged by TCP62 UDP peer");
@@ -728,6 +734,12 @@ fn run_multi_target(config: &config::RouterConfig) -> io::Result<()> {
                     if !accepted {
                         target.pending_udp = Some((sequence, reduced, udp_abort));
                     }
+                }
+                GatewayEvent::OutboundResponse(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "relay-only TCP62 Connect response",
+                    ));
                 }
                 GatewayEvent::OutboundUdpAbortAcknowledged => {
                     let index = *owners

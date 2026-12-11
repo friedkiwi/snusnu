@@ -32,7 +32,7 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 		return nil, ErrManagement
 	}
 	ru := request[9:]
-	if !bytes.Equal(ru[:27], v4ManagementFixed) {
+	if !equalFixedBind(ru[:27], v4ManagementFixed) {
 		return nil, ErrManagement
 	}
 	pluName, err := encodeLUName(remotePLU)
@@ -117,6 +117,7 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 	response := []byte{request[0], 0, b.OAF, b.DAF, 0, 0, 0xeb, 0x80, 0}
 	fixed := append([]byte(nil), managementResponseFixed...)
 	fixed[8], fixed[9], fixed[12], fixed[13] = 7, receiveWindow, 0x80|receiveWindow, 7
+	fixed[25] = request[9+25] // echo the adaptive pacing indicator
 	response = append(response, fixed...)
 	response = append(response, 0, byte(len(userResponse)))
 	response = append(response, userResponse...)
@@ -149,4 +150,15 @@ func encodeLUName(name string) ([]byte, error) {
 		}
 	}
 	return out, nil
+}
+
+// equalFixedBind compares the fixed part of a BIND RU with a captured
+// template. Byte 25 bit 1 offers adaptive session pacing: native V5R4 links
+// set it, while an AnyNet (TCP62) node clears it in the BIND it carries, so
+// either value is accepted and the response echoes the request's value.
+func equalFixedBind(ru, fixed []byte) bool {
+	if len(ru) != len(fixed) || (ru[25] != 0 && ru[25] != 0x40) {
+		return false
+	}
+	return bytes.Equal(ru[:25], fixed[:25]) && bytes.Equal(ru[26:], fixed[26:])
 }

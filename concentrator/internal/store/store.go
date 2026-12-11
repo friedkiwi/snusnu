@@ -121,15 +121,6 @@ func RandomUUID() string       { return uuid.NewString() }
 func Hash(token string) string { h := sha256.Sum256([]byte(token)); return hex.EncodeToString(h[:]) }
 func Now() int64               { return time.Now().UTC().Unix() }
 
-func (s *Store) Prune(ctx context.Context) error {
-	_, err := s.CleanupExpired(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = s.CleanupRouterLogs(ctx)
-	return err
-}
-
 // CleanupExpired removes short-lived authentication and ceremony records.
 // It returns the number of deleted rows so scheduled and manual runs can be
 // inspected through the operations UI.
@@ -161,6 +152,19 @@ func (s *Store) CleanupRouterLogs(ctx context.Context) (int64, error) {
 // CleanupCircuitHistory applies the ninety-day SNA circuit summary retention policy.
 func (s *Store) CleanupCircuitHistory(ctx context.Context) (int64, error) {
 	result, err := s.Exec(ctx, "DELETE FROM sna_circuit_history WHERE closed_at<?", Now()-90*24*3600)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+// FailInterruptedMaintenanceRuns marks maintenance runs that a previous
+// process left as running as failed. Call it only while holding the
+// single-instance lease, before the scheduler starts, when no run can be
+// in progress.
+func (s *Store) FailInterruptedMaintenanceRuns(ctx context.Context) (int64, error) {
+	result, err := s.Exec(ctx, "UPDATE maintenance_runs SET status='failed',finished_at=?,error=? WHERE status='running'",
+		Now(), "The concentrator stopped before this run finished.")
 	if err != nil {
 		return 0, err
 	}
@@ -299,7 +303,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.DB.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)"); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	for i, statements := range [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12} {
+	for i, statements := range [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14} {
 		version := i + 1
 		var found int
 		err := s.DB.QueryRowContext(ctx, s.Q("SELECT version FROM schema_migrations WHERE version=?"), version).Scan(&found)
@@ -418,6 +422,36 @@ var schemaV11 = []string{
 var schemaV12 = []string{
 	`CREATE TABLE print_jobs (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, source_router_id TEXT NOT NULL, source_netid TEXT NOT NULL, source_cp TEXT NOT NULL, source_lu TEXT NOT NULL, device_name TEXT NOT NULL, title TEXT NOT NULL, byte_count BIGINT NOT NULL, page_count BIGINT NOT NULL, created_at BIGINT NOT NULL)`,
 	`CREATE INDEX idx_print_jobs_owner_time ON print_jobs(owner_id,created_at DESC,id DESC)`,
+}
+
+// schemaV13 adds print-job read state, each user's print retention choice
+// (0 follows the concentrator default, -1 keeps jobs until deleted, and a
+// positive value is a number of days), and the duration and error of each
+// scheduled task's last run.
+var schemaV13 = []string{
+	`ALTER TABLE print_jobs ADD COLUMN viewed_at BIGINT NOT NULL DEFAULT 0`,
+	`CREATE INDEX idx_print_jobs_owner_viewed ON print_jobs(owner_id,viewed_at)`,
+	`ALTER TABLE users ADD COLUMN print_retention_days INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE maintenance_runs ADD COLUMN duration_ms BIGINT NOT NULL DEFAULT 0`,
+	`ALTER TABLE maintenance_runs ADD COLUMN error TEXT NOT NULL DEFAULT ''`,
+}
+
+// schemaV14 adds the IBM i job and spool file details printed on a file
+// separator page. They are NULL for jobs that arrived without a separator,
+// and metadata_source ('separator') is then NULL too; separator_fields keeps
+// every printed separator line as a JSON array. Titles derived from print
+// contents are cleared: a title now comes only from separator metadata.
+var schemaV14 = []string{
+	`ALTER TABLE print_jobs ADD COLUMN job_name TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN job_user TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN job_number TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN spool_file_name TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN spool_file_number INTEGER`,
+	`ALTER TABLE print_jobs ADD COLUMN job_system_name TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN spool_created TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN metadata_source TEXT`,
+	`ALTER TABLE print_jobs ADD COLUMN separator_fields TEXT`,
+	`UPDATE print_jobs SET title='' WHERE metadata_source IS NULL`,
 }
 
 var ErrNotFound = errors.New("not found")

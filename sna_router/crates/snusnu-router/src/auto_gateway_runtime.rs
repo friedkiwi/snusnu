@@ -987,6 +987,10 @@ impl MptnToWsSession {
                 }
                 Ok(true)
             }
+            GatewayEvent::OutboundResponse(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "relay-only TCP62 Connect response",
+            )),
             GatewayEvent::OutboundUdpAbortAcknowledged => {
                 self.port.complete_udp_abort_response()?;
                 Ok(true)

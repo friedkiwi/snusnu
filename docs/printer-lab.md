@@ -2,9 +2,13 @@
 
 The acceptance target is a spool from an IBM i system, carried over
 both AnyNet and LLC through a router to the embedded concentrator printer,
-then visible as fixed-pitch text and downloadable as a greenbar PDF. **This
-target has not been reached.** The observations below are setup and protocol
-probes, not a successful print test.
+then visible as fixed-pitch text and downloadable as a greenbar PDF.
+**Acceptance was reached on 2026-11-30 over both LLC and AnyNet**: complete
+V5R4 spool files reached the production concentrator service and were
+stored, previewed and rendered as PDF. The service and its setup are
+described in [Printing from IBM i](printer.md). The sections below record
+the lab history in order; the last sections describe the accepted exchange
+and the AnyNet run.
 
 ## Printer protocol
 
@@ -1520,3 +1524,223 @@ The QA and router processes were stopped after the snapshot. The local lab
 `RESUME.md` records the exact restart commands and current blocker. The
 remaining acceptance work is completing the IBM i spool over LLC, verifying
 its UI preview and PDF, then repeating the end-to-end spool over AnyNet.
+
+### LLC acceptance and the production service, 30 November
+
+With the B7/B7 BIND echo, outer pacing grants, owed inner IPRs and the
+`D823/02` continuation at an outer change-direction, V5R4 delivered complete
+spool files over native LLC. The run in `qa-1130-ipr.log` (circuit
+`f7497a29-c078-4f6b-8c4b-fa5851501090`) received three files totalling 11202
+bytes (`live-2026-11-30-three-files.scs`). The next run, `qa-1130.log`
+(circuit `4b786115-415f-4184-b16d-7eda54ad94c8`), ended each job at
+`printer.EndsPrintFile` and stored three separate jobs: `DSPLIBL` (571
+bytes, one page), `DSPLIB` (9879 bytes, three pages) and `DSPOBJD` (635
+bytes, one page). Each file is framed as two only-in-chain definite-response
+setup chains, a body chain whose paced first element owes an inner IPR at
+the outer turn (a SIGNAL `C9 0001 0001` follows that first element), and a
+closing last-in-chain definite-response record. When the writer ended, the
+host sent an inner LU 4 `UNBIND 32 01` and then `DACTLU`.
+
+A further run without the independent FID2 NMVT and without the direct
+ACTLU reply still printed (`qa-no-nmvt.log`, one 571-byte file). Every PIU
+in that exchange belongs to an LU 6.2 session (`SNASVCMG` on 00/02 and
+`QRMTWSC` on 01/02), so the same exchange can later run over a carrier that
+conveys only session traffic, such as AnyNet.
+
+The accepted exchange now runs in the production concentrator. The
+transport-independent state machine is `sna/services/printer/rws`; its tests
+replay the captured host records from all three runs
+(`sna/services/printer/rws/testdata`) and require every controller PIU to
+match the capture byte for byte, sequence numbers included:
+
+1. XID3 with the 5494 model 002 Product Set ID.
+2. Host `SNASVCMG` BIND, `QRMTWSC` CNOS (57 sessions), BIS and UNBIND,
+   started by `STRMOD`.
+3. The controller's own `SNASVCMG` BIND on LFSID 0200, source CNOS (one
+   source and 56 target winners), BIS and UNBIND.
+4. Controller `QRMTWSC` BIND and the `30F0F6F6` Attach with the VG0F PIP;
+   the controller session then uses its own send sequence numbers.
+5. Address-56 LU 7 setup: ACTLU, BIND echo, Query and `D821/10` replies,
+   the `D823/02` first-fragment notice and `D822/10` replies, UNBIND and
+   DACTLU.
+6. Host Request PSID on address 00: positive response (outer RH `02 91 00`)
+   followed by the nested node Reply PSID (`01 91 20`); after the host
+   accepts it, the solicited address-01 3812 Reply PSID (`03 90 20`).
+7. Host device BIND (accepted response in `sna/lu62/printer_bind.go`),
+   `30F0F6F3` Attach with PIP address 01, answered with grant and
+   `D822 0000`. Device-session replies reuse the request's sequence number.
+8. Inner address-01 ACTLU, LU 4 BIND echo (B7/B7), SCS chains, SIGNAL
+   responses, inner UNBIND and DACTLU.
+
+Each chain element is appended and synced before any response, IPR or
+continuation that acknowledges it; the file is committed with `savePrintJob`
+for the circuit's authenticated owner before the closing definite response.
+A partial file is discarded when the circuit, the device session or the
+printer's LU 4 session ends.
+
+The QA probe's other options were experiments that this exchange does not
+use: `SOURCE_AFTER_ACTLU`, `DIRECT_ACTLU_REPLY` and `PSID_NODE` were enabled
+in the successful runs but never exercised, and
+`NMVT_AFTER_CONTROLLER_POWER_ACK` (the independent NMVT) proved unnecessary.
+The rest (`BIND_AFTER_ACTLU`, `SOURCE_UNQUALIFIED`, `PASSIVE_SOURCE_BIND`,
+`NMVT`, `NMVT_AFTER_ATTACH`, `NMVT_AFTER_LU7`, `PSID_DIRECT`,
+`PSID_DIRECT_CONTROLLER`, `PSID_SS_LU`, `PSID_FID2_NESTED`,
+`PSID_POWER_NESTED`, `PSID_POWER_AFTER_REPLY`, `PSID_ACK_ONLY`,
+`KEEP_PSID_DIRECTION`, `NO_PACING_INDICATOR`, `PIP_BYTE`,
+`DEVICE_RETURN_TURN` and `DEVICE_RETURN_TURN_RQE`) were off. The probe
+remains available for experiments with `-printer-probe`.
+
+`ENDMOD` of `QRMTWSC` makes IBM i send a CNOS reset (all limits zero,
+drain bytes `02 10`), captured on circuit
+`404663a8-ff04-4e0c-9cda-dbbc5666d998`. The probe rejected it and reset the
+circuit, after which IBM i reported *Mode QRMTWSC already started* until
+`LLCPRT` was varied off and on. The production controller accepts the reset
+with a positive reply, ends its controller session and waits for the next
+`STRMOD`.
+
+The first live production run (`qa-prod.log`, `router-prod.log`, circuit
+`52c946de-d42e-473c-88f2-ebef44fcb2c1`) stored a 571-byte and a 9879-byte
+file, then exposed three faults around `ENDMOD`/`STRMOD`:
+
+- Our UNBIND carried three zero bytes before the FQPCID; IBM i's own UNBIND
+  carries four. V5R4 answered every such UNBIND, including the source
+  `SNASVCMG` UNBIND of all earlier successful runs, with a negative
+  response, sense `10020000` (RU length error). The controller now sends
+  IBM i's form and treats any response as ending the session.
+- The reset arrived on a management session at addresses 02/02, because the
+  device session held 01/02. IBM i kept that device session across the
+  reset and, after the new controller session and PSID exchange, sent the
+  next file's inner LU 4 BIND on it (sequence `0014`) without a new device
+  BIND or Attach. The controller had dropped the device state at the reset
+  and ignored the BIND. A CNOS reset only drains the mode, so the controller
+  now keeps each session, and the device session's printer state, until that
+  session is UNBINDed. An inner UNBIND or BIND also clears any inner IPR
+  owed to the previous LU 4 session.
+- The host's `D822` controller status record opens an outer chain whose last
+  element is the Request PSID `D824`; it is now accepted without a reply
+  instead of being logged as unknown.
+
+`sna/services/printer/rws/testdata/v5r4_llc_endmod.txt` replays that run up
+to the new LU 4 BIND, and a test continues it with the BIND and a further
+file. A live rerun (`qa-prod2.log`) confirmed both: IBM i answered the
+corrected UNBINDs positively, and after `ENDMOD`/`STRMOD` with the device
+session still bound the next file was stored.
+
+Over AnyNet, the Rust MPTN relay carries the guest's sessions to the
+production controller on one native circuit. A live run
+(`router-anynet3.log`, 2026-11-30T10:44:41Z) reached the inner ACTLU, but
+V5R4 then asked for 1536-byte inner RUs (`C7 C7` instead of the `B7 B7` it
+uses over LLC). The controller answered `B7 B7` and IBM i sent inner
+`UNBIND 06`, the same failure LLC showed before the BIND was echoed. The
+controller now echoes `C7 C7` and accepts inner RUs up to 1536 bytes. Such a
+`D824` record is 1545 bytes, longer than one 1536-byte outer RU; as in any
+LU 6.2 conversation its two-byte length covers the whole record, which
+continues into the next RU of the same outer chain. The controller assembles
+records across outer chain elements (and splits RUs holding several), and
+the concentrator reassembles FID2 segments (TH mapping field) from the
+relay's 1496-byte BTU and segments any longer reply. These paths are tested
+with synthetic records and were then exercised live.
+
+AnyNet also needed `sna/lu62` to accept BIND byte 25 without the adaptive
+pacing indicator: V5R4 sets `40` there on LLC, while its AnyNet node sends
+`00` in the BIND it carries over TCP62. Responses echo the request's value.
+
+### AnyNet acceptance, 2026-11-30
+
+With the guest's `ANYSVC` AnyNet controller (`LLCPRT` varied off), the
+release router running `sna_router/examples/prtguest-anynet-relay.toml` on
+`10.99.4.11` (TAP `sol10`), and the production concentrator service, IBM i
+completed management, controller and device sessions and printed three
+spool files: 9879 bytes/3 pages (the same `DSPLIB QGPL` listing as over
+LLC), 571 bytes and 454 bytes. The trace (`router-anynet4.log`) shows the
+inner LU 4 BIND echoed with `C7 C7`, and five 1545-byte records carried as
+FID2 first/last segment pairs and reassembled. **The acceptance target is
+reached over both LLC and AnyNet.**
+
+### Varying the 5494 controller off and on
+
+`VRYCFG SNUPRT *OFF` with `LLCPRT` and the mode left alone (V5R4 and V4R4
+over LLC, `router-llc-final2.log` and `router-v4r4-final.log`) produced: the
+writer's inner UNBIND and DACTLU, DFC `LUSTAT 0006` and then `BIS` on the
+device session, and an expedited `SIGNAL C9 0001 0001` on the controller
+session. The controller answered the SIGNAL but neither the BIS nor the
+request for the turn, so IBM i never ended the sessions, and after
+`*ON` the controller stayed *VARY ON PENDING*; `STRMOD` was a no-op.
+
+The controller now answers a host `BIS` with its own (`4B B0 00 70`, the
+form IBM i uses) on either session, and after a SIGNAL on the controller
+session gives up the turn it holds with an empty change-direction request
+(`03 90 20`). It tracks that turn: the host's last PSID acknowledgement
+passes it to the controller. A host UNBIND of the controller session no
+longer waits for `STRMOD`: while the mode stays started, the controller
+re-binds the session after 5 s, doubling to 60 s, and redoes the Attach and
+PIP. A negative BIND response, an FMH-7 (such as `08640000` while `SNUPRT`
+is varied off) or a `D822` with a nonzero status word (VG0F image `0x1D2A`)
+counts as a refusal: the controller UNBINDs and retries. A `D822` with
+status zero resets the backoff. A CNOS reset still waits for `STRMOD`. The
+retry is tested with the captured vary-off records and a simulated refusal;
+it awaits a live rerun on both guests.
+
+Live triage of that retry found two further constraints. IBM i drops an
+idle LLC link about 30 s after its last session ends (`CRTCTLAPPC` default
+`DSCTMR(170 30)`), so retry delays of 40 s and 60 s outlived the link
+(circuit `1023c1df`: guest DISC 30 s after our UNBIND). And each refused
+controller Attach starts a `QND5MAIN` job that polls for 5 s, sends
+`CPF9357` reason 1, ends abnormally with a job log, and only then returns
+`D822` status `8912` (trailer: the failing job's qualified name) followed by
+FMH-7 `08640000` with RH `09 80 01` (conditional end bracket). `8908`
+corresponds to `CPF9360`/`CPF9355`/`CPF9369`. An UNBIND sent on the `D822`
+could cross that FMH-7.
+
+The controller therefore keeps the controller session bound on a refusal:
+it waits for the FMH-7 (at most 10 s) and retries
+with a new Attach on the same session, continuing its sequence numbers. An
+FMH-7 with conditional end bracket ends the conversation's bracket, not the
+session, and a bound session also keeps the link from idling out. Only when
+no FMH-7 arrives, or the host ends the session, does it UNBIND and re-BIND.
+Delays are 5 s, 10 s, then 20 s. After 6 consecutive refusals it UNBINDs,
+stops and logs the last `D822` status and job name; a new host management
+BIND (`STRMOD`) or device BIND resumes it. A re-Attach on a session whose
+previous conversation IBM i refused has now been observed live: see below.
+
+### REQMS at vary-off and the new conversation at vary-on
+
+After a clean IPL, the 2723cda build ended the writer and varied `SNUPRT`
+off; the vary-off now returned promptly on both guests. The vary-on did not
+bring the printer back (`qa-final5.log`, `router-llc-final5.log`,
+`router-v4r4-final5.log`). On vary-off IBM i ended the printer (inner
+DACTLU), sent DFC `LUSTAT 0006` with CEB and BIS on the device session,
+UNBOUND it, SIGNALled for the controller-session turn and then sent, on the
+controller's SS-PU address:
+
+```text
+2e000201000f 039020 0011d824 3c00 0b8000 410304 0000 0000 84
+```
+
+This is REQMS (Request Maintenance Statistics, `X'410304'`): CNM header
+zero, byte 7 `84` = reset indicator and type 4 (PU-dependent data). The
+5494 Functions Reference (SC30-3533, "REQMS" and "RECFMS") says the 5494
+answers REQMS with RECFMS (`X'410384'`) carrying the formatted error log and
+counters: the CNM header echoed, byte 7 with the solicitation bit and the
+type, node identification block number `X'073'`, two reserved bytes, and
+for type 4 `X'FF'` followed by only the nonzero counters and then the error
+log. The controller ignored the request, and IBM i kept the controller
+session bound. On vary-on it SIGNALled again and sent `LUSTAT 0006` with
+RH `4B 90 01` (conditional end bracket) on the controller session, ending
+the old conversation; it then waited for the 5494 to start a new one.
+
+The controller now answers REQMS types 1 and 4 with a positive response and
+a RECFMS with no counters or log entries, in one outer chain that returns
+the turn. A conditional end bracket on the controller session, other than
+one carried by an FMH-7, ends the controller conversation: the controller
+restarts its refusal count and sends a new Attach on the still-bound
+session after 5 s.
+
+The same capture shows that after `ENDMOD` and `STRMOD`, IBM i refused each
+new Attach (`D822` `8908`, FMH-7 `08640000`) and answered our positive
+response to that FMH-7 with `UNBIND FE`, sense `200E0000` (response
+correlation error). The controller no longer responds to that FMH-7.
+`TestVaryOffREQMSAndVaryOnReattach` replays the captured V5R4 circuit
+(`testdata/v5r4_llc_vary_off.txt`) through the vary-off SIGNAL and continues
+with the captured REQMS and vary-on records.
+
