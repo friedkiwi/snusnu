@@ -21,8 +21,6 @@ use crate::{
     local_status::LocalProxyMacStatus,
     mptn_local_llc_session::MptnLocalLlcSession,
     mptn_local_session::MptnLocalSession,
-    mptn_session_ws::MptnSessionWs,
-    mptn_target_ws::MptnTargetWs,
     native_peer_port::NativePeerPort,
     remote::AutoWsHub,
     routing::{AutomaticFabric, IdentityObservation, PortId, RouteAddress, RoutePort, SessionSide},
@@ -301,6 +299,60 @@ fn local_llc_to_mptn_identity(
 /// must be advertised as an LU 6.2 SessionV1 resource hosted by the CP the
 /// guest linked to. Any LU pair and mode within those bounds is relayed,
 /// SNASVCMG included; the target LU, not the router, answers it.
+/// The concentrator LUs a TCP62 listener relays end to end.
+fn relay_destinations(addresses: &[RouteAddress]) -> HashSet<String> {
+    addresses
+        .iter()
+        .filter_map(|address| match address {
+            RouteAddress::LogicalUnit { netid, name, .. } => Some(format!("{netid}.{name}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A relayed AnyNet guest BIND: its source LU must be in the CP's NETID
+/// (from the BIND's FQPCID) and the concentrator's assigned NETID, must not
+/// be learned behind another gateway, and its target must be a concentrator
+/// LU that takes SessionV1.
+pub(crate) fn admit_mptn_guest_session(
+    gateway_id: &str,
+    peer_cp: &str,
+    owners: &HashMap<(String, String), String>,
+    hub: &AutoWsHub,
+    source: &QualifiedName,
+    target: &QualifiedName,
+) -> io::Result<()> {
+    let peer_cp: QualifiedName = peer_cp.parse().map_err(io::Error::other)?;
+    if source.netid != peer_cp.netid || source.netid != hub.allowed_netid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TCP62 BIND source LU is outside the guest CP's or the assigned NETID",
+        ));
+    }
+    if owners
+        .get(&(source.netid.clone(), source.name.clone()))
+        .is_some_and(|owner| owner != gateway_id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TCP62 BIND source LU is reached through another gateway",
+        ));
+    }
+    let (target_ref, _) = hub.resolve_lu(&wire_name(target))?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "TCP62 BIND target LU is not advertised",
+        )
+    })?;
+    let route = hub.remote_route(&target_ref).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "TCP62 BIND target LU route changed",
+        )
+    })?;
+    require_session_v1_target(&route)
+}
+
 pub(crate) fn admit_llc_guest_session(
     guest_cp: &QualifiedName,
     target_cp: &QualifiedName,
@@ -576,13 +628,10 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     local_dispatch: AutoLocalDispatch,
     sessions: HashMap<u64, LlcSession>,
     next_id: u64,
-    mptn_ws_sessions: HashMap<u64, MptnSessionWs>,
     mptn_local_sessions: HashMap<u64, MptnLocalSession>,
     mptn_local_llc_sessions: HashMap<u64, MptnLocalLlcSession>,
     llc_local_mptn_sessions: HashMap<u64, LlcLocalMptnSession>,
     next_mptn_ws_id: u64,
-    mptn_target_sessions: HashMap<u64, MptnTargetWs>,
-    next_mptn_target_id: u64,
     llc_ws_sessions: HashMap<u64, LlcSessionCircuit>,
     next_llc_ws_id: u64,
     pending_llc_upstream: HashMap<u64, PendingUpstreamLlc>,
@@ -706,13 +755,10 @@ impl<'a> AutoLocalSessionRunner<'a> {
             local_dispatch: AutoLocalDispatch::new(),
             sessions: HashMap::new(),
             next_id: 0,
-            mptn_ws_sessions: HashMap::new(),
             mptn_local_sessions: HashMap::new(),
             mptn_local_llc_sessions: HashMap::new(),
             llc_local_mptn_sessions: HashMap::new(),
             next_mptn_ws_id: 0,
-            mptn_target_sessions: HashMap::new(),
-            next_mptn_target_id: 0,
             llc_ws_sessions: HashMap::new(),
             next_llc_ws_id: 0,
             pending_llc_upstream: HashMap::new(),
@@ -1084,6 +1130,10 @@ impl<'a> AutoLocalSessionRunner<'a> {
             }
         }
         self.remote_macs = next_macs;
+        let relayed = relay_destinations(&addresses);
+        for gateway in &mut self.gateways {
+            gateway.set_relay_destinations(relayed.clone());
+        }
         if let Some(remote) = self.config.remote.first() {
             self.fabric
                 .directory_mut()
@@ -1161,8 +1211,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
             listeners,
             gateways,
             mptn_owner,
-            mptn_target_sessions,
-            next_mptn_target_id,
             llc_ws_sessions,
             pending_llc_upstream,
             next_llc_ws_id,
@@ -1175,23 +1223,15 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 let owner = mptn_owner.get(&(hosted_lu.netid.clone(), hosted_lu.name.clone()));
                 let gateway =
                     owner.and_then(|id| gateways.iter_mut().find(|gateway| gateway.id() == id));
-                if let Some(gateway) = gateway.filter(|gateway| gateway.udp_available()) {
+                let gateway = gateway.filter(|gateway| {
+                    open.profile == wire::CircuitProfile::SessionV1 as i32
+                        || gateway.udp_available()
+                });
+                if let Some(gateway) = gateway {
                     if open.profile == wire::CircuitProfile::SessionV1 as i32 {
-                        if let Err(error) = open_incoming_mptn_target(
-                            connected,
-                            open.clone(),
-                            &hosted_lu,
-                            &hosted_cp,
-                            &source_lu,
-                            &source_cp,
-                            gateway,
-                            mptn_target_sessions,
-                            next_mptn_target_id,
-                        ) {
-                            tracing::warn!(gateway = gateway.id(), error = %error,
-                                        "automatic SessionV1 to TCP62 session rejected");
-                            connected.reject_incoming(&open, wire::OpenFailure::RouteGone)?;
-                        }
+                        // One more relayed session on the guest's listener:
+                        // its BIND opens a TCP62 association of its own.
+                        gateway.relay_incoming_open(connected, open)?;
                     } else {
                         let seed =
                             format!("{}:{}.{}", gateway.id(), hosted_lu.netid, hosted_lu.name);
@@ -1263,27 +1303,10 @@ impl<'a> AutoLocalSessionRunner<'a> {
     }
 
     pub(crate) fn on_hub_lost(&mut self) -> io::Result<()> {
-        for (_, mut bridge) in self.mptn_ws_sessions.drain() {
-            let gateway_id = bridge.gateway_id().to_owned();
-            let _ = bridge.close();
-            if let Some(gateway) = self
-                .gateways
-                .iter_mut()
-                .find(|gateway| gateway.id() == gateway_id)
-            {
-                gateway.release_udp();
-            }
-        }
-        for (_, mut target) in self.mptn_target_sessions.drain() {
-            let gateway_id = target.gateway_id().to_owned();
-            let _ = target.close();
-            if let Some(gateway) = self
-                .gateways
-                .iter_mut()
-                .find(|gateway| gateway.id() == gateway_id)
-            {
-                gateway.release_udp();
-            }
+        // AnyNet guests keep their listener; their relayed sessions end.
+        for gateway in &mut self.gateways {
+            gateway.set_relay_destinations(HashSet::new());
+            gateway.close_relay_circuits();
         }
         let mut changed = HashSet::new();
         // The guest keeps its LLC association and proofs; only the session
@@ -1411,11 +1434,9 @@ impl<'a> AutoLocalSessionRunner<'a> {
             learned_mptn_lus,
             local_dispatch,
             sessions,
-            mptn_ws_sessions,
             mptn_local_sessions,
             mptn_local_llc_sessions,
             llc_local_mptn_sessions,
-            mptn_target_sessions,
             llc_ws_sessions,
             pending_llc_upstream,
             leased_llc,
@@ -1938,29 +1959,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 }
             }
         }
-        for id in mptn_ws_sessions.keys().copied().collect::<Vec<_>>() {
-            let result = mptn_ws_sessions.get_mut(&id).unwrap().pump();
-            let retired = match result {
-                Ok(true) => false,
-                Ok(false) => true,
-                Err(error) => {
-                    tracing::warn!(session = id, error = %error,
-                        "automatic MPTN SessionV1 circuit failed");
-                    true
-                }
-            };
-            if retired {
-                let mut bridge = mptn_ws_sessions.remove(&id).unwrap();
-                let gateway_id = bridge.gateway_id().to_owned();
-                let _ = bridge.close();
-                if let Some(gateway) = gateways
-                    .iter_mut()
-                    .find(|gateway| gateway.id() == gateway_id)
-                {
-                    gateway.release_udp();
-                }
-            }
-        }
         for id in mptn_local_sessions.keys().copied().collect::<Vec<_>>() {
             let retired = match mptn_local_sessions.get_mut(&id).unwrap().pump() {
                 Ok(true) => false,
@@ -2048,29 +2046,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
                         }
                     }
                 }
-                if let Some(gateway) = gateways
-                    .iter_mut()
-                    .find(|gateway| gateway.id() == gateway_id)
-                {
-                    gateway.release_udp();
-                }
-            }
-        }
-        for id in mptn_target_sessions.keys().copied().collect::<Vec<_>>() {
-            let result = mptn_target_sessions.get_mut(&id).unwrap().pump();
-            let retired = match result {
-                Ok(true) => false,
-                Ok(false) => true,
-                Err(error) => {
-                    tracing::warn!(session = id, error = %error,
-                        "automatic SessionV1 to TCP62 circuit failed");
-                    true
-                }
-            };
-            if retired {
-                let mut target = mptn_target_sessions.remove(&id).unwrap();
-                let gateway_id = target.gateway_id().to_owned();
-                let _ = target.close();
                 if let Some(gateway) = gateways
                     .iter_mut()
                     .find(|gateway| gateway.id() == gateway_id)
@@ -2654,6 +2629,31 @@ impl<'a> AutoLocalSessionRunner<'a> {
             }
         }
         for gateway in gateways.iter_mut() {
+            let gateway_id = gateway.id().to_owned();
+            let mut admit = |connected: &mut AutoWsHub,
+                             offer: &IngressOffer,
+                             source: &QualifiedName,
+                             target: &QualifiedName| {
+                match admit_mptn_guest_session(
+                    &gateway_id,
+                    offer.peer_cp(),
+                    mptn_owner,
+                    connected,
+                    source,
+                    target,
+                ) {
+                    Ok(()) => Ok(true),
+                    Err(error) => {
+                        tracing::warn!(gateway = %gateway_id, source_lu = %source,
+                            target_lu = %target, error = %error, "TCP62 guest BIND not admitted");
+                        Ok(false)
+                    }
+                }
+            };
+            if let Err(error) = gateway.step_relay(hub.as_deref_mut(), &mut admit) {
+                tracing::warn!(gateway = %gateway_id, error = %error,
+                    "relayed TCP62 sessions failed");
+            }
             let offered = match gateway.poll_once() {
                 Ok(offered) => offered,
                 Err(error) => {
@@ -3014,75 +3014,13 @@ impl<'a> AutoLocalSessionRunner<'a> {
                         "automatic local TCP62 to verified LLC2 session bridge installed");
                     return Ok(());
                 }
-                let remote = config.remote.first().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "concentrator attachment is absent")
-                })?;
-                if target_id.0 != remote.id {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "MPTN destination carrier is not available",
-                    ));
-                }
-                let connected = hub.as_deref_mut().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotConnected, "concentrator is unavailable")
-                })?;
-                if source.netid != connected.allowed_netid() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "TCP62 source LU {}.{} is outside assigned NETID {}",
-                            source.netid,
-                            source.name,
-                            connected.allowed_netid()
-                        ),
-                    ));
-                }
-                let (target_ref, target_cp) =
-                    connected.resolve_lu(&destination)?.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::NotFound, "TCP62 target LU is not advertised")
-                    })?;
-                let target_route = connected.remote_route(&target_ref).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "TCP62 target LU route changed")
-                })?;
-                require_session_v1_target(&target_route)?;
-                let target_cp = target_cp.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "TCP62 target LU has no hosting CP")
-                })?;
-                tracing::debug!(gateway = gateway.id(), target_cp = %format!("{}.{}", target_cp.netid, target_cp.name),
-                    "automatic TCP62 target LU resolved for SessionV1");
-                if mptn_owner.get(&(source.netid.clone(), source.name.clone()))
-                    != Some(&gateway.id().to_owned())
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "MPTN source LU discovery is unavailable or ambiguous",
-                    ));
-                }
-                let ws = connected
-                    .open_session_lu(&destination, &source)?
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "TCP62 route changed before circuit open",
-                        )
-                    })?;
-                let endpoint = gateway.outbound_endpoint();
-                let (detached, udp) = gateway.detach_user_for_hpr(association, &offer)?;
-                detached_for_session = true;
-                let source_name = format!("{}.{}", source.netid, source.name);
-                let source = MptnToHprSession::new(detached, udp, endpoint, offer)?;
-                next_mptn_ws_id = next_mptn_ws_id
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("MPTN SessionV1 ID exhausted"))?;
-                mptn_ws_sessions.insert(
-                    next_mptn_ws_id,
-                    MptnSessionWs::new(source, ws, gateway.id().to_owned()),
-                );
-                tracing::info!(gateway = gateway.id(), session = next_mptn_ws_id,
-                    source_lu = %source_name,
-                    target_lu = %format!("{}.{}", destination.netid, destination.name),
-                    "automatic MPTN SessionV1 bridge installed");
-                Ok(())
+                // Concentrator LUs are relayed end to end by the listener
+                // (`AutoMptnGateway::step_relay`); a Connect reaches this
+                // point for one only while the concentrator is unreachable.
+                Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "MPTN destination carrier is not available",
+                ))
             })();
             if let Err(error) = result {
                 if let Some((carrier_id, mut pending)) = borrowed_llc_carrier {
@@ -3216,11 +3154,9 @@ impl<'a> AutoLocalSessionRunner<'a> {
             gateways,
             listeners,
             sessions,
-            mptn_ws_sessions,
             mptn_local_sessions,
             mptn_local_llc_sessions,
             llc_local_mptn_sessions,
-            mptn_target_sessions,
             llc_ws_sessions,
             pending_llc_upstream,
             leased_llc,
@@ -3241,16 +3177,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
         for (_, mut active) in active_llc_upstream.drain() {
             let _ = active.bridge.close();
             listeners[active.listener].release(active.proxy_mac);
-        }
-        for (_, mut bridge) in mptn_ws_sessions.drain() {
-            let gateway_id = bridge.gateway_id().to_owned();
-            let _ = bridge.close();
-            if let Some(gateway) = gateways
-                .iter_mut()
-                .find(|gateway| gateway.id() == gateway_id)
-            {
-                gateway.release_udp();
-            }
         }
         for (_, mut circuit) in mptn_local_sessions.drain() {
             let (source_id, target_id) = circuit.gateways();
@@ -3292,16 +3218,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
         }
         for (_, carrier) in leased_llc.drain() {
             listeners[carrier.listener].release(carrier.proxy_mac);
-        }
-        for (_, mut target) in mptn_target_sessions.drain() {
-            let gateway_id = target.gateway_id().to_owned();
-            let _ = target.close();
-            if let Some(gateway) = gateways
-                .iter_mut()
-                .find(|gateway| gateway.id() == gateway_id)
-            {
-                gateway.release_udp();
-            }
         }
         for (_, mut circuit) in llc_ws_sessions.drain() {
             let _ = circuit.bridge.close();
@@ -3671,61 +3587,6 @@ fn incoming_lu_pair(
             "incoming route is not an LU6.2 pair",
         )),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_incoming_mptn_target(
-    hub: &mut AutoWsHub,
-    open: wire::IncomingOpen,
-    target_lu: &wire::SnaName,
-    target_cp: &wire::SnaName,
-    source_lu: &wire::SnaName,
-    source_cp: &wire::SnaName,
-    gateway: &mut AutoMptnGateway<'_>,
-    circuits: &mut HashMap<u64, MptnTargetWs>,
-    next_id: &mut u64,
-) -> io::Result<()> {
-    let udp = gateway.lease_udp()?;
-    let mut claimed = false;
-    let result = (|| -> io::Result<()> {
-        let Some(ws) = hub.accept_session_incoming(open)? else {
-            return Ok(());
-        };
-        let source_lu =
-            QualifiedName::new(&source_lu.netid, &source_lu.name).map_err(io::Error::other)?;
-        let target_lu =
-            QualifiedName::new(&target_lu.netid, &target_lu.name).map_err(io::Error::other)?;
-        let source_cp =
-            QualifiedName::new(&source_cp.netid, &source_cp.name).map_err(io::Error::other)?;
-        let target_cp =
-            QualifiedName::new(&target_cp.netid, &target_cp.name).map_err(io::Error::other)?;
-        let identity = SessionIdentity::new(source_lu, target_lu)
-            .with_control_points(Some(source_cp), Some(target_cp))
-            .map_err(io::Error::other)?;
-        let id = next_id
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("automatic MPTN target SessionV1 ID exhausted"))?;
-        let target = MptnTargetWs::new(
-            identity,
-            ws,
-            udp,
-            gateway.outbound_endpoint(),
-            gateway.id().to_owned(),
-        )?;
-        *next_id = id;
-        circuits.insert(id, target);
-        claimed = true;
-        tracing::info!(
-            gateway = gateway.id(),
-            session = id,
-            "automatic SessionV1 to TCP62 bridge installed"
-        );
-        Ok(())
-    })();
-    if result.is_err() || !claimed {
-        gateway.release_udp();
-    }
-    result
 }
 
 // One admission needs the bridge, the live hub, both listener registries and

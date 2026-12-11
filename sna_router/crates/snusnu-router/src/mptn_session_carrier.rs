@@ -33,6 +33,7 @@ use transport_ip_sna::{
     anynet::{TcpKind, TcpRecord},
     mptn_compensations::CompensationSet,
     mptn_connect::Connect,
+    mptn_ingress::IngressOffer,
     mptn_management_responder::V5Options,
     mptn_segments::Reassembler,
     mptn_session_relay::{
@@ -169,6 +170,8 @@ struct MptnSession {
     guest_unbind: Option<GuestUnbind>,
     to_guest: VecDeque<GuestOutput>,
     segments: Reassembler,
+    /// A guest-initiated session's source LU and its FQPCID CP.
+    guest: Option<(QualifiedName, String)>,
 }
 
 impl MptnSession {
@@ -182,32 +185,32 @@ impl MptnSession {
             guest_unbind: None,
             to_guest: VecDeque::new(),
             segments: Reassembler::default(),
+            guest: None,
         }
     }
 }
 
-pub(crate) struct MptnSessionCarrier {
-    config: MptnSessionConfig,
-    listener: MptnGatewayPort,
-    hub: AutoWsHub,
+/// Decides whether a guest BIND may open a circuit: `(hub, offer, source
+/// LU, target LU)`. `Ok(false)` refuses it with sense X'0806'; an error
+/// refuses it with X'0801'.
+pub(crate) type GuestAdmission<'a> = dyn FnMut(&mut AutoWsHub, &IngressOffer, &QualifiedName, &QualifiedName) -> io::Result<bool>
+    + 'a;
+
+/// The sessions one TCP62 listener relays, each on its own circuit. The
+/// explicit carrier and the automatic gateway share it; it owns neither
+/// the listener nor the hub.
+pub(crate) struct MptnRelayMux {
+    id: String,
     sessions: HashMap<u64, MptnSession>,
     associations: HashMap<u64, u64>,
     next_session: u64,
     connect_timeout: Duration,
 }
 
-impl MptnSessionCarrier {
-    pub(crate) fn new(
-        config: MptnSessionConfig,
-        mut listener: MptnGatewayPort,
-        hub: AutoWsHub,
-    ) -> Self {
-        listener.enable_relay();
-        listener.set_expected_peer_cp(config.guest_cp.to_string());
+impl MptnRelayMux {
+    pub(crate) fn new(id: impl Into<String>) -> Self {
         Self {
-            config,
-            listener,
-            hub,
+            id: id.into(),
             sessions: HashMap::new(),
             associations: HashMap::new(),
             next_session: 1,
@@ -215,25 +218,29 @@ impl MptnSessionCarrier {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn listener(&self) -> &MptnGatewayPort {
-        &self.listener
+    /// Whether `association` carries one of this mux's sessions.
+    pub(crate) fn owns(&self, association: u64) -> bool {
+        self.associations.contains_key(&association)
     }
 
-    /// One bounded scheduling pass. Returns whether anything progressed.
-    pub(crate) fn step(&mut self) -> io::Result<bool> {
-        let mut progress = false;
-        while let Some(open) = self.hub.poll_incoming()? {
-            progress = true;
-            self.incoming_open(open)?;
-        }
-        let busy: HashSet<u64> = self
-            .associations
+    /// The source LU and FQPCID CP of every bound guest-initiated session:
+    /// the guest LUs this listener has proven reachable.
+    pub(crate) fn bound_guests(&self) -> Vec<(QualifiedName, String)> {
+        self.sessions
+            .values()
+            .filter(|session| session.phase == Phase::Bound)
+            .filter_map(|session| session.guest.clone())
+            .collect()
+    }
+
+    /// Associations whose circuit backlog is full: the listener must not
+    /// read them until the concentrator catches up.
+    pub(crate) fn busy_associations(&self) -> HashSet<u64> {
+        self.associations
             .iter()
             .filter(|(_, session)| {
                 self.sessions
@@ -241,22 +248,7 @@ impl MptnSessionCarrier {
                     .is_some_and(|s| s.relay.backlog_bytes() >= MAX_CIRCUIT_BACKLOG)
             })
             .map(|(association, _)| *association)
-            .collect();
-        for _ in 0..16 {
-            let Some((id, event)) = self
-                .listener
-                .poll_association_once_with_credit(|id| !busy.contains(&id))?
-            else {
-                break;
-            };
-            progress = true;
-            self.tcp_event(id, event)?;
-            if id != UNOWNED_ASSOCIATION_ID {
-                self.listener.take_completed_user_records_for(id);
-            }
-        }
-        progress |= self.pump_sessions()?;
-        Ok(progress)
+            .collect()
     }
 
     fn insert(&mut self, session: MptnSession) -> u64 {
@@ -269,33 +261,23 @@ impl MptnSessionCarrier {
         id
     }
 
-    fn incoming_open(&mut self, open: wire::IncomingOpen) -> io::Result<()> {
+    /// Accept a concentrator session circuit toward a guest LU the caller
+    /// has checked. Its BIND becomes an outbound TCP62 Connect.
+    pub(crate) fn incoming_open(
+        &mut self,
+        hub: &mut AutoWsHub,
+        open: wire::IncomingOpen,
+    ) -> io::Result<()> {
         if open.profile != wire::CircuitProfile::SessionV1 as i32 {
-            return self
-                .hub
-                .reject_incoming(&open, wire::OpenFailure::Unsupported);
-        }
-        let target_is_guest = open
-            .target
-            .as_ref()
-            .and_then(|target| self.hub.local_route(target))
-            .and_then(|route| match route.resource.as_ref() {
-                Some(wire::route_export::Resource::LogicalUnit(lu)) => lu.lu.clone(),
-                _ => None,
-            })
-            .is_some_and(|lu| lu == wire_name(&self.config.guest_lu));
-        if !target_is_guest {
-            return self
-                .hub
-                .reject_incoming(&open, wire::OpenFailure::RouteGone);
+            return hub.reject_incoming(&open, wire::OpenFailure::Unsupported);
         }
         if self.sessions.len() >= MAX_SESSIONS {
-            return self.hub.reject_incoming(&open, wire::OpenFailure::Busy);
+            return hub.reject_incoming(&open, wire::OpenFailure::Busy);
         }
-        let Some(port) = self.hub.accept_session_incoming(open)? else {
+        let Some(port) = hub.accept_session_incoming(open)? else {
             return Ok(());
         };
-        tracing::info!(attachment = %self.config.id, "concentrator session circuit accepted");
+        tracing::info!(attachment = %self.id, "concentrator session circuit accepted");
         self.insert(MptnSession::new(RelayedSession::local(
             port,
             CarrierPacing::Transport,
@@ -303,19 +285,28 @@ impl MptnSessionCarrier {
         Ok(())
     }
 
-    fn tcp_event(&mut self, id: u64, event: GatewayEvent) -> io::Result<()> {
+    /// One listener event. `hub` is `None` while the concentrator is
+    /// unreachable: guest BINDs are then refused.
+    pub(crate) fn tcp_event(
+        &mut self,
+        listener: &mut MptnGatewayPort,
+        hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+        id: u64,
+        event: GatewayEvent,
+    ) -> io::Result<()> {
         if let GatewayEvent::UserBind(offer) = event {
-            return self.guest_bind(id, offer.connect().clone());
+            return self.guest_bind(listener, hub, admit, id, offer);
         }
         let Some(&session_id) = self.associations.get(&id) else {
             match event {
                 GatewayEvent::Rejected(reason) => {
-                    tracing::warn!(attachment = %self.config.id, association = id, reason, "TCP62 association rejected");
+                    tracing::warn!(attachment = %self.id, association = id, reason, "TCP62 association rejected");
                 }
                 GatewayEvent::Closed => {}
                 _ => {
                     tracing::debug!(association = id, "TCP62 traffic for an ended session");
-                    let _ = self.listener.close_association_for(id);
+                    let _ = listener.close_association_for(id);
                 }
             }
             return Ok(());
@@ -324,10 +315,10 @@ impl MptnSessionCarrier {
             self.associations.remove(&id);
             return Ok(());
         };
-        let result = Self::session_tcp_event(&mut self.listener, session, id, event);
+        let result = Self::session_tcp_event(listener, session, id, event);
         if let Err(error) = result {
-            tracing::warn!(attachment = %self.config.id, association = id, %error, "TCP62 session failed");
-            let _ = self.listener.close_association_for(id);
+            tracing::warn!(attachment = %self.id, association = id, %error, "TCP62 session failed");
+            let _ = listener.close_association_for(id);
             self.associations.remove(&id);
             session.association = None;
             session.relay.close()?;
@@ -403,27 +394,65 @@ impl MptnSessionCarrier {
         }
     }
 
-    fn guest_bind(&mut self, id: u64, connect: Connect) -> io::Result<()> {
+    fn guest_bind(
+        &mut self,
+        listener: &mut MptnGatewayPort,
+        hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+        id: u64,
+        offer: IngressOffer,
+    ) -> io::Result<()> {
+        let connect = offer.connect().clone();
         let bind = connect.connection_data().to_vec();
         if classify(&bind) != UnitKind::BindRequest {
-            tracing::warn!(attachment = %self.config.id, association = id, "TCP62 Connect without a BIND refused");
-            return self.refuse(id, &connect, SENSE_RESOURCE_UNKNOWN);
+            tracing::warn!(attachment = %self.id, association = id, "TCP62 Connect without a BIND refused");
+            return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNKNOWN);
         }
         if self.sessions.len() >= MAX_SESSIONS {
-            return self.refuse(id, &connect, SENSE_RESOURCE_UNAVAILABLE);
+            return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNAVAILABLE);
         }
-        let target = wire_name(&self.config.concentrator_lu);
-        let source = wire_name(&self.config.guest_lu);
-        let port = match self.hub.open_session_lu(&target, &source) {
+        let Some(hub) = hub else {
+            tracing::warn!(attachment = %self.id, association = id,
+                "guest BIND refused while the concentrator is unreachable");
+            return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNAVAILABLE);
+        };
+        let lus = connect
+            .source
+            .qualified_lu()
+            .and_then(|source| Ok((source, connect.destination.qualified_lu()?)))
+            .and_then(|(source, target)| {
+                Ok((
+                    source.parse::<QualifiedName>().map_err(io::Error::other)?,
+                    target.parse::<QualifiedName>().map_err(io::Error::other)?,
+                ))
+            });
+        let (source, target) = match lus {
+            Ok(lus) => lus,
+            Err(error) => {
+                tracing::warn!(attachment = %self.id, association = id, %error,
+                    "guest BIND with invalid LU names refused");
+                return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNKNOWN);
+            }
+        };
+        match admit(hub, &offer, &source, &target) {
+            Ok(true) => {}
+            Ok(false) => return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNKNOWN),
+            Err(error) => {
+                tracing::warn!(attachment = %self.id, association = id, %error,
+                    "guest BIND not admitted");
+                return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNAVAILABLE);
+            }
+        }
+        let port = match hub.open_session_lu(&wire_name(&target), &wire_name(&source)) {
             Ok(Some(port)) => port,
             Ok(None) => {
-                tracing::warn!(attachment = %self.config.id, lu = %self.config.concentrator_lu,
+                tracing::warn!(attachment = %self.id, lu = %target,
                     "guest BIND for an LU without a current route refused");
-                return self.refuse(id, &connect, SENSE_RESOURCE_UNKNOWN);
+                return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNKNOWN);
             }
             Err(error) => {
-                tracing::warn!(attachment = %self.config.id, %error, "guest BIND circuit could not be opened");
-                return self.refuse(id, &connect, SENSE_RESOURCE_UNAVAILABLE);
+                tracing::warn!(attachment = %self.id, %error, "guest BIND circuit could not be opened");
+                return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNAVAILABLE);
             }
         };
         let relay = RelayedSession::partner(port, CarrierPacing::Transport, &bind)?;
@@ -431,12 +460,19 @@ impl MptnSessionCarrier {
         session.association = Some(id);
         session.bind = Some(bind);
         session.guest_connect = Some(connect);
-        tracing::info!(attachment = %self.config.id, association = id, "guest session opened on a SessionV1 circuit");
+        session.guest = Some((source.clone(), offer.peer_cp().to_owned()));
+        tracing::info!(attachment = %self.id, association = id, source_lu = %source,
+            target_lu = %target, "guest session opened on a SessionV1 circuit");
         self.insert(session);
         Ok(())
     }
 
-    fn refuse(&mut self, id: u64, connect: &Connect, sense: [u8; 4]) -> io::Result<()> {
+    fn refuse(
+        listener: &mut MptnGatewayPort,
+        id: u64,
+        connect: &Connect,
+        sense: [u8; 4],
+    ) -> io::Result<()> {
         let bind = connect.connection_data();
         let refused = if bind.len() >= 5 + 28 {
             connect_response_from_native(
@@ -449,14 +485,14 @@ impl MptnSessionCarrier {
             Err(invalid("TCP62 Connect lacks a BIND image"))
         };
         let queued =
-            refused.and_then(|bytes| self.listener.queue_relay_connect_response_for(id, &bytes));
+            refused.and_then(|bytes| listener.queue_relay_connect_response_for(id, &bytes));
         if !matches!(queued, Ok(true)) {
-            let _ = self.listener.close_association_for(id);
+            let _ = listener.close_association_for(id);
         }
         Ok(())
     }
 
-    fn pump_sessions(&mut self) -> io::Result<bool> {
+    pub(crate) fn pump(&mut self, listener: &mut MptnGatewayPort) -> io::Result<bool> {
         let mut progress = false;
         let ids: Vec<u64> = self.sessions.keys().copied().collect();
         for id in ids {
@@ -465,13 +501,13 @@ impl MptnSessionCarrier {
             let pump = session.relay.pump(accept)?;
             for unit in pump.to_partner {
                 progress = true;
-                self.deliver(id, unit)?;
+                self.deliver(listener, id, unit)?;
             }
             let session = self.sessions.get_mut(&id).unwrap();
             if session.relay.is_closed() && session.association.is_some() {
                 Self::relay_closed(session);
             }
-            progress |= Self::flush_guest(&mut self.listener, session)?;
+            progress |= Self::flush_guest(listener, session)?;
             if session.relay.is_closed() && session.to_guest.is_empty() {
                 self.sessions.remove(&id);
                 // Late events of an association the listener is still
@@ -518,10 +554,15 @@ impl MptnSessionCarrier {
     }
 
     /// One unit from the concentrator for the guest.
-    fn deliver(&mut self, id: u64, unit: PartnerUnit) -> io::Result<()> {
+    fn deliver(
+        &mut self,
+        listener: &mut MptnGatewayPort,
+        id: u64,
+        unit: PartnerUnit,
+    ) -> io::Result<()> {
         let session = self.sessions.get_mut(&id).unwrap();
         match classify(&unit.reduced) {
-            UnitKind::BindRequest => return self.open_outbound(id, unit.reduced),
+            UnitKind::BindRequest => return self.open_outbound(listener, id, unit.reduced),
             UnitKind::BindResponse { positive } => {
                 let connect = session
                     .guest_connect
@@ -568,19 +609,24 @@ impl MptnSessionCarrier {
         Ok(())
     }
 
-    fn open_outbound(&mut self, id: u64, bind: Vec<u8>) -> io::Result<()> {
+    fn open_outbound(
+        &mut self,
+        listener: &mut MptnGatewayPort,
+        id: u64,
+        bind: Vec<u8>,
+    ) -> io::Result<()> {
         let connected = connect_from_native_bind(&with_th(&bind), fresh_correlator()?)
-            .and_then(|connect| self.listener.open_outbound(connect, self.connect_timeout));
+            .and_then(|connect| listener.open_outbound(connect, self.connect_timeout));
         let session = self.sessions.get_mut(&id).unwrap();
         session.bind = Some(bind.clone());
         match connected {
             Ok(association) => {
-                tracing::info!(attachment = %self.config.id, association, "concentrator BIND sent to the guest over TCP62");
+                tracing::info!(attachment = %self.id, association, "concentrator BIND sent to the guest over TCP62");
                 session.association = Some(association);
                 self.associations.insert(association, id);
             }
             Err(error) => {
-                tracing::warn!(attachment = %self.config.id, %error, "TCP62 guest unreachable for concentrator BIND");
+                tracing::warn!(attachment = %self.id, %error, "TCP62 guest unreachable for concentrator BIND");
                 session.phase = Phase::Ending;
                 let refusal = negative_response(&bind, SENSE_RESOURCE_UNAVAILABLE);
                 if let Err(error) = session.relay.accept_partner_unit(false, &refusal) {
@@ -644,23 +690,127 @@ impl MptnSessionCarrier {
         Ok(progress)
     }
 
-    pub(crate) fn shutdown(&mut self) -> io::Result<()> {
+    /// The concentrator connection is gone: every circuit is closed, and
+    /// the next pump tells each guest session.
+    pub(crate) fn close_circuits(&mut self) {
+        for session in self.sessions.values_mut() {
+            let _ = session.relay.close();
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self, listener: &mut MptnGatewayPort) {
         for session in self.sessions.values_mut() {
             if let Some(id) = session.association {
                 if session.phase == Phase::Bound {
                     let abort = TcpRecord::decode(EMPTY_ABORT.to_vec()).expect("valid empty Abort");
-                    let _ = self.listener.queue_tcp_abort_for(id, &abort);
+                    let _ = listener.queue_tcp_abort_for(id, &abort);
                 }
             }
             let _ = session.relay.close();
         }
         for _ in 0..self.sessions.len() * 4 {
-            if self.listener.poll_association_once(false).is_err() {
+            if listener.poll_association_once(false).is_err() {
                 break;
             }
         }
         self.sessions.clear();
         self.associations.clear();
+    }
+}
+
+pub(crate) struct MptnSessionCarrier {
+    config: MptnSessionConfig,
+    listener: MptnGatewayPort,
+    hub: AutoWsHub,
+    mux: MptnRelayMux,
+}
+
+impl MptnSessionCarrier {
+    pub(crate) fn new(
+        config: MptnSessionConfig,
+        mut listener: MptnGatewayPort,
+        hub: AutoWsHub,
+    ) -> Self {
+        listener.enable_relay();
+        listener.set_expected_peer_cp(config.guest_cp.to_string());
+        let mux = MptnRelayMux::new(config.id.clone());
+        Self {
+            config,
+            listener,
+            hub,
+            mux,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.mux.session_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener(&self) -> &MptnGatewayPort {
+        &self.listener
+    }
+
+    /// One bounded scheduling pass. Returns whether anything progressed.
+    pub(crate) fn step(&mut self) -> io::Result<bool> {
+        let mut progress = false;
+        while let Some(open) = self.hub.poll_incoming()? {
+            progress = true;
+            self.incoming_open(open)?;
+        }
+        let busy = self.mux.busy_associations();
+        // The listener admits only the configured LU pair.
+        let mut admit =
+            |_: &mut AutoWsHub, _: &IngressOffer, _: &QualifiedName, _: &QualifiedName| Ok(true);
+        for _ in 0..16 {
+            let Some((id, event)) = self
+                .listener
+                .poll_association_once_with_credit(|id| !busy.contains(&id))?
+            else {
+                break;
+            };
+            progress = true;
+            self.mux.tcp_event(
+                &mut self.listener,
+                Some(&mut self.hub),
+                &mut admit,
+                id,
+                event,
+            )?;
+            if id != UNOWNED_ASSOCIATION_ID {
+                self.listener.take_completed_user_records_for(id);
+            }
+        }
+        progress |= self.mux.pump(&mut self.listener)?;
+        Ok(progress)
+    }
+
+    fn incoming_open(&mut self, open: wire::IncomingOpen) -> io::Result<()> {
+        if open.profile != wire::CircuitProfile::SessionV1 as i32 {
+            return self
+                .hub
+                .reject_incoming(&open, wire::OpenFailure::Unsupported);
+        }
+        let target_is_guest = open
+            .target
+            .as_ref()
+            .and_then(|target| self.hub.local_route(target))
+            .and_then(|route| match route.resource.as_ref() {
+                Some(wire::route_export::Resource::LogicalUnit(lu)) => lu.lu.clone(),
+                _ => None,
+            })
+            .is_some_and(|lu| lu == wire_name(&self.config.guest_lu));
+        if !target_is_guest {
+            return self
+                .hub
+                .reject_incoming(&open, wire::OpenFailure::RouteGone);
+        }
+        self.mux.incoming_open(&mut self.hub, open)
+    }
+
+    pub(crate) fn shutdown(&mut self) -> io::Result<()> {
+        self.mux.shutdown(&mut self.listener);
         Ok(())
     }
 }

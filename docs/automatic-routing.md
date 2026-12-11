@@ -55,6 +55,18 @@ Without such an association, the router dials the guest as before.
 While a guest is linked to a concentrator CP, a local EE or MPTN session
 cannot borrow that association.
 
+An AnyNet guest is handled the same way on its MPTN `gateway` listener.
+Each TCP62 association already carries one LU-LU session. When its Connect
+names an LU that the concentrator advertises, the session is relayed end
+to end on its own SessionV1 circuit, SNASVCMG and CNOS included. Its source
+LU must be in the NETID of the CP named in the BIND's FQPCID and in the
+router's assigned NETID, and must not already be learned behind another
+gateway. Its target must be an LU 6.2 LU that takes SessionV1. Once such a
+session is bound, its source LU is published as reachable through that
+gateway. A session the concentrator starts toward a published guest LU
+becomes a new outbound TCP62 association, so concurrent sessions run in
+both directions. Connects to any other LU keep the local path.
+
 ## Verification status
 
 - V5R4 TCP62 → standalone Rust → V4R4 LLC2 reached remote Sign On at

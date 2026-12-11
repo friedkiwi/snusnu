@@ -6,7 +6,7 @@
 //! must be backed by live handlers; without X'83', V5R4 admission fails closed.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
 };
@@ -137,6 +137,9 @@ struct Association {
     outbound_abort_pending: bool,
     /// Relay mode: close once every queued record has been written.
     close_after_flush: bool,
+    /// This association's session is relayed end to end (its BIND,
+    /// SNASVCMG included, goes to the partner LU unanswered here).
+    relay: bool,
 }
 
 /// A validated user Connect removed from the shared listener before a
@@ -164,6 +167,9 @@ pub(crate) struct MptnGatewayPort {
     completed_management_lus: Option<(String, String, String)>,
     completed_user_records: usize,
     relay: bool,
+    /// Dynamic listeners: Connects naming one of these destination LUs are
+    /// relayed end to end, like every Connect in relay mode.
+    relay_destinations: HashSet<String>,
     outbound_peer_port: u16,
 }
 
@@ -323,6 +329,7 @@ impl MptnGatewayPort {
             completed_management_lus: None,
             completed_user_records: 0,
             relay: false,
+            relay_destinations: HashSet::new(),
             outbound_peer_port: 397,
         })
     }
@@ -485,6 +492,7 @@ impl MptnGatewayPort {
                     deferred_logical_ack: None,
                     outbound_abort_pending: false,
                     close_after_flush: false,
+                    relay: false,
                 };
                 if !self.first_association_used
                     && self.active.is_none()
@@ -969,17 +977,38 @@ impl MptnGatewayPort {
         }
         let record = association.incoming.pop_front().unwrap();
         association.incoming_bytes -= record.bytes.len();
+        // A dynamic listener relays a Connect whose destination LU is
+        // reached end to end; its own LU pair is the admitted pair.
+        let dynamic_relay = if !self.relay
+            && self.dynamic_lus
+            && matches!(association.state, SessionState::AwaitConnect)
+            && record.kind == TcpKind::Connect
+        {
+            inspect_connect(&record.bytes)
+                .ok()
+                .filter(|route| self.relay_destinations.contains(&route.destination_lu))
+        } else {
+            None
+        };
         match &mut association.state {
-            SessionState::AwaitConnect if self.relay => {
+            SessionState::AwaitConnect if self.relay || dynamic_relay.is_some() => {
+                let (source_lu, destination_lu) = match &dynamic_relay {
+                    Some(route) => (route.source_lu.clone(), route.destination_lu.clone()),
+                    None => (
+                        self.config.source_lu.clone(),
+                        self.config.destination_lu.clone(),
+                    ),
+                };
                 let offer = admit_relay_connect(
                     &RelayIngressPolicy {
-                        source_lu: self.config.source_lu.clone(),
-                        destination_lu: self.config.destination_lu.clone(),
+                        source_lu,
+                        destination_lu,
                         expected_peer_cp: self.expected_peer_cp.clone(),
                         available_compensations: self.config.available_compensations,
                     },
                     &record.bytes,
                 )?;
+                association.relay = true;
                 // Management is relayed like any session; the native peer
                 // answers it, not a local ManagementResponder.
                 association.state = SessionState::UserAwaitResponse(offer.clone());
@@ -1578,6 +1607,25 @@ impl MptnGatewayPort {
         self.relay = true;
     }
 
+    /// Dynamic listeners: relay end to end every session whose Connect
+    /// names one of `lus` (network-qualified) as destination. Other
+    /// Connects keep the local management and conversion path.
+    pub(crate) fn set_relay_destinations(&mut self, lus: HashSet<String>) {
+        if self.dynamic_lus {
+            self.relay_destinations = lus;
+        }
+    }
+
+    /// Whether `id` carries a session relayed end to end.
+    pub(crate) fn is_relay_association(&self, id: u64) -> bool {
+        let association = if id == 0 {
+            self.active.as_ref()
+        } else {
+            self.associations.get(&id)
+        };
+        association.is_some_and(|association| association.relay)
+    }
+
     /// Guest TCP62 port for outbound associations. Tests use a free port.
     #[cfg(test)]
     pub(crate) fn set_outbound_peer_port(&mut self, port: u16) {
@@ -1604,6 +1652,7 @@ impl MptnGatewayPort {
             deferred_logical_ack: None,
             outbound_abort_pending: false,
             close_after_flush: false,
+            relay: false,
         }
     }
 
@@ -1611,7 +1660,7 @@ impl MptnGatewayPort {
     /// address and queue `connect`. UDP/397 X'83' traffic for it is
     /// demultiplexed by the Connect correlator like inbound sessions.
     pub(crate) fn open_outbound(&mut self, connect: Connect, timeout: Duration) -> io::Result<u64> {
-        if !self.relay {
+        if !self.relay && !self.dynamic_lus {
             return Err(invalid("outbound TCP62 Connect requires relay mode"));
         }
         if self.association_ids().len() >= MAX_ASSOCIATIONS {
@@ -1638,6 +1687,7 @@ impl MptnGatewayPort {
             TcpSession::new(socket.into())?,
             SessionState::OutboundAwaitResponse(offer),
         );
+        association.relay = true;
         Self::queue(&mut association, bytes, Completion::Relay)?;
         let id = self.next_association_id;
         if id == UNOWNED_ASSOCIATION_ID {
@@ -1658,7 +1708,6 @@ impl MptnGatewayPort {
         id: u64,
         bytes: &[u8],
     ) -> io::Result<bool> {
-        let relay = self.relay;
         self.with_association(id, |port| {
             let association = port
                 .active
@@ -1668,7 +1717,7 @@ impl MptnGatewayPort {
                 return Err(invalid("no pending TCP62 relay BIND"));
             };
             let response = Connect::decode(bytes)?;
-            if !relay
+            if !association.relay
                 || response.direction == Direction::Request
                 || !offer.connect().matches_response(&response)
             {
@@ -1691,16 +1740,17 @@ impl MptnGatewayPort {
     /// Relay mode: queue a TCP62 Abort carrying the native UNBIND and close
     /// the association once it is written. `false` is backpressure.
     pub(crate) fn queue_tcp_abort_for(&mut self, id: u64, record: &TcpRecord) -> io::Result<bool> {
-        if !self.relay || record.kind != TcpKind::Abort {
-            return Err(invalid(
-                "TCP62 Abort requires relay mode and an Abort record",
-            ));
+        if record.kind != TcpKind::Abort {
+            return Err(invalid("TCP62 Abort requires an Abort record"));
         }
         self.with_association(id, |port| {
             let association = port
                 .active
                 .as_mut()
                 .ok_or_else(|| invalid("no TCP62 user association"))?;
+            if !association.relay {
+                return Err(invalid("TCP62 Abort requires a relayed session"));
+            }
             if association.writes.len() >= MAX_WRITES || !association.tcp.has_capacity() {
                 return Ok(false);
             }
@@ -2110,6 +2160,7 @@ mod tests {
                 deferred_logical_ack: None,
                 outbound_abort_pending: false,
                 close_after_flush: false,
+                relay: false,
             }
         };
         let (first_stream, _) = port.listener.accept().unwrap();
@@ -2246,6 +2297,7 @@ mod tests {
             deferred_logical_ack: None,
             outbound_abort_pending: false,
             close_after_flush: false,
+            relay: false,
         });
         let peer = UdpSocket::bind("127.0.0.2:0").unwrap();
         peer.set_nonblocking(true).unwrap();
@@ -2610,6 +2662,7 @@ mod tests {
             deferred_logical_ack: None,
             outbound_abort_pending: false,
             close_after_flush: false,
+            relay: false,
         });
         let record = TcpRecord::decode(vec![0, 0, 0, 8, 0, 0, 1, 2]).unwrap();
         assert!(port.queue_user_record(&record).unwrap());
@@ -2724,6 +2777,7 @@ mod tests {
             deferred_logical_ack: None,
             outbound_abort_pending: false,
             close_after_flush: false,
+            relay: false,
         });
         let expedited = TcpRecord::decode(vec![0, 0, 0, 10, 1, 0, 0x83, 1, 0, 0]).unwrap();
         assert!(port.queue_user_record(&expedited).unwrap());

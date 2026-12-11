@@ -10,7 +10,9 @@ use transport_ip_sna::mptn_connect::{Address, Direction, OptionalField, Transpor
 use transport_ws::wire::session_event::Event as SessionEvent;
 
 use super::*;
-use crate::config::parse_cp;
+use crate::auto_gateway_runtime::AutoMptnGateway;
+use crate::auto_runtime::admit_mptn_guest_session;
+use crate::config::{parse_cp, MptnGatewayConfig};
 use crate::test_concentrator::{name, Command, FakeConcentrator, Seen, WAIT};
 
 const GUEST_CP: &str = "SOLNET.PRTGUEST";
@@ -184,8 +186,83 @@ impl Guest {
     }
 }
 
+/// The automatic gateway's listener with the relay the runtime drives:
+/// concentrator opens, listener events and the relayed sessions.
+struct AutoCarrier {
+    gateway: AutoMptnGateway<'static>,
+    hub: AutoWsHub,
+    /// Gateways owning learned guest LUs (the runtime's `mptn_owner`).
+    owners: HashMap<(String, String), String>,
+    /// Connects the listener did not relay, offered to the local fabric.
+    offers: Vec<u64>,
+}
+
+impl AutoCarrier {
+    const ID: &'static str = "auto-anynet";
+
+    fn step(&mut self) -> io::Result<bool> {
+        let mut progress = false;
+        while let Some(open) = self.hub.poll_incoming()? {
+            progress = true;
+            self.gateway.relay_incoming_open(&mut self.hub, open)?;
+        }
+        for _ in 0..16 {
+            if let Some((association, _)) = self.gateway.poll_once()? {
+                self.offers.push(association);
+            }
+        }
+        let owners = &self.owners;
+        let mut admit = |hub: &mut AutoWsHub,
+                         offer: &IngressOffer,
+                         source: &QualifiedName,
+                         target: &QualifiedName| {
+            Ok(
+                admit_mptn_guest_session(Self::ID, offer.peer_cp(), owners, hub, source, target)
+                    .is_ok(),
+            )
+        };
+        progress |= self.gateway.step_relay(Some(&mut self.hub), &mut admit)?;
+        Ok(progress)
+    }
+}
+
+enum Carrier {
+    Explicit(Box<MptnSessionCarrier>),
+    Automatic(Box<AutoCarrier>),
+}
+
+impl Carrier {
+    fn step(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Explicit(carrier) => carrier.step(),
+            Self::Automatic(carrier) => carrier.step(),
+        }
+    }
+
+    fn session_count(&self) -> usize {
+        match self {
+            Self::Explicit(carrier) => carrier.session_count(),
+            Self::Automatic(carrier) => carrier.gateway.relay_session_count(),
+        }
+    }
+
+    fn listener(&self) -> &MptnGatewayPort {
+        match self {
+            Self::Explicit(carrier) => carrier.listener(),
+            Self::Automatic(_) => panic!("automatic carrier"),
+        }
+    }
+
+    fn automatic(&mut self) -> &mut AutoCarrier {
+        match self {
+            Self::Automatic(carrier) => carrier,
+            Self::Explicit(_) => panic!("explicit carrier"),
+        }
+    }
+}
+
 struct Harness {
-    carrier: MptnSessionCarrier,
+    carrier: Carrier,
     server: FakeConcentrator,
     backlog: VecDeque<Seen>,
     guest_listener: TcpListener,
@@ -229,7 +306,66 @@ impl Harness {
         listener.set_outbound_peer_port(guest_listener.local_addr().unwrap().port());
         let address = listener.listener_address().unwrap();
         Self {
-            carrier: MptnSessionCarrier::new(config, listener, hub),
+            carrier: Carrier::Explicit(Box::new(MptnSessionCarrier::new(config, listener, hub))),
+            server,
+            backlog: VecDeque::new(),
+            guest_listener,
+            address,
+        }
+    }
+
+    /// The automatic gateway relaying sessions with the concentrator LU
+    /// SNUSNU.SVC. `owners` are guest LUs learned behind other gateways.
+    fn automatic(owners: &[(&str, &str)]) -> Self {
+        let server = FakeConcentrator::start("SOLNET");
+        let mut hub = AutoWsHub::connect(
+            &server.url,
+            "",
+            &[name(GUEST_CP)],
+            &[wire::LuReachability {
+                lu: Some(name(GUEST_LU)),
+                hosting_cp: Some(name(GUEST_CP)),
+                supported_types: vec![wire::LuType::LuType62 as i32],
+            }],
+        )
+        .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while hub.resolve_lu(&name("SNUSNU.SVC")).unwrap().is_none() {
+            hub.poll_incoming().unwrap();
+            assert!(Instant::now() < deadline, "service routes not received");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let config: &'static MptnGatewayConfig = Box::leak(Box::new(MptnGatewayConfig {
+            id: AutoCarrier::ID.into(),
+            local_ip: Ipv4Addr::new(127, 0, 0, 1).into(),
+            peer_ip: Ipv4Addr::new(127, 0, 0, 2).into(),
+            local_cp: String::new(),
+            peer_cp: String::new(),
+            source_lu: String::new(),
+            destination_lu: String::new(),
+            local_station: String::new(),
+            local_node_id: String::new(),
+            tg_number: 1,
+        }));
+        let guest_listener = TcpListener::bind("127.0.0.2:0").unwrap();
+        let (mut gateway, address) =
+            AutoMptnGateway::bind_for_test(config, guest_listener.local_addr().unwrap().port())
+                .unwrap();
+        gateway.set_relay_destinations(HashSet::from(["SNUSNU.SVC".to_owned()]));
+        let owners = owners
+            .iter()
+            .map(|(lu, gateway)| {
+                let lu = parse_cp(lu).unwrap();
+                ((lu.netid, lu.name), (*gateway).to_owned())
+            })
+            .collect();
+        Self {
+            carrier: Carrier::Automatic(Box::new(AutoCarrier {
+                gateway,
+                hub,
+                owners,
+                offers: Vec::new(),
+            })),
             server,
             backlog: VecDeque::new(),
             guest_listener,
@@ -601,4 +737,88 @@ fn refused_circuit_answers_the_connect_negatively() {
     h.wait_until("refused session removal", |h| {
         h.carrier.session_count() == 0
     });
+}
+
+#[test]
+fn automatic_listener_relays_management_and_user_sessions_in_both_directions() {
+    let mut h = Harness::automatic(&[]);
+    let (mut management, _, mgmt_circuit) = h.guest_session(MGMT_BIND_RU, MGMT_RSP_RU, 0x11);
+    let (mut device, _, device_circuit) = h.guest_session(DEVICE_BIND_RU, DEVICE_RSP_RU, 0x22);
+    let mut controller = h.concentrator_session(vec![3; 16]);
+    assert_ne!(mgmt_circuit, device_circuit);
+    assert_eq!(h.carrier.session_count(), 3);
+    assert!(h.carrier.automatic().offers.is_empty());
+
+    // SNASVCMG is the concentrator's to answer: CNOS crosses unchanged.
+    let cnos = hex(&format!("00010b9020{CNOS_RU}"));
+    management.send(&tcp_record(0, &cnos));
+    assert_eq!(h.wait_event(&mgmt_circuit), information(false, cnos));
+    let reply = hex(&format!("0001039001{CNOS_REPLY_RU}"));
+    h.server
+        .event(&mgmt_circuit, information(false, reply.clone()));
+    assert_eq!(h.guest_record(&mut management), tcp_record(0, &reply));
+
+    let data = hex("0001039020000cd8243d416b80000d0101");
+    device.send(&tcp_record(0, &data));
+    assert_eq!(h.wait_event(&device_circuit), information(false, data));
+    let reply = hex("0001039001aabb");
+    controller.send(&tcp_record(0, &reply));
+    assert_eq!(h.wait_event(&[3; 16]), information(false, reply));
+
+    // Bound guest sessions prove the guest LU behind this gateway.
+    let snapshot = h
+        .carrier
+        .automatic()
+        .gateway
+        .take_discovery_snapshot()
+        .expect("guest LU discovered");
+    assert_eq!(
+        snapshot.routes,
+        vec![(GUEST_LU.parse().unwrap(), GUEST_CP.parse().unwrap())]
+    );
+
+    // Losing the concentrator ends every relayed session.
+    h.carrier.automatic().gateway.close_relay_circuits();
+    h.wait_until("relayed sessions closed", |h| {
+        h.carrier.session_count() == 0
+    });
+}
+
+#[test]
+fn automatic_listener_refuses_a_guest_lu_learned_behind_another_gateway() {
+    let mut h = Harness::automatic(&[(GUEST_LU, "other-anynet")]);
+    let mut guest = Guest::connect(h.address);
+    let connect = guest_connect(MGMT_BIND_RU, 0x44);
+    guest.send(&connect.encode().unwrap());
+    let response = Connect::decode(&h.guest_record(&mut guest)).unwrap();
+    assert_eq!(response.direction, Direction::NegativeResponse);
+    assert!(connect.matches_response(&response));
+    assert_eq!(response.connection_data(), &hex("0000ef90000806000031")[..]);
+    h.wait_eof(&mut guest);
+    assert_eq!(h.carrier.session_count(), 0);
+    assert!(h
+        .backlog
+        .iter()
+        .all(|seen| !matches!(seen, Seen::Opened { .. })));
+}
+
+#[test]
+fn automatic_listener_leaves_other_destinations_to_the_local_path() {
+    let mut h = Harness::automatic(&[]);
+    h.carrier
+        .automatic()
+        .gateway
+        .set_relay_destinations(HashSet::new());
+    // A destination the concentrator does not advertise keeps the local
+    // TCP62 path (whose management responder declines this V5R4 BIND): no
+    // circuit opens and nothing is relayed.
+    let mut guest = Guest::connect(h.address);
+    guest.send(&guest_connect(MGMT_BIND_RU, 0x55).encode().unwrap());
+    h.wait_eof(&mut guest);
+    h.settle();
+    assert_eq!(h.carrier.session_count(), 0);
+    assert!(h
+        .backlog
+        .iter()
+        .all(|seen| !matches!(seen, Seen::Opened { .. })));
 }

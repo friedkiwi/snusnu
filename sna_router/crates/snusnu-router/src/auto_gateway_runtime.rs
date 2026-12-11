@@ -10,10 +10,11 @@ use crate::{
     local_status::{self, CircuitStatus},
     mptn_bidirectional_gateway::{fresh_management, pump_virtual},
     mptn_discovery::{MptnDiscovery, MptnDiscoverySnapshot, DISCOVERY_LEASE},
-    mptn_gateway_port::{GatewayConfig, GatewayEvent, MptnGatewayPort},
+    mptn_gateway_port::{GatewayConfig, GatewayEvent, MptnGatewayPort, UNOWNED_ASSOCIATION_ID},
     mptn_outbound_port::OutboundEndpoint,
+    mptn_session_carrier::{GuestAdmission, MptnRelayMux},
     mptn_ws_reverse::{AutoReverseWsSession, ReverseWsConfig},
-    remote::{Config as RemoteConfig, WsRoutePort},
+    remote::{AutoWsHub, Config as RemoteConfig, WsRoutePort},
     routing::{FailureScope, IdentityObservation, RoutePort, RoutedUnit, RouterEvent},
     virtual_ws_port::VirtualWsPort,
     ws_native_responder::WsNativeResponder,
@@ -24,7 +25,7 @@ use router_core::{
     xid3_local::LocalLlcProfile,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::SocketAddr,
     time::{Duration, Instant},
@@ -196,10 +197,15 @@ pub(crate) struct AutoMptnGateway<'a> {
     closed_local_attachments: Vec<(u64, String)>,
     management_lus: Vec<(String, String, String)>,
     discovery: MptnDiscovery,
+    /// Sessions with concentrator LUs, each relayed end to end on its own
+    /// circuit (SNASVCMG included).
+    relay: MptnRelayMux,
+    relay_events: VecDeque<(u64, GatewayEvent)>,
 }
 
 impl Drop for AutoMptnGateway<'_> {
     fn drop(&mut self) {
+        self.relay.shutdown(&mut self.listener);
         if let Some(status) = crate::status() {
             for session in self.sessions.values() {
                 status.remove_circuit(&session.status_id);
@@ -248,7 +254,22 @@ impl<'a> AutoMptnGateway<'a> {
             closed_local_attachments: Vec::new(),
             management_lus: Vec::new(),
             discovery: MptnDiscovery::new(DISCOVERY_LEASE)?,
+            relay: MptnRelayMux::new(config.id.clone()),
+            relay_events: VecDeque::new(),
         })
+    }
+
+    /// A listener on a free port that connects to the guest on
+    /// `outbound_peer_port`; returns its address.
+    #[cfg(test)]
+    pub(crate) fn bind_for_test(
+        config: &'a MptnGatewayConfig,
+        outbound_peer_port: u16,
+    ) -> io::Result<(Self, SocketAddr)> {
+        let mut gateway = Self::bind_on_port(config, 0)?;
+        gateway.listener.set_outbound_peer_port(outbound_peer_port);
+        let address = gateway.listener.listener_address()?;
+        Ok((gateway, address))
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -325,7 +346,79 @@ impl<'a> AutoMptnGateway<'a> {
     }
 
     pub(crate) fn udp_available(&self) -> bool {
-        !self.udp_leased && self.sessions.is_empty() && self.reverse.is_none()
+        !self.udp_leased
+            && self.sessions.is_empty()
+            && self.reverse.is_none()
+            && self.relay.session_count() == 0
+    }
+
+    /// The concentrator LUs (network-qualified) whose sessions this
+    /// gateway relays end to end. Empty while the concentrator is
+    /// unreachable.
+    pub(crate) fn set_relay_destinations(&mut self, lus: HashSet<String>) {
+        self.listener.set_relay_destinations(lus);
+    }
+
+    /// Relayed sessions: process the listener events queued by
+    /// `poll_once`, then move units between circuits and associations.
+    /// Bound guest sessions prove their source LU reachable behind this
+    /// gateway.
+    pub(crate) fn step_relay(
+        &mut self,
+        mut hub: Option<&mut AutoWsHub>,
+        admit: &mut GuestAdmission<'_>,
+    ) -> io::Result<bool> {
+        let mut progress = false;
+        while let Some((id, event)) = self.relay_events.pop_front() {
+            progress = true;
+            self.relay
+                .tcp_event(&mut self.listener, hub.as_deref_mut(), admit, id, event)?;
+            if id != UNOWNED_ASSOCIATION_ID {
+                self.listener.take_completed_user_records_for(id);
+            }
+        }
+        progress |= self.relay.pump(&mut self.listener)?;
+        let now = Instant::now();
+        for (lu, cp) in self.relay.bound_guests() {
+            match cp.parse() {
+                Ok(cp) => {
+                    if let Err(error) = self.discovery.observe(lu.clone(), cp, now) {
+                        tracing::debug!(gateway = %self.config.id, lu = %lu, %error,
+                            "relayed TCP62 guest LU not published");
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(gateway = %self.config.id, lu = %lu, cp,
+                        "relayed TCP62 guest CP is invalid");
+                }
+            }
+        }
+        Ok(progress)
+    }
+
+    /// A concentrator session toward a guest LU learned on this gateway:
+    /// its BIND becomes an outbound TCP62 association.
+    pub(crate) fn relay_incoming_open(
+        &mut self,
+        hub: &mut AutoWsHub,
+        open: wire::IncomingOpen,
+    ) -> io::Result<()> {
+        if self.udp_leased {
+            // UDP/397 belongs to a detached session: expedited data and
+            // Aborts for a relayed association would not arrive.
+            return hub.reject_incoming(&open, wire::OpenFailure::Busy);
+        }
+        self.relay.incoming_open(hub, open)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_session_count(&self) -> usize {
+        self.relay.session_count()
+    }
+
+    /// The concentrator connection is gone: relayed sessions end.
+    pub(crate) fn close_relay_circuits(&mut self) {
+        self.relay.close_circuits();
     }
 
     /// Poll one transport event while progressing all active converters. A
@@ -392,7 +485,9 @@ impl<'a> AutoMptnGateway<'a> {
             }
         }
         let sessions = &self.sessions;
-        let can_accept = |id| sessions.get(&id).is_none_or(MptnToWsSession::can_accept);
+        let busy = self.relay.busy_associations();
+        let can_accept =
+            |id| !busy.contains(&id) && sessions.get(&id).is_none_or(MptnToWsSession::can_accept);
         let event_result = if self.udp_leased {
             self.listener.poll_tcp_only_with_credit(can_accept)
         } else {
@@ -428,6 +523,16 @@ impl<'a> AutoMptnGateway<'a> {
                 self.discovery.observe(source, cp, Instant::now())?;
                 self.management_lus.push(lus);
             }
+        }
+        if self.relay.owns(id) || self.listener.is_relay_association(id) {
+            if self.udp_leased && matches!(event, GatewayEvent::UserBind(_)) {
+                self.listener.close_association_for(id)?;
+                tracing::warn!(gateway = %self.config.id, association = id,
+                    "relayed TCP62 BIND refused while UDP/397 belongs to another circuit");
+            } else {
+                self.relay_events.push_back((id, event));
+            }
+            return Ok(None);
         }
         if let Some(session) = self.sessions.get_mut(&id) {
             match session.on_event(event, &mut self.listener) {
