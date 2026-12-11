@@ -51,6 +51,7 @@ pub mod user_session_control;
 pub mod user_startup_record;
 pub mod xid3;
 pub mod xid3_activation;
+pub mod xid3_dial;
 pub mod xid3_local;
 
 use std::num::NonZeroU64;
