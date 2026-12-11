@@ -21,6 +21,7 @@ type Connection struct {
 type Account struct {
 	ID, Email, Username, Role string
 	VerifiedAt                int64
+	HasPicture                bool
 }
 
 func (a *App) dashboard(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
@@ -247,7 +248,7 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, u store.User, s stor
 		page = 10000
 	}
 	filter := store.LikeContains(strings.ToLower(q))
-	rows, err := a.DB.Query(r.Context(), "SELECT id,email,username,role,verified_at FROM users WHERE LOWER(email) LIKE ?"+store.LikeEscape+" OR LOWER(username) LIKE ?"+store.LikeEscape+" ORDER BY email,id LIMIT 26 OFFSET ?", filter, filter, (page-1)*25)
+	rows, err := a.DB.Query(r.Context(), "SELECT id,email,username,role,verified_at,CASE WHEN picture IS NULL THEN 0 ELSE 1 END FROM users WHERE LOWER(email) LIKE ?"+store.LikeEscape+" OR LOWER(username) LIKE ?"+store.LikeEscape+" ORDER BY email,id LIMIT 26 OFFSET ?", filter, filter, (page-1)*25)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -256,10 +257,12 @@ func (a *App) users(w http.ResponseWriter, r *http.Request, u store.User, s stor
 	var items []Account
 	for rows.Next() {
 		var x Account
-		if err = rows.Scan(&x.ID, &x.Email, &x.Username, &x.Role, &x.VerifiedAt); err != nil {
+		var picture int
+		if err = rows.Scan(&x.ID, &x.Email, &x.Username, &x.Role, &x.VerifiedAt, &picture); err != nil {
 			dbError(w, err)
 			return
 		}
+		x.HasPicture = picture != 0
 		items = append(items, x)
 	}
 	if err = rows.Err(); err != nil {

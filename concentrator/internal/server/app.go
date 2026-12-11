@@ -866,7 +866,7 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 			return "Never"
 		}
 		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
+	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }, "avatar": avatarImg}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
 	if err != nil {
 		log.Print(err)
 		http.Error(w, "template error", 500)
@@ -877,6 +877,14 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if n, err := a.DB.CountUnreadPrintJobs(ctx, u.ID); err == nil {
 				data["PrintUnread"] = n
+			}
+			cancel()
+		}
+		if _, set := data["UserHasPicture"]; !set {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			var picture int
+			if err := a.DB.Row(ctx, "SELECT CASE WHEN picture IS NULL THEN 0 ELSE 1 END FROM users WHERE id=?", u.ID).Scan(&picture); err == nil {
+				data["UserHasPicture"] = picture != 0
 			}
 			cancel()
 		}

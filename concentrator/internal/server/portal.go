@@ -165,7 +165,12 @@ func (a *App) globalDirectory(w http.ResponseWriter, r *http.Request, u store.Us
 		dbError(w, err)
 		return
 	}
-	a.render(w, "global_directory", map[string]any{"User": u, "CSRF": s.CSRF, "Exports": exports})
+	avatars, err := a.ownerAvatars(r.Context(), exports, 24)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	a.render(w, "global_directory", map[string]any{"User": u, "CSRF": s.CSRF, "Exports": exports, "Avatars": avatars})
 }
 
 func (a *App) liveDirectoryExports(ctx context.Context) ([]store.Export, error) {

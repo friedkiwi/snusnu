@@ -110,10 +110,11 @@ type BlockEntry struct {
 	OwnerID, OwnerEmail, BlockedID, BlockedEmail string
 	BlockedName                                  string
 	CreatedAt                                    int64
+	OwnerHasPicture, BlockedHasPicture           bool
 }
 
 func (s *Store) ListBlocks(ctx context.Context, ownerID string) ([]BlockEntry, error) {
-	query := "SELECT b.owner_id,o.email,b.blocked_user_id,u.email,u.username,u.first_name,u.last_name,b.created_at FROM user_blocks b JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=b.blocked_user_id"
+	query := "SELECT b.owner_id,o.email,b.blocked_user_id,u.email,u.username,u.first_name,u.last_name,b.created_at,CASE WHEN o.picture IS NULL THEN 0 ELSE 1 END,CASE WHEN u.picture IS NULL THEN 0 ELSE 1 END FROM user_blocks b JOIN users o ON o.id=b.owner_id JOIN users u ON u.id=b.blocked_user_id"
 	args := []any{}
 	if ownerID != "" {
 		query += " WHERE b.owner_id=?"
@@ -129,9 +130,11 @@ func (s *Store) ListBlocks(ctx context.Context, ownerID string) ([]BlockEntry, e
 	for rows.Next() {
 		var item BlockEntry
 		var username, first, last string
-		if err := rows.Scan(&item.OwnerID, &item.OwnerEmail, &item.BlockedID, &item.BlockedEmail, &username, &first, &last, &item.CreatedAt); err != nil {
+		var ownerPicture, blockedPicture int
+		if err := rows.Scan(&item.OwnerID, &item.OwnerEmail, &item.BlockedID, &item.BlockedEmail, &username, &first, &last, &item.CreatedAt, &ownerPicture, &blockedPicture); err != nil {
 			return nil, err
 		}
+		item.OwnerHasPicture, item.BlockedHasPicture = ownerPicture != 0, blockedPicture != 0
 		item.BlockedName = PublicName(username, first, last)
 		items = append(items, item)
 	}
