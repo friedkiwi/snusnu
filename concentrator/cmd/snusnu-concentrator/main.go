@@ -31,7 +31,12 @@ func run() (runErr error) {
 	redirectAddr := flag.String("redirect-listen", os.Getenv("SNUSNU_REDIRECT_LISTEN"), "optional HTTP listen address (for example :80) that redirects to the HTTPS origin and answers ACME HTTP-01 challenges")
 	promote := flag.String("promote-email", "", "promote a verified user to admin and exit")
 	resetMFA := flag.String("reset-mfa-email", "", "clear a user's MFA factors and sessions, then exit")
+	showVersion := flag.Bool("version", false, "print the build version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("snusnu-concentrator " + server.BuildVersion())
+		return nil
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	driver := env("SNUSNU_DB_DRIVER", "sqlite")
@@ -39,6 +44,7 @@ func run() (runErr error) {
 	if *promote != "" || *resetMFA != "" {
 		return runAdmin(ctx, driver, dsn, *promote, *resetMFA)
 	}
+	log.Printf("snusnu concentrator %s starting", server.BuildVersion())
 	// The lease comes before any migration, so a second process started
 	// against a served database exits without touching its schema.
 	instanceID := store.RandomUUID()

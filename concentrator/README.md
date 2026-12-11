@@ -16,6 +16,14 @@ export SNUSNU_MFA_KEY="$(openssl rand -hex 32)"
 go run ./cmd/snusnu-concentrator
 ```
 
+The page footer, the startup log and `-version` show the build version. A build stamps it as the latest tag and the short commit, for example `v0.1.0-8048556`:
+
+```sh
+go build -ldflags "-X github.com/friedkiwi/snusnu/concentrator/internal/server.Version=$(git describe --tags --abbrev=0)-$(git rev-parse --short HEAD)" ./cmd/snusnu-concentrator
+```
+
+An unstamped build shows `dev`, or `dev-<commit>` when built in a git checkout.
+
 Keep `SNUSNU_MFA_KEY` stable across restarts: it encrypts stored TOTP secrets. Register at `http://localhost:8080/register`. In development mode, the six-digit verification code is written to the service log on registration. Codes expire after 10 minutes and allow five attempts.
 
 After verifying a user, promote it with:

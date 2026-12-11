@@ -862,7 +862,7 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 			return "Never"
 		}
 		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }, "avatar": avatarImg, "captchaScript": a.captchaScript}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
+	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }, "avatar": avatarImg, "captchaScript": a.captchaScript, "buildVersion": BuildVersion}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
 	if err != nil {
 		log.Print(err)
 		http.Error(w, "template error", 500)
