@@ -50,9 +50,11 @@ pub(crate) struct ReverseHprUser {
     route_setup: DirectRouteSetupInitiator,
     route: Option<OutboundUserRoute>,
     adapter: Option<HprSessionAdapter>,
+    relayed: bool,
 }
 
 impl ReverseHprUser {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         bootstrap: HprControlBootstrap,
@@ -64,6 +66,36 @@ impl ReverseHprUser {
         local_user_nce_instance: [u8; 4],
         local_sa: u64,
         metrics: DirectLinkMetrics,
+    ) -> io::Result<Self> {
+        Self::with_mode(
+            bootstrap,
+            identity,
+            bind_request,
+            tg_number,
+            pcid,
+            local_user_nce_label,
+            local_user_nce_instance,
+            local_sa,
+            metrics,
+            false,
+        )
+    }
+
+    /// `relayed`: the session is carried whole from a SessionV1 circuit. A
+    /// SNASVCMG BIND is allowed, the BIND's pacing offer (adaptive
+    /// included) is sent unchanged and pacing runs end to end.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_mode(
+        bootstrap: HprControlBootstrap,
+        identity: SessionIdentity,
+        bind_request: SessionUnit,
+        tg_number: u8,
+        pcid: [u8; 8],
+        local_user_nce_label: Vec<u8>,
+        local_user_nce_instance: [u8; 4],
+        local_sa: u64,
+        metrics: DirectLinkMetrics,
+        relayed: bool,
     ) -> io::Result<Self> {
         if identity.target_cp.as_ref() != Some(&bootstrap.peer.cp)
             || identity.source_cp.is_none()
@@ -81,7 +113,12 @@ impl ReverseHprUser {
             .classify_bind()
             .map_err(|error| invalid(format!("reverse HPR BIND identity: {error:?}")))?
             .ok_or_else(|| invalid("reverse HPR first unit is not BIND"))?;
-        if matches!(parsed.class, BindClass::Management { .. })
+        let management_allowed = relayed
+            && parsed.class
+                == BindClass::Management {
+                    mode: "SNASVCMG".into(),
+                };
+        if (matches!(parsed.class, BindClass::Management { .. }) && !management_allowed)
             || parsed.plu != identity.source_lu.to_string()
             || parsed.slu != identity.target_lu.to_string()
         {
@@ -89,9 +126,16 @@ impl ReverseHprUser {
                 "reverse HPR BIND differs from authenticated routes",
             ));
         }
-        let bind_request = fixed_pacing_offer(bind_request)?;
-        let initial_bind = encode_whole_biu(local_sa.to_be_bytes(), Flow::Expedited, &bind_request)
-            .map_err(|error| invalid(format!("reverse HPR fixed BIND encoding: {error:?}")))?;
+        let (bind_request, initial_bind) = if relayed {
+            (bind_request, initial_bind)
+        } else {
+            let bind_request = fixed_pacing_offer(bind_request)?;
+            let initial_bind =
+                encode_whole_biu(local_sa.to_be_bytes(), Flow::Expedited, &bind_request).map_err(
+                    |error| invalid(format!("reverse HPR fixed BIND encoding: {error:?}")),
+                )?;
+            (bind_request, initial_bind)
+        };
         let route_setup = DirectRouteSetupInitiator::new(
             bootstrap.clone(),
             identity.target_lu.clone(),
@@ -111,6 +155,7 @@ impl ReverseHprUser {
             route_setup,
             route: None,
             adapter: None,
+            relayed,
         })
     }
 
@@ -173,6 +218,11 @@ impl ReverseHprUser {
             self.identity.target_cp.clone(),
         )
         .map_err(|error| invalid(format!("reverse HPR adapter: {error:?}")))?;
+        let adapter = if self.relayed {
+            adapter.relay_pacing()
+        } else {
+            adapter
+        };
         let (candidate, egress) = adapter
             .preview_egress(SessionEvent::BindRequest(self.bind_request.clone()))
             .map_err(|error| invalid(format!("reverse HPR BIND replay: {error:?}")))?;
@@ -206,6 +256,23 @@ impl ReverseHprUser {
             .ok_or_else(|| invalid("reverse HPR user RTP not active"))?
             .preview_ingress(observation, bytes)
             .map_err(|error| invalid(format!("reverse HPR peer BIU: {error:?}")))
+    }
+
+    /// An adaptive pacing reset acknowledgement owed to the peer, on a
+    /// candidate adapter to commit once it is sent.
+    pub(crate) fn adapter_with_reply(&self) -> io::Result<Option<(HprSessionAdapter, HprEgress)>> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Ok(None);
+        };
+        let mut candidate = adapter.clone();
+        let reply = candidate
+            .take_pacing_reply()
+            .map_err(|error| invalid(format!("reverse HPR pacing reply: {error:?}")))?;
+        Ok(reply.map(|reply| (candidate, reply)))
+    }
+
+    pub(crate) fn relayed(&self) -> bool {
+        self.relayed
     }
 
     pub(crate) fn commit_adapter(&mut self, adapter: HprSessionAdapter) {
@@ -323,6 +390,76 @@ mod tests {
         assert_eq!(reverse.bind_request().ru()[13], 0x03);
         let on_wire = Fid5WholeBiu::parse_complete(reverse.initial_bind_fid5()).unwrap();
         assert_eq!(on_wire.session_unit().unwrap(), *reverse.bind_request());
+    }
+
+    #[test]
+    fn relayed_reverse_session_keeps_the_adaptive_offer_and_allows_snasvcmg() {
+        let (bootstrap, identity, bind) = setup();
+        let metrics = DirectLinkMetrics {
+            transmission_time_us: 1000,
+            capacity_kbps: 100_000,
+            liveness_seconds: 10,
+        };
+        let mut source = bind.as_reduced().to_vec();
+        source[5 + 9] = 0x87;
+        let source = SessionUnit::from_reduced(&source).unwrap();
+        let reverse = ReverseHprUser::with_mode(
+            bootstrap.clone(),
+            identity.clone(),
+            source.clone(),
+            1,
+            [1; 8],
+            vec![0xa4, 1],
+            [0, 0, 0, 5],
+            0x8000_0000_0000_0023,
+            metrics,
+            true,
+        )
+        .unwrap();
+        assert!(reverse.relayed());
+        assert_eq!(*reverse.bind_request(), source);
+        let on_wire = Fid5WholeBiu::parse_complete(reverse.initial_bind_fid5()).unwrap();
+        assert_eq!(on_wire.session_unit().unwrap(), source);
+
+        // The concentrator's own SNASVCMG session to the guest LU.
+        let mut snasvcmg = bind.as_reduced().to_vec();
+        let plu_len = snasvcmg[5 + 27] as usize;
+        let user = 5 + 28 + plu_len;
+        let mode = [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
+        // User data: key 0, then the mode name subfield (length, X'02').
+        let mut data = vec![3 + mode.len() as u8, 0, 1 + mode.len() as u8, 2];
+        data.extend_from_slice(&mode);
+        snasvcmg.splice(user..user + 2, data);
+        let snasvcmg = SessionUnit::from_reduced(&snasvcmg).unwrap();
+        let class = router_core::fid2_bind::classify_reduced_bind(
+            snasvcmg.rh().try_into().unwrap(),
+            snasvcmg.ru(),
+        )
+        .unwrap()
+        .unwrap()
+        .class;
+        assert_eq!(
+            class,
+            BindClass::Management {
+                mode: "SNASVCMG".into()
+            }
+        );
+        let open = |relayed| {
+            ReverseHprUser::with_mode(
+                bootstrap.clone(),
+                identity.clone(),
+                snasvcmg.clone(),
+                1,
+                [1; 8],
+                vec![0xa4, 1],
+                [0, 0, 0, 5],
+                0x8000_0000_0000_0023,
+                metrics,
+                relayed,
+            )
+        };
+        assert!(open(true).is_ok());
+        assert!(open(false).is_err());
     }
 
     #[test]

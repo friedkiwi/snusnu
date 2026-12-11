@@ -132,6 +132,9 @@ pub(crate) struct ReverseRuntime {
     early_user: VecDeque<RtpIngress>,
     early_user_bytes: usize,
     source_closed: bool,
+    /// Carry the session whole (`ReverseHprUser::with_mode`): no CP
+    /// management is generated toward the peer.
+    relayed: bool,
 }
 
 impl ReverseRuntime {
@@ -194,7 +197,15 @@ impl ReverseRuntime {
             early_user: VecDeque::new(),
             early_user_bytes: 0,
             source_closed: false,
+            relayed: false,
         }
+    }
+
+    /// Relay the session whole: the circuit's own SNASVCMG session carries
+    /// CNOS, so none is generated here, and pacing runs end to end.
+    pub(crate) fn relayed(mut self, relayed: bool) -> Self {
+        self.relayed = relayed;
+        self
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -234,6 +245,13 @@ impl ReverseRuntime {
                 let config =
                     reverse.accept_route_reply(message.observation.generation, &message.bytes)?;
                 self.user_config = Some(config);
+                if self.relayed {
+                    self.phase = Phase::SendUser;
+                    tracing::info!(handle = self.handle, source_lu = %self.identity.source_lu,
+                        target_lu = %self.identity.target_lu, pcid = ?self.pcid,
+                        "reverse HPR RouteSetup reply accepted; relaying the BIND");
+                    return Ok(());
+                }
                 let bind = reverse.bind_request();
                 let bind_identity = classify_reduced_bind(bind.rh().try_into().unwrap(), bind.ru())
                     .map_err(|error| invalid(format!("reverse management BIND mode: {error:?}")))?
@@ -501,7 +519,7 @@ impl ReverseRuntime {
                 return Err(invalid("reverse HPR circuit must start with BIND"));
             };
             let local_sa = (1u64 << 63) | self.handle;
-            let reverse = ReverseHprUser::new(
+            let reverse = ReverseHprUser::with_mode(
                 self.bootstrap.clone(),
                 self.identity.clone(),
                 bind.clone(),
@@ -511,6 +529,7 @@ impl ReverseRuntime {
                 self.local_user_nce_instance,
                 local_sa,
                 self.metrics,
+                self.relayed,
             )?;
             let (id, egress) = switch
                 .open(
@@ -567,10 +586,13 @@ impl ReverseRuntime {
         }
         let reverse = self.reverse.as_mut().unwrap();
         let (mut candidate, ingress) = reverse.preview_hpr_message(observation, bytes)?;
-        if let SessionEvent::BindResult {
-            accepted: true,
-            ref unit,
-        } = ingress.event
+        if let (
+            false,
+            Some(SessionEvent::BindResult {
+                accepted: true,
+                ref unit,
+            }),
+        ) = (reverse.relayed(), &ingress.event)
         {
             let (send, receive) =
                 negotiated_fixed_windows(HprSessionRole::RouterPlu, reverse.bind_request(), unit)
@@ -579,7 +601,11 @@ impl ReverseRuntime {
                 .configure_fixed_pacing(send, receive)
                 .map_err(|error| invalid(format!("reverse HPR pacing setup: {error:?}")))?;
         }
-        match switch.submit(HPR_ADAPTER, self.handle, ingress.event) {
+        let submitted = match ingress.event {
+            Some(event) => switch.submit(HPR_ADAPTER, self.handle, event),
+            None => Ok(()),
+        };
+        match submitted {
             Ok(()) => reverse.commit_adapter(candidate),
             Err(SwitchError::Fabric(router_core::session_fabric::FabricError::Capacity)) => {
                 return Err(io::Error::new(
@@ -608,6 +634,14 @@ impl ReverseRuntime {
         switch: &mut SessionSwitch,
         now_us: u64,
     ) -> io::Result<()> {
+        let reverse = self.reverse.as_mut().unwrap();
+        if let Some(adapter) = reverse.adapter_with_reply()? {
+            let (candidate, reply) = adapter;
+            if rtp.send_user_out(link, &reply.message, now_us)? {
+                reverse.commit_adapter(candidate);
+            }
+            return Ok(());
+        }
         let event = match switch.next_delivery(HPR_ADAPTER, self.handle) {
             Ok(event) => event,
             Err(SwitchError::UnknownHandle) => {

@@ -133,6 +133,28 @@ pub(crate) struct EeConfig {
     /// the router other LUs without preconfiguring them here.
     #[serde(default)]
     pub(crate) peer_lus: Vec<String>,
+    /// How LU sessions to the concentrator are carried.
+    #[serde(default)]
+    pub(crate) sessions: EeSessionMode,
+}
+
+/// `[[hpr_ip]] sessions`: `relayed` (default) carries each LU session whole
+/// on its SessionV1 circuit, SNASVCMG and CNOS included, with session pacing
+/// end to end. `hop_local` keeps the earlier behaviour: the router answers
+/// SNASVCMG to the concentrator CP, generates CNOS for concentrator
+/// sessions and terminates fixed pacing on each hop.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EeSessionMode {
+    #[default]
+    Relayed,
+    HopLocal,
+}
+
+impl EeSessionMode {
+    pub(crate) fn relayed(self) -> bool {
+        self == Self::Relayed
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2493,6 +2515,21 @@ converter = "session_v1"
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn ee_sessions_are_relayed_unless_hop_local_is_selected() {
+        let text = r#"
+[[hpr_ip]]
+id = "ee"
+local_ip = "127.0.0.2"
+peer_ip = "127.0.0.3"
+"#;
+        assert_eq!(parse(text).ee[0].sessions, EeSessionMode::Relayed);
+        assert!(EeSessionMode::Relayed.relayed());
+        let legacy = parse(&format!("{text}sessions = \"hop_local\"\n"));
+        assert_eq!(legacy.ee[0].sessions, EeSessionMode::HopLocal);
+        assert!(!legacy.ee[0].sessions.relayed());
     }
 
     #[test]

@@ -360,6 +360,46 @@ through the concentrator, or the same router's local EE attachment. The local
 path requires a live management observation of the source LU, a configured
 `peer_cp` in that LU's NETID, and a verified EE destination LU.
 
+### Sessions to the concentrator (`sessions`)
+
+Each LU session between an EE peer and the concentrator runs on its own
+SessionV1 circuit. By default (`sessions = "relayed"`) the session is
+carried whole:
+
+- A SNASVCMG BIND to a name the concentrator publishes as an LU is a session
+  like any other, even when that name is also the concentrator's CP (the
+  printer service LU `SNUSNU.SVC`); CNOS crosses end to end. SNASVCMG to a
+  CP that is not published as an LU still gets the router's CP management
+  leg.
+- A concentrator session toward the EE peer sends its BIND, SNASVCMG
+  included, after RouteSetup without a router-generated SNASVCMG/CNOS
+  exchange, and keeps the BIND's pacing offer, adaptive included.
+- Session pacing runs end to end: units keep the pacing indicator, each
+  isolated pacing response from the peer is one pacing credit on the
+  circuit and each credit from the concentrator is one IPR, or a solicited
+  IPM when the BIND selected adaptive pacing. An unsolicited IPM (window
+  reset) is acknowledged by the router.
+
+`sessions = "hop_local"` keeps the earlier behaviour: SNASVCMG to the
+concentrator CP is answered by the router, concentrator sessions get a
+router-generated SNASVCMG/CNOS exchange first, adaptive offers are declined,
+and fixed pacing is terminated on each hop.
+
+```toml
+[[hpr_ip]]
+id = "ee_a"
+local_ip = "192.0.2.1"
+peer_ip = "192.0.2.11"
+sessions = "hop_local"
+```
+
+Sessions between an EE peer and a local LLC or MPTN attachment keep
+hop-local pacing either way. The router carries one concentrator-started
+session toward an EE peer at a time: further opens are refused as busy
+while it lasts, so the 5494 controller's concurrent SNASVCMG and `QRMTWSC`
+sessions cannot both run over EE yet. Sessions the EE peer starts are not
+limited this way.
+
 ## Experimental HPR LAN to HPR/IP media route
 
 `[[hpr_lan]]` describes one HPR-capable OS/400 Ethernet peer through AF_PACKET. Its `proxy_mac` is the remote adapter address configured on that guest. Pair it with one `[[hpr_ip]]` port on an IP address assigned to the host. The media adapter code translates HPR LAN UI framing and EE UDP framing while preserving HPR NLP bytes. **The runtime currently rejects this configuration as unsupported** until it can validate XID3 transmission-group agreement across both media before SETMODE. The example records the intended configuration shape for that integration test.

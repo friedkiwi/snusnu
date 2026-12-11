@@ -298,6 +298,10 @@ pub(crate) struct DirectHprRuntime<'a> {
     local_ws: Vec<LlcSessionWs>,
     shared_publication: bool,
     active_shared_llc: HashMap<String, u64>,
+    /// Sessions to the concentrator are relayed whole: SNASVCMG crosses
+    /// end to end and session pacing is not terminated on this hop
+    /// (`[[hpr_ip]] sessions = "relayed"`, the default).
+    relay_sessions: bool,
 }
 
 impl<'a> DirectHprRuntime<'a> {
@@ -343,7 +347,14 @@ impl<'a> DirectHprRuntime<'a> {
             local_ws: Vec::new(),
             shared_publication: false,
             active_shared_llc: HashMap::new(),
+            relay_sessions: true,
         }
+    }
+
+    /// Select relayed (default) or hop-local sessions toward the
+    /// concentrator; see `[[hpr_ip]] sessions`.
+    pub(crate) fn set_relay_sessions(&mut self, relay: bool) {
+        self.relay_sessions = relay;
     }
 
     pub(crate) fn use_shared_publication(&mut self) {
@@ -426,6 +437,7 @@ impl<'a> DirectHprRuntime<'a> {
         self.peer_lus = Some(peer_lus);
         self.ee_attachment_id = Some(attachment.id.clone());
         self.ee_peer_ip = Some(attachment.peer_ip);
+        self.relay_sessions = attachment.sessions.relayed();
         self.refresh_ee_directory(&attachment.id)
     }
 
@@ -1814,10 +1826,11 @@ impl<'a> DirectHprRuntime<'a> {
             .adapter
             .preview_ingress(message.observation, &message.bytes)
             .map_err(|error| protocol(format!("invalid HPR session BIU: {error:?}")))?;
-        match self
-            .switch
-            .submit(HPR_ADAPTER, session.handle, ingress.event)
-        {
+        let submitted = match ingress.event {
+            Some(event) => self.switch.submit(HPR_ADAPTER, session.handle, event),
+            None => Ok(()),
+        };
+        match submitted {
             Ok(()) => {}
             Err(SwitchError::Fabric(FabricError::Capacity)) => {
                 return Err(io::Error::new(
@@ -1860,6 +1873,17 @@ impl<'a> DirectHprRuntime<'a> {
         let Some(destination) = self.route_targets.get(&target_lu).cloned() else {
             return Ok(None);
         };
+        if self.relay_sessions
+            && matches!(destination, Destination::Ws { .. })
+            && hub.is_some_and(|hub| {
+                hub.resolve_lu(&as_wire_name(&target_lu))
+                    .is_ok_and(|route| route.is_some())
+            })
+        {
+            // The concentrator publishes this name as an LU: its SNASVCMG
+            // session is relayed end to end, CNOS included.
+            return Ok(None);
+        }
         let (hosting_cp, attachment_id) = match &destination {
             Destination::Llc {
                 hosting_cp,
@@ -2089,6 +2113,11 @@ impl<'a> DirectHprRuntime<'a> {
             Some(self.bootstrap.peer.cp.clone()),
         )
         .map_err(|error| protocol(format!("HPR session address: {error:?}")))?;
+        let adapter = if self.relay_sessions && matches!(destination, Destination::Ws { .. }) {
+            adapter.relay_pacing()
+        } else {
+            adapter
+        };
         let (adapter, ingress) = adapter
             .preview_ingress(message.observation, &message.bytes)
             .map_err(|error| protocol(format!("HPR BIND rejected: {error:?}")))?;
@@ -2121,7 +2150,7 @@ impl<'a> DirectHprRuntime<'a> {
             self.publish_reachability(hub, Some(&identity))?;
         }
         let bind_request = match ingress.event {
-            SessionEvent::BindRequest(ref unit) => unit.clone(),
+            Some(SessionEvent::BindRequest(ref unit)) => unit.clone(),
             _ => return Err(protocol("HPR first session unit is not BIND")),
         };
         let egress = match &destination {
@@ -2555,6 +2584,19 @@ impl<'a> DirectHprRuntime<'a> {
                 }
             }
         }
+        let mut candidate = session.adapter.clone();
+        if let Some(reply) = candidate
+            .take_pacing_reply()
+            .map_err(|error| protocol(format!("HPR pacing reply: {error:?}")))?
+        {
+            if self
+                .rtp
+                .send_user_on_scope(link, session.rtp_scope, &reply.message, now_us)?
+            {
+                session.adapter = candidate;
+            }
+            return Ok(());
+        }
         if let Some(event) = self
             .switch
             .next_delivery(HPR_ADAPTER, session.handle)
@@ -2564,10 +2606,13 @@ impl<'a> DirectHprRuntime<'a> {
                 .adapter
                 .preview_egress(event.clone())
                 .map_err(|error| protocol(format!("HPR egress conversion: {error:?}")))?;
-            if let SessionEvent::BindResult {
-                accepted: true,
-                ref unit,
-            } = event
+            if let (
+                false,
+                SessionEvent::BindResult {
+                    accepted: true,
+                    ref unit,
+                },
+            ) = (candidate.relays_pacing(), &event)
             {
                 let (send, receive) =
                     negotiated_fixed_windows(HprSessionRole::PeerPlu, &session.bind_request, unit)
@@ -2866,21 +2911,24 @@ fn run_connected(
                         target_lu = %route_identity.target_lu,
                         peer_cp = %peer_cp, handle,
                         "concentrator LU session admitted to EE peer");
-                            runtime.reverse = Some(ReverseRuntime::new(
-                                route_identity,
-                                ws,
-                                runtime.bootstrap.clone(),
-                                handle,
-                                tg,
-                                reciprocal_nonce().to_be_bytes(),
-                                label,
-                                instance,
-                                router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                                    transmission_time_us: 1000,
-                                    capacity_kbps: 100_000,
-                                    liveness_seconds: 10,
-                                },
-                            ));
+                            runtime.reverse = Some(
+                                ReverseRuntime::new(
+                                    route_identity,
+                                    ws,
+                                    runtime.bootstrap.clone(),
+                                    handle,
+                                    tg,
+                                    reciprocal_nonce().to_be_bytes(),
+                                    label,
+                                    instance,
+                                    router_core::hpr_route_setup_initiator::DirectLinkMetrics {
+                                        transmission_time_us: 1000,
+                                        capacity_kbps: 100_000,
+                                        liveness_seconds: 10,
+                                    },
+                                )
+                                .relayed(runtime.relay_sessions),
+                            );
                         }
                     }
                 }
@@ -3364,21 +3412,24 @@ fn admit_connected_ee_open(
     tracing::info!(attachment = %slot.attachment.id,
         source_lu = %route_identity.source_lu, target_lu = %route_identity.target_lu,
         peer_cp = %peer_cp, handle, "concentrator LU session admitted to EE peer");
-    runtime.reverse = Some(ReverseRuntime::new(
-        route_identity,
-        ws,
-        runtime.bootstrap.clone(),
-        handle,
-        tg,
-        reciprocal_nonce().to_be_bytes(),
-        label,
-        instance,
-        router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-            transmission_time_us: 1000,
-            capacity_kbps: 100_000,
-            liveness_seconds: 10,
-        },
-    ));
+    runtime.reverse = Some(
+        ReverseRuntime::new(
+            route_identity,
+            ws,
+            runtime.bootstrap.clone(),
+            handle,
+            tg,
+            reciprocal_nonce().to_be_bytes(),
+            label,
+            instance,
+            router_core::hpr_route_setup_initiator::DirectLinkMetrics {
+                transmission_time_us: 1000,
+                capacity_kbps: 100_000,
+                liveness_seconds: 10,
+            },
+        )
+        .relayed(runtime.relay_sessions),
+    );
     Ok(())
 }
 
@@ -3680,6 +3731,70 @@ mod tests {
         assert_eq!(
             runtime
                 .external_management_start(None, &message, &bind_to_cp)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn relayed_snasvcmg_to_a_concentrator_lu_is_a_session_not_cp_management() {
+        use crate::test_concentrator::{name, FakeConcentrator};
+        use router_core::fid2_bind::BindIdentity;
+
+        let server = FakeConcentrator::start("SOLNET");
+        let mut hub = AutoWsHub::connect(&server.url, "", &[name("SOLNET.PRTGUEST")], &[]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hub.resolve_lu(&name("SNUSNU.SVC")).unwrap().is_none() {
+            hub.poll_incoming().unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "service routes not received"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let generation = ConnectionGeneration::new(1).unwrap();
+        let bootstrap = HprControlBootstrap::new(
+            generation,
+            advertisement("SNUSNU.SVC", 1),
+            advertisement("SOLNET.PRTGUEST", 2),
+        )
+        .unwrap();
+        let mut runtime = DirectHprRuntime::new(bootstrap);
+        runtime.route_targets.insert(
+            q("SNUSNU.SVC"),
+            Destination::Ws {
+                hosting_cp: q("SNUSNU.SVC"),
+                attachment_id: "concentrator".into(),
+            },
+        );
+        let message = RtpIngress {
+            kind: RtpIngressKind::User,
+            observation: RtpObservation {
+                generation,
+                tcid: 0x8020_8fd9_2700_0038,
+            },
+            bytes: Vec::new(),
+        };
+        // IBM i's SNASVCMG BIND for the 5494 printer service LU, which is
+        // also the concentrator CP's name.
+        let bind = BindIdentity {
+            class: BindClass::Management {
+                mode: "SNASVCMG".into(),
+            },
+            plu: "SOLNET.S1054504".into(),
+            slu: "SNUSNU.SVC".into(),
+        };
+        assert!(runtime
+            .external_management_start(Some(&hub), &message, &bind)
+            .unwrap()
+            .is_none());
+        // Hop-local mode keeps answering it as an external CP leg.
+        runtime.set_relay_sessions(false);
+        assert_eq!(
+            runtime
+                .external_management_start(Some(&hub), &message, &bind)
                 .err()
                 .unwrap()
                 .kind(),

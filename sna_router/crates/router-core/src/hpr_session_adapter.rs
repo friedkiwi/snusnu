@@ -15,6 +15,7 @@ use crate::{
         AssociationError, Direction, Fid5AddressAssociation, RtpAssociationScope, RtpObservation,
     },
     session::{Flow, QualifiedName, SessionError, SessionEvent, SessionIdentity, SessionUnit},
+    session_pacing::{CarrierPacing, FromPartner, PacingRelay},
 };
 
 const ASSIGNOR: u64 = 1 << 63;
@@ -42,7 +43,9 @@ pub enum HprSessionPhase {
 pub struct HprIngress {
     /// Present only on a peer-originated BIND, before route selection.
     pub identity: Option<SessionIdentity>,
-    pub event: SessionEvent,
+    /// `None` when the unit ends on this hop (an adaptive pacing reset the
+    /// adapter answers itself; see [`HprSessionAdapter::take_pacing_reply`]).
+    pub event: Option<SessionEvent>,
     /// A normal response may carry both an information unit and a grant.
     pub extra_credit: Option<SessionEvent>,
 }
@@ -106,6 +109,10 @@ pub struct HprSessionAdapter {
     receive_window: u8,
     pending_pacing_snf: Option<u16>,
     pending_unbind_snf: Option<[u8; 2]>,
+    /// End-to-end session pacing: the RH crosses unchanged and each
+    /// isolated pacing response is one credit (`relay_pacing`).
+    relay: Option<PacingRelay>,
+    pacing_reply: Option<SessionUnit>,
 }
 
 impl HprSessionAdapter {
@@ -175,7 +182,44 @@ impl HprSessionAdapter {
             receive_window: 0,
             pending_pacing_snf: None,
             pending_unbind_snf: None,
+            relay: None,
+            pacing_reply: None,
         })
+    }
+
+    /// Carry session pacing end to end, for a session relayed whole to a
+    /// SessionV1 circuit: units keep the pacing indicator the sender set,
+    /// each isolated pacing response from the peer becomes
+    /// `Credit { normal: 1 }`, and each such credit from the circuit
+    /// becomes one pacing response (an IPR, or a solicited IPM when the
+    /// BIND selected adaptive pacing). A SNASVCMG BIND is admitted like any
+    /// LU 6.2 BIND; the caller verifies its route. Call before the BIND.
+    pub fn relay_pacing(mut self) -> Self {
+        self.relay = Some(PacingRelay::new(CarrierPacing::Session));
+        self
+    }
+
+    pub fn relays_pacing(&self) -> bool {
+        self.relay.is_some()
+    }
+
+    /// An adaptive pacing reset acknowledgement owed to the peer, encoded
+    /// for the session's outbound RTP connection.
+    pub fn take_pacing_reply(&mut self) -> Result<Option<HprEgress>, HprAdapterError> {
+        let Some(unit) = self.pacing_reply.take() else {
+            return Ok(None);
+        };
+        let address = self
+            .association
+            .data_address(self.outbound_direction())
+            .ok_or(HprAdapterError::InvalidPhase)?;
+        Ok(Some(HprEgress {
+            observation: RtpObservation {
+                generation: self.scope.generation,
+                tcid: self.outbound_tcid(),
+            },
+            message: encode_whole_biu(address, Flow::Expedited, &unit)?,
+        }))
     }
 
     pub fn phase(&self) -> HprSessionPhase {
@@ -256,14 +300,22 @@ impl HprSessionAdapter {
         let fid5 = Fid5WholeBiu::parse_complete(message)?;
         match (self.role, self.phase) {
             (HprSessionRole::PeerPlu, HprSessionPhase::AwaitBind) => {
-                let identity =
-                    user_bind_identity(fid5, self.peer_cp.clone(), self.local_cp.clone())?;
+                let identity = user_bind_identity(
+                    fid5,
+                    self.peer_cp.clone(),
+                    self.local_cp.clone(),
+                    self.relay.is_some(),
+                )?;
                 self.association.observe_bind_request(observation, fid5)?;
                 self.identity = Some(identity.clone());
                 self.phase = HprSessionPhase::AwaitBindResult;
+                let unit = fid5.session_unit()?;
+                if let Some(relay) = self.relay.as_mut() {
+                    relay.observe_bind_request(unit.ru(), true);
+                }
                 Ok(HprIngress {
                     identity: Some(identity),
-                    event: SessionEvent::BindRequest(fid5.session_unit()?),
+                    event: Some(SessionEvent::BindRequest(unit)),
                     extra_credit: None,
                 })
             }
@@ -274,23 +326,27 @@ impl HprSessionAdapter {
                     self.disconnect();
                     return Ok(HprIngress {
                         identity: None,
-                        event: SessionEvent::BindResult {
+                        event: Some(SessionEvent::BindResult {
                             accepted: false,
                             unit,
-                        },
+                        }),
                         extra_credit: None,
                     });
                 }
                 self.association.observe_bind_response(observation, fid5)?;
                 self.phase = HprSessionPhase::Open;
+                // CV62 belongs to the HPR directional-address exchange, not
+                // to a carrier-neutral BIND result.
+                let unit = remove_cv62(&fid5.session_unit()?)?;
+                if let Some(relay) = self.relay.as_mut() {
+                    relay.observe_bind_response(unit.ru());
+                }
                 Ok(HprIngress {
                     identity: None,
-                    event: SessionEvent::BindResult {
+                    event: Some(SessionEvent::BindResult {
                         accepted: true,
-                        // CV62 belongs to the HPR directional-address
-                        // exchange, not to a carrier-neutral BIND result.
-                        unit: remove_cv62(&fid5.session_unit()?)?,
-                    },
+                        unit,
+                    }),
                     extra_credit: None,
                 })
             }
@@ -307,7 +363,7 @@ impl HprSessionAdapter {
                     self.phase = HprSessionPhase::AwaitUnbindResult;
                     return Ok(HprIngress {
                         identity: None,
-                        event: SessionEvent::Unbind(clear_pacing_indicator(&unit)?),
+                        event: Some(SessionEvent::Unbind(self.hop_pacing(&unit)?)),
                         extra_credit: None,
                     });
                 }
@@ -318,15 +374,43 @@ impl HprSessionAdapter {
                     {
                         return Err(HprAdapterError::InvalidPhase);
                     }
+                    let unit = self.hop_pacing(&unit)?;
                     self.disconnect();
                     return Ok(HprIngress {
                         identity: None,
-                        event: SessionEvent::Unbind(clear_pacing_indicator(&unit)?),
+                        event: Some(SessionEvent::Unbind(unit)),
                         extra_credit: None,
                     });
                 }
                 if self.phase != HprSessionPhase::Open {
                     return Err(HprAdapterError::InvalidPhase);
+                }
+                if let Some(relay) = self.relay.as_mut() {
+                    let flow = if fid5.expedited {
+                        Flow::Expedited
+                    } else {
+                        Flow::Normal
+                    };
+                    if unit.rh()[0] & 0x80 == 0 && unit.rh()[1] & PACING_INDICATOR != 0 {
+                        self.pending_pacing_snf = Some(fid5.sequence_number);
+                    }
+                    let event = match relay.from_partner(unit.as_reduced()) {
+                        FromPartner::Forward => Some(SessionEvent::Information { flow, unit }),
+                        FromPartner::Credit => Some(SessionEvent::Credit {
+                            normal: 1,
+                            expedited: 0,
+                        }),
+                        FromPartner::Reply(reply) => {
+                            self.pacing_reply = Some(SessionUnit::from_reduced(&reply)?);
+                            None
+                        }
+                        FromPartner::Drop => None,
+                    };
+                    return Ok(HprIngress {
+                        identity: None,
+                        event,
+                        extra_credit: None,
+                    });
                 }
                 let pacing = self
                     .pacing
@@ -338,10 +422,10 @@ impl HprSessionAdapter {
                         .map_err(HprAdapterError::Pacing)?;
                     return Ok(HprIngress {
                         identity: None,
-                        event: SessionEvent::Credit {
+                        event: Some(SessionEvent::Credit {
                             normal: u32::from(self.send_window),
                             expedited: 0,
-                        },
+                        }),
                         extra_credit: None,
                     });
                 }
@@ -375,7 +459,7 @@ impl HprSessionAdapter {
                 };
                 Ok(HprIngress {
                     identity: None,
-                    event,
+                    event: Some(event),
                     extra_credit,
                 })
             }
@@ -399,8 +483,15 @@ impl HprSessionAdapter {
                 let message =
                     encode_whole_biu(self.local_assigned_sa.to_be_bytes(), Flow::Expedited, &unit)?;
                 let fid5 = Fid5WholeBiu::parse_complete(&message)?;
-                let identity =
-                    user_bind_identity(fid5, self.local_cp.clone(), self.peer_cp.clone())?;
+                let identity = user_bind_identity(
+                    fid5,
+                    self.local_cp.clone(),
+                    self.peer_cp.clone(),
+                    self.relay.is_some(),
+                )?;
+                if let Some(relay) = self.relay.as_mut() {
+                    relay.observe_bind_request(unit.ru(), false);
+                }
                 self.association.observe_bind_request(
                     RtpObservation {
                         generation: self.scope.generation,
@@ -426,6 +517,9 @@ impl HprSessionAdapter {
                     unit,
                 },
             ) => {
+                if let Some(relay) = self.relay.as_mut() {
+                    relay.observe_bind_response(unit.ru());
+                }
                 let response = add_cv62(&unit, self.local_assigned_sa)?;
                 let address = self
                     .association
@@ -483,20 +577,46 @@ impl HprSessionAdapter {
                     .association
                     .data_address(direction)
                     .ok_or(HprAdapterError::InvalidPhase)?;
-                let mut unit = clear_pacing_indicator(&unit)?;
-                if flow == Flow::Normal && unit.rh()[0] & 0x80 == 0 {
-                    let pacing = self
-                        .pacing
-                        .as_mut()
-                        .ok_or(HprAdapterError::MissingPacingProfile)?;
-                    let mut candidate = pacing.clone();
-                    let pi = candidate.send_request().map_err(HprAdapterError::Pacing)?;
-                    let mut bytes = unit.as_reduced().to_vec();
-                    bytes[3] = (bytes[3] & !PACING_INDICATOR) | u8::from(pi);
-                    unit = SessionUnit::from_reduced(&bytes)?;
-                    *pacing = candidate;
+                if self.relay.is_some() {
+                    // The concentrator set the pacing indicator for this
+                    // session's end-to-end pacing; it crosses unchanged.
+                    (self.outbound_tcid(), flow, address, unit)
+                } else {
+                    let mut unit = clear_pacing_indicator(&unit)?;
+                    if flow == Flow::Normal && unit.rh()[0] & 0x80 == 0 {
+                        let pacing = self
+                            .pacing
+                            .as_mut()
+                            .ok_or(HprAdapterError::MissingPacingProfile)?;
+                        let mut candidate = pacing.clone();
+                        let pi = candidate.send_request().map_err(HprAdapterError::Pacing)?;
+                        let mut bytes = unit.as_reduced().to_vec();
+                        bytes[3] = (bytes[3] & !PACING_INDICATOR) | u8::from(pi);
+                        unit = SessionUnit::from_reduced(&bytes)?;
+                        *pacing = candidate;
+                    }
+                    (self.outbound_tcid(), flow, address, unit)
                 }
-                (self.outbound_tcid(), flow, address, unit)
+            }
+            (_, HprSessionPhase::Open, SessionEvent::Credit { normal, expedited })
+                if self.relay.is_some() =>
+            {
+                // One credit is one pacing response granted end to end.
+                if expedited != 0 || normal != 1 {
+                    return Err(HprAdapterError::InvalidCredit);
+                }
+                let Some(mut reduced) = self.relay.as_mut().unwrap().grant_partner() else {
+                    return Ok(None);
+                };
+                if let Some(snf) = self.pending_pacing_snf.take() {
+                    reduced[..2].copy_from_slice(&snf.to_be_bytes());
+                }
+                let unit = SessionUnit::from_reduced(&reduced)?;
+                let address = self
+                    .association
+                    .data_address(self.outbound_direction())
+                    .ok_or(HprAdapterError::InvalidPhase)?;
+                (self.outbound_tcid(), Flow::Expedited, address, unit)
             }
             (_, HprSessionPhase::Open, SessionEvent::Credit { normal, expedited }) => {
                 if expedited != 0 || normal != u32::from(self.receive_window) {
@@ -546,7 +666,7 @@ impl HprSessionAdapter {
                     self.outbound_tcid(),
                     Flow::Expedited,
                     address,
-                    clear_pacing_indicator(&unit)?,
+                    self.hop_pacing(&unit)?,
                 )
             }
             (_, _, SessionEvent::Reset) => {
@@ -580,6 +700,16 @@ impl HprSessionAdapter {
         self.pending_pacing_snf = None;
         self.pending_unbind_snf = None;
         self.identity = None;
+        self.pacing_reply = None;
+    }
+
+    /// Clear the pacing indicator only when pacing is hop-local.
+    fn hop_pacing(&self, unit: &SessionUnit) -> Result<SessionUnit, HprAdapterError> {
+        if self.relay.is_some() {
+            Ok(unit.clone())
+        } else {
+            clear_pacing_indicator(unit)
+        }
     }
 
     fn inbound_direction(&self) -> Direction {
@@ -641,12 +771,23 @@ fn user_bind_identity(
     fid5: Fid5WholeBiu<'_>,
     source_cp: Option<QualifiedName>,
     target_cp: Option<QualifiedName>,
+    relayed: bool,
 ) -> Result<SessionIdentity, HprAdapterError> {
     let bind = fid5
         .classify_bind()
         .map_err(|_| HprAdapterError::UnqualifiedBind)?
         .ok_or(HprAdapterError::UnqualifiedBind)?;
     if let BindClass::Management { ref mode } = bind.class {
+        // A relayed session carries SNASVCMG end to end like any LU 6.2
+        // session; CP-CP sessions never enter the session fabric.
+        if relayed && mode == "SNASVCMG" && source_cp.is_some() {
+            let source_lu =
+                QualifiedName::from_str(&bind.plu).map_err(|_| HprAdapterError::UnqualifiedBind)?;
+            let target_lu =
+                QualifiedName::from_str(&bind.slu).map_err(|_| HprAdapterError::UnqualifiedBind)?;
+            return Ok(SessionIdentity::new(source_lu, target_lu)
+                .with_control_points(source_cp, target_cp)?);
+        }
         // IBM i can send a service-directed LU 6.2 BIND with SNASVCMG as its
         // mode. The route and hosting CP are verified by the caller; allow
         // any advertised concentrator service LU under SNUSNU.SVC. A CP BIND
@@ -903,7 +1044,7 @@ mod tests {
             .ingest_verified(observation(s.initial_plu_tcid), &bind)
             .unwrap();
         assert_eq!(ingress.identity.unwrap().source_lu, cp("NETA.LUA"));
-        assert!(matches!(ingress.event, SessionEvent::BindRequest(_)));
+        assert!(matches!(ingress.event, Some(SessionEvent::BindRequest(_))));
         assert_eq!(adapter.phase(), HprSessionPhase::AwaitBindResult);
 
         let response = adapter
@@ -937,7 +1078,7 @@ mod tests {
             .ingest_verified(observation(s.subsequent_plu_tcid), &inbound)
             .unwrap();
         assert!(matches!(
-            ingress.event,
+            ingress.event.unwrap(),
             SessionEvent::Information {
                 flow: Flow::Normal,
                 ..
@@ -1010,7 +1151,7 @@ mod tests {
             .ingest_verified(observation(s.slu_tcid), &message)
             .unwrap();
         assert_eq!(
-            ingress.event,
+            ingress.event.unwrap(),
             SessionEvent::BindResult {
                 accepted: true,
                 unit: bind_response_unit()
@@ -1121,7 +1262,7 @@ mod tests {
             .ingest_verified(observation(s.subsequent_plu_tcid), &ipr)
             .unwrap();
         assert_eq!(
-            credit.event,
+            credit.event.unwrap(),
             SessionEvent::Credit {
                 normal: 1,
                 expedited: 0
@@ -1176,7 +1317,8 @@ mod tests {
             router_plu
                 .ingest_verified(observation(s.slu_tcid), &incoming)
                 .unwrap()
-                .event,
+                .event
+                .unwrap(),
             SessionEvent::BindResult {
                 accepted: false,
                 unit: denied
@@ -1211,7 +1353,8 @@ mod tests {
             peer_plu
                 .ingest_verified(observation(s.subsequent_plu_tcid), &request_message)
                 .unwrap()
-                .event,
+                .event
+                .unwrap(),
             SessionEvent::Unbind(request.clone())
         );
         assert_eq!(peer_plu.phase(), HprSessionPhase::AwaitUnbindResult);
@@ -1262,7 +1405,8 @@ mod tests {
             router_plu
                 .ingest_verified(observation(s.slu_tcid), &response_message)
                 .unwrap()
-                .event,
+                .event
+                .unwrap(),
             SessionEvent::Unbind(response)
         );
         assert_eq!(router_plu.phase(), HprSessionPhase::Closed);
@@ -1320,7 +1464,7 @@ mod tests {
             .unwrap();
         assert_eq!(adapter.phase(), HprSessionPhase::AwaitBind);
         assert_eq!(candidate.phase(), HprSessionPhase::AwaitBindResult);
-        assert!(matches!(ingress.event, SessionEvent::BindRequest(_)));
+        assert!(matches!(ingress.event, Some(SessionEvent::BindRequest(_))));
         candidate
             .encode_event(SessionEvent::BindResult {
                 accepted: true,
@@ -1358,7 +1502,7 @@ mod tests {
             .preview_ingress(observation(s.subsequent_plu_tcid), &ipr)
             .unwrap();
         assert_eq!(
-            credit.event,
+            credit.event.unwrap(),
             SessionEvent::Credit {
                 normal: 1,
                 expedited: 0
@@ -1373,6 +1517,194 @@ mod tests {
                 PacingError::DuplicatePacingResponse
             ))
         ));
+    }
+
+    /// A peer-PLU session opened in relay mode with the BIND pacing bytes
+    /// given: (request byte 9, response bytes 8, 9, 12, 13).
+    fn relayed_session(offer: u8, response: [u8; 4]) -> HprSessionAdapter {
+        let s = scope();
+        let mut adapter = HprSessionAdapter::new(HprSessionRole::PeerPlu, s, SLU_SA, None, None)
+            .unwrap()
+            .relay_pacing();
+        assert!(adapter.relays_pacing());
+        let mut request = bind_unit().as_reduced().to_vec();
+        request[5 + 9] = offer;
+        let request = SessionUnit::from_reduced(&request).unwrap();
+        let bind = encode_whole_biu(PLU_SA.to_be_bytes(), Flow::Expedited, &request).unwrap();
+        adapter
+            .ingest_verified(observation(s.initial_plu_tcid), &bind)
+            .unwrap();
+        let mut reply = bind_response_unit().as_reduced().to_vec();
+        for (offset, value) in [8, 9, 12, 13].into_iter().zip(response) {
+            reply[5 + offset] = value;
+        }
+        adapter
+            .encode_event(SessionEvent::BindResult {
+                accepted: true,
+                unit: SessionUnit::from_reduced(&reply).unwrap(),
+            })
+            .unwrap();
+        adapter
+    }
+
+    fn from_peer(adapter: &mut HprSessionAdapter, flow: Flow, reduced: &[u8]) -> HprIngress {
+        let unit = SessionUnit::from_reduced(reduced).unwrap();
+        let message = encode_whole_biu((SLU_SA & !ASSIGNOR).to_be_bytes(), flow, &unit).unwrap();
+        adapter
+            .ingest_verified(observation(scope().subsequent_plu_tcid), &message)
+            .unwrap()
+    }
+
+    fn sent_reduced(egress: HprEgress) -> Vec<u8> {
+        Fid5WholeBiu::parse_complete(&egress.message)
+            .unwrap()
+            .session_unit()
+            .unwrap()
+            .as_reduced()
+            .to_vec()
+    }
+
+    #[test]
+    fn relayed_fixed_pacing_keeps_the_indicator_and_maps_one_response_to_one_credit() {
+        let mut adapter = relayed_session(0x07, [3, 1, 0x81, 3]);
+        // The peer's paced request reaches the circuit with its RH intact.
+        let paced = [0, 5, 0x03, 0x91, 0x20, 0xc1];
+        assert_eq!(
+            from_peer(&mut adapter, Flow::Normal, &paced).event,
+            Some(SessionEvent::Information {
+                flow: Flow::Normal,
+                unit: SessionUnit::from_reduced(&paced).unwrap(),
+            })
+        );
+        // One credit from the circuit is one IPR, carrying the request SNF.
+        let ipr = adapter
+            .encode_event(SessionEvent::Credit {
+                normal: 1,
+                expedited: 0,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_reduced(ipr), [0, 5, 0x83, 0x01, 0]);
+        assert_eq!(
+            adapter.encode_event(SessionEvent::Credit {
+                normal: 2,
+                expedited: 0,
+            }),
+            Err(HprAdapterError::InvalidCredit)
+        );
+        // Concentrator units cross unchanged, PI included, without a window.
+        for _ in 0..3 {
+            let unit = SessionUnit::from_reduced(&[0, 6, 0x03, 0x91, 0x20, 0xd1]).unwrap();
+            let out = adapter
+                .encode_event(SessionEvent::Information {
+                    flow: Flow::Normal,
+                    unit: unit.clone(),
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(sent_reduced(out), unit.as_reduced());
+        }
+        // Each IPR from the peer is exactly one credit.
+        assert_eq!(
+            from_peer(&mut adapter, Flow::Expedited, &[0, 6, 0x83, 0x01, 0]).event,
+            Some(SessionEvent::Credit {
+                normal: 1,
+                expedited: 0
+            })
+        );
+        assert_eq!(adapter.take_pacing_reply().unwrap(), None);
+    }
+
+    #[test]
+    fn relayed_adaptive_pacing_translates_pacing_messages() {
+        let mut adapter = relayed_session(0x87, [7, 0x87, 0x87, 7]);
+        // Solicited IPM from the peer: one credit.
+        assert_eq!(
+            from_peer(
+                &mut adapter,
+                Flow::Expedited,
+                &[0, 0, 0x83, 0x01, 0, 0, 0, 9]
+            )
+            .event,
+            Some(SessionEvent::Credit {
+                normal: 1,
+                expedited: 0
+            })
+        );
+        // A credit with nothing owed sends nothing on an adaptive session.
+        assert_eq!(
+            adapter.encode_event(SessionEvent::Credit {
+                normal: 1,
+                expedited: 0,
+            }),
+            Ok(None)
+        );
+        from_peer(&mut adapter, Flow::Normal, &[0, 7, 0x03, 0x91, 0x20, 0xc1]);
+        let ipm = adapter
+            .encode_event(SessionEvent::Credit {
+                normal: 1,
+                expedited: 0,
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_reduced(ipm), [0, 7, 0x83, 0x01, 0, 0, 0, 7]);
+        // An unsolicited IPM (window reset) is acknowledged on this hop.
+        assert_eq!(
+            from_peer(
+                &mut adapter,
+                Flow::Expedited,
+                &[0, 0, 0x83, 0x01, 0, 0x40, 0, 0]
+            )
+            .event,
+            None
+        );
+        let ack = adapter.take_pacing_reply().unwrap().unwrap();
+        assert_eq!(sent_reduced(ack), [0, 0, 0x83, 0x01, 0, 0x80, 0, 0]);
+    }
+
+    #[test]
+    fn relayed_session_admits_snasvcmg_to_the_service_cp_lu() {
+        // IBM i V5R4's SNASVCMG BIND to the 5494 service LU, SNUSNU.SVC.
+        let reduced = hex(concat!(
+            "00006b800031001307b0b05133078786868707060200000000000000944340000fe2d6",
+            "d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147adc308458000",
+            "1004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047adc308458000000ae2d5e4e2d5",
+            "e44be2e5c36018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a0408",
+            "7bc3d6d5d5c5c3e3"
+        ));
+        let bind = SessionUnit::from_reduced(&reduced).unwrap();
+        let message = encode_whole_biu(PLU_SA.to_be_bytes(), Flow::Expedited, &bind).unwrap();
+        let s = scope();
+        let peer = Some(cp("SOLNET.PRTGUEST"));
+        let service = Some(cp("SNUSNU.SVC"));
+        let mut hop_local = HprSessionAdapter::new(
+            HprSessionRole::PeerPlu,
+            s,
+            SLU_SA,
+            service.clone(),
+            peer.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            hop_local.ingest_verified(observation(s.initial_plu_tcid), &message),
+            Err(HprAdapterError::ManagementBind)
+        );
+        let mut relayed = HprSessionAdapter::new(HprSessionRole::PeerPlu, s, SLU_SA, service, peer)
+            .unwrap()
+            .relay_pacing();
+        let admitted = relayed
+            .ingest_verified(observation(s.initial_plu_tcid), &message)
+            .unwrap();
+        assert_eq!(admitted.identity.unwrap().target_lu, cp("SNUSNU.SVC"));
+        assert_eq!(admitted.event, Some(SessionEvent::BindRequest(bind)));
+    }
+
+    fn hex(value: &str) -> Vec<u8> {
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -1415,7 +1747,7 @@ mod tests {
             .ingest_verified(observation(s.initial_plu_tcid), &message)
             .unwrap();
         assert_eq!(admitted.identity.unwrap().target_lu, cp("SNUSNU.PING"));
-        assert!(matches!(admitted.event, SessionEvent::BindRequest(_)));
+        assert!(matches!(admitted.event, Some(SessionEvent::BindRequest(_))));
 
         let mut no_service_cp = HprSessionAdapter::new(
             HprSessionRole::PeerPlu,
@@ -1507,7 +1839,7 @@ mod tests {
         let identity = ingress.identity.unwrap();
         assert_eq!(identity.source_lu, cp("SOLNET.SNAB"));
         assert_eq!(identity.target_lu, cp("SNUSNU.PING"));
-        assert!(matches!(ingress.event, SessionEvent::BindRequest(_)));
+        assert!(matches!(ingress.event, Some(SessionEvent::BindRequest(_))));
         assert_eq!(second.phase(), HprSessionPhase::AwaitBindResult);
 
         let mut initial = HprSessionAdapter::new(
