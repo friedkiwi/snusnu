@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -74,7 +75,8 @@ func (a *App) routerCreate(w http.ResponseWriter, r *http.Request, u store.User,
 		dbError(w, err)
 		return
 	}
-	a.render(w, "router_token", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "NetID": u.NetID})
+	data := map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "NetID": u.NetID}
+	a.renderRouterToken(w, data, item.DisplayName, u.NetID, token)
 }
 func (a *App) routerDetails(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)
@@ -146,7 +148,8 @@ func (a *App) routerRotate(w http.ResponseWriter, r *http.Request, u store.User,
 		dbError(w, err)
 		return
 	}
-	a.render(w, "router_token", map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "Rotated": true, "NetID": u.NetID})
+	data := map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "Rotated": true, "NetID": u.NetID}
+	a.renderRouterToken(w, data, item.DisplayName, u.NetID, token)
 }
 func (a *App) routerDelete(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)
@@ -379,4 +382,12 @@ func (a *App) profileBlock(w http.ResponseWriter, r *http.Request, u store.User,
 		return
 	}
 	http.Redirect(w, r, "/profiles/"+id, 303)
+}
+
+// renderRouterToken shows a new token with a ready-made router configuration.
+func (a *App) renderRouterToken(w http.ResponseWriter, data map[string]any, displayName, netID, token string) {
+	config := routerConfigTemplate(a.Config.Origin, displayName, netID, token, a.websocketURL(), time.Now())
+	data["RouterConfig"] = config
+	data["RouterConfigURL"] = routerConfigDataURL(config)
+	a.render(w, "router_token", data)
 }

@@ -509,6 +509,10 @@ func TestRouterOnboardingProfileAndDirectory(t *testing.T) {
 			t.Fatalf("onboarding page lacks download link %s", link)
 		}
 	}
+	onboarded := w.Body.String()
+	if !strings.Contains(onboarded, `download="snusnu-router.toml" href="data:application/toml;charset=utf-8,`) || !strings.Contains(onboarded, "local_cp = &#34;SOLNET.CPNAME&#34;") {
+		t.Fatalf("onboarding page lacks the router configuration and its download link")
+	}
 	var routerID string
 	if err = a.DB.Row(ctx, "SELECT id FROM routers WHERE owner_id=?", owner).Scan(&routerID); err != nil {
 		t.Fatal(err)
