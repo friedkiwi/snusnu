@@ -345,6 +345,9 @@ pub(crate) fn run_config(config: &RouterConfig) -> io::Result<()> {
     if let Some(sessions) = config.llc_session_config()? {
         return crate::llc_session_carrier::run(sessions);
     }
+    if let Some(sessions) = config.mptn_session_config()? {
+        return crate::mptn_session_carrier::run(sessions);
+    }
     if let Some(relay) = config.relay_gateway_config()? {
         return run_relay_gateway(relay);
     }

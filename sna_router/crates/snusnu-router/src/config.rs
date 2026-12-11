@@ -614,6 +614,71 @@ impl RouterConfig {
         }))
     }
 
+    /// Resolve the AnyNet session carrier: one TCP62 gateway and one
+    /// concentrator joined by a `session_v1` route, nothing else.
+    pub(crate) fn mptn_session_config(
+        &self,
+    ) -> io::Result<Option<crate::mptn_session_carrier::MptnSessionConfig>> {
+        let Some(route) = self.route.iter().find(|route| {
+            matches!(route.converter, Some(RouteConverter::SessionV1))
+                && self
+                    .mptn_gateway
+                    .iter()
+                    .any(|gateway| gateway.id == route.from)
+        }) else {
+            return Ok(None);
+        };
+        if self.mptn_gateway.len() != 1
+            || !self.llc.is_empty()
+            || !self.ee.is_empty()
+            || !self.anynet.is_empty()
+            || !self.hpr_lan.is_empty()
+            || self.remote.len() != 1
+            || self.route.len() != 1
+            || route.to != self.remote[0].id
+            || route.proxy_mac.is_some()
+            || route.destination_lu.is_some()
+            || route.user_tp_hex.is_some()
+            || route.user_mode.is_some()
+            || route.timeout_seconds.is_some()
+            || route.debug_delay_mode.is_some()
+            || route.debug_delay_ms.is_some()
+        {
+            return Err(invalid(
+                "session_v1 on a TCP62 gateway requires one gateway -> concentrator route without proxy_mac, destination_lu, user_tp_hex, user_mode, timeout_seconds or debug delay, and no other peers",
+            ));
+        }
+        let gateway = &self.mptn_gateway[0];
+        let remote = &self.remote[0];
+        let name = |value: &str, what: &str| -> io::Result<QualifiedName> {
+            value.parse().map_err(|_| {
+                invalid(format!(
+                    "session_v1 on a TCP62 gateway requires a valid {what}"
+                ))
+            })
+        };
+        let concentrator_lu = remote
+            .target_lu
+            .as_deref()
+            .unwrap_or(&gateway.destination_lu);
+        if !gateway.destination_lu.is_empty() && gateway.destination_lu != concentrator_lu {
+            return Err(invalid(
+                "session_v1 gateway destination_lu must match the concentrator target_lu",
+            ));
+        }
+        Ok(Some(crate::mptn_session_carrier::MptnSessionConfig {
+            id: gateway.id.clone(),
+            local_ip: gateway.local_ip,
+            peer_ip: gateway.peer_ip,
+            guest_cp: name(&gateway.local_cp, "gateway local_cp")?,
+            guest_lu: name(&gateway.source_lu, "gateway source_lu")?,
+            guest_lu_types: vec![wire::LuType::LuType62 as i32],
+            concentrator_lu: name(concentrator_lu, "concentrator target_lu")?,
+            url: remote.url.clone(),
+            bearer: remote.bearer_token()?,
+        }))
+    }
+
     /// Resolve the per-session MPTN relay: one TCP62 gateway and one
     /// concentrator joined by a `mptn_lu62_relay` route. The gateway's
     /// local CP and source LU identify the guest on the native circuit.
@@ -1210,9 +1275,12 @@ impl RouterConfig {
                         ("llc", "remote") => {
                             self.llc_session_config()?;
                         }
+                        ("mptn_gateway", "remote") => {
+                            self.mptn_session_config()?;
+                        }
                         _ => {
                             return Err(invalid(format!(
-                                "converter session_v1 requires an LLC -> concentrator route, not {} -> {}",
+                                "converter session_v1 requires an LLC or TCP62 gateway -> concentrator route, not {} -> {}",
                                 route.from, route.to
                             )))
                         }
@@ -2425,6 +2493,55 @@ converter = "session_v1"
                 .validate()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mptn_session_v1_route_selects_the_session_carrier() {
+        let text = r#"
+[[mptn]]
+profile = "gateway"
+id = "prtguest-anynet"
+local_ip = "10.99.4.11"
+peer_ip = "10.99.4.2"
+local_cp = "SOLNET.PRTGUEST"
+peer_cp = "SNUSNU.SVC"
+source_lu = "SOLNET.S1054504"
+destination_lu = "SNUSNU.SVC"
+local_station = "PRTGUEST"
+local_node_id = "05D00001"
+[[concentrator]]
+id = "upstream"
+url = "ws://127.0.0.1:8085/router/v1/ws"
+target_cp = "SNUSNU.SVC"
+target_lu = "SNUSNU.SVC"
+[[route]]
+from = "prtguest-anynet"
+to = "upstream"
+converter = "session_v1"
+"#;
+        let config = parse(text);
+        config.validate().unwrap();
+        assert!(config.relay_gateway_config().unwrap().is_none());
+        let sessions = config.mptn_session_config().unwrap().unwrap();
+        assert_eq!(sessions.guest_cp.to_string(), "SOLNET.PRTGUEST");
+        assert_eq!(sessions.guest_lu.to_string(), "SOLNET.S1054504");
+        assert_eq!(sessions.concentrator_lu.to_string(), "SNUSNU.SVC");
+        // The per-session native relay stays selectable.
+        let relay = parse(&text.replace("session_v1", "mptn_lu62_relay"));
+        relay.validate().unwrap();
+        assert!(relay.mptn_session_config().unwrap().is_none());
+        assert!(relay.relay_gateway_config().unwrap().is_some());
+        assert!(parse(&format!(
+            "{text}debug_delay_mode = \"X\"\ndebug_delay_ms = 5\n"
+        ))
+        .validate()
+        .is_err());
+        assert!(parse(&text.replace(
+            "destination_lu = \"SNUSNU.SVC\"",
+            "destination_lu = \"SNUSNU.OTHER\""
+        ))
+        .validate()
+        .is_err());
     }
 
     #[test]

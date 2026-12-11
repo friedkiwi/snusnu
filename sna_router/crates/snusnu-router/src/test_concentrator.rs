@@ -157,8 +157,8 @@ fn serve(
     seen: mpsc::Sender<Seen>,
     commands: mpsc::Receiver<Command>,
 ) {
-    tcp.set_read_timeout(Some(Duration::from_millis(2)))
-        .unwrap();
+    // The handshake blocks; only the serve loop polls with a short timeout.
+    tcp.set_read_timeout(None).unwrap();
     let mut socket = tungstenite::accept_hdr(
         tcp,
         |_: &tungstenite::handshake::server::Request,
@@ -171,6 +171,10 @@ fn serve(
         },
     )
     .unwrap();
+    socket
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(2)))
+        .unwrap();
     let send = |socket: &mut WebSocket<TcpStream>, body| {
         let _ = socket.send(envelope(body));
     };

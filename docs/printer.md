@@ -21,11 +21,12 @@ TCP62) on 2026-11-30. Enterprise Extender is not supported yet.
 - The concentrator also accepts the carrier-neutral session profile
   (`CIRCUIT_PROFILE_SESSION_V1`, one circuit per LU session; see the
   [WebSocket protocol](websocket-protocol.md#session-circuits-to-the-printer-service)).
-  Over LLC, a router route with `converter = "session_v1"` carries the
-  printer that way (see [the LLC session
-  carrier](router-config.md#llc-session-carrier-session_v1)); the IBM i
-  configuration below is unchanged. It awaits a live test, so the native
-  profile stays the default for LLC.
+  Over LLC and AnyNet, a router route with `converter = "session_v1"`
+  carries the printer that way (see the [LLC session
+  carrier](router-config.md#llc-session-carrier-session_v1) and the
+  [AnyNet session carrier](router-config.md#anynet-session-carrier-session_v1));
+  the IBM i configuration below is unchanged. They await a live test, so
+  the native profile stays the default for both.
 - Jobs belong to the authenticated router owner. Nothing in the print data
   selects the account. The device name shown with each job is
   `SNUSNU.SVC/01`; the IBM i device description name is not sent on the wire.

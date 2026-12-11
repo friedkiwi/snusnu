@@ -581,3 +581,32 @@ guest TAP first (`ip addr add 10.99.4.11/32 dev sol10`) and run with root or
 resolve `SNUSNU.SVC` to `10.99.4.11`. The guest's TCP62 images of the 5494
 BINDs have not been captured yet; the relay's unit tests use the native
 images from the working LLC trace with the V5R4 TCP62 Connect profile.
+
+### AnyNet session carrier (`session_v1`)
+
+`converter = "session_v1"` on the gateway → concentrator route replaces the
+native circuit of `mptn_lu62_relay` with one SessionV1 circuit per TCP62
+association. The router then terminates only TCP62:
+
+- A guest MPTN_Connect opens a circuit from `source_lu` to the concentrator
+  `target_lu`; the BIND image in the Connect is the circuit's first unit and
+  the concentrator's BIND response becomes the Connect response.
+  SNASVCMG is relayed like any other session.
+- A concentrator session toward `source_lu` becomes an outbound TCP62
+  association from `local_ip` to `peer_ip:397`, its Connect carrying the
+  concentrator's BIND.
+- TCP62 and UDP X'83' expedited data cross as expedited units; the X'03'
+  acknowledgement follows once the unit is queued to the circuit.
+- A TCP62 Abort carrying an UNBIND, by TCP or UDP X'83', is relayed; the
+  concentrator's UNBIND response closes the association. A concentrator
+  UNBIND becomes a TCP62 Abort and the router answers it toward the
+  concentrator. An association that ends without UNBIND loses its circuit,
+  and a circuit lost while bound sends the guest an empty Abort.
+- TCP62 has no session pacing: a concentrator unit carrying the pacing
+  indicator loses it on TCP62 and is credited back to the circuit at once.
+
+The configuration is the relay's above with `converter = "session_v1"`.
+`peer_cp`, `local_station`, `local_node_id` and `tg_number` are not used;
+`destination_lu`, when set, must equal the concentrator `target_lu`. The
+route takes no `proxy_mac`, `destination_lu`, `user_tp_hex`, `user_mode`,
+`timeout_seconds` or debug delay.

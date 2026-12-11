@@ -136,6 +136,7 @@ mod mptn_local_session;
 mod mptn_outbound_port;
 #[cfg(target_os = "linux")]
 mod mptn_relay_gateway;
+mod mptn_session_carrier;
 #[cfg(target_os = "linux")]
 mod mptn_session_ws;
 #[cfg(target_os = "linux")]
