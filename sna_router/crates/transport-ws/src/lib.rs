@@ -16,7 +16,7 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::client::IntoClientRequest;
@@ -26,7 +26,7 @@ use tungstenite::http::HeaderName;
 use tungstenite::http::HeaderValue;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket};
+use tungstenite::{Connector, Message, WebSocket};
 use url::Url;
 
 pub mod wire {
@@ -91,6 +91,8 @@ pub enum Error {
     },
     WebSocket(tungstenite::Error),
     Decode(prost::DecodeError),
+    /// A defect in this router, such as a panic in the connection worker.
+    Internal(String),
 }
 
 impl fmt::Display for Error {
@@ -113,6 +115,7 @@ impl fmt::Display for Error {
             }
             Self::WebSocket(error) => write!(f, "WebSocket: {error}"),
             Self::Decode(error) => write!(f, "protobuf: {error}"),
+            Self::Internal(reason) => write!(f, "internal router error: {reason}"),
         }
     }
 }
@@ -167,7 +170,7 @@ impl Error {
             Self::Closed { code, .. } if close_code_is_administrative(*code) => {
                 RetryClass::Rejected
             }
-            Self::Closed { .. } => RetryClass::Transient,
+            Self::Closed { .. } | Self::Internal(_) => RetryClass::Transient,
             Self::Handshake(_)
             | Self::Protocol(_)
             | Self::MessageTooLarge
@@ -259,7 +262,11 @@ impl PendingConnect {
             .spawn({
                 let sender = sender.clone();
                 move || {
-                    let _ = sender.send(WsClient::connect_with_options(&url, &bearer, &options));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        WsClient::connect_with_options(&url, &bearer, &options)
+                    }))
+                    .unwrap_or_else(|panic| Err(Error::Internal(panic_message(&*panic))));
+                    let _ = sender.send(result);
                 }
             });
         if let Err(error) = spawned {
@@ -273,11 +280,51 @@ impl PendingConnect {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Protocol(
-                "connection worker ended without a result",
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Internal(
+                "connection worker ended without a result".to_owned(),
             ))),
         }
     }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let detail = panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_owned());
+    format!("connection worker panicked: {detail}")
+}
+
+/// TLS client configuration for `wss://`: the ring provider, safe default
+/// protocol versions and the platform's trusted roots (which honour
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR`). Built once per process.
+fn tls_connector() -> Result<Connector, Error> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            let native = rustls_native_certs::load_native_certs();
+            let (added, _ignored) = roots.add_parsable_certificates(native.certs);
+            if added == 0 {
+                let detail = native
+                    .errors
+                    .first()
+                    .map(|error| format!(": {error}"))
+                    .unwrap_or_default();
+                return Err(format!("no trusted root certificates found{detail}"));
+            }
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map(|builder| {
+                    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+                })
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map(Connector::Rustls)
+        .map_err(Error::Tls)
 }
 
 /// Shuts the socket down when the handshake deadline passes, so even a peer
@@ -506,8 +553,13 @@ impl WsClient {
         config.max_message_size = Some(MAX_V1_MESSAGE_BYTES);
         config.max_frame_size = Some(MAX_V1_MESSAGE_BYTES);
         config.max_write_buffer_size = MAX_WRITE_BUFFER_BYTES;
+        let connector = if tls {
+            Some(tls_connector()?)
+        } else {
+            Some(Connector::Plain)
+        };
         let (socket, response) =
-            match tungstenite::client_tls_with_config(request, stream, Some(config), None) {
+            match tungstenite::client_tls_with_config(request, stream, Some(config), connector) {
                 Ok(connected) => connected,
                 Err(HandshakeError::Interrupted(_)) => {
                     return Err(Error::Timeout("WebSocket upgrade"))
@@ -748,6 +800,58 @@ fn validate_url(raw: &str) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tls_client_config_names_a_crypto_provider() {
+        // rustls has no process-default provider in this build; the client
+        // must not rely on one (it panicked before any wss handshake).
+        assert!(matches!(
+            super::tls_connector(),
+            Ok(tungstenite::Connector::Rustls(_))
+        ));
+    }
+
+    #[test]
+    fn wss_attempt_against_a_non_tls_peer_fails_without_panicking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        });
+        let mut pending = super::PendingConnect::spawn(
+            &format!("wss://127.0.0.1:{port}/router/v1/ws"),
+            "token",
+            super::ConnectOptions::v2(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let result = loop {
+            if let Some(result) = pending.try_take() {
+                break result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wss attempt did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        peer.join().unwrap();
+        // The attempt must reach the TLS handshake and fail there.
+        match result {
+            Err(super::Error::Tls(_) | super::Error::WebSocket(_)) => {}
+            Err(other) => panic!("expected a TLS failure, got: {other}"),
+            Ok(_) => panic!("a plain-text peer must not complete a wss handshake"),
+        }
+    }
+
+    #[test]
+    fn worker_panics_are_reported_as_internal_and_retried() {
+        let error = super::Error::Internal(super::panic_message(&"boom"));
+        assert_eq!(error.retry_class(), super::RetryClass::Transient);
+        assert!(error
+            .to_string()
+            .contains("connection worker panicked: boom"));
+    }
+
     use super::*;
     use std::net::TcpListener;
     use std::sync::mpsc;

@@ -749,6 +749,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -1186,6 +1187,8 @@ dependencies = [
  "prost",
  "prost-build",
  "protoc-bin-vendored",
+ "rustls",
+ "rustls-native-certs",
  "socket2",
  "tungstenite",
  "url",

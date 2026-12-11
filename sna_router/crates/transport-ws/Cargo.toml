@@ -6,6 +6,10 @@ edition = "2021"
 [dependencies]
 prost = "0.14"
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+# The TLS client names its crypto provider explicitly; rustls has no usable
+# process default without one of its provider features.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 url = "2"
 socket2 = "0.6"
 
