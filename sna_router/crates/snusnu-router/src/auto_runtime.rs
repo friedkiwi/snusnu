@@ -366,6 +366,9 @@ pub(crate) fn admit_llc_guest_session(
             "LLC BIND source LU is outside the guest CP's NETID",
         ));
     }
+    // The circuit's target: the network node server's LU for a session it
+    // routes on, which must pass the same checks.
+    let target = &crate::llc_session_carrier::circuit_target(target_cp, hub, target)?;
     let (target_ref, hosting_cp) = hub.resolve_lu(&wire_name(target))?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,

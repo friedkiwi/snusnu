@@ -1,0 +1,87 @@
+package lu62
+
+import (
+	"bytes"
+	"encoding/hex"
+	"os"
+	"strings"
+	"testing"
+)
+
+// appnUnit reads a captured FID2 PIU from the appn package's test data
+// as a reduced unit.
+func appnUnit(t *testing.T, name string) Unit {
+	t.Helper()
+	encoded, err := os.ReadFile("../appn/testdata/" + name + ".hex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	piu, err := hex.DecodeString(strings.TrimSpace(string(encoded)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := ParseReducedUnit(piu[4:], piu[0]&1 != 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func TestCPSVCMGBindMatchesNetworkNode(t *testing.T) {
+	want := appnUnit(t, "a2_svc_cpsvcmg_bind")
+	got, fq, err := BuildBind(BindParams{Profile: ProfileCPSVCMG, PLU: "SNUSNU.SVC", SLU: "CYBER.ENB", Mode: "CPSVCMG",
+		Instance: &[7]byte{0x57, 0x2b, 0x87, 0xe7, 0x59, 0, 0}, PCID: [8]byte{0xcc, 0x63, 0x52, 0x2b, 0xd0, 0xb7, 0x08, 0x14},
+		COS: "CPSVCMG", TPF: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The node's RH X'6B8500' asks for adaptive BIND pacing, which its
+	// XID3 offered; the router's XID3 does not, so ours is X'6B8000'.
+	if !bytes.Equal(got.RU, want.RU) || got.RH != [3]byte{0x6b, 0x80, 0} || want.RH != [3]byte{0x6b, 0x85, 0} {
+		t.Fatalf("BIND\n got %x\nwant %x", got.RU, want.RU)
+	}
+	if len(fq) == 0 || fq[0] != 0x60 {
+		t.Fatalf("FQPCID %x", fq)
+	}
+}
+
+func TestCPSessionResponse(t *testing.T) {
+	bind := appnUnit(t, "a2_enb_cpsvcmg_bind")
+	rsp, err := CPSessionResponse(bind, "SNUSNU.SVC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rsp.IsBindResponse() || rsp.Negative() || !bytes.Equal(rsp.RU[:27], bind.RU[:27]) {
+		t.Fatalf("response %s", rsp)
+	}
+	fq, _ := RequestFQPCID(envelopeUnit(bind))
+	if !bytes.HasSuffix(rsp.RU, fq) {
+		t.Fatalf("FQPCID not echoed: %x", rsp.RU)
+	}
+	if _, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, bind, rsp); err != nil {
+		t.Fatalf("half-session: %v", err)
+	}
+	if _, err := CPSessionResponse(bind, "SNUSNU.OTHER"); err == nil {
+		t.Fatal("BIND for another CP accepted")
+	}
+}
+
+// The network node forwards ENB's BIND to ENC with the route's current
+// hop count raised from 1 to 2 and nothing else changed.
+func TestAdvanceRSCVMatchesNetworkNode(t *testing.T) {
+	in, want := appnUnit(t, "b2_enb_bind"), appnUnit(t, "b2_svc_bind")
+	got, ok, err := AdvanceRSCV(in)
+	if err != nil || !ok {
+		t.Fatalf("advance: %t %v", ok, err)
+	}
+	if !bytes.Equal(got.RU, want.RU) {
+		t.Fatalf("BIND\n got %x\nwant %x", got.RU, want.RU)
+	}
+	if _, ok, _ := AdvanceRSCV(got); ok {
+		t.Fatal("route advanced past its last hop")
+	}
+	plain := appnUnit(t, "a2_enb_cpsvcmg_bind")
+	if same, ok, err := AdvanceRSCV(plain); err != nil || !ok || !bytes.Equal(same.RU, plain.RU) {
+		t.Fatalf("BIND without RSCV changed: %t %v", ok, err)
+	}
+}

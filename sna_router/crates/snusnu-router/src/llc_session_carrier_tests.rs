@@ -201,7 +201,9 @@ impl Harness {
         let sent = &self.carrier.link_mut().type1_out;
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0][..3], [4, 5, 0xbf]);
-        assert_eq!(sent[0][3..], unhex(PRINTER_XID3));
+        let mut network_node = unhex(PRINTER_XID3);
+        network_node[9] |= 0x70;
+        assert_eq!(sent[0][3..], network_node);
         assert!(self.carrier.link_mut().connected, "LLC2 contact after XID3");
     }
 
@@ -483,10 +485,26 @@ fn replays_v5r4_vary_off_capture() {
 }
 
 #[test]
-fn presents_the_captured_5494_xid3() {
+fn presents_the_captured_5494_xid3_as_a_network_node() {
+    // SNUSNU.SVC adds the network node, CP services and CP-CP session bits
+    // (byte 9 X'70') to the captured 5494 XID3, so that an end node may
+    // take it as its network node server.
     let xid = controller_xid3(&"SNUSNU.SVC".parse().unwrap()).unwrap();
-    assert_eq!(xid.encode().unwrap(), unhex(PRINTER_XID3));
+    let mut captured = unhex(PRINTER_XID3);
+    captured[9] |= 0x70;
+    assert_eq!(xid.encode().unwrap(), captured);
     assert_eq!(xid.cp_name().unwrap(), "SNUSNU.SVC");
+    assert!(xid.network_node());
+    let other = controller_xid3(&"SNUSNU.OTHER".parse().unwrap()).unwrap();
+    assert!(!other.network_node());
+    let dialled = crate::llc_target_identity::LlcTargetIdentity::new(
+        Some(&"SNUSNU.SVC".parse().unwrap()),
+        "printer-v5-llc",
+    )
+    .unwrap()
+    .xid()
+    .unwrap();
+    assert!(dialled.network_node());
 }
 
 #[test]
@@ -891,17 +909,22 @@ fn automatic_snasvcmg_to_a_service_lu_is_relayed_on_its_own_circuit() {
 }
 
 #[test]
-fn automatic_bind_to_a_foreign_netid_or_other_cp_is_refused() {
+fn automatic_bind_for_an_lu_svc_does_not_host_is_routed_through_svc() {
+    // SNUSNU.SVC is the guest's network node server: a BIND for an LU of
+    // another CP or NETID goes on the SNUSNU.SVC LU's circuit, unchanged,
+    // and the concentrator routes it on (or refuses it).
     let mut h = automatic_harness();
     for (daf, slu) in [(1, "OTHERNET.PING"), (2, "SOLNET.HOSTSVC")] {
         let mut bind = with_slu(&unhex(HOST_SNASVCMG_BIND), "SNUSNU.SVC", slu);
         bind[2] = daf;
-        let refused = guest_bind_outcome(&mut h, &bind).expect_err(slu);
-        // -RSP(BIND) X'0806' resource unknown, on the BIND's addresses.
-        assert_eq!(refused[2..4], [2, daf]);
-        assert_eq!(refused[6..13], [0xef, 0x90, 0, 0x08, 0x06, 0, 0]);
+        let (circuit, target) = guest_bind_outcome(&mut h, &bind).expect(slu);
+        assert_eq!(target.as_deref(), Some("SNUSNU.SVC"));
+        assert_eq!(
+            h.wait_event(&circuit),
+            SessionEvent::BindRequest(reduced_of(&bind))
+        );
     }
-    assert_eq!(h.carrier.session_count(), 0);
+    assert_eq!(h.carrier.session_count(), 2);
 }
 
 #[test]

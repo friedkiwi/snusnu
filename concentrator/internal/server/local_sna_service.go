@@ -66,6 +66,9 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 		log.Printf("removed %d stale printer spool files", removed)
 	}
 	go printers.run(ctx)
+	appnServer := newAPPNService(a.hub)
+	go appnServer.run(ctx)
+	svc := newSVCDispatcher(a.hub, printers, appnServer)
 	a.gateway = newTN5250Gateway(a)
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
 		return (profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC || profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1) &&
@@ -76,7 +79,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 			AcceptSource: func(route *wire.RouteExport, _ wire.CircuitProfile) bool { return sourceLUSupports62(route) },
 			Handle:       aping.handle},
 		localService{LU: "PRINTER", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true},
-		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true},
+		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: svc.handle, Concurrent: true},
 		localService{LU: gatewayServiceLU, Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: a.gateway.acceptSource, Handle: a.gateway.handle, Concurrent: true})
 }
 

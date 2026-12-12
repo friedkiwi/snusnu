@@ -44,7 +44,7 @@ impl LlcTargetIdentity {
     }
 
     pub(crate) fn xid(&self) -> io::Result<Xid3> {
-        virtual_xid(
+        let mut xid = virtual_xid(
             &wire::SnaName {
                 netid: self.cp.netid.clone(),
                 name: self.cp.name.clone(),
@@ -53,7 +53,11 @@ impl LlcTargetIdentity {
             None,
             None,
             1,
-        )
+        )?;
+        if self.cp.to_string() == crate::llc_session_carrier::NETWORK_NODE_SERVER {
+            xid.set_network_node();
+        }
+        Ok(xid)
     }
 
     pub(crate) fn node_seed(&self) -> &[u8] {

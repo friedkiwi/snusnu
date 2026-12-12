@@ -83,6 +83,9 @@ type circuitCarrier struct {
 	// debugf traces circuit opens, ends and dropped outputs.
 	debugf func(format string, args ...any)
 	now    func() time.Time
+	// relay lets the machine answer a partner's BIND or UNBIND later,
+	// from another session: a splice forwards it and relays the answer.
+	relay bool
 }
 
 func newCircuitCarrier(h *routerHub, m sessionMachine, label string) *circuitCarrier {
@@ -107,11 +110,24 @@ func (k *circuitCarrier) idle() bool { return len(k.sessions) == 0 }
 
 // acceptPartner accepts a circuit the partner opened for one session.
 func (k *circuitCarrier) acceptPartner(open *wire.IncomingOpen, id string) bool {
+	return k.takePartner(open, id, true)
+}
+
+// adoptPartner takes a circuit the partner opened for one session that a
+// dispatcher already accepted with the carrier's allowance.
+func (k *circuitCarrier) adoptPartner(open *wire.IncomingOpen, id string) bool {
+	return k.takePartner(open, id, false)
+}
+
+func (k *circuitCarrier) takePartner(open *wire.IncomingOpen, id string, decide bool) bool {
 	k.nextPartner++
 	c := &carrierCircuit{session: lu62.Session{Initiator: lu62.PartnerInitiated, Number: k.nextPartner}, id: id,
 		inboundAllowance: k.allowance, outboundLimit: open.SourceReceiveAllowanceBytes}
 	k.sessions[c.session] = c
 	k.track(c)
+	if !decide {
+		return true
+	}
 	if err := k.hub.decision(k.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: c.inboundAllowance}); err != nil {
 		k.drop(c)
 		return false
@@ -271,9 +287,9 @@ func (k *circuitCarrier) sessionEvent(c *carrierCircuit, event *wire.SessionEven
 		return nil
 	}
 	switch {
-	case unit.IsBindRequest() && !answered:
+	case unit.IsBindRequest() && !answered && !k.relay:
 		return fmt.Errorf("BIND not answered")
-	case unit.IsUnbindRequest() && !answered:
+	case unit.IsUnbindRequest() && !answered && !k.relay:
 		return fmt.Errorf("UNBIND not answered")
 	case rejected || unbindResponse:
 		if rejected {

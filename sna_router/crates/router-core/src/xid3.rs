@@ -183,6 +183,20 @@ impl Xid3 {
         self.fixed[9] = self.fixed[9] & !0x0c | state.bits();
     }
 
+    /// Whether the node presents itself as an APPN network node that
+    /// provides CP services and supports CP-CP sessions (bytes 8-9 bits 9,
+    /// 10 and 11).
+    pub fn network_node(&self) -> bool {
+        self.fixed[9] & 0x70 == 0x70
+    }
+
+    /// Present this node as an APPN network node with CP services and CP-CP
+    /// session support, so that an end node may take it as its network node
+    /// server.
+    pub fn set_network_node(&mut self) {
+        self.fixed[9] |= 0x70;
+    }
+
     pub fn max_receive_btu(&self) -> u16 {
         u16::from_be_bytes([self.fixed[21], self.fixed[22]])
     }

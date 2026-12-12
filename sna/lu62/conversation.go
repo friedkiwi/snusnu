@@ -88,6 +88,7 @@ type Conversation struct {
 	partial []byte
 	records [][]byte // buffered for the next chain
 	fmh     []byte   // FMH for the next chain's first RU
+	bbi     bool     // the next chain's first RU begins a bracket
 	bisSent bool
 	bisSeen bool
 }
@@ -171,6 +172,19 @@ func (c *Conversation) Attach(fmh5 []byte) error {
 	}
 	c.active, c.turn = true, true
 	c.fmh = append([]byte(nil), fmh5...)
+	return nil
+}
+
+// AttachBracket starts a conversation in a new bracket: like Attach, but
+// the first RU carries begin bracket. The first conversation after BIND
+// starts its bracket implicitly (OS/400 sends CNOS and CP Capabilities
+// without BBI); later ones, such as the CP-CP Register and Locate
+// conversations, begin one explicitly.
+func (c *Conversation) AttachBracket(fmh5 []byte) error {
+	if err := c.Attach(fmh5); err != nil {
+		return err
+	}
+	c.bbi = true
 	return nil
 }
 
@@ -267,6 +281,10 @@ func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
 			rh[0] |= rhBC
 			if len(fmh) != 0 {
 				rh[0] |= rhFI
+			}
+			if c.bbi {
+				rh[2] |= rhBBI
+				c.bbi = false
 			}
 		}
 		if i == len(rus)-1 {

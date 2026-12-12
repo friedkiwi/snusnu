@@ -83,9 +83,41 @@ fn hex(value: &str) -> Vec<u8> {
 /// configured CP name.
 pub(crate) fn controller_xid3(cp: &QualifiedName) -> io::Result<Xid3> {
     let mut xid = Xid3::decode(&hex(PRINTER_XID3)).map_err(|e| invalid(e.to_string()))?;
-    xid.set_cp_name(&cp.to_string())
-        .map_err(|e| invalid(e.to_string()))?;
+    let name = cp.to_string();
+    xid.set_cp_name(&name).map_err(|e| invalid(e.to_string()))?;
+    if name == NETWORK_NODE_SERVER {
+        xid.set_network_node();
+    }
     Ok(xid)
+}
+
+/// The concentrator's CP, presented as the APPN network node server of the
+/// guests that list it in their network attributes (NETSERVER). Its
+/// associations also carry LU-LU sessions to LUs it does not host: the
+/// concentrator routes them on.
+pub(crate) const NETWORK_NODE_SERVER: &str = "SNUSNU.SVC";
+
+/// The LU whose circuit carries a guest's BIND for `target` on an
+/// association that presents `presented_cp`: on the network node server's
+/// association, a BIND for an LU it does not host goes to the server's own
+/// LU, which routes the session on (the guest's route selection vector
+/// names the server as the next hop); any other BIND goes to its target.
+pub(crate) fn circuit_target(
+    presented_cp: &QualifiedName,
+    hub: &AutoWsHub,
+    target: &QualifiedName,
+) -> io::Result<QualifiedName> {
+    if presented_cp.to_string() != NETWORK_NODE_SERVER || target == presented_cp {
+        return Ok(target.clone());
+    }
+    let hosting = hub
+        .resolve_lu(&wire_name(target))?
+        .and_then(|(_, hosting_cp)| hosting_cp);
+    if hosting.as_ref() == Some(&wire_name(presented_cp)) {
+        Ok(target.clone())
+    } else {
+        Ok(presented_cp.clone())
+    }
 }
 
 /// A FID2 session as its inbound PIUs carry it: ODAI and the DAF/OAF of
@@ -798,7 +830,19 @@ impl<L: LlcLink> LlcSessionMux<L> {
                 return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
             }
         }
-        let port = match hub.open_session_lu(&wire_name(&target), &wire_name(&source)) {
+        let circuit = match circuit_target(&self.config.presented_cp, hub, &target) {
+            Ok(circuit) => circuit,
+            Err(error) => {
+                tracing::warn!(attachment = %self.config.id, plu = %source, slu = %target, %mode,
+                    error = %error, "guest BIND target could not be resolved");
+                return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
+            }
+        };
+        if circuit != target {
+            tracing::info!(attachment = %self.config.id, plu = %source, slu = %target, %mode,
+                server = %circuit, "guest BIND routed through the network node server");
+        }
+        let port = match hub.open_session_lu(&wire_name(&circuit), &wire_name(&source)) {
             Ok(Some(port)) => port,
             Ok(None) => {
                 tracing::warn!(attachment = %self.config.id, plu = %source, slu = %target, %mode,

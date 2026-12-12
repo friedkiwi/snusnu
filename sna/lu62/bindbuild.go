@@ -20,6 +20,10 @@ const (
 	// session (captured for the blank-mode pass-through BIND): adaptive
 	// pacing and parallel-session support, bytes 23-25 X'944340'.
 	ProfileAS400
+	// ProfileCPSVCMG is the fixed part of the CPSVCMG BIND an OS/400 V4R4
+	// network node sends its end node: pacing window 7, 768-byte RUs, no
+	// parallel sessions.
+	ProfileCPSVCMG
 )
 
 // BindParams describes a source (primary) LU 6.2 BIND. Names are network
@@ -86,6 +90,8 @@ func BuildBind(p BindParams) (Unit, []byte, error) {
 	switch p.Profile {
 	case Profile5494:
 		ru = append(ru, profile5494Fixed...)
+	case ProfileCPSVCMG:
+		ru = append(ru, profileCPSVCMGFixed...)
 	case ProfileAS400:
 		ru = append(ru, profileAS400Fixed...)
 		w := p.Window

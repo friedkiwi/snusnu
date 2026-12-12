@@ -71,8 +71,25 @@ type printerController struct {
 // sessionOpen accepts a SESSION_V1 circuit that IBM i's router opened for
 // one session to SNUSNU.SVC or SNUSNU.PRINTER.
 func (s *localPrinterService) sessionOpen(open *wire.IncomingOpen, source LocalPeer) {
+	s.takeSession(open, source, false)
+}
+
+// adoptSession takes a session circuit to SVC that the SVC dispatcher
+// accepted (with printerSessionAllowance) and identified by its BIND; a
+// circuit it cannot take is reset.
+func (s *localPrinterService) adoptSession(open *wire.IncomingOpen, source LocalPeer) {
+	s.takeSession(open, source, true)
+}
+
+func (s *localPrinterService) takeSession(open *wire.IncomingOpen, source LocalPeer, adopted bool) {
 	id, ok := uuidString(open.CircuitId)
 	reject := func(reason wire.OpenFailure) {
+		if adopted {
+			if ok {
+				s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
+			}
+			return
+		}
 		_ = s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Reason: reason})
 	}
 	if !ok || !source.SNAPeer().Valid() || source.RouterID == "" || source.OwnerID == "" || open.SourceRoute == nil {
@@ -93,7 +110,12 @@ func (s *localPrinterService) sessionOpen(open *wire.IncomingOpen, source LocalP
 		}
 		ctl.host, ctl.hostRoute = source, proto.Clone(open.SourceRoute).(*wire.RouteReference)
 		ctl.idleSince = time.Time{}
-		accepted := ctl.acceptPartner(open, id)
+		accepted := false
+		if adopted {
+			accepted = ctl.adoptPartner(open, id)
+		} else {
+			accepted = ctl.acceptPartner(open, id)
+		}
 		session := lu62.Session{Initiator: lu62.PartnerInitiated, Number: ctl.nextPartner}
 		ctl.mu.Unlock()
 		if accepted {

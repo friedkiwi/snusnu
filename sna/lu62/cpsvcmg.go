@@ -1,0 +1,117 @@
+package lu62
+
+import (
+	"errors"
+	"strings"
+)
+
+// ErrCPSession reports a CPSVCMG BIND the network node server does not
+// accept.
+var ErrCPSession = errors.New("invalid CPSVCMG BIND")
+
+// profileCPSVCMGFixed is the fixed part of the CPSVCMG BIND an OS/400 V4R4
+// network node sends its end node (captured 2026-12-12): pacing window 7
+// both ways, 768-byte RUs, no parallel sessions (byte 25 X'00').
+var profileCPSVCMGFixed = []byte{0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2,
+	0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0, 0}
+
+// bindFields returns the offset of a BIND RU's control vectors: after the
+// fixed part, the PLU name, the user data, the user request correlation
+// field and the SLU name, each led by its length.
+func bindFields(ru []byte) (int, error) {
+	o := 27
+	for range 4 {
+		if o >= len(ru) || o+1+int(ru[o]) > len(ru) {
+			return 0, ErrCPSession
+		}
+		o += 1 + int(ru[o])
+	}
+	return o, nil
+}
+
+// bindVector finds the control vector key (KL form: key, then a length
+// that excludes the header) after a BIND RU's fields; it returns its
+// offset or -1.
+func bindVector(ru []byte, key byte) (int, error) {
+	o, err := bindFields(ru)
+	if err != nil {
+		return -1, err
+	}
+	for o < len(ru) {
+		if o+2 > len(ru) || o+2+int(ru[o+1]) > len(ru) {
+			return -1, ErrCPSession
+		}
+		if ru[o] == key {
+			return o, nil
+		}
+		o += 2 + int(ru[o+1])
+	}
+	return -1, nil
+}
+
+// AdvanceRSCV returns a copy of a BIND request whose Route Selection
+// (X'2B') control vector has its current hop count raised by one, as an
+// intermediate node does before it forwards the BIND on the next hop
+// (GA27-3136-20 9.3.2, X'2B'). A BIND without the vector is returned
+// unchanged; ok is false when the route has no hop left.
+func AdvanceRSCV(bind Unit) (Unit, bool, error) {
+	out := bind.Clone()
+	at, err := bindVector(out.RU, 0x2b)
+	if err != nil {
+		return Unit{}, false, err
+	}
+	if at < 0 {
+		return out, true, nil
+	}
+	if out.RU[at+1] < 2 {
+		return Unit{}, false, ErrCPSession
+	}
+	max, current := out.RU[at+2], out.RU[at+3]
+	if current >= max {
+		return out, false, nil
+	}
+	out.RU[at+3]++
+	return out, true, nil
+}
+
+// CPSessionResponse answers an end node's CPSVCMG BIND to localCP, the
+// network node server's CP: the response echoes the fixed part (the
+// partner's pacing windows and RU sizes), names localCP as SLU and echoes
+// the FQPCID, as a V4R4 network node does; it adds no session instance.
+// The PLU must be a network-qualified CP name.
+func CPSessionResponse(bind Unit, localCP string) (Unit, error) {
+	b, err := ParseBind(envelopeUnit(bind))
+	if err != nil || b == nil || b.Mode != "CPSVCMG" || b.SLU != localCP || !strings.Contains(b.PLU, ".") {
+		return Unit{}, ErrCPSession
+	}
+	ru := bind.RU
+	if len(ru) < 28 || ru[0] != 0x31 || ru[14] != 6 || ru[15] != 2 {
+		return Unit{}, ErrCPSession
+	}
+	fq, err := RequestFQPCID(envelopeUnit(bind))
+	if err != nil {
+		return Unit{}, ErrCPSession
+	}
+	slu, err := encodeLUName(localCP)
+	if err != nil {
+		return Unit{}, ErrCPSession
+	}
+	mode, _ := encodeModeField("CPSVCMG", ProfileCPSVCMG)
+	user := []byte{0}
+	user = append(user, mode...)
+	user = append(user, 2, 3, 2, byte(1+len(slu)), 5)
+	user = append(user, slu...)
+	out := append([]byte(nil), ru[:27]...)
+	out = append(out, 0, byte(len(user)))
+	out = append(out, user...)
+	out = append(out, 0, 0)
+	out = append(out, fq...)
+	return Unit{Expedited: true, SNF: bind.SNF, RH: [3]byte{0xeb, 0x80, 0}, RU: out}, nil
+}
+
+// NegativeBindResponse refuses a BIND request with sense (for example
+// X'08060000', resource unknown).
+func NegativeBindResponse(bind Unit, sense uint32) Unit {
+	return Unit{Expedited: true, SNF: bind.SNF, RH: [3]byte{0xeb, 0x90, 0},
+		RU: []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0x31}}
+}
