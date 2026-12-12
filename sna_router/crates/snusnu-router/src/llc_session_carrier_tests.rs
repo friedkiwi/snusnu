@@ -1021,11 +1021,15 @@ fn queue_two_binds(h: &mut Harness) {
         .event(&second, SessionEvent::BindRequest(reduced_of(&bind)));
 }
 
-fn expect_two_binds(h: &mut Harness) {
+/// `odai`: the ODAI the router's BINDs must carry, 0 from the primary
+/// link station and 1 from the secondary (a guest answers the other with
+/// -RSP X'8004').
+fn expect_two_binds(h: &mut Harness, odai: bool) {
     let mut keys = vec![];
     for _ in 0..2 {
         let piu = h.wait_delivered();
         assert_eq!(classify(&reduced_of(&piu)), UnitKind::BindRequest);
+        assert_eq!(piu[0] & 0x02 != 0, odai, "BIND ODAI follows the link role");
         keys.push(guest_key(&piu, false));
     }
     assert_ne!(keys[0], keys[1], "each session has its own addresses");
@@ -1050,7 +1054,7 @@ fn dialled_negotiable_guest_gets_the_routers_sabme_then_queued_binds() {
     assert!(h.delivered.is_empty(), "BIND sent before UA");
     // The guest's UA completes the router's SABME.
     h.carrier.link_mut().ua_withheld = false;
-    expect_two_binds(&mut h);
+    expect_two_binds(&mut h, false);
 }
 
 #[test]
@@ -1065,7 +1069,7 @@ fn dialled_fixed_primary_guest_sends_sabme_itself() {
     h.settle();
     assert!(h.delivered.is_empty(), "BIND sent before LLC2 contact");
     h.guest_sabme();
-    expect_two_binds(&mut h);
+    expect_two_binds(&mut h, true);
 }
 
 #[test]
@@ -1077,7 +1081,7 @@ fn dialled_guest_crossing_sabme_connects_once() {
     assert_eq!(h.carrier.link_mut().sabme_requests, 1);
     // The guest's SABME crosses the router's; LLC2 answers it and connects.
     h.guest_sabme();
-    expect_two_binds(&mut h);
+    expect_two_binds(&mut h, false);
     h.carrier.link_mut().ua_withheld = false;
     h.settle();
     assert!(h.carrier.mux().link_up());

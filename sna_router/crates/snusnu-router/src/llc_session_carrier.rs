@@ -882,14 +882,27 @@ impl<L: LlcLink> LlcSessionMux<L> {
         Ok(())
     }
 
+    /// The router's link station role, as the XID3 exchange settled it: a
+    /// dial resolves it against the guest, otherwise the presented XID3
+    /// fixes it.
+    fn local_role(&self) -> Role {
+        match &self.dial {
+            Some(dialer) => dialer.local_role(),
+            None => self.activation.local_role(),
+        }
+    }
+
     /// The LFSID for a session the concentrator starts: X'0200' for
     /// SNASVCMG and X'0201' otherwise when free, as the native 5494, else
-    /// the lowest free ODAI=1 address.
+    /// the lowest free address. The node with the secondary link station
+    /// assigns with ODAI=1, the one with the primary with ODAI=0; a guest
+    /// answers a BIND with the other side's ODAI with -RSP X'8004'.
     fn assign_key(&self, mode: &str) -> Option<Fid2Key> {
+        let odai = self.local_role() != Role::Primary;
         // (SIDH, SIDL): the router sends DAF=SIDL, OAF=SIDH.
         let preferred: (u8, u8) = if mode == "SNASVCMG" { (2, 0) } else { (2, 1) };
         let key = |(sidh, sidl): (u8, u8)| Fid2Key {
-            odai: true,
+            odai,
             daf: sidh,
             oaf: sidl,
         };
