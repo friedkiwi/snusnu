@@ -267,7 +267,8 @@ type acmeSetup struct {
 }
 
 // startACME creates the certificate cache and ACME issuer. It runs only when
-// serving, because the cache starts background maintenance.
+// serving, because the cache starts background maintenance. Serve calls it
+// with w.mu held; it must not lock w.mu itself.
 func (w *Server) startACME() {
 	s, a := w.settings, w.acme
 	var magic *certmagic.Config
@@ -292,9 +293,7 @@ func (w *Server) startACME() {
 	w.magic = magic
 	tlsConfig := magic.TLSConfig()
 	tlsConfig.MinVersion = tls.VersionTLS12
-	w.mu.Lock()
-	w.main.TLSConfig = tlsConfig
-	w.mu.Unlock()
+	w.main.TLSConfig = tlsConfig // under w.mu, held by Serve
 	if w.redirect != nil {
 		w.redirect.Handler = issuer.HTTPChallengeHandler(w.redirect.Handler)
 	}

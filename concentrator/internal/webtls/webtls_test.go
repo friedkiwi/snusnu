@@ -341,3 +341,54 @@ func TestListenFailureIsReported(t *testing.T) {
 		t.Fatalf("busy redirect port: %v", err)
 	}
 }
+
+// ACME mode serves TLS while no certificate can be obtained yet: a
+// handshake is answered (and fails for want of a certificate) instead of
+// hanging. Serve held w.mu while startACME locked it again (v0.3.0), so
+// the listener accepted connections but never ran a handshake. Runs
+// without Pebble, unlike TestPebbleACME.
+func TestACMEServesHandshakesBeforeACertificate(t *testing.T) {
+	tlsPort := freePort(t)
+	origin := "https://snusnu.example:" + strconv.Itoa(tlsPort)
+	srv := &http.Server{Addr: "127.0.0.1:" + strconv.Itoa(tlsPort), Handler: http.NotFoundHandler(), ReadHeaderTimeout: 5 * time.Second}
+	// The CA is unreachable: no certificate arrives during the test.
+	w, err := New(Settings{Mode: ModeACME, ACMEURL: "https://127.0.0.1:9/directory", ACMEAcceptTOS: true, ACMEDirectory: t.TempDir()}, srv, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := startServer(t, w)
+	waitForTCP(t, tlsPort)
+	service, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	go func() {
+		for {
+			c, err := service.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				tc := tls.Server(c, w.ServiceTLSConfig())
+				tc.SetDeadline(time.Now().Add(5 * time.Second))
+				tc.Handshake()
+			}()
+		}
+	}()
+	for name, addr := range map[string]string{"web": srv.Addr, "service": service.Addr().String()} {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		err = tls.Client(c, &tls.Config{ServerName: "snusnu.example", InsecureSkipVerify: true}).Handshake()
+		c.Close()
+		var ne net.Error
+		if err == nil || errors.As(err, &ne) && ne.Timeout() {
+			t.Fatalf("%s handshake without a certificate: %v, want a prompt TLS alert", name, err)
+		}
+	}
+	stopServer(t, w, done)
+}
