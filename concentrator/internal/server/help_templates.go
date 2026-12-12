@@ -6,11 +6,11 @@ import "net/http"
 // how to set up before registering.
 var helpPages = map[string]string{
 	"help_setup": `{{define "content"}}<div class="col-lg-9">
-<h1>Initial setup</h1>
-<p>You need an IBM i on Ethernet and a Linux machine on the same LAN segment to run the gateway. The gateway, <code>snusnu-router</code>, bridges the IBM i's LAN link to this site.</p>
+<h1>Initial setup for OS/400</h1>
+<p>You need an OS/400 system on Ethernet and a Linux machine on the same LAN segment to run the gateway. The gateway, <code>snusnu-router</code>, bridges the OS/400 system's LAN link to this site.</p>
 
 <h2 class="h4 mt-4">1. Register</h2>
-<p>Your NETID must match the IBM i's local network ID. Check it with <code>DSPNETA</code> (<em>Local network ID</em>). It applies to all your gateways; you can change it later on your profile.</p>
+<p>Your NETID must match the OS/400 system's local network ID. Check it with <code>DSPNETA</code> (<em>Local network ID</em>). It applies to all your gateways; you can change it later on your profile.</p>
 
 <h2 class="h4 mt-4">2. Onboard a gateway</h2>
 <p>Go to <a href="/dashboard">My gateways</a> → <strong>Onboard a local gateway</strong>, and give it a name. You get a token and a configuration file. The token is shown only once, so download the file before leaving the page.</p>
@@ -18,8 +18,8 @@ var helpPages = map[string]string{
 <h2 class="h4 mt-4">3. Install the router</h2>
 <p>Download the binary for your machine from the gateway page. Fill in the two values in the configuration:</p>
 <ul>
-<li><code>interface</code>: the Linux network interface on the IBM i's LAN, for example <code>eth0</code>.</li>
-<li><code>guest_mac</code>: the IBM i's adapter address. <code>DSPLIND LIND(<var>line</var>)</code> shows it as <em>Local adapter address</em>; write it with colons, for example <code>00:20:35:b5:ea:a9</code>.</li>
+<li><code>interface</code>: the Linux network interface on the OS/400 system's LAN, for example <code>eth0</code>.</li>
+<li><code>guest_mac</code>: the OS/400 system's adapter address. <code>DSPLIND LIND(<var>line</var>)</code> shows it as <em>Local adapter address</em>; write it with colons, for example <code>00:20:35:b5:ea:a9</code>.</li>
 </ul>
 <pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
 sudo install -m 600 snusnu-router.toml /etc/
@@ -38,7 +38,7 @@ Restart=on-failure
 WantedBy=multi-user.target</code></pre>
 <p>Save it as <code>/etc/systemd/system/snusnu-router.service</code>, then run <code>sudo systemctl enable --now snusnu-router</code>.</p>
 
-<h2 class="h4 mt-4">4. Configure the IBM i</h2>
+<h2 class="h4 mt-4">4. Configure OS/400</h2>
 <p>Replace <code>ETHLINE</code> with your Ethernet line description.</p>
 <p><strong>Accept calls from other systems.</strong> Without this, nobody else can start a session with you:</p>
 <pre class="bg-light border rounded p-2"><code>CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)</code></pre>
@@ -49,23 +49,29 @@ WantedBy=multi-user.target</code></pre>
 VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
 <p>Your system then appears in the directory, and other users can reach it.</p>
 
-<h2 class="h4 mt-4">5. Reach another system</h2>
-<p>Look the system up in the <a href="/directory">global directory</a>. Every system there has its own LLC address. Create a controller that points at that address, add a remote location entry, and start passthrough. For example, for <code>POCNET.NIBBLER</code> listed at <code>02534E000002</code>:</p>
-<pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(NIBBLER) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
-           RMTNETID(POCNET) RMTCPNAME(NIBBLER) ADPTADR(02534E000002)
+<h2 class="h4 mt-4">5. Test the connection</h2>
+<p>The concentrator answers APPC connection tests at <code>SNUSNU.PING</code>. Add it to the remote location list and test it:</p>
+<pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT)
+         APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))
+VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
+<p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>. A successful test means your system can reach the network.</p>
+
+<h2 class="h4 mt-4">6. Reach another system</h2>
+<p>Look the system up in the <a href="/directory">global directory</a>. Every system there has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough:</p>
+<pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(<var>name</var>) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
+           RMTNETID(<var>netid</var>) RMTCPNAME(<var>cp</var>) ADPTADR(<var>address</var>)
 ADDCFGLE TYPE(*APPNRMT)
-         APPNRMTE((NIBBLER POCNET *NETATR NIBBLER POCNET *NONE *NO))
-STRPASTHR RMTLOCNAME(NIBBLER) RMTNETID(POCNET)</code></pre>
-<p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>.</p>
+         APPNRMTE((<var>location</var> <var>netid</var> *NETATR <var>cp</var> <var>netid</var> *NONE *NO))
+STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
 <p>Next: <a href="/help/printing">set up printing</a>, or see the <a href="/help/faq">FAQ</a> if something does not connect.</p>
 </div>{{end}}`,
 
 	"help_printing": `{{define "content"}}<div class="col-lg-9">
-<h1>Printing</h1>
-<p>The concentrator acts as a 5494 remote workstation controller with one 3812 printer. Anything your IBM i prints to it appears under <a href="/prints">Prints</a>, with a preview and a PDF download. Finish the <a href="/help/setup">initial setup</a> first. You need the <code>SNUSVC</code> controller from step 4.</p>
+<h1>Printing from OS/400</h1>
+<p>The concentrator acts as a 5494 remote workstation controller with one 3812 printer. Anything your OS/400 system prints to it appears under <a href="/prints">Prints</a>, with a preview and a PDF download. Finish the <a href="/help/setup">initial setup</a> first. You need the <code>SNUSVC</code> controller from step 4.</p>
 
 <h2 class="h4 mt-4">1. Allow automatic device creation</h2>
-<p><code>WRKSYSVAL QAUTOCFG</code> must be <code>1</code>, so that IBM i creates the printer device itself.</p>
+<p><code>WRKSYSVAL QAUTOCFG</code> must be <code>1</code>, so that OS/400 creates the printer device itself.</p>
 
 <h2 class="h4 mt-4">2. Create the 5494 controller</h2>
 <pre class="bg-light border rounded p-2"><code>CRTCTLRWS CTLD(SNUPRT) TYPE(5494) MODEL(1) LINKTYPE(*NONE)
@@ -76,7 +82,7 @@ VRYCFG CFGOBJ(SNUPRT) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
 
 <h2 class="h4 mt-4">3. Start the mode</h2>
 <pre class="bg-light border rounded p-2"><code>STRMOD RMTLOCNAME(SVC) DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)</code></pre>
-<p>Do not leave out <code>RMTNETID</code>. Within a few seconds IBM i creates and varies on printer device <code>SVCPRT01</code>. <code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUPRT)</code> shows it as active.</p>
+<p>Do not leave out <code>RMTNETID</code>. Within a few seconds OS/400 creates and varies on printer device <code>SVCPRT01</code>. <code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUPRT)</code> shows it as active.</p>
 
 <h2 class="h4 mt-4">4. Start a writer and print</h2>
 <pre class="bg-light border rounded p-2"><code>STRPRTWTR DEV(SVCPRT01) FORMTYPE(*ALL *NOMSG) FILESEP(1)
@@ -93,7 +99,7 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
 <li><strong><em>Mode QRMTWSC already started</em>:</strong> vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
 <li><strong>The writer waits with <em>Device SVCPRT01 not available</em>:</strong> it was started before the device was active. Reply <kbd>R</kbd> once <code>SVCPRT01</code> is active.</li>
 <li><strong><code>QSYSOPR</code> keeps getting <code>CPF9357</code>, or varying <code>SNUPRT</code> off takes a minute or more:</strong> try these in order until the printer returns. End any <code>QND5MAIN</code> jobs, vary <code>SNUPRT</code> off and on, vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
-<li><strong>Storage full:</strong> new prints are refused, and IBM i keeps them on the output queue. Delete old prints, then restart the writer.</li>
+<li><strong>Storage full:</strong> new prints are refused, and OS/400 keeps them on the output queue. Delete old prints, then restart the writer.</li>
 </ul>
 </div>{{end}}`,
 
@@ -101,24 +107,24 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
 <h1>FAQ</h1>
 
 <h2 class="h5 mt-4">Nobody can start a session with my system</h2>
-<p>Look at the gateway log on your gateway's page. If it says <em>XID3 dial: no answer in NullXid</em>, your IBM i ignored the call. Each partner calls from its own LLC address, and IBM i only answers addresses it has a controller for. Set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> so IBM i creates controllers for new callers. See <a href="/help/setup">setup step 4</a>.</p>
+<p>Look at the gateway log on your gateway's page. If it says <em>XID3 dial: no answer in NullXid</em>, your system ignored the call. Each partner calls from its own LLC address, and OS/400 only answers addresses it has a controller for. Set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> so OS/400 creates controllers for new callers. See <a href="/help/setup">setup step 4</a>.</p>
 
 <h2 class="h5 mt-4">My system is not in the global directory</h2>
 <ul>
 <li>The gateway must show <strong>Connected</strong> on <a href="/dashboard">My gateways</a>.</li>
-<li>The IBM i must have connected at least once. Vary on the <code>SNUSVC</code> controller from setup step 4.</li>
-<li>The IBM i's local network ID must be your account's NETID. Systems with any other NETID are not published.</li>
-<li><code>guest_mac</code> in the router configuration must be the IBM i's adapter address, not the Linux machine's.</li>
+<li>Your system must have connected at least once. Vary on the <code>SNUSVC</code> controller from setup step 4.</li>
+<li>The OS/400 system's local network ID must be your account's NETID. Systems with any other NETID are not published.</li>
+<li><code>guest_mac</code> in the router configuration must be the OS/400 system's adapter address, not the Linux machine's.</li>
 </ul>
 
 <h2 class="h5 mt-4">The link drops when idle</h2>
-<p>This is normal. IBM i ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session. That only works with <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
+<p>This is normal. OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session. That only works with <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
 
 <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
 <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
 
 <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
-<p>You need a controller pointing at the partner's directory address, and a remote location list entry for it. See <a href="/help/setup">setup step 5</a>. The partner's gateway must also be connected.</p>
+<p>You need a controller pointing at the partner's directory address, and a remote location list entry for it. See <a href="/help/setup">setup step 6</a>. The partner's gateway must also be connected.</p>
 
 <h2 class="h5 mt-4">Do I need to list my LUs in the router configuration?</h2>
 <p>No. The router learns your control point from the link, and learns your LUs from the sessions that use them.</p>

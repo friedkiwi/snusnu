@@ -19,7 +19,7 @@ func routerConfigTemplate(displayName, token, wsURL string) string {
 	fmt.Fprintf(&b, "# snusnu-router configuration for %q. It holds the token: keep it private.\n\n", oneLine(displayName))
 	b.WriteString(`[[llc]]
 id = "ibmi"
-interface = "eth0"               # FILL IN: Ethernet interface on the IBM i's LAN
+interface = "eth0"               # FILL IN: Ethernet interface on the OS/400 LAN
 guest_mac = "00:00:00:00:00:00"  # FILL IN: the line's ADPTADR (DSPLIND)
 
 [[concentrator]]

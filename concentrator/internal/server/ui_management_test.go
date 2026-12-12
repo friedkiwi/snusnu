@@ -241,7 +241,7 @@ func TestAdminUserSearchPaginationAndDeletion(t *testing.T) {
 
 func TestHelpPagesArePublic(t *testing.T) {
 	a := testApp(t)
-	for path, want := range map[string]string{"/help/setup": "CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)", "/help/printing": "STRMOD RMTLOCNAME(SVC)", "/help/faq": "no answer in NullXid"} {
+	for path, want := range map[string]string{"/help/setup": "VFYAPPCCNN RMTLOCNAME(SNUSNU.PING)", "/help/printing": "STRMOD RMTLOCNAME(SVC)", "/help/faq": "no answer in NullXid"} {
 		w := uiGet(t, a, path, nil)
 		if w.Code != 200 || !strings.Contains(w.Body.String(), want) || !strings.Contains(w.Body.String(), `href="/help/faq">FAQ</a>`) || !strings.Contains(w.Body.String(), ">Sign in</a>") {
 			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
