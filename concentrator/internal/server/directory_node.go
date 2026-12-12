@@ -116,7 +116,7 @@ VRYCFG CFGOBJ({{.CTLD}}) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
 {{else if .Printer}}<p>This is the concentrator's 5494 printer controller. Follow <a href="/help/printing">Printing from OS/400</a> from step 1.</p>
 {{else if and .Service (eq .Node.Kind "CP")}}<p>Varying the controller on links you to the concentrator. Test the link with <a href="/directory/LU/SNUSNU/PING"><code>SNUSNU.PING</code></a>.</p>
 {{else}}<pre class="bg-light border rounded p-2"><code>STRPASTHR RMTLOCNAME({{.Location}}) RMTNETID({{.Node.NetID}})</code></pre>
-<p>The other system must accept passthrough. If you get <em>Route to specified location not found</em>, check that the controller is varied on and that its <code>RMTNETID</code> and <code>RMTCPNAME</code> match step 1.</p>
+<p>The other system must accept passthrough. If you get <em>Route to specified location not found</em>, check that the controller is varied on and that its <code>RMTNETID</code> and <code>RMTCPNAME</code> match step 1. With <code>SNUSNU.SVC</code> as network node server, see the <a href="/help/faq">FAQ</a>.</p>
 <p>No OS/400 system of your own? Pick <code>{{.Node.NetID}}.{{.Location}}</code> from any TN5250 client: see <a href="/help/tn5250">Connect with TN5250</a>.</p>{{end}}
 {{end}}
 </div>{{end}}{{end}}`

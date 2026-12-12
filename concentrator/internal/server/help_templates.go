@@ -170,7 +170,13 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
 <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
 
 <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
-<p>Open the partner's page in the <a href="/directory">global directory</a> and compare its commands with your controller and remote location entry. <code>RMTNETID</code> must be the partner's full NETID, and the controller must be varied on. The partner's gateway must also be connected.</p>
+<p>If you use <code>SNUSNU.SVC</code> as network node server (<a href="/help/setup">setup step 6</a>):</p>
+<ol>
+<li>Run <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. It must show the mode as <em>Started</em>.</li>
+<li>If the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server, and it says nothing about it. Check that <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code> and <code>SNUSNU SVC</code> under the server list. Then vary <code>SNUSVC</code> off and on.</li>
+<li>Check that <code>RMTNETID</code> is the partner's full NETID and that the partner's gateway is connected.</li>
+</ol>
+<p>Otherwise, open the partner's page in the <a href="/directory">global directory</a> and compare its commands with your controller and remote location entry. <code>RMTNETID</code> must be the partner's full NETID, and the controller must be varied on. The partner's gateway must also be connected.</p>
 
 <h2 class="h5 mt-4">Do I need to list my LUs in the router configuration?</h2>
 <p>No. Your system is reachable under its control point name (<code>LCLCPNAME</code>) as soon as its link is up. The router learns other LUs from the sessions that use them.</p>
