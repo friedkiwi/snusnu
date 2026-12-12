@@ -376,6 +376,7 @@ func (g *tn5250Gateway) serve(ctx context.Context, ln net.Listener, secure bool,
 				err := tc.HandshakeContext(hctx)
 				cancel()
 				if err != nil {
+					log.Printf("tn5250: TLS handshake from %s failed: %v", ip, err)
 					nc.Close()
 					return
 				}
