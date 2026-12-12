@@ -242,6 +242,7 @@ type SessionController struct {
 	psid               psidStep
 	psidProcedure      uint16
 	displayWSFBytes    int
+	displayWSFWant     int // total length of the chained D822/02 being received
 
 	deviceBound    bool
 	deviceHandle   Session            // the host-initiated QRMTWSC device session
@@ -1263,14 +1264,26 @@ var (
 	displayQueryReply  = []byte{0, 0, 0x88, 0, 0x17, 0xd8, 0x21, 2, 0, 0x12, 1, 1, 0, 0x0e, 2, 1, 0, 0x0a, 3, 3, 3, 0x10, 0, 4, 0x40, 0xff}
 	displayState       = []byte{4, 0xf3, 0, 0x17, 0xd8, 0x21, 0x10, 0, 0x12, 1, 1, 0, 0x0e, 2, 1, 0, 0x0a, 3, 3, 3, 0x10, 0, 4, 0x40, 0xff}
 	displayStateReply  = []byte{0, 0, 0x88, 0, 5, 0xd8, 0x20, 0x10}
-	displayWSFPrefix   = []byte{4, 0xf3, 3, 0x18, 0xd8, 0x22, 2}
 	displayWSFReply    = []byte{0, 0, 0x88, 0, 5, 0xd8, 0x22, 0x10}
 	continuationNotice = []byte{0, 5, 0xd8, 0x23, 2}
 )
 
-// displayWSFChainBytes is the length of the chained D822/02 structured
-// field V5R4 sends to station 56.
-const displayWSFChainBytes = 794
+// displayWSFMaxBytes bounds the chained D822/02 structured field the host
+// sends to station 56. V5R4 sends 794 bytes, V3R2 738.
+const displayWSFMaxBytes = 4096
+
+// displayWSFStart returns the total length of a chained D822/02 structured
+// field whose first fragment is ru (X'04F3', LL, X'D822', X'02'), or 0.
+func displayWSFStart(ru []byte) int {
+	if len(ru) < 7 || ru[0] != 4 || ru[1] != 0xf3 || !bytes.Equal(ru[4:7], []byte{0xd8, 0x22, 2}) {
+		return 0
+	}
+	n := 2 + (int(ru[2])<<8 | int(ru[3]))
+	if n <= len(ru) || n > displayWSFMaxBytes {
+		return 0
+	}
+	return n
+}
 
 func (c *SessionController) displayRecord(inner printer.LU4PIU) error {
 	if inner.Response || len(inner.RU) == 0 {
@@ -1282,20 +1295,20 @@ func (c *SessionController) displayRecord(inner printer.LU4PIU) error {
 	query := false
 	switch {
 	case inner.Session == printer.LU4PrintSession && c.displayWSFBytes != 0:
-		if c.displayWSFBytes += len(inner.RU); c.displayWSFBytes > displayWSFChainBytes {
-			return fmt.Errorf("%w: station 56 structured field exceeds %d bytes", ErrProtocol, displayWSFChainBytes)
+		if c.displayWSFBytes += len(inner.RU); c.displayWSFBytes > c.displayWSFWant {
+			return fmt.Errorf("%w: station 56 structured field exceeds %d bytes", ErrProtocol, c.displayWSFWant)
 		}
 		if chain != 1 {
 			return nil
 		}
-		if c.displayWSFBytes != displayWSFChainBytes {
+		if c.displayWSFBytes != c.displayWSFWant {
 			return fmt.Errorf("%w: station 56 structured field length %d", ErrProtocol, c.displayWSFBytes)
 		}
 		c.displayWSFBytes = 0
 		ru, query = displayWSFReply, true
-	case inner.Session == printer.LU4PrintSession && chain == 2 && bytes.HasPrefix(inner.RU, displayWSFPrefix):
+	case inner.Session == printer.LU4PrintSession && chain == 2 && displayWSFStart(inner.RU) != 0:
 		// VG0F notices the first fragment with a D823/02 record.
-		c.displayWSFBytes = len(inner.RU)
+		c.displayWSFBytes, c.displayWSFWant = len(inner.RU), displayWSFStart(inner.RU)
 		return c.sendRecords(c.controllerHandle, c.controller, true, continuationNotice)
 	case inner.Session == printer.LU4PrintSession && chain == 3 && len(inner.RU) >= 7 &&
 		bytes.Equal(inner.RU[4:7], []byte{0xd8, 0x22, 2}) && int(inner.RU[2])<<8|int(inner.RU[3]) == len(inner.RU)-2:

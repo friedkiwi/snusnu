@@ -779,3 +779,49 @@ func TestVaryOffREQMSAndVaryOnReattach(t *testing.T) {
 		t.Fatalf("after re-Attach: phase=%s", c.Phase())
 	}
 }
+
+// V3R2 sends station 56 a shorter chained D822/02 than V5R4. The controller
+// takes the length from the structured field, notices the first fragment
+// with D823/02 and answers the last with D822/10, then the bring-up and the
+// print go on as in the V5R4 capture.
+func TestV3R2StationStructuredFieldLength(t *testing.T) {
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	var v3r2 [][]byte
+	for _, line := range strings.Split(string(mustRead(t, "testdata/v3r2_d822_fragments.txt")), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			v3r2 = append(v3r2, mustHex(t, line))
+		}
+	}
+	if len(v3r2) != 3 {
+		t.Fatalf("%d V3R2 fragments", len(v3r2))
+	}
+	// Swap the V5R4 fragments (the PIUs carrying D824 X'3CF8' with SNF 6, 7
+	// and 8) for V3R2's.
+	swapped := 0
+	for i := range steps {
+		in := steps[i].in
+		if len(in) > 15 && in[0] == 0x2e && in[4] == 0 && in[5] >= 6 && in[5] <= 8 &&
+			bytes.Equal(in[11:15], []byte{0xd8, 0x24, 0x3c, 0xf8}) && swapped == int(in[5])-6 {
+			steps[i].in = v3r2[swapped]
+			swapped++
+		}
+	}
+	if swapped != 3 {
+		t.Fatalf("swapped %d fragments", swapped)
+	}
+	spool := &testSpool{}
+	c, now := newReplay(t, steps, spool)
+	replay(t, "v5r4_llc_minimal.txt with V3R2 D822", c, now, steps)
+	if c.Phase() != ControllerActive || len(spool.files) != 1 {
+		t.Fatalf("after replay: phase=%s files=%d", c.Phase(), len(spool.files))
+	}
+}
+
+func mustRead(t *testing.T, name string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
