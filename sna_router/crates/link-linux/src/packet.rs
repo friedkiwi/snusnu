@@ -13,7 +13,12 @@ use std::{
 pub const MAX_FRAME_LEN: usize = 1514;
 const MIN_HEADER_LEN: usize = 14;
 const MIN_WIRE_LEN: usize = 60;
-const ETH_P_ALL: u16 = 0x0003;
+/// Linux's protocol for received 802.3 frames whose length field precedes an
+/// 802.2 LLC header. Binding to it, rather than ETH_P_ALL, keeps IP and other
+/// EtherType traffic out of the socket in the kernel: on a busy LAN that
+/// traffic fills the receive buffer faster than one router loop reads it, and
+/// the kernel then drops LLC frames, such as a guest's acknowledgements.
+const ETH_P_802_2: u16 = 0x0004;
 
 pub struct PacketPort {
     fd: OwnedFd,
@@ -29,7 +34,7 @@ impl PacketPort {
         if index == 0 {
             return Err(io::Error::last_os_error());
         }
-        let protocol = i32::from(ETH_P_ALL.to_be());
+        let protocol = i32::from(ETH_P_802_2.to_be());
         let raw = unsafe {
             libc::socket(
                 libc::AF_PACKET,
@@ -43,7 +48,7 @@ impl PacketPort {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let address = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as u16,
-            sll_protocol: ETH_P_ALL.to_be(),
+            sll_protocol: ETH_P_802_2.to_be(),
             sll_ifindex: index as i32,
             sll_hatype: 0,
             sll_pkttype: 0,
@@ -84,8 +89,8 @@ impl PacketPort {
     }
 
     /// Receive one frame, omitting locally transmitted and oversized frames.
-    /// `WouldBlock` means no frame is ready. Promiscuous sockets also receive
-    /// unrelated jumbo traffic, which must not fail an LLC route.
+    /// `WouldBlock` means no frame is ready. An oversized frame, which must
+    /// not fail an LLC route, is skipped.
     pub fn receive_frame(&self, frame: &mut [u8; MAX_FRAME_LEN]) -> io::Result<usize> {
         receive_frame_with(frame, |frame| {
             let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
