@@ -13,6 +13,7 @@ Snusnu connects SNA sites over authenticated WebSocket circuits. To join, regist
 - The router handles local links (LLC2, Enterprise Extender, AnyNet) and authenticated WebSocket circuits.
 - The concentrator publishes live CP/LU reachability.
 - It embeds an APING responder at `SNUSNU.PING` under `SNUSNU.SVC`.
+- `SNUSNU.SVC` is the APPN network node server of members' end nodes: it answers their searches from the directory and routes their sessions on. See [automatic routing](docs/automatic-routing.md#snusnusvc-as-network-node-server).
 - It runs an IBM 5494 printer controller at `SNUSNU.SVC` that stores IBM i spool files in each owner's print queue. See [Printing from IBM i](docs/printer.md) (5494 remote workstation controller over LLC).
 
 ## Documentation

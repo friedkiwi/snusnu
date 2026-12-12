@@ -42,6 +42,21 @@ An LLC guest that dials the managed MAC of a concentrator CP gets one LLC2 assoc
 
 - Each session, SNASVCMG and CNOS included and in any mode, is relayed end to end on its own SessionV1 circuit. The router answers none of them itself.
 - A session the guest starts must name, as its partner LU, an LU 6.2 LU that the concentrator advertises under the CP the guest dialled, for example `SNUSNU.PING` under `SNUSNU.SVC`. Its own LU must be in the guest CP's NETID and is published when the session opens.
+- The exception is `SNUSNU.SVC`, which is the guests' APPN network node server (see below). On its association, a session for an LU that `SNUSNU.SVC` does not host goes on the `SNUSNU.SVC` LU's circuit, and the concentrator routes it on.
+
+### SNUSNU.SVC as network node server
+
+An end node with `NETSERVER((SNUSNU SVC) ...)` takes `SNUSNU.SVC` as its network node server over its link to `SNUSNU.SVC`. The router presents that association's XID3 as a network node with CP services and CP-CP sessions (byte 9 bits X'70'). The concentrator does the rest:
+
+1. CP-CP sessions in mode `CPSVCMG`, one bound by each side, and CP capabilities both ways. `SNUSNU.SVC` asks for no topology or management services.
+2. Register and Delete for the end node's LUs, acknowledged.
+3. Locate searches, answered from the directory that the end node's owner may reach:
+   - a concentrator LU is found at `SNUSNU.SVC`, one hop;
+   - an LU 6.2 route of another router is found at its hosting CP, two hops. The route's second TG is numbered 1, the TG the router's XID3 offers that end node;
+   - anything else is not found (sense X'08400007').
+4. The end node then binds the session to `SNUSNU.SVC` with that route (RSCV X'2B'). The concentrator advances the current hop count and relays the BIND on a circuit to the destination LU as the origin's owner. It then relays every unit unchanged in both directions, pacing and UNBIND included. An unknown LU gets -RSP(BIND) X'0806'; an unreachable one gets X'0801'.
+
+Without a server in `NETSERVER`, OS/400 brings the link up but starts no CP-CP sessions and reports nothing.
 - A session the concentrator starts toward a guest LU joins the guest's live association with the session's source CP. Without one, the router dials the guest (see below).
 - While a guest is linked to a concentrator CP, a local EE or MPTN session cannot borrow that association.
 
@@ -89,6 +104,8 @@ An AnyNet guest is handled the same way on its MPTN `gateway` listener. Each TCP
 - Connects to any other LU keep the local path.
 
 ## Verification status
+
+- **2026-12-12, network node server.** V4R4 end node `SOLNET.S1044444` (LLC, automatic router) took `SNUSNU.SVC` as its server right after `CHGNETA`: CP-CP sessions, CP capabilities and Register. `DSPMODSTS DEV(SVC) MODE(CPSVCMG)` showed both sessions. `STRPASTHR RMTLOCNAME(S1054504)` with no remote location entry made a Locate. It was found at `SOLNET.PRTGUEST`. The BIND carried RSCV `02 01` (TG 1 to `SNUSNU.SVC`, TG 1 to `SOLNET.PRTGUEST`). V5R4 accepted it with current hop 2, and V4R4 reached the V5R4 Sign On and main menu.
 
 - **2026-11-03, local MPTN↔LLC, both directions.** V5R4 TCP62 → standalone Rust → V4R4 LLC2 reached remote Sign On at 19:07:34 UTC; the LLC target was selected by its unique verified CP, then the exact LU was learned from a positive user BIND. V4R4 LLC2 → standalone Rust → V5R4 TCP62 reached remote Sign On at 19:11 UTC.
 - **Through the QA concentrator.** V5R4 TCP62 → Rust → QA concentrator → Rust → V4R4 LLC2 reached remote Sign On. Both directions of V5R4 EE↔V4R4 LLC2 also reached remote Sign On. V5R4 EE reached the embedded APING responder.

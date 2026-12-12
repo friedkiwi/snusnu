@@ -260,6 +260,25 @@ func TestAPPNServerUnknownLU(t *testing.T) {
 	}
 }
 
+// A BIND for an LU whose router refuses the circuit (its guest link is
+// down) is refused with X'0801', resource not available.
+func TestAPPNServerDestinationUnavailable(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enb := connectTestLURouter(t, a, url, "CYBER", "ENB", "ENB")
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	ce, cc := newSessionCarrier(t, a, enb), newSessionCarrier(t, a, enc)
+	cc.refuseOpens = 1
+	ce.open(3, "SVC")
+	ce.send(3, sessionEventFor(appnVector(t, "b2_enb_bind"), true, true))
+	for cc.refused == 0 {
+		cc.handle(readTestEnvelope(t, enc.conn))
+	}
+	got := unitFromEvent(t, ce.nextOn(3))
+	if !got.IsBindResponse() || !got.Negative() || !bytes.Equal(got.RU[:4], []byte{0x08, 0x01, 0, 0}) {
+		t.Fatalf("BIND for an unreachable LU answered %v", got)
+	}
+}
+
 func mustName(t *testing.T, name string) []byte {
 	t.Helper()
 	b, err := appn.EncodeName(name)

@@ -63,7 +63,13 @@ VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
 <p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>. A successful test means your system can reach the network.</p>
 
 <h2 class="h4 mt-4">6. Reach another system</h2>
-<p>Click the system's name in the <a href="/directory">global directory</a>. Its page shows these commands with the right values filled in. Every system has its own LLC address; create a controller for that address and a remote location entry, then start passthrough:</p>
+<p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID.</p>
+<p><strong>Let <code>SNUSNU.SVC</code> find it.</strong> If <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code>, make <code>SNUSNU.SVC</code> your network node server. This needs the <code>SNUSVC</code> controller from step 4 and nothing else per system:</p>
+<pre class="bg-light border rounded p-2"><code>CHGNETA NETSERVER((SNUSNU SVC) (*LCLNETID *ANY))
+DSPMODSTS DEV(SVC) MODE(CPSVCMG)
+STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
+<p><code>DSPMODSTS</code> must show mode <code>CPSVCMG</code> as <em>Started</em> within a few seconds. If it says the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server. It gives no other message, so check <code>NETSERVER</code> in <code>DSPNETA</code> again.</p>
+<p><strong>Without a network node server</strong> (a <code>*NETNODE</code> system, for example): every system has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough. The system's directory page shows these commands with the values filled in:</p>
 <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(<var>name</var>) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
            RMTNETID(<var>netid</var>) RMTCPNAME(<var>cp</var>) ADPTADR(<var>address</var>)
 ADDCFGLE TYPE(*APPNRMT)

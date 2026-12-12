@@ -787,6 +787,7 @@ type appnSplice struct {
 	plu, slu, mode string
 	label          string
 	a, b           lu62.Session
+	originBind     lu62.Unit // the origin's BIND, until the destination answers
 	dest           appnDestination
 }
 
@@ -814,6 +815,7 @@ func (sp *appnSplice) Receive(session lu62.Session, u lu62.Unit) ([]lu62.Output,
 		return nil, fmt.Errorf("unit before the session's other half")
 	}
 	if session == sp.b && u.IsBindResponse() {
+		sp.originBind = lu62.Unit{}
 		if u.Negative() {
 			log.Printf("%s: refused by the destination", sp.label)
 		} else {
@@ -842,7 +844,7 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		log.Printf("%s: refused: route selection vector has no hop past SVC", sp.label)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseRouteSelection)}}
 	}
-	sp.dest = dest
+	sp.dest, sp.originBind = dest, u.Clone()
 	sp.b = lu62.Session{Initiator: lu62.LocalInitiated, Number: 1}
 	return []lu62.Output{{Session: sp.b, Open: &lu62.Open{LocalLU: sp.plu, PartnerLU: sp.slu, Mode: sp.mode}, Unit: forward}}
 }
@@ -853,9 +855,16 @@ func (sp *appnSplice) SessionEnded(session lu62.Session) ([]lu62.Output, error) 
 	return nil, fmt.Errorf("session %s ended", session)
 }
 
+// OpenFailed refuses the origin's BIND when no circuit reaches the
+// destination (its router is gone or its link is down).
 func (sp *appnSplice) OpenFailed(session lu62.Session) ([]lu62.Output, error) {
-	log.Printf("%s: no circuit to %s", sp.label, sp.slu)
-	return nil, errors.New("destination circuit failed")
+	log.Printf("%s: refused: no circuit to %s", sp.label, sp.slu)
+	if session != sp.b || len(sp.originBind.RU) == 0 {
+		return nil, errors.New("destination circuit failed")
+	}
+	refusal := lu62.NegativeBindResponse(sp.originBind, senseResourceUnavailable)
+	sp.originBind, sp.b = lu62.Unit{}, lu62.Session{}
+	return []lu62.Output{{Session: sp.a, Unit: refusal}}, nil
 }
 
 func (sp *appnSplice) Tick() ([]lu62.Output, error) { return nil, nil }

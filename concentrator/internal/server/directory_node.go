@@ -96,7 +96,8 @@ func init() {
 <h2 class="h4 mt-4">Reach it from OS/400</h2>
 {{if not .CPName}}<p>The directory does not know which CP hosts this LU yet, so it cannot be configured. Try again once its CP is listed.</p>
 {{else if not .ADPTADR}}<p><code>{{.CPNetID}}.{{.CPName}}</code> has no LLC address yet, so it cannot be reached over LLC. Try again later.</p>
-{{else}}<p>Replace <code>ETHLINE</code> with your Ethernet line description. Use the names exactly as shown: <code>RMTNETID</code> must be <code>{{.CPNetID}}</code>.</p>
+{{else}}{{if not .Service}}<p>If <code>SNUSNU.SVC</code> is your network node server (see <a href="/help/setup">setup</a> step 6), skip steps 1 and 2.</p>
+{{end}}<p>Replace <code>ETHLINE</code> with your Ethernet line description. Use the names exactly as shown: <code>RMTNETID</code> must be <code>{{.CPNetID}}</code>.</p>
 
 <h3 class="h5 mt-3">1. Controller for <code>{{.CPNetID}}.{{.CPName}}</code></h3>
 {{if .Service}}<p>This is the <code>SNUSVC</code> controller from <a href="/help/setup">initial setup</a>. Skip this step if you already have it.</p>{{else}}<p>Skip this step if <code>WRKCTLD</code> already shows a controller for address <code>{{.ADPTADR}}</code>. OS/400 creates one by itself when this system calls you first.</p>{{end}}
