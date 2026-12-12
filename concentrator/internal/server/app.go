@@ -244,6 +244,8 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /settings/passkey/begin", a.full(a.passkeyRegisterBegin))
 	m.HandleFunc("POST /settings/passkey/finish", a.full(a.passkeyRegisterFinish))
 	m.HandleFunc("POST /settings/passkey/remove", a.full(a.passkeyRemove))
+	m.HandleFunc("POST /settings/telnet-password", a.full(a.telnetPasswordSet))
+	m.HandleFunc("POST /settings/telnet-password/remove", a.full(a.telnetPasswordRemove))
 	m.HandleFunc("GET /clients", a.full(a.clients))
 	m.HandleFunc("POST /clients", a.full(a.createClient))
 	m.HandleFunc("POST /clients/revoke", a.full(a.revokeClient))

@@ -119,6 +119,11 @@ func (a *App) passwordResetComplete(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
+	hadTelnet, err := a.DB.TelnetPasswordSetAt(ctx, u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
 	if err = a.DB.CompletePasswordResetVerified(r.Context(), u.ID, code, string(hash)); err != nil {
 		if errors.Is(err, store.ErrInvalidResetCode) {
 			http.Error(w, "invalid or expired code", 400)
@@ -127,6 +132,7 @@ func (a *App) passwordResetComplete(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	logTelnetPasswordReset(u.ID, hadTelnet, "password reset")
 	a.clearSession(w)
 	http.Redirect(w, r, "/login", 303)
 }
@@ -148,9 +154,15 @@ func (a *App) adminResetPassword(w http.ResponseWriter, r *http.Request, admin s
 		dbError(w, err)
 		return
 	}
+	hadTelnet, err := a.DB.TelnetPasswordSetAt(r.Context(), id)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
 	if err = a.DB.AdminResetPassword(r.Context(), id, string(hash)); err != nil {
 		dbError(w, err)
 		return
 	}
+	logTelnetPasswordReset(id, hadTelnet, "admin password reset")
 	a.render(w, "admin_password_reset", map[string]any{"User": admin, "CSRF": session.CSRF, "Temporary": temporary, "TargetID": id})
 }

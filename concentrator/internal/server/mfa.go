@@ -109,7 +109,12 @@ func (a *App) settings(w http.ResponseWriter, r *http.Request, u store.User, s s
 		dbError(w, err)
 		return
 	}
-	a.render(w, "settings", map[string]any{"PrintNotify": notify, "MailConfigured": a.mailConfigured(), "User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "APIKeys": apiKeys, "PrintRetention": retention, "RecentAuth": a.recentlyAuthenticated(s.ID)})
+	telnetSetAt, err := a.DB.TelnetPasswordSetAt(r.Context(), u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	a.render(w, "settings", map[string]any{"TelnetSetAt": telnetSetAt, "PrintNotify": notify, "MailConfigured": a.mailConfigured(), "User": u, "CSRF": s.CSRF, "TOTP": u.TOTPSecret != "", "Pending": u.PendingTOTP != "", "Keys": keys, "APIKeys": apiKeys, "PrintRetention": retention, "RecentAuth": a.recentlyAuthenticated(s.ID)})
 }
 func (a *App) changePassword(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(r.FormValue("current_password"))) != nil {

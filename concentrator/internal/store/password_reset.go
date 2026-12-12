@@ -89,8 +89,11 @@ func (s *Store) AdminResetPassword(ctx context.Context, userID, passwordHash str
 	return tx.Commit()
 }
 
+// updatePasswordAndSessions sets a reset password. A reset means the old
+// password may be known to someone else, so the Telnet password, which was
+// set with it, is cleared too.
 func updatePasswordAndSessions(ctx context.Context, s *Store, tx *sql.Tx, userID, passwordHash string) error {
-	res, err := tx.ExecContext(ctx, s.Q("UPDATE users SET password_hash=? WHERE id=?"), passwordHash, userID)
+	res, err := tx.ExecContext(ctx, s.Q("UPDATE users SET password_hash=?,telnet_password_hash='',telnet_password_set_at=0 WHERE id=?"), passwordHash, userID)
 	if err != nil {
 		return err
 	}

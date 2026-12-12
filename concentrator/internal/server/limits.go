@@ -12,8 +12,13 @@ import (
 // loginKeys returns the sign-in attempt keys for the client IP and the
 // email address.
 func (a *App) loginKeys(r *http.Request, email string) (ipKey, emailKey string) {
-	return store.Hash("login-ip:" + a.clientIP(r)), store.Hash("login-email:" + email)
+	return loginIPKey(a.clientIP(r)), loginEmailKey(email)
 }
+
+// loginIPKey and loginEmailKey are the sign-in attempt keys shared by the web
+// sign-in and the TN5250 sign-on.
+func loginIPKey(ip string) string       { return store.Hash("login-ip:" + ip) }
+func loginEmailKey(email string) string { return store.Hash("login-email:" + email) }
 func (a *App) clearFailures(r *http.Request, keys []string) {
 	for _, key := range keys {
 		a.DB.Exec(r.Context(), "DELETE FROM auth_attempts WHERE id=?", key)
