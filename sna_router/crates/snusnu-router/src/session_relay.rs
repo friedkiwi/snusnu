@@ -119,6 +119,8 @@ pub(crate) struct RelayedSession {
     opened: bool,
     bind_seen: bool,
     bound: bool,
+    /// A BIND response, positive or negative, reached the partner.
+    bind_answered: bool,
     unbind_from: Option<Side>,
     unbind_done: bool,
     closed: bool,
@@ -163,6 +165,7 @@ impl RelayedSession {
             opened: false,
             bind_seen: false,
             bound: false,
+            bind_answered: false,
             unbind_from: None,
             unbind_done: false,
             closed: false,
@@ -179,10 +182,11 @@ impl RelayedSession {
         self.bind_request.as_deref()
     }
 
-    /// A partner BIND whose circuit never opened: the partner still waits
-    /// for its BIND response.
-    pub(crate) fn failed_before_open(&self) -> bool {
-        self.closed && self.partner_initiated && !self.opened
+    /// A partner BIND whose circuit ended before any BIND response reached
+    /// the partner, whether or not the circuit had opened: the partner still
+    /// waits for its BIND response.
+    pub(crate) fn closed_before_bind_response(&self) -> bool {
+        self.closed && self.partner_initiated && !self.bind_answered
     }
 
     /// The circuit ended while the partner still holds a bound session.
@@ -365,7 +369,7 @@ impl RelayedSession {
             Event::BindResult(result) => {
                 let kind = classify(&result.reduced_unit);
                 if !self.partner_initiated
-                    || self.bound
+                    || self.bind_answered
                     || kind
                         != (UnitKind::BindResponse {
                             positive: result.accepted,
@@ -377,6 +381,7 @@ impl RelayedSession {
                     self.pacing.observe_bind_response(&result.reduced_unit[5..]);
                     self.bound = true;
                 }
+                self.bind_answered = true;
                 out.to_partner.push(expedited_unit(result.reduced_unit));
             }
             Event::Unbind(unit) => {

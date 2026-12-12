@@ -740,6 +740,38 @@ fn refused_circuit_rejects_the_guest_bind() {
 }
 
 #[test]
+fn circuit_closed_before_the_bind_response_rejects_the_guest_bind() {
+    // The circuit opens and carries the BIND, then the far side closes it
+    // without answering: the guest must not wait for its BIND response.
+    let mut h = Harness::new();
+    let bind = unhex(HOST_SNASVCMG_BIND);
+    h.guest_sends(bind.clone());
+    let circuit = loop {
+        h.step();
+        if let Some(index) = h
+            .backlog
+            .iter()
+            .position(|seen| matches!(seen, Seen::Opened { .. }))
+        {
+            let Some(Seen::Opened { circuit, .. }) = h.backlog.remove(index) else {
+                unreachable!()
+            };
+            break circuit;
+        }
+        thread::sleep(Duration::from_micros(200));
+    };
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::BindRequest(reduced_of(&bind))
+    );
+    h.server.send(Command::Close(circuit));
+    assert_eq!(h.wait_delivered(), unhex("2d0002010000ef90000801000031"));
+    h.wait_until("rejected session removal", |h| {
+        h.carrier.session_count() == 0
+    });
+}
+
+#[test]
 fn link_loss_closes_every_circuit_and_refuses_new_concentrator_sessions() {
     let mut h = Harness::new();
     let first = guest_session(&mut h, 1, false);

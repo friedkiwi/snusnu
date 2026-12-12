@@ -998,10 +998,10 @@ impl<L: LlcLink> LlcSessionMux<L> {
     fn session_closed(&mut self, id: u64) -> io::Result<()> {
         let session = self.sessions.get_mut(&id).unwrap();
         let key = session.key;
-        if session.relay.failed_before_open() {
+        if session.relay.closed_before_bind_response() {
             if let (Some(key), Some(bind)) = (key, session.relay.bind_request().map(<[u8]>::to_vec))
             {
-                tracing::warn!(attachment = %self.config.id, ?key, "session circuit refused; guest BIND rejected");
+                tracing::warn!(attachment = %self.config.id, ?key, "session circuit ended before the BIND response; guest BIND rejected");
                 self.sessions.remove(&id);
                 self.keys.remove(&key);
                 return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
