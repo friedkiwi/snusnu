@@ -2,6 +2,7 @@ package tn5250
 
 import (
 	"fmt"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -220,6 +221,11 @@ func (s *Screen) appendField(b []byte, f Field) []byte {
 	return append(b, orderSBA, byte(f.Row), byte(f.Col+f.Len), byte(AttrNormal))
 }
 
+// SaveScreenCommand returns the Save Unit command (ESC X'02'). Send it with
+// opcode OpSaveScreen; the client answers with an OpSaveScreen record whose
+// data restores the display when sent back with OpRestoreScreen.
+func SaveScreenCommand() []byte { return []byte{esc, 0x02} }
+
 // ReadMDTCommand returns the Read MDT Fields command (ESC X'52', CC X'0000').
 func ReadMDTCommand() []byte { return []byte{esc, cmdReadMDT, 0x00, 0x00} }
 
@@ -233,4 +239,77 @@ func ErrorCodeData(msg string, cols int) []byte {
 	}
 	b := append([]byte{esc, cmdWriteError, byte(AttrHigh)}, data...)
 	return append(b, byte(AttrNormal))
+}
+
+// Window is a bordered pop-up drawn over a screen in the OS/400 style:
+// dots along the top and bottom, colons down the sides. Row and Col are the
+// top-left border position; Width and Height count the border.
+type Window struct {
+	Row, Col      int
+	Width, Height int
+	Title         string // centred on the first inside row, high intensity
+}
+
+// Inside returns the first row and column inside w's border and the room
+// left for text on each row.
+func (w Window) Inside() (row, col, width int) {
+	return w.Row + 1, w.Col + 2, w.Width - 4
+}
+
+// AddWindow draws w over the text added so far and blanks its inside. Add
+// the window's own text after it. The border must fit on the screen with a
+// column free on each side for the attribute bytes.
+func (s *Screen) AddWindow(w Window) {
+	if w.Width < 6 || w.Height < 3 {
+		return
+	}
+	dots := strings.Repeat(".", w.Width)
+	blank := ":" + strings.Repeat(" ", w.Width-2) + ":"
+	s.AddText(w.Row, w.Col, dots, AttrBlue)
+	for r := w.Row + 1; r < w.Row+w.Height-1; r++ {
+		s.AddText(r, w.Col, blank, AttrBlue)
+	}
+	s.AddText(w.Row+w.Height-1, w.Col, ":"+strings.Repeat(".", w.Width-2)+":", AttrBlue)
+	if w.Title != "" {
+		row, col, width := w.Inside()
+		n := utf8.RuneCountInString(w.Title)
+		if n > width {
+			n = width
+		}
+		s.AddText(row, col+(width-n)/2, w.Title, AttrHigh)
+	}
+}
+
+// Wrap breaks text into lines of at most width characters at spaces; a
+// word longer than width is split.
+func Wrap(text string, width int) []string {
+	if width < 1 {
+		return nil
+	}
+	var lines []string
+	line := ""
+	for _, word := range strings.Fields(text) {
+		for utf8.RuneCountInString(word) > width {
+			if line != "" {
+				lines = append(lines, line)
+				line = ""
+			}
+			r := []rune(word)
+			lines = append(lines, string(r[:width]))
+			word = string(r[width:])
+		}
+		switch {
+		case line == "":
+			line = word
+		case utf8.RuneCountInString(line)+1+utf8.RuneCountInString(word) <= width:
+			line += " " + word
+		default:
+			lines = append(lines, line)
+			line = word
+		}
+	}
+	if line != "" {
+		lines = append(lines, line)
+	}
+	return lines
 }

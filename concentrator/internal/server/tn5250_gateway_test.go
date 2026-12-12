@@ -12,6 +12,7 @@ import (
 	"github.com/friedkiwi/snusnu/concentrator/internal/tn5250"
 	"github.com/friedkiwi/snusnu/concentrator/internal/tn5250/tn5250test"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
+	"github.com/friedkiwi/snusnu/sna/services/passthrough"
 )
 
 // gatewayTestUser adds a verified user with a username and Telnet password.
@@ -205,4 +206,71 @@ func TestGatewaySignOnAttemptsAreLimited(t *testing.T) {
 		}
 	}
 	t.Fatal("connection stayed open after the last attempt")
+}
+
+// A pass-through that cannot start shows a window over the host list with
+// the whole reason; Enter retries and F12 goes back to the list.
+func TestGatewayFailureWindowRetriesAndCancels(t *testing.T) {
+	a, srvURL, addr := startTestGateway(t)
+	viewer := gatewayTestUser(t, a, "viewer", "VIEWNET", "GATEWAY1")
+	gatewayTestRouter(t, a, srvURL, "SOLNET", "SYSA")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(a.gateway.hosts(viewer)) < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The user already runs the most pass-throughs allowed.
+	a.gateway.mu.Lock()
+	for i := 0; i < maxGatewayPassPerUser; i++ {
+		src, err := passthrough.NewSource(passthrough.Config{LocalLU: gatewayLocalLU, PartnerLU: "SOLNET.SYSA", Device: "TESTDEV" + strconv.Itoa(i), Type: "3179", Model: "2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.gateway.passes[&gatewayPass{gatewayOwner: a.gateway.newOwner(src, "test"), src: src, userID: viewer}] = struct{}{}
+	}
+	a.gateway.mu.Unlock()
+
+	c, err := tn5250test.Dial(addr, "IBM-3179-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.WaitText("Telnet password", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "viewer"}, tn5250test.Field{Row: 7, Col: 35, Text: "GATEWAY1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WaitText("Start Pass-Through", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// Twice: the list works again after F12.
+	for i := 0; i < 2; i++ {
+		if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 19, Col: 30, Text: "1"}); err != nil {
+			t.Fatal(err)
+		}
+		text, err := c.WaitText("Pass-Through Failed", 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"The pass-through to SOLNET.SYSA failed:", "You already have 4 pass-throughs running.", "Enter=Retry   F12=Cancel"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("missing %q in %q", want, text)
+			}
+		}
+		// Enter retries: the same failure shows again.
+		if err := c.Send(tn5250.AIDEnter); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WaitText("Pass-Through Failed", 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		// F12 goes back to the plain list.
+		if err := c.Send(tn5250.AIDF12); err != nil {
+			t.Fatal(err)
+		}
+		text, err = c.WaitText("Start Pass-Through", 5*time.Second)
+		if err != nil || strings.Contains(text, "Pass-Through Failed") {
+			t.Fatalf("after F12: %q %v", text, err)
+		}
+	}
 }

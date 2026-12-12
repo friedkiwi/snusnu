@@ -107,3 +107,35 @@ func TestEBCDIC(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestWrap(t *testing.T) {
+	got := Wrap("source CNOS failed: SNASVCMG BIND refused with sense 08350001", 20)
+	want := []string{"source CNOS failed:", "SNASVCMG BIND", "refused with sense", "08350001"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("Wrap: %q", got)
+	}
+	if got := Wrap("ABCDEFGHIJ", 4); strings.Join(got, "|") != "ABCD|EFGH|IJ" {
+		t.Fatalf("long word: %q", got)
+	}
+}
+
+func TestWindowDrawsBorderAndTitle(t *testing.T) {
+	s := &Screen{Rows: 24, Cols: 80}
+	s.AddText(5, 2, strings.Repeat("X", 70), AttrNormal)
+	w := Window{Row: 4, Col: 10, Width: 40, Height: 5, Title: "Failed"}
+	s.AddWindow(w)
+	b, err := s.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := DecodeString(b)
+	for _, want := range []string{strings.Repeat(".", 40), ":" + strings.Repeat(".", 38) + ":", "Failed"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	row, col, width := w.Inside()
+	if row != 5 || col != 12 || width != 36 {
+		t.Fatalf("Inside %d %d %d", row, col, width)
+	}
+}
