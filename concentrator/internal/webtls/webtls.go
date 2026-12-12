@@ -135,6 +135,13 @@ type Server struct {
 	// host is the origin's host name: the certificate name other TLS
 	// services ask for when their clients send no SNI.
 	host string
+
+	// certChanged is closed and replaced whenever certmagic reports a
+	// certificate event (obtained, renewed, loaded): service listeners
+	// waiting for the web certificate retry then. Own lock: certmagic
+	// calls back from its goroutines and must never wait on mu.
+	certMu      sync.Mutex
+	certChanged chan struct{}
 }
 
 // New validates settings against the public origin and prepares srv, whose
@@ -149,7 +156,7 @@ func New(s Settings, srv *http.Server, origin string) (*Server, error) {
 		return nil, fmt.Errorf("invalid origin %q", origin)
 	}
 	host := strings.ToLower(u.Hostname())
-	w := &Server{settings: s, main: srv, host: host}
+	w := &Server{settings: s, main: srv, host: host, certChanged: make(chan struct{})}
 	switch s.Mode {
 	case ModeOff:
 		if s.RedirectListen != "" {
@@ -273,7 +280,11 @@ func (w *Server) startACME() {
 	s, a := w.settings, w.acme
 	var magic *certmagic.Config
 	w.cache = certmagic.NewCache(certmagic.CacheOptions{GetConfigForCert: func(certmagic.Certificate) (*certmagic.Config, error) { return magic, nil }})
-	magic = certmagic.New(w.cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: s.ACMEDirectory}})
+	magic = certmagic.New(w.cache, certmagic.Config{Storage: &certmagic.FileStorage{Path: s.ACMEDirectory},
+		OnEvent: func(context.Context, string, map[string]any) error {
+			w.certEvent()
+			return nil
+		}})
 	issuer := certmagic.NewACMEIssuer(magic, certmagic.ACMEIssuer{
 		CA:           s.ACMEURL,
 		Email:        s.ACMEEmail,
@@ -299,33 +310,74 @@ func (w *Server) startACME() {
 	}
 }
 
+// certEvent wakes the service listeners waiting for a certificate.
+func (w *Server) certEvent() {
+	w.certMu.Lock()
+	close(w.certChanged)
+	w.certChanged = make(chan struct{})
+	w.certMu.Unlock()
+}
+
+func (w *Server) certWait() <-chan struct{} {
+	w.certMu.Lock()
+	defer w.certMu.Unlock()
+	return w.certChanged
+}
+
+// serviceCertRetry bounds a wait between certificate events, in case one
+// is missed (a certificate certmagic loads without an event).
+const serviceCertRetry = time.Second
+
 // ServiceTLSConfig returns a server TLS configuration for another TCP
-// service of this host (the TN5250 TLS listener): the web certificate,
-// static or from ACME, chosen for the origin host when a client sends no
-// server name, and no ALPN protocols. It is nil when TLS is off.
+// service of this host (the TN5250 TLS listener). It serves the web
+// listener's current certificate, static or from ACME, on every handshake,
+// so a renewed certificate reaches every endpoint at once; the origin host
+// is assumed when a client sends no server name. The service takes no part
+// in ACME: ALPN is not offered, so a TLS-ALPN-01 challenge is answered only
+// on the web listener, and nothing is obtained on demand. Until the web
+// listener holds a certificate (the first one, or a certificate being
+// obtained again), a handshake waits for it within its own deadline. It is
+// nil when TLS is off.
 func (w *Server) ServiceTLSConfig() *tls.Config {
 	if w.settings.Mode == ModeOff {
 		return nil
 	}
 	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		w.mu.Lock()
-		cfg := w.main.TLSConfig
-		w.mu.Unlock()
-		if cfg == nil {
-			return nil, errors.New("TLS certificate not ready")
-		}
-		if cfg.GetCertificate == nil {
-			if len(cfg.Certificates) == 0 {
-				return nil, errors.New("no TLS certificate")
-			}
-			return &cfg.Certificates[0], nil
-		}
 		h := *hello
 		if h.ServerName == "" {
 			h.ServerName = w.host
 		}
-		return cfg.GetCertificate(&h)
+		h.SupportedProtos = nil
+		for {
+			wake := w.certWait()
+			cert, err := w.webCertificate(&h)
+			if err == nil {
+				return cert, nil
+			}
+			select {
+			case <-hello.Context().Done():
+				return nil, err
+			case <-wake:
+			case <-time.After(serviceCertRetry):
+			}
+		}
 	}}
+}
+
+// webCertificate is the certificate the web listener serves for hello.
+func (w *Server) webCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	w.mu.Lock()
+	cfg := w.main.TLSConfig
+	w.mu.Unlock()
+	switch {
+	case cfg == nil:
+		return nil, errors.New("TLS certificate not ready")
+	case cfg.GetCertificate != nil:
+		return cfg.GetCertificate(hello)
+	case len(cfg.Certificates) == 0:
+		return nil, errors.New("no TLS certificate")
+	}
+	return &cfg.Certificates[0], nil
 }
 
 // Mode returns the serving mode.

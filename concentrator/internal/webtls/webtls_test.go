@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -342,7 +343,7 @@ func TestListenFailureIsReported(t *testing.T) {
 	}
 }
 
-// ACME mode serves TLS while no certificate can be obtained yet: a
+// ACME mode serves TLS while no certificate can be obtained yet: a web
 // handshake is answered (and fails for want of a certificate) instead of
 // hanging. Serve held w.mu while startACME locked it again (v0.3.0), so
 // the listener accepted connections but never ran a handshake. Runs
@@ -358,37 +359,124 @@ func TestACMEServesHandshakesBeforeACertificate(t *testing.T) {
 	}
 	done := startServer(t, w)
 	waitForTCP(t, tlsPort)
-	service, err := net.Listen("tcp", "127.0.0.1:0")
+	c, err := net.DialTimeout("tcp", srv.Addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer service.Close()
-	go func() {
-		for {
-			c, err := service.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer c.Close()
-				tc := tls.Server(c, w.ServiceTLSConfig())
-				tc.SetDeadline(time.Now().Add(5 * time.Second))
-				tc.Handshake()
-			}()
-		}
-	}()
-	for name, addr := range map[string]string{"web": srv.Addr, "service": service.Addr().String()} {
-		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	err = tls.Client(c, &tls.Config{ServerName: "snusnu.example", InsecureSkipVerify: true}).Handshake()
+	c.Close()
+	var ne net.Error
+	if err == nil || errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("web handshake without a certificate: %v, want a prompt TLS alert", err)
+	}
+	stopServer(t, w, done)
+}
+
+// The service listener (TN5250 over TLS) follows the web listener: it
+// waits for the first certificate, is woken by a certificate event, serves
+// a renewed certificate on the next handshake, never passes ALPN on (so it
+// cannot answer a TLS-ALPN-01 challenge), and gives up at its own
+// handshake deadline.
+func TestServiceTLSFollowsTheWebCertificate(t *testing.T) {
+	load := func() tls.Certificate {
+		certFile, keyFile, _ := selfSigned(t, "snusnu.example")
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.SetDeadline(time.Now().Add(3 * time.Second))
-		err = tls.Client(c, &tls.Config{ServerName: "snusnu.example", InsecureSkipVerify: true}).Handshake()
-		c.Close()
-		var ne net.Error
-		if err == nil || errors.As(err, &ne) && ne.Timeout() {
-			t.Fatalf("%s handshake without a certificate: %v, want a prompt TLS alert", name, err)
+		return cert
+	}
+	first, renewed := load(), load()
+	w := &Server{settings: Settings{Mode: ModeACME}, main: &http.Server{}, host: "snusnu.example", certChanged: make(chan struct{})}
+	var mu sync.Mutex
+	var current *tls.Certificate
+	var protos [][]string
+	webTLS := &tls.Config{GetCertificate: func(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		protos = append(protos, h.SupportedProtos)
+		if current == nil {
+			return nil, errors.New("no certificate yet")
+		}
+		return current, nil
+	}}
+	w.main.TLSConfig = webTLS
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	deadline := make(chan time.Duration, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			limit := <-deadline
+			go func() {
+				defer c.Close()
+				ctx, cancel := context.WithTimeout(context.Background(), limit)
+				defer cancel()
+				if tls.Server(c, w.ServiceTLSConfig()).HandshakeContext(ctx) == nil {
+					c.Write([]byte{1})
+				}
+			}()
+		}
+	}()
+	handshake := func(limit time.Duration) (*x509.Certificate, error) {
+		deadline <- limit
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(limit + 2*time.Second))
+		tc := tls.Client(c, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"acme-tls/1"}})
+		if err := tc.Handshake(); err != nil {
+			return nil, err
+		}
+		if p := tc.ConnectionState().NegotiatedProtocol; p != "" {
+			t.Fatalf("negotiated %q", p)
+		}
+		return tc.ConnectionState().PeerCertificates[0], nil
+	}
+	// No certificate within the deadline: the handshake fails.
+	if _, err := handshake(300 * time.Millisecond); err == nil {
+		t.Fatal("handshake succeeded without a certificate")
+	}
+	// The first certificate arrives while a handshake waits.
+	result := make(chan *x509.Certificate, 1)
+	go func() {
+		cert, err := handshake(5 * time.Second)
+		if err != nil {
+			t.Error(err)
+		}
+		result <- cert
+	}()
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	current = &first
+	mu.Unlock()
+	start := time.Now()
+	w.certEvent()
+	cert := <-result
+	if cert == nil || !bytes.Equal(cert.Raw, first.Certificate[0]) || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("waiting handshake: %v after %s", cert != nil, time.Since(start))
+	}
+	// Renewal: the next handshake serves the new certificate.
+	mu.Lock()
+	current = &renewed
+	mu.Unlock()
+	if cert, err := handshake(time.Second); err != nil || !bytes.Equal(cert.Raw, renewed.Certificate[0]) {
+		t.Fatalf("after renewal: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range protos {
+		if len(p) != 0 {
+			t.Fatalf("ALPN %v passed to the web certificate source", p)
 		}
 	}
-	stopServer(t, w, done)
 }
