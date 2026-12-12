@@ -232,6 +232,27 @@ func (h *routerHub) allowed(source, target *routerSession) bool {
 	return h.policy.Load().allows(source.router.ID, target.router.ID)
 }
 
+// circuitAllowed applies policy to a circuit: its two routers, and for a
+// circuit a local service opened on a user's behalf, that user's blocks.
+func (h *routerHub) circuitAllowed(c *wsCircuit) bool {
+	return h.allowed(c.source, c.target) && h.actorAllowed(c.actor, c.target)
+}
+
+// actorAllowed reports whether a local service may reach target on behalf
+// of the user actor: never another local service, and not across a block
+// between actor and the target's owner, exactly as for actor's own router.
+// An empty actor (the service acting for the target's own owner) passes.
+func (h *routerHub) actorAllowed(actor string, target *routerSession) bool {
+	if actor == "" {
+		return true
+	}
+	policy := h.policy.Load()
+	if target == nil || target.local || policy == nil {
+		return false
+	}
+	return !h.ownersBlocked(policy, actor, target.router.OwnerID)
+}
+
 func (h *routerHub) clearRevocations() {
 	h.revokedRouters.Range(func(key, _ any) bool {
 		h.revokedRouters.Delete(key)

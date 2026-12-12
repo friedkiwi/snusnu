@@ -68,6 +68,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 		log.Printf("removed %d stale printer spool files", removed)
 	}
 	go printers.run(ctx)
+	a.gateway = newTN5250Gateway(a)
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
 		return (profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC || profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1) &&
 			sourceLUSupports62(route)
@@ -77,7 +78,24 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 			AcceptSource: func(route *wire.RouteExport, _ wire.CircuitProfile) bool { return sourceLUSupports62(route) },
 			Handle:       aping.handle},
 		localService{LU: "PRINTER", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true},
-		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true})
+		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true},
+		localService{LU: gatewayServiceLU, Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: a.gateway.acceptSource, Handle: a.gateway.handle, Concurrent: true})
+}
+
+// StartTN5250 opens the TN5250 gateway's listeners; StartLocalSNA must
+// have run. The gateway runs until ctx ends or ShutdownTN5250.
+func (a *App) StartTN5250(ctx context.Context, cfg GatewayConfig) error {
+	if a.gateway == nil {
+		return errors.New("TN5250 gateway needs the local SNA services")
+	}
+	return a.gateway.Start(ctx, cfg)
+}
+
+// ShutdownTN5250 ends the gateway's pass-throughs and connections.
+func (a *App) ShutdownTN5250(ctx context.Context) {
+	if a.gateway != nil {
+		a.gateway.Shutdown(ctx)
+	}
 }
 
 // StartLocalSNAPrinterProbe is for the QA binary's wire investigation. It

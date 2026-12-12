@@ -132,6 +132,9 @@ type Server struct {
 
 	mu      sync.Mutex
 	stopped bool
+	// host is the origin's host name: the certificate name other TLS
+	// services ask for when their clients send no SNI.
+	host string
 }
 
 // New validates settings against the public origin and prepares srv, whose
@@ -146,7 +149,7 @@ func New(s Settings, srv *http.Server, origin string) (*Server, error) {
 		return nil, fmt.Errorf("invalid origin %q", origin)
 	}
 	host := strings.ToLower(u.Hostname())
-	w := &Server{settings: s, main: srv}
+	w := &Server{settings: s, main: srv, host: host}
 	switch s.Mode {
 	case ModeOff:
 		if s.RedirectListen != "" {
@@ -289,10 +292,41 @@ func (w *Server) startACME() {
 	w.magic = magic
 	tlsConfig := magic.TLSConfig()
 	tlsConfig.MinVersion = tls.VersionTLS12
+	w.mu.Lock()
 	w.main.TLSConfig = tlsConfig
+	w.mu.Unlock()
 	if w.redirect != nil {
 		w.redirect.Handler = issuer.HTTPChallengeHandler(w.redirect.Handler)
 	}
+}
+
+// ServiceTLSConfig returns a server TLS configuration for another TCP
+// service of this host (the TN5250 TLS listener): the web certificate,
+// static or from ACME, chosen for the origin host when a client sends no
+// server name, and no ALPN protocols. It is nil when TLS is off.
+func (w *Server) ServiceTLSConfig() *tls.Config {
+	if w.settings.Mode == ModeOff {
+		return nil
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		w.mu.Lock()
+		cfg := w.main.TLSConfig
+		w.mu.Unlock()
+		if cfg == nil {
+			return nil, errors.New("TLS certificate not ready")
+		}
+		if cfg.GetCertificate == nil {
+			if len(cfg.Certificates) == 0 {
+				return nil, errors.New("no TLS certificate")
+			}
+			return &cfg.Certificates[0], nil
+		}
+		h := *hello
+		if h.ServerName == "" {
+			h.ServerName = w.host
+		}
+		return cfg.GetCertificate(&h)
+	}}
 }
 
 // Mode returns the serving mode.

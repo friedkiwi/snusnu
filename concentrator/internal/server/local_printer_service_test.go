@@ -270,7 +270,7 @@ func TestPrinterServiceAdvertisesControllerLUs(t *testing.T) {
 			names = append(names, unit.Lu.Netid+"."+unit.Lu.Name)
 		}
 	}
-	if strings.Join(names, ",") != "SNUSNU.PING,SNUSNU.PRINTER,SNUSNU.SVC" {
+	if strings.Join(names, ",") != "SNUSNU.PING,SNUSNU.PRINTER,SNUSNU.SVC,SNUSNU.TN5250" {
 		t.Fatalf("service LUs: %v", names)
 	}
 }

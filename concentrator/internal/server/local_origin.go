@@ -81,7 +81,10 @@ type localServiceRegistry struct {
 	pending   map[uint64]uint64 // request ID -> service route ID
 	// expect holds, for a service's session opens, the authenticated peer
 	// whose LU route alone the open may target.
-	expect  map[uint64]LocalPeer
+	expect map[uint64]LocalPeer
+	// actor holds, for a service's open on a user's behalf, that user's ID:
+	// the hub applies the user's blocks to the open and its circuit.
+	actor   map[uint64]string
 	serial  sync.Mutex // serializes non-concurrent services
 	queueMu sync.Mutex
 	queues  map[string]*localQueue
@@ -260,7 +263,30 @@ func (s *localServiceRegistry) openSession(serviceRouteID uint64, target *wire.R
 	return s.openWith(serviceRouteID, target, wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1, receiveAllowance, &peer)
 }
 
+// openAs opens a CIRCUIT_PROFILE_SESSION_V1 circuit from a service LU
+// toward any router LU route on behalf of the user actorID: the hub checks
+// the open, and keeps checking the circuit, against that user's blocks as
+// if the user's own router had opened it, and counts it against the
+// user's service circuits to that router.
+func (s *localServiceRegistry) openAs(serviceRouteID uint64, target *wire.RouteReference, actorID string, receiveAllowance uint64) (uint64, error) {
+	if actorID == "" || actorID == serviceOwnerID {
+		return 0, errors.New("service open without a user")
+	}
+	return s.open(serviceRouteID, target, wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1, receiveAllowance, nil, actorID)
+}
+
+// actorFor returns the user a pending service open acts for, or "".
+func (s *localServiceRegistry) actorFor(requestID uint64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.actor[requestID]
+}
+
 func (s *localServiceRegistry) openWith(serviceRouteID uint64, target *wire.RouteReference, profile wire.CircuitProfile, receiveAllowance uint64, expect *LocalPeer) (uint64, error) {
+	return s.open(serviceRouteID, target, profile, receiveAllowance, expect, "")
+}
+
+func (s *localServiceRegistry) open(serviceRouteID uint64, target *wire.RouteReference, profile wire.CircuitProfile, receiveAllowance uint64, expect *LocalPeer, actorID string) (uint64, error) {
 	if s == nil || s.hub == nil || s.hub.local == nil || target == nil || serviceRouteID < 2 ||
 		receiveAllowance == 0 || receiveAllowance > maxCircuitWindow {
 		return 0, errors.New("invalid local service open")
@@ -285,6 +311,9 @@ func (s *localServiceRegistry) openWith(serviceRouteID uint64, target *wire.Rout
 	if expect != nil {
 		s.expect[requestID] = *expect
 	}
+	if actorID != "" {
+		s.actor[requestID] = actorID
+	}
 	s.mu.Unlock()
 	source := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: uuidBytes(s.hub.local.epoch), RouteId: serviceRouteID, RouteGeneration: 1}
 	err := s.hub.open(s.hub.local, &wire.OpenRequest{RequestId: requestID, SourceRoute: source, Target: target, Profile: profile, ReceiveAllowanceBytes: receiveAllowance})
@@ -292,6 +321,7 @@ func (s *localServiceRegistry) openWith(serviceRouteID uint64, target *wire.Rout
 		s.mu.Lock()
 		delete(s.pending, requestID)
 		delete(s.expect, requestID)
+		delete(s.actor, requestID)
 		s.mu.Unlock()
 		return 0, err
 	}
@@ -382,6 +412,7 @@ func (s *localServiceRegistry) handle(envelope *wire.WsEnvelope, peer LocalPeer)
 		routeID, ok := s.pending[result.RequestId]
 		delete(s.pending, result.RequestId)
 		delete(s.expect, result.RequestId)
+		delete(s.actor, result.RequestId)
 		s.mu.Unlock()
 		if !ok {
 			return
@@ -463,7 +494,7 @@ func (h *routerHub) registerLocalServices(ctx context.Context, services ...local
 	if h.local != nil || ctx == nil || len(services) == 0 || len(services) > 255 {
 		return errors.New("local services already registered or absent")
 	}
-	registry := &localServiceRegistry{hub: h, ctx: ctx, byRoute: make(map[uint64]localService), byCircuit: make(map[string]uint64), pending: make(map[uint64]uint64), expect: make(map[uint64]LocalPeer), queues: make(map[string]*localQueue)}
+	registry := &localServiceRegistry{hub: h, ctx: ctx, byRoute: make(map[uint64]localService), byCircuit: make(map[string]uint64), pending: make(map[uint64]uint64), expect: make(map[uint64]LocalPeer), actor: make(map[uint64]string), queues: make(map[string]*localQueue)}
 	epoch := uuid.NewString()
 	name := func(value string) *wire.SnaName { return &wire.SnaName{Netid: "SNUSNU", Name: value} }
 	routes := []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("SVC")}}}

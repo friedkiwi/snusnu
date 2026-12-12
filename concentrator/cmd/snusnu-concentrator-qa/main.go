@@ -32,6 +32,7 @@ func main() {
 	printerProbe := flag.Bool("printer-probe", false, "advertise a QA-only SNUSNU.PRINTER wire trace endpoint")
 	printerProbeDial := flag.String("printer-probe-dial", "", "make one outbound printer probe session attempt to NETID.LU")
 	snaDebug := flag.Bool("sna-debug", false, "log SNA circuit state and protocol data to stderr")
+	tn5250Listen := flag.String("tn5250-listen", "", "plain TN5250 gateway listen address (for example :5250)")
 	flag.Parse()
 	if !store.ValidNetID(*aliceNetID) {
 		log.Fatal("invalid Alice QA NETID")
@@ -88,6 +89,11 @@ func main() {
 		}
 		app.DialLocalSNAPrinterProbe(ctx, parts[0], parts[1])
 	}
+	if *tn5250Listen != "" && !*printerProbe {
+		if err := app.StartTN5250(ctx, server.GatewayConfig{Listen: *tn5250Listen}); err != nil {
+			log.Fatal(err)
+		}
+	}
 	app.StartInstanceHeartbeat(ctx, instanceID)
 	log.Printf("QA database: %s", path)
 	log.Printf("QA accounts and router tokens: see concentrator/QA.md")
@@ -107,6 +113,7 @@ func main() {
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	app.ShutdownTN5250(shutdown)
 	if err := srv.Shutdown(shutdown); err != nil {
 		log.Fatal(err)
 	}

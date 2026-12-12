@@ -130,6 +130,13 @@ func run() (runErr error) {
 	if err := app.StartLocalSNA(ctx); err != nil {
 		return err
 	}
+	tn5250Idle, err := server.ParseGatewayIdle(os.Getenv("SNUSNU_TN5250_IDLE_MINUTES"))
+	if err != nil {
+		return err
+	}
+	if err := app.StartTN5250(ctx, server.GatewayConfig{Listen: os.Getenv("SNUSNU_TN5250_LISTEN"), ListenTLS: os.Getenv("SNUSNU_TN5250S_LISTEN"), TLS: web.ServiceTLSConfig(), Idle: tn5250Idle}); err != nil {
+		return err
+	}
 	app.StartMaintenance(ctx)
 	app.StartInstanceHeartbeat(ctx, instanceID)
 	srv.Handler = app.Handler()
@@ -150,6 +157,9 @@ func run() (runErr error) {
 		log.Printf("fatal concentrator condition: %v", err)
 	}
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	gatewayCtx, gatewayCancel := context.WithTimeout(drainCtx, 5*time.Second)
+	app.ShutdownTN5250(gatewayCtx)
+	gatewayCancel()
 	if clean := app.BeginDrain(drainCtx); !clean {
 		log.Printf("router drain deadline exceeded; forcing process shutdown")
 	}

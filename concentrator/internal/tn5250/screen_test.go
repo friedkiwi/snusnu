@@ -1,0 +1,109 @@
+package tn5250
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func signOnScreen() *Screen {
+	s := &Screen{Rows: 24, Cols: 80}
+	s.AddTitle(1, "Sign On")
+	s.AddText(6, 10, "User", 0)
+	s.AddField(Field{Name: "user", Row: 6, Col: 30, Len: 10, Monocase: true})
+	s.AddText(7, 10, "Password", 0)
+	s.AddField(Field{Name: "password", Row: 7, Col: 30, Len: 10, NonDisplay: true})
+	s.Message = "hello"
+	return s
+}
+
+func TestScreenGolden(t *testing.T) {
+	got, err := signOnScreen().Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := mustHex(t, strings.Join([]string{
+		"0440", "04110018", "010700000018000000",
+		"110124" + "22" + "e289879540d695" + "20", // "Sign On" at 1,37
+		"110609" + "20" + "e4a28599" + "20",       // "User" at 6,10
+		"110709" + "20" + "d781a2a2a6969984" + "20",
+		"11061d" + "1d" + "4020" + "24" + "000a" + "110628" + "20",
+		"11071d" + "1d" + "4000" + "27" + "000a" + "110728" + "20",
+		"111801" + "22" + "8885939396" + "20", // message on row 24
+		"13061e",
+		"04520000",
+	}, ""))
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got  %x\nwant %x", got, want)
+	}
+}
+
+func TestScreenWide(t *testing.T) {
+	s := &Screen{Rows: 27, Cols: 132}
+	s.AddText(1, 1, "x", AttrHigh)
+	got, err := s.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(got, mustHex(t, "042000041100180107000000"+"1b")) {
+		t.Fatalf("got %x", got)
+	}
+	// Column 1 text has no leading attribute; cursor defaults to 1,1.
+	if !bytes.Contains(got, mustHex(t, "110101a720"+"130101")) {
+		t.Fatalf("got %x", got)
+	}
+}
+
+func TestScreenChecks(t *testing.T) {
+	for name, s := range map[string]*Screen{
+		"size":       {Rows: 25, Cols: 80},
+		"text row":   {Rows: 24, Cols: 80, Text: []Text{{Row: 25, Col: 1, Text: "x"}}},
+		"field col1": {Rows: 24, Cols: 80, Fields: []Field{{Row: 1, Col: 1, Len: 5}}},
+		"field long": {Rows: 24, Cols: 80, Fields: []Field{{Row: 1, Col: 70, Len: 11}}},
+		"overlap":    {Rows: 24, Cols: 80, Fields: []Field{{Row: 1, Col: 10, Len: 5}, {Row: 1, Col: 14, Len: 5}}},
+		"cursor":     {Rows: 24, Cols: 80, CursorRow: 30, CursorCol: 1},
+	} {
+		if _, err := s.Bytes(); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	ok := &Screen{Rows: 24, Cols: 80, Fields: []Field{{Row: 1, Col: 10, Len: 5}, {Row: 1, Col: 16, Len: 5}}}
+	if _, err := ok.Bytes(); err != nil {
+		t.Errorf("adjacent fields: %v", err)
+	}
+}
+
+func TestTextTruncatedAndSanitized(t *testing.T) {
+	s := &Screen{Rows: 24, Cols: 80}
+	s.AddText(2, 78, "abcdef", 0)
+	s.AddText(3, 2, "a!é[", 0)
+	got, _ := s.Bytes()
+	if !bytes.Contains(got, mustHex(t, "11024d20818283"+"11")) { // cut at column 80, no end attribute
+		t.Fatalf("got %x", got)
+	}
+	if !bytes.Contains(got, mustHex(t, "1103012081"+"6f6f6f"+"20")) {
+		t.Fatalf("got %x", got)
+	}
+}
+
+func TestErrorCodeData(t *testing.T) {
+	got := ErrorCodeData("Bad", 80)
+	if want := mustHex(t, "042122c2818420"); !bytes.Equal(got, want) {
+		t.Fatalf("got %x", got)
+	}
+	if got := ErrorCodeData(strings.Repeat("x", 200), 80); len(got) != 3+78+1 {
+		t.Fatalf("len %d", len(got))
+	}
+}
+
+func TestEBCDIC(t *testing.T) {
+	if got := EncodeString("Az09 .\x01€"); !bytes.Equal(got, mustHex(t, "c1a9f0f9404b6f6f")) {
+		t.Fatalf("got %x", got)
+	}
+	if got := DecodeString(mustHex(t, "d7e3e4e2c5d900404b")); got != "PTUSER  ." {
+		t.Fatalf("got %q", got)
+	}
+	if got := Sanitize("Host #1: ok?"); got != "Host ?1: ok?" {
+		t.Fatalf("got %q", got)
+	}
+}

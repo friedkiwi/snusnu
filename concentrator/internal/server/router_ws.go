@@ -655,7 +655,7 @@ func (h *routerHub) outboundAllowed(recipient *routerSession, msg outboundMessag
 	if msg.circuit != "" {
 		circuit := msg.circuitRef
 		return circuit != nil && !circuit.discardQueued.Load() &&
-			h.allowed(circuit.source, circuit.target) && h.routeValid(circuit)
+			h.circuitAllowed(circuit) && h.routeValid(circuit)
 	}
 	return true
 }
@@ -826,11 +826,14 @@ func (h *routerHub) reconcileOwnerPair(ownerA, ownerB string) {
 	h.circuits.Range(func(key, value any) bool {
 		id, circuit := key.(string), value.(*wsCircuit)
 		a, b := circuit.source.router.OwnerID, circuit.target.router.OwnerID
+		if circuit.actor != "" {
+			a = circuit.actor
+		}
 		if !(a == ownerA && b == ownerB || a == ownerB && b == ownerA) {
 			return true
 		}
 		circuit.mu.Lock()
-		if !h.routeValid(circuit) || !h.allowed(circuit.source, circuit.target) {
+		if !h.routeValid(circuit) || !h.circuitAllowed(circuit) {
 			h.resetCircuitValue(id, circuit, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
 		}
 		circuit.mu.Unlock()
@@ -844,11 +847,11 @@ func (h *routerHub) invalidateCircuitsLocked(router *routerSession, otherOwner s
 		if router != nil && circuit.source != router && circuit.target != router {
 			return true
 		}
-		if otherOwner != "" && !(circuit.source.router.OwnerID == otherOwner || circuit.target.router.OwnerID == otherOwner) {
+		if otherOwner != "" && !(circuit.source.router.OwnerID == otherOwner || circuit.target.router.OwnerID == otherOwner || circuit.actor == otherOwner) {
 			return true
 		}
 		circuit.mu.Lock()
-		if !h.routeValid(circuit) || !h.allowed(circuit.source, circuit.target) {
+		if !h.routeValid(circuit) || !h.circuitAllowed(circuit) {
 			h.resetCircuitValue(id, circuit, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
 		}
 		circuit.mu.Unlock()
@@ -911,7 +914,7 @@ func (h *routerHub) refreshLocked() {
 	h.circuits.Range(func(key, value any) bool {
 		id, circuit := key.(string), value.(*wsCircuit)
 		circuit.mu.Lock()
-		if !h.routeValid(circuit) || !h.allowed(circuit.source, circuit.target) {
+		if !h.routeValid(circuit) || !h.circuitAllowed(circuit) {
 			h.resetCircuitValue(id, circuit, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
 		}
 		circuit.mu.Unlock()

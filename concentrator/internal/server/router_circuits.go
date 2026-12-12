@@ -37,6 +37,10 @@ type wsCircuit struct {
 	// pairs and pairKey hold this circuit's (source owner, target) slot.
 	pairs   *pairCounter
 	pairKey string
+	// actor is the user a local service opened the circuit for (the TN5250
+	// gateway's signed-on user); that user's blocks apply to the circuit as
+	// if it came from their own router. Set at open, then read-only.
+	actor string
 	// Token buckets for DLC type 1 and link-ready events per direction.
 	controlTokens [2]float64
 	controlAt     [2]time.Time
@@ -299,6 +303,16 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 		pairLimit = limits.ServiceCircuitsPerOwner
 		pairKey = target.router.OwnerID + "\x00" + source.router.ID
 	}
+	actor := ""
+	if source.local && h.localServices != nil {
+		actor = h.localServices.actorFor(req.RequestId)
+	}
+	if actor != "" && target != nil {
+		// A service open on a user's behalf counts against that user's
+		// service circuits to the target router.
+		pairLimit = limits.ServiceCircuitsPerOwner
+		pairKey = "user\x00" + actor + "\x00" + target.router.ID
+	}
 	reason := wire.OpenFailure_OPEN_FAILURE_ROUTE_GONE
 	if target != nil && target != source {
 		if target.local && req.SourceRoute == nil {
@@ -307,7 +321,7 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
 		} else if source.local && (target.local || h.localServices == nil || !h.localServices.targetAllowed(req.RequestId, target, h.routeForRef(target, ref))) {
 			reason = wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
-		} else if !h.allowed(source, target) {
+		} else if !h.allowed(source, target) || !h.actorAllowed(actor, target) {
 			reason = wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
 		} else if req.SourceRoute != nil && (target.subprotocol != "snusnu.v2" || !sourceLUValid(target, h.routeForRef(target, ref))) {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
@@ -316,7 +330,7 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			h.pairs.count(pairKey) >= pairLimit {
 			reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 		} else {
-			candidate := &wsCircuit{source: source, target: target, targetRef: proto.Clone(ref).(*wire.RouteReference), profile: req.Profile, openedAt: time.Now(), lastActivityAt: time.Now()}
+			candidate := &wsCircuit{source: source, target: target, targetRef: proto.Clone(ref).(*wire.RouteReference), profile: req.Profile, openedAt: time.Now(), lastActivityAt: time.Now(), actor: actor}
 			if req.SourceRoute != nil {
 				candidate.sourceRef = proto.Clone(req.SourceRoute).(*wire.RouteReference)
 				candidate.sourcePeer = routePeer(source, h.routeForRef(source, req.SourceRoute))
@@ -410,7 +424,7 @@ func (h *routerHub) decision(target *routerSession, decision *wire.OpenDecision)
 		return nil
 	}
 	// Route or policy changed while the open was pending: a benign race.
-	if !h.routeValid(c) || !h.allowed(c.source, target) || c.source.local && (h.localServices == nil || !h.localServices.bindCircuit(c.requestID, id)) {
+	if !h.routeValid(c) || !h.circuitAllowed(c) || c.source.local && (h.localServices == nil || !h.localServices.bindCircuit(c.requestID, id)) {
 		h.failPendingLocked(id, c, wire.OpenFailure_OPEN_FAILURE_ROUTE_GONE, true, wire.ResetReason_RESET_REASON_ROUTE_GONE, "route gone while opening", "system", "")
 		return nil
 	}
@@ -506,7 +520,7 @@ func (h *routerHub) event(sender *routerSession, event *wire.CircuitEvent) error
 	}
 	defer c.mu.Unlock()
 	h.debugCircuitEvent(id, side, event)
-	if !h.routeValid(c) || !h.allowed(c.source, c.target) {
+	if !h.routeValid(c) || !h.circuitAllowed(c) {
 		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
 		return nil
 	}
@@ -602,7 +616,7 @@ func (h *routerHub) credit(sender *routerSession, credit *wire.CircuitCredit) er
 		return err
 	}
 	defer c.mu.Unlock()
-	if !h.routeValid(c) || !h.allowed(c.source, c.target) {
+	if !h.routeValid(c) || !h.circuitAllowed(c) {
 		h.resetCircuitValue(id, c, wire.ResetReason_RESET_REASON_ROUTE_GONE, "system", "")
 		return nil
 	}

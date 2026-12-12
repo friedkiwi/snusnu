@@ -1,0 +1,925 @@
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/friedkiwi/snusnu/concentrator/internal/store"
+	"github.com/friedkiwi/snusnu/concentrator/internal/tn5250"
+	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
+	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/services/passthrough"
+)
+
+// The TN5250 gateway: a 5250 client connects over Telnet (RFC 1205,
+// RFC 4777) and signs on with a snusnu username and Telnet password, picks
+// an IBM i from the directory, and the gateway starts 5250 display station
+// pass-through to it as LU SNUSNU.TN5250, relaying 5250 records both ways
+// (sna/services/passthrough). Each pass-through is opened on behalf of the
+// signed-on user, so that user's blocks apply to it as to their own router
+// (localServiceRegistry.openAs). The gateway never signs on to the target
+// for the user: the target shows its own sign-on display.
+const (
+	gatewayServiceLU = "TN5250"
+	gatewayLocalLU   = "SNUSNU." + gatewayServiceLU
+)
+
+// Limits and timeouts. They bound what one client, address or user can
+// hold, not the traffic of a working session.
+const (
+	maxGatewayConns        = 256
+	maxGatewayConnsPerIP   = 8
+	maxGatewayPassPerUser  = 4
+	gatewaySignOnAttempts  = 3
+	gatewaySignOnIdle      = 3 * time.Minute
+	gatewayMenuIdle        = 15 * time.Minute
+	defaultGatewayIdle     = 2 * time.Hour
+	gatewayTLSHandshake    = 15 * time.Second
+	gatewayCNOSValid       = 30 * time.Minute
+	gatewayEventQueue      = 1024
+	gatewayHostsPerPage    = 12
+	gatewayPassDrain       = 5 * time.Second
+	gatewayAcceptBackoff   = 100 * time.Millisecond
+	gatewayInputQueue      = 64
+	gatewayMaxHostNameSize = 17
+)
+
+// GatewayConfig configures the TN5250 listeners.
+type GatewayConfig struct {
+	// Listen is the plain Telnet address (5250 traffic unencrypted), and
+	// ListenTLS the address that speaks TLS from the first byte; empty
+	// disables a listener.
+	Listen, ListenTLS string
+	TLS               *tls.Config
+	// Idle ends a pass-through without client input for this long.
+	Idle time.Duration
+}
+
+type tn5250Gateway struct {
+	a        *App
+	h        *routerHub
+	idle     time.Duration
+	mu       sync.Mutex
+	conns    map[*gatewayConn]struct{}
+	perIP    map[netip.Addr]int
+	passes   map[*gatewayPass]struct{}
+	partners map[string]*gatewayPartner
+	circuits map[string]*gatewayOwner
+	opens    map[uint64]*gatewayOwner
+	cnos     map[string]time.Time
+	lns      []net.Listener
+	wg       sync.WaitGroup
+	draining atomic.Bool
+	nextDev  atomic.Uint32
+}
+
+func newTN5250Gateway(a *App) *tn5250Gateway {
+	return &tn5250Gateway{a: a, h: a.hub, idle: defaultGatewayIdle, conns: make(map[*gatewayConn]struct{}), perIP: make(map[netip.Addr]int),
+		passes: make(map[*gatewayPass]struct{}), partners: make(map[string]*gatewayPartner),
+		circuits: make(map[string]*gatewayOwner), opens: make(map[uint64]*gatewayOwner), cnos: make(map[string]time.Time)}
+}
+
+// gatewayOwner is one LU 6.2 machine and its circuits; mu serializes it.
+// The gateway's mu may be taken while holding it, never the reverse.
+type gatewayOwner struct {
+	mu    sync.Mutex
+	k     *circuitCarrier
+	after func() // runs under mu after every carrier call
+}
+
+func (g *tn5250Gateway) newOwner(m sessionMachine, label string) *gatewayOwner {
+	o := &gatewayOwner{after: func() {}}
+	k := newCircuitCarrier(g.h, m, label)
+	k.track = func(c *carrierCircuit) {
+		g.mu.Lock()
+		if c.id != "" {
+			g.circuits[c.id] = o
+		} else if c.requestID != 0 {
+			g.opens[c.requestID] = o
+		}
+		g.mu.Unlock()
+	}
+	k.untrack = func(c *carrierCircuit) {
+		g.mu.Lock()
+		if c.id != "" && g.circuits[c.id] == o {
+			delete(g.circuits, c.id)
+		}
+		if c.requestID != 0 && g.opens[c.requestID] == o {
+			delete(g.opens, c.requestID)
+		}
+		g.mu.Unlock()
+	}
+	k.fail = func(why string) { log.Printf("%s: ended: %s", label, why) }
+	o.k = k
+	return o
+}
+
+// acceptSource admits the target's own sessions to SNUSNU.TN5250 (see
+// passthrough.Partner).
+func (g *tn5250Gateway) acceptSource(route *wire.RouteExport, profile wire.CircuitProfile) bool {
+	return profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 && sourceLUSupports62(route)
+}
+
+// handle receives the hub's messages for SNUSNU.TN5250 circuits.
+func (g *tn5250Gateway) handle(envelope *wire.WsEnvelope, peer LocalPeer) {
+	if result := envelope.GetOpenResult(); result != nil {
+		g.mu.Lock()
+		o := g.opens[result.RequestId]
+		delete(g.opens, result.RequestId)
+		g.mu.Unlock()
+		if o == nil {
+			if id, ok := uuidString(result.CircuitId); ok && result.Accepted {
+				g.h.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
+			}
+			return
+		}
+		o.mu.Lock()
+		o.k.openResult(result)
+		o.after()
+		o.mu.Unlock()
+		return
+	}
+	if open := envelope.GetIncomingOpen(); open != nil {
+		g.partnerOpen(open, peer)
+		return
+	}
+	var idBytes []byte
+	switch body := envelope.Body.(type) {
+	case *wire.WsEnvelope_OpenReady:
+		return
+	case *wire.WsEnvelope_CircuitEvent:
+		idBytes = body.CircuitEvent.CircuitId
+	case *wire.WsEnvelope_CircuitCredit:
+		idBytes = body.CircuitCredit.CircuitId
+	case *wire.WsEnvelope_CircuitClose:
+		idBytes = body.CircuitClose.CircuitId
+	case *wire.WsEnvelope_CircuitReset:
+		idBytes = body.CircuitReset.CircuitId
+	default:
+		return
+	}
+	id, ok := uuidString(idBytes)
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	o := g.circuits[id]
+	g.mu.Unlock()
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	if c := o.k.circuit(id); c != nil {
+		o.k.envelope(c, envelope)
+		o.after()
+	}
+	o.mu.Unlock()
+}
+
+// gatewayPartner answers one target's own sessions to the gateway LU.
+type gatewayPartner struct {
+	*gatewayOwner
+	key     string
+	partner *passthrough.Partner
+}
+
+// partnerOpen accepts a session the target binds to SNUSNU.TN5250, only
+// while a pass-through to that LU is running.
+func (g *tn5250Gateway) partnerOpen(open *wire.IncomingOpen, peer LocalPeer) {
+	id, ok := uuidString(open.CircuitId)
+	reject := func(reason wire.OpenFailure) {
+		_ = g.h.decision(g.h.local, &wire.OpenDecision{CircuitId: open.CircuitId, Reason: reason})
+	}
+	if !ok || !peer.SNAPeer().Valid() || peer.RouterID == "" {
+		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
+		return
+	}
+	host := peer.NetID + "." + peer.LU
+	key := peer.RouterID + "/" + host
+	g.mu.Lock()
+	active := false
+	for p := range g.passes {
+		if p.host.RouterID == peer.RouterID && p.host.Name == host {
+			active = true
+		}
+	}
+	gp := g.partners[key]
+	if active && gp == nil && len(g.partners) < maxGatewayConns {
+		label := "tn5250 partner " + host
+		pt := passthrough.NewPartner(gatewayLocalLU, func(format string, args ...any) { log.Printf(label+": "+format, args...) })
+		gp = &gatewayPartner{gatewayOwner: g.newOwner(pt, label), key: key, partner: pt}
+		g.partners[key] = gp
+	}
+	g.mu.Unlock()
+	if gp == nil {
+		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
+		return
+	}
+	gp.mu.Lock()
+	gp.k.acceptPartner(open, id)
+	gp.mu.Unlock()
+}
+
+// gatewayHost is one IBM i LU a user may pass through to.
+type gatewayHost struct {
+	Name       string // NETID.LU
+	RouterID   string
+	RouterName string
+	OwnerID    string
+	Ref        *wire.RouteReference
+}
+
+// hosts lists the LU 6.2 routes userID may reach: every live router LU
+// route outside that user's blocks, sorted by name.
+func (g *tn5250Gateway) hosts(userID string) []gatewayHost {
+	var out []gatewayHost
+	for _, s := range g.h.sessions() {
+		if s.local || s.closed.Load() || !g.h.current(s) || !g.h.actorAllowed(userID, s) {
+			continue
+		}
+		s.mu.Lock()
+		if s.snapshot != nil {
+			for _, route := range s.snapshot.Routes {
+				unit := route.GetLogicalUnit()
+				if unit.GetLu() == nil || unit.GetHostingCp() == nil || !sourceLUValid(s, route) || !sourceLUSupports62(route) {
+					continue
+				}
+				out = append(out, gatewayHost{Name: unit.Lu.Netid + "." + unit.Lu.Name, RouterID: s.router.ID, RouterName: s.router.DisplayName, OwnerID: s.router.OwnerID,
+					Ref: &wire.RouteReference{RouterId: uuidBytes(s.router.ID), Epoch: uuidBytes(s.epoch), RouteId: route.Id, RouteGeneration: route.Generation}})
+			}
+		}
+		s.mu.Unlock()
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].RouterName < out[j].RouterName
+	})
+	return out
+}
+
+// Start opens the listeners and runs the gateway until ctx ends.
+func (g *tn5250Gateway) Start(ctx context.Context, cfg GatewayConfig) error {
+	if cfg.Idle > 0 {
+		g.idle = cfg.Idle
+	}
+	type listener struct {
+		addr   string
+		secure bool
+	}
+	var want []listener
+	if cfg.Listen != "" {
+		want = append(want, listener{cfg.Listen, false})
+	}
+	if cfg.ListenTLS != "" {
+		if cfg.TLS == nil {
+			return errors.New("SNUSNU_TN5250S_LISTEN needs TLS (SNUSNU_ACME_ENABLE or SNUSNU_TLS_CERT_FILE)")
+		}
+		want = append(want, listener{cfg.ListenTLS, true})
+	}
+	for _, l := range want {
+		ln, err := net.Listen("tcp", l.addr)
+		if err != nil {
+			g.closeListeners()
+			return fmt.Errorf("TN5250 listen %s: %w", l.addr, err)
+		}
+		g.lns = append(g.lns, ln)
+		secure := l.secure
+		g.wg.Add(1)
+		go g.serve(ctx, ln, secure, cfg.TLS)
+		log.Printf("TN5250 gateway listening on %s (%s)", ln.Addr(), map[bool]string{false: "plain Telnet", true: "TLS"}[secure])
+	}
+	if len(want) != 0 {
+		g.wg.Add(1)
+		go g.run(ctx)
+	}
+	return nil
+}
+
+func (g *tn5250Gateway) closeListeners() {
+	for _, ln := range g.lns {
+		ln.Close()
+	}
+}
+
+// Shutdown stops accepting, ends every pass-through (the targets end
+// their jobs) and waits for the connections, at most until ctx ends.
+func (g *tn5250Gateway) Shutdown(ctx context.Context) {
+	g.draining.Store(true)
+	g.closeListeners()
+	g.mu.Lock()
+	conns := make([]*gatewayConn, 0, len(g.conns))
+	for c := range g.conns {
+		conns = append(conns, c)
+	}
+	g.mu.Unlock()
+	for _, c := range conns {
+		c.cancel()
+	}
+	done := make(chan struct{})
+	go func() { g.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (g *tn5250Gateway) serve(ctx context.Context, ln net.Listener, secure bool, cfg *tls.Config) {
+	defer g.wg.Done()
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			if g.draining.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(gatewayAcceptBackoff)
+			continue
+		}
+		ip := clientAddr(nc)
+		if !g.admit(ip) {
+			nc.Close()
+			continue
+		}
+		g.wg.Add(1)
+		go func() {
+			defer g.wg.Done()
+			defer g.release(ip)
+			if secure {
+				tc := tls.Server(nc, cfg)
+				hctx, cancel := context.WithTimeout(ctx, gatewayTLSHandshake)
+				err := tc.HandshakeContext(hctx)
+				cancel()
+				if err != nil {
+					nc.Close()
+					return
+				}
+				nc = tc
+			}
+			g.connection(ctx, nc, ip, secure)
+		}()
+	}
+}
+
+func clientAddr(nc net.Conn) netip.Addr {
+	if ap, err := netip.ParseAddrPort(nc.RemoteAddr().String()); err == nil {
+		return ap.Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
+func (g *tn5250Gateway) admit(ip netip.Addr) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	total := 0
+	for _, n := range g.perIP {
+		total += n
+	}
+	if g.draining.Load() || total >= maxGatewayConns || g.perIP[ip] >= maxGatewayConnsPerIP {
+		return false
+	}
+	g.perIP[ip]++
+	return true
+}
+
+func (g *tn5250Gateway) release(ip netip.Addr) {
+	g.mu.Lock()
+	if g.perIP[ip]--; g.perIP[ip] <= 0 {
+		delete(g.perIP, ip)
+	}
+	g.mu.Unlock()
+}
+
+// run ticks the pass-throughs' and partners' timers and forgets those
+// whose sessions have all ended.
+func (g *tn5250Gateway) run(ctx context.Context) {
+	defer g.wg.Done()
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if g.draining.Load() {
+				g.tick()
+				return
+			}
+			return
+		case <-t.C:
+			g.tick()
+		}
+	}
+}
+
+func (g *tn5250Gateway) tick() {
+	g.mu.Lock()
+	passes := make([]*gatewayPass, 0, len(g.passes))
+	for p := range g.passes {
+		passes = append(passes, p)
+	}
+	partners := make([]*gatewayPartner, 0, len(g.partners))
+	for _, p := range g.partners {
+		partners = append(partners, p)
+	}
+	g.mu.Unlock()
+	for _, p := range passes {
+		p.mu.Lock()
+		p.k.tick()
+		p.after()
+		done := p.k.ended || p.src.Done() && p.k.idle()
+		if done && !p.k.idle() {
+			p.k.closeAll()
+		}
+		p.mu.Unlock()
+		if done {
+			g.mu.Lock()
+			delete(g.passes, p)
+			g.mu.Unlock()
+		}
+	}
+	for _, p := range partners {
+		p.mu.Lock()
+		p.k.tick()
+		idle := p.k.idle() && p.partner.Sessions() == 0 || p.k.ended
+		p.mu.Unlock()
+		if idle {
+			g.mu.Lock()
+			if g.partners[p.key] == p {
+				delete(g.partners, p.key)
+			}
+			g.mu.Unlock()
+		}
+	}
+}
+
+// gatewayConn is one TN5250 client.
+type gatewayConn struct {
+	g       *tn5250Gateway
+	tc      *tn5250.Conn
+	ip      netip.Addr
+	secure  bool
+	user    store.User
+	cancel  context.CancelFunc
+	input   chan tn5250.Record
+	readErr error
+}
+
+func (g *tn5250Gateway) connection(parent context.Context, nc net.Conn, ip netip.Addr, secure bool) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	defer nc.Close()
+	tc, err := tn5250.Accept(ctx, nc, tn5250.Options{})
+	if err != nil {
+		return
+	}
+	c := &gatewayConn{g: g, tc: tc, ip: ip, secure: secure, cancel: cancel, input: make(chan tn5250.Record, gatewayInputQueue)}
+	g.mu.Lock()
+	g.conns[c] = struct{}{}
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.conns, c)
+		g.mu.Unlock()
+	}()
+	go c.read(ctx)
+	if !c.signOn(ctx) {
+		return
+	}
+	c.menu(ctx)
+	if c.user.ID != "" {
+		log.Printf("tn5250: user %s from %s disconnected", c.user.ID, ip)
+	}
+}
+
+// read is the connection's only reader.
+func (c *gatewayConn) read(ctx context.Context) {
+	defer close(c.input)
+	for {
+		r, err := c.tc.ReadRecord(ctx)
+		if errors.Is(err, tn5250.ErrBadRecord) {
+			continue
+		}
+		if err != nil {
+			c.readErr = err
+			c.cancel()
+			return
+		}
+		select {
+		case c.input <- r:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// next waits for client input until idle passes; ok is false when the
+// client is gone or idle.
+func (c *gatewayConn) next(ctx context.Context, idle time.Duration) (tn5250.Input, bool) {
+	t := time.NewTimer(idle)
+	defer t.Stop()
+	for {
+		select {
+		case r, ok := <-c.input:
+			if !ok {
+				return tn5250.Input{}, false
+			}
+			in, err := tn5250.ParseInput(r)
+			if err != nil {
+				continue
+			}
+			return in, true
+		case <-t.C:
+			return tn5250.Input{}, false
+		case <-ctx.Done():
+			return tn5250.Input{}, false
+		}
+	}
+}
+
+func (c *gatewayConn) originHost() string {
+	host := c.g.a.Config.Origin
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	return strings.TrimRight(host, "/")
+}
+
+// signOn shows the gateway's sign-on display until the user signs on.
+func (c *gatewayConn) signOn(ctx context.Context) bool {
+	term := c.tc.Terminal()
+	user := strings.ToLower(term.EnvUser)
+	message := ""
+	for attempt := 0; attempt < gatewaySignOnAttempts; {
+		s := tn5250.NewScreen(term)
+		s.AddTitle(1, "SNUSNU TN5250 Gateway")
+		s.AddText(3, 2, "Sign on with your snusnu username and Telnet password.", tn5250.AttrNormal)
+		s.AddText(6, 7, "User  . . . . . . . . . .", tn5250.AttrNormal)
+		s.AddField(tn5250.Field{Name: "user", Row: 6, Col: 35, Len: 32, Value: user, Highlight: true})
+		s.AddText(7, 7, "Telnet password . . . . .", tn5250.AttrNormal)
+		s.AddField(tn5250.Field{Name: "password", Row: 7, Col: 35, Len: 20, NonDisplay: true})
+		s.AddText(10, 2, "Set your Telnet password on the Account security page:", tn5250.AttrNormal)
+		s.AddText(11, 4, c.originHost()+"/settings", tn5250.AttrTurquoise)
+		if !c.secure {
+			s.AddText(s.Rows-4, 2, "This connection is not encrypted. Your password and screens can be read", tn5250.AttrRed)
+			s.AddText(s.Rows-3, 2, "on the network. Use a TLS connection to port 5251 instead.", tn5250.AttrRed)
+		}
+		s.AddText(s.Rows-1, 2, "F3=Exit", tn5250.AttrBlue)
+		s.Message = message
+		if c.tc.ShowScreen(s) != nil {
+			return false
+		}
+		in, ok := c.next(ctx, gatewaySignOnIdle)
+		if !ok || in.AID == tn5250.AIDF1+2 {
+			return false
+		}
+		if in.AID != tn5250.AIDEnter {
+			message = ""
+			continue
+		}
+		values := s.Values(in)
+		user = strings.TrimSpace(values["user"])
+		password := strings.TrimSpace(values["password"])
+		clear(values)
+		if user == "" || password == "" {
+			message = "Type your username and Telnet password."
+			continue
+		}
+		attempt++
+		u, err := c.g.a.TelnetSignOn(ctx, user, password, c.ip)
+		password = ""
+		switch {
+		case err == nil:
+			c.user = u
+			log.Printf("tn5250: user %s signed on from %s (%s)", u.ID, c.ip, map[bool]string{false: "plain", true: "TLS"}[c.secure])
+			return true
+		case errors.Is(err, ErrTelnetSignOnFailed):
+			message = "User or Telnet password not correct."
+		case errors.Is(err, ErrTelnetSignOnLimited):
+			message = "Too many sign-on attempts. Try again later."
+			attempt = gatewaySignOnAttempts
+		default:
+			log.Printf("tn5250: sign-on from %s: %v", c.ip, err)
+			message = "Sign-on is not available now. Try again later."
+		}
+	}
+	if message != "" {
+		_ = c.tc.ShowError(message)
+	}
+	return false
+}
+
+// menu shows the host list and runs pass-throughs until the user exits.
+func (c *gatewayConn) menu(ctx context.Context) {
+	term := c.tc.Terminal()
+	page, message := 0, ""
+	for ctx.Err() == nil {
+		hosts := c.g.hosts(c.user.ID)
+		pages := max(1, (len(hosts)+gatewayHostsPerPage-1)/gatewayHostsPerPage)
+		page = min(page, pages-1)
+		s := tn5250.NewScreen(term)
+		s.AddTitle(1, "Start Pass-Through")
+		s.AddText(3, 2, "Type a number or an IBM i location (NETID.LU), press Enter.", tn5250.AttrNormal)
+		s.AddText(5, 3, "Opt  Location           Router", tn5250.AttrHigh)
+		for i := 0; i < gatewayHostsPerPage; i++ {
+			n := page*gatewayHostsPerPage + i
+			if n >= len(hosts) {
+				break
+			}
+			router := hosts[n].RouterName
+			if len(router) > 40 {
+				router = router[:40]
+			}
+			s.AddText(6+i, 3, fmt.Sprintf("%3d  %-17s  %s", n+1, hosts[n].Name, tn5250.Sanitize(router)), tn5250.AttrNormal)
+		}
+		if len(hosts) == 0 {
+			s.AddText(6, 3, "No IBM i is reachable now.", tn5250.AttrNormal)
+		}
+		s.AddText(19, 2, "Selection or location  . .", tn5250.AttrNormal)
+		s.AddField(tn5250.Field{Name: "target", Row: 19, Col: 30, Len: gatewayMaxHostNameSize, Monocase: true, Highlight: true})
+		more := "Bottom"
+		if page < pages-1 {
+			more = "More..."
+		}
+		s.AddText(18, s.Cols-10, more, tn5250.AttrNormal)
+		s.AddText(s.Rows-1, 2, "F3=Exit   F5=Refresh", tn5250.AttrBlue)
+		s.Message = message
+		message = ""
+		if c.tc.ShowScreen(s) != nil {
+			return
+		}
+		in, ok := c.next(ctx, gatewayMenuIdle)
+		if !ok {
+			return
+		}
+		switch in.AID {
+		case tn5250.AIDF1 + 2:
+			return
+		case tn5250.AIDF1 + 4:
+			continue
+		case tn5250.AIDPageDown:
+			if page < pages-1 {
+				page++
+			} else {
+				message = "Already at the bottom of the list."
+			}
+			continue
+		case tn5250.AIDPageUp:
+			if page > 0 {
+				page--
+			} else {
+				message = "Already at the top of the list."
+			}
+			continue
+		case tn5250.AIDEnter:
+		default:
+			continue
+		}
+		choice := strings.ToUpper(strings.TrimSpace(s.Values(in)["target"]))
+		if choice == "" {
+			message = "Type a number or a location."
+			continue
+		}
+		var host *gatewayHost
+		if n, err := strconv.Atoi(choice); err == nil {
+			if n >= 1 && n <= len(hosts) {
+				host = &hosts[n-1]
+			}
+		} else {
+			for i := range hosts {
+				if hosts[i].Name == choice || strings.HasSuffix(hosts[i].Name, "."+choice) {
+					if host != nil && host.Name != hosts[i].Name {
+						host = nil
+						message = "More than one location matches " + choice + ". Type NETID.LU."
+						break
+					}
+					if host == nil {
+						host = &hosts[i]
+					}
+				}
+			}
+		}
+		if host == nil {
+			if message == "" {
+				message = "Location " + tn5250.Sanitize(choice) + " is not reachable."
+			}
+			continue
+		}
+		message = c.passThrough(ctx, *host)
+		if c.readErr != nil {
+			return
+		}
+	}
+}
+
+// gatewayPass is one pass-through: a passthrough.Source and its circuits.
+type gatewayPass struct {
+	*gatewayOwner
+	src    *passthrough.Source
+	host   gatewayHost
+	userID string
+	events chan passthrough.Event // nil once the client stopped listening
+	lost   atomic.Bool            // the client could not keep up
+}
+
+func (g *tn5250Gateway) userPasses(userID string) int {
+	n := 0
+	for p := range g.passes {
+		if p.userID == userID {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *gatewayConn) deviceName() string {
+	if name := c.tc.Terminal().EnvDevName; name != "" {
+		return name
+	}
+	return fmt.Sprintf("TN%04d", c.g.nextDev.Add(1)%10000)
+}
+
+func (g *tn5250Gateway) cnosKey(h gatewayHost) string {
+	return h.RouterID + "/" + string(h.Ref.Epoch) + "/" + h.Name
+}
+
+// passThrough runs one pass-through to host and returns the message for
+// the host list.
+func (c *gatewayConn) passThrough(ctx context.Context, host gatewayHost) string {
+	g := c.g
+	term := c.tc.Terminal()
+	g.mu.Lock()
+	if g.userPasses(c.user.ID) >= maxGatewayPassPerUser {
+		g.mu.Unlock()
+		return fmt.Sprintf("You already have %d pass-throughs running.", maxGatewayPassPerUser)
+	}
+	skip := time.Since(g.cnos[g.cnosKey(host)]) < gatewayCNOSValid
+	g.mu.Unlock()
+	device := c.deviceName()
+	for {
+		p, err := c.startPass(host, device, term, skip)
+		if err != nil {
+			return "Cannot start pass-through: " + err.Error()
+		}
+		message, started := c.bridge(ctx, p)
+		if started || !skip || ctx.Err() != nil || c.readErr != nil {
+			return message
+		}
+		// The mode's limits may have been reset since: set them again.
+		g.mu.Lock()
+		delete(g.cnos, g.cnosKey(host))
+		g.mu.Unlock()
+		skip = false
+	}
+}
+
+func (c *gatewayConn) startPass(host gatewayHost, device string, term tn5250.Terminal, skipCNOS bool) (*gatewayPass, error) {
+	g := c.g
+	label := fmt.Sprintf("tn5250 pass-through user=%s target=%s", c.user.ID, host.Name)
+	src, err := passthrough.NewSource(passthrough.Config{LocalLU: gatewayLocalLU, PartnerLU: host.Name,
+		Device: device, Type: term.DeviceType, Model: strings.TrimSpace(term.DeviceModel), SkipCNOS: skipCNOS,
+		Logf: func(format string, args ...any) { log.Printf(label+": "+format, args...) }})
+	if err != nil {
+		return nil, errors.New("this display type is not supported")
+	}
+	p := &gatewayPass{gatewayOwner: g.newOwner(src, label), src: src, host: host, userID: c.user.ID,
+		events: make(chan passthrough.Event, gatewayEventQueue)}
+	routeID := g.h.localServices.routeIDFor(gatewayServiceLU)
+	p.k.openCircuit = func(lu62.Output) (uint64, error) {
+		return g.h.localServices.openAs(routeID, host.Ref, c.user.ID, printerSessionAllowance)
+	}
+	p.after = func() {
+		for _, e := range src.Events() {
+			if p.events == nil {
+				continue
+			}
+			select {
+			case p.events <- e:
+			default:
+				p.lost.Store(true)
+			}
+		}
+	}
+	g.mu.Lock()
+	g.passes[p] = struct{}{}
+	g.mu.Unlock()
+	p.mu.Lock()
+	outs, err := src.Start()
+	if err == nil {
+		p.k.dispatch(outs)
+		p.after()
+	}
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("%s: starting from %s (device %s, %s-%s)", label, c.ip, device, term.DeviceType, strings.TrimSpace(term.DeviceModel))
+	return p, nil
+}
+
+// bridge relays between the client and the pass-through until it ends,
+// and returns the message for the host list and whether the target
+// accepted the pass-through.
+func (c *gatewayConn) bridge(ctx context.Context, p *gatewayPass) (string, bool) {
+	g := c.g
+	started := false
+	idle := time.NewTimer(g.idle)
+	defer idle.Stop()
+	closeSource := func() {
+		p.mu.Lock()
+		p.k.dispatch(p.src.Close())
+		p.events = nil
+		p.mu.Unlock()
+	}
+	for {
+		if p.lost.Load() {
+			closeSource()
+			c.cancel()
+			return "", started
+		}
+		select {
+		case e := <-p.events:
+			switch e.Kind {
+			case passthrough.EventStarted:
+				started = true
+				g.mu.Lock()
+				g.cnos[g.cnosKey(p.host)] = time.Now()
+				g.mu.Unlock()
+				log.Printf("tn5250: user %s passed through to %s, device %s (%s)", p.userID, p.host.Name, e.Startup.VirtualDevice, e.Startup.Code)
+			case passthrough.EventRecord:
+				r := tn5250.Record{Flags1: e.Record.Flags, Opcode: e.Record.Opcode, Data: e.Record.Data}
+				if err := c.tc.WriteRecord(r); err != nil {
+					closeSource()
+					return "", started
+				}
+			case passthrough.EventEnded:
+				p.mu.Lock()
+				p.events = nil
+				p.mu.Unlock()
+				log.Printf("tn5250: user %s pass-through to %s ended: %v", p.userID, p.host.Name, e.Err)
+				if e.Err == nil {
+					return "Pass-through to " + p.host.Name + " ended.", started
+				}
+				return passThroughMessage(p.host.Name, e.Err), started
+			}
+		case r, ok := <-c.input:
+			if !ok {
+				closeSource()
+				return "", started
+			}
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle.Reset(g.idle)
+			p.mu.Lock()
+			outs, err := p.src.Client(passthrough.ClientRecord{Flags: r.Flags1, Opcode: r.Opcode, Data: r.Data})
+			if err == nil {
+				p.k.dispatch(outs)
+				p.after()
+			}
+			p.mu.Unlock()
+		case <-idle.C:
+			closeSource()
+			_ = c.tc.ShowError("Pass-through ended: no input for " + g.idle.String() + ".")
+			return "Pass-through to " + p.host.Name + " ended after no input for " + g.idle.String() + ".", started
+		case <-ctx.Done():
+			closeSource()
+			return "", started
+		}
+	}
+}
+
+// passThroughMessage shortens a pass-through error for the message line.
+func passThroughMessage(host string, err error) string {
+	text := strings.TrimPrefix(err.Error(), passthrough.ErrSource.Error()+": ")
+	msg := "Pass-through to " + host + " failed: " + text
+	if len(msg) > 78 {
+		msg = msg[:78]
+	}
+	return tn5250.Sanitize(msg)
+}
+
+// ParseGatewayIdle reads SNUSNU_TN5250_IDLE_MINUTES: minutes without
+// client input after which a pass-through ends (default 120, 5 to 1440).
+func ParseGatewayIdle(value string) (time.Duration, error) {
+	if value == "" {
+		return defaultGatewayIdle, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 5 || n > 1440 {
+		return 0, fmt.Errorf("SNUSNU_TN5250_IDLE_MINUTES must be 5 to 1440 minutes, got %q", value)
+	}
+	return time.Duration(n) * time.Minute, nil
+}
