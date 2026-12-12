@@ -99,7 +99,7 @@ func (c *Controller) Receive(data []byte) ([][]byte, error) {
 	}
 	outs, err := c.sessionController.Receive(s, u)
 	if c.trace != nil {
-		c.trace(&Output{Session: s, Unit: u.clone()}, outs)
+		c.trace(&Output{Session: s, Unit: u.Clone()}, outs)
 	}
 	if err != nil {
 		return nil, err

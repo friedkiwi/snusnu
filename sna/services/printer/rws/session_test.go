@@ -233,7 +233,7 @@ func replaySessions(t *testing.T, name string, steps []step, trace []sessionStep
 	for k, j := range order {
 		s := trace[j]
 		*now = s.at
-		out, err := c.Receive(s.in.Session, s.in.Unit.clone())
+		out, err := c.Receive(s.in.Session, s.in.Unit.Clone())
 		if err != nil {
 			t.Fatalf("%s: input %d (line %d, %s): %v", name, k, s.line, s.in, err)
 		}
@@ -323,7 +323,7 @@ func TestSessionTraceOpensControllerSessions(t *testing.T) {
 			}
 		}
 	}
-	want := []Open{{"SNUSNU.SVC", "SOLNET.S1054504", "SNASVCMG"}, {"SNUSNU.SVC", "SOLNET.S1054504", "QRMTWSC"}}
+	want := []Open{{LocalLU: "SNUSNU.SVC", PartnerLU: "SOLNET.S1054504", Mode: "SNASVCMG"}, {LocalLU: "SNUSNU.SVC", PartnerLU: "SOLNET.S1054504", Mode: "QRMTWSC"}}
 	if fmt.Sprint(opens) != fmt.Sprint(want) {
 		t.Fatalf("opens %v, want %v", opens, want)
 	}
@@ -521,7 +521,7 @@ func TestInitiateResumesWithoutHostManagement(t *testing.T) {
 			continue
 		}
 		now = s.at
-		out, err := c.Receive(s.in.Session, s.in.Unit.clone())
+		out, err := c.Receive(s.in.Session, s.in.Unit.Clone())
 		if err != nil || len(out) != len(s.out) {
 			t.Fatalf("line %d: %v %v, want %v", s.line, out, err, s.out)
 		}
@@ -558,7 +558,7 @@ func TestSessionControllerEvents(t *testing.T) {
 			}
 			for _, s := range trace {
 				now = s.at
-				if _, err := c.Receive(s.in.Session, s.in.Unit.clone()); err != nil {
+				if _, err := c.Receive(s.in.Session, s.in.Unit.Clone()); err != nil {
 					t.Fatal(err)
 				}
 			}
