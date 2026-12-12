@@ -88,6 +88,9 @@ An unstamped build shows `dev`, or `dev-<commit>` when built in a git checkout.
 | `SNUSNU_ACME_CA_ROOT` | Optional PEM file of root certificates to trust for the ACME server's own HTTPS endpoint (private CAs, Pebble); default the system roots |
 | `SNUSNU_ACME_DOMAINS` | Optional comma-separated certificate names; default the `SNUSNU_ORIGIN` host, which the list must include |
 | `SNUSNU_REDIRECT_LISTEN` | Optional plain HTTP listen address, usually `:80`, that redirects to `SNUSNU_ORIGIN` and answers ACME HTTP-01 challenges; `-redirect-listen` overrides it. Default empty (no listener); requires TLS |
+| `SNUSNU_TN5250_LISTEN` | Optional plain TN5250 listen address, usually `:5250`. Users sign on with their username and Telnet password and pass through to IBM i systems in the directory. The sign-on display warns that the connection is unencrypted. Default empty (no listener) |
+| `SNUSNU_TN5250S_LISTEN` | Optional TN5250-over-TLS listen address, usually `:992`, with the web certificate; requires TLS. Default empty |
+| `SNUSNU_TN5250_IDLE_MINUTES` | Minutes without client input after which a pass-through ends, default `120`; 5 to 1440 |
 | `SNUSNU_MANAGED_CP_LIMIT` | Managed virtual MAC addresses one owner's CP advertisements can allocate, retired ones included, default `64`; a CP beyond it is routed without a managed MAC (see [virtual LLC MACs](../docs/virtual-llc-mac.md)) |
 | `SNUSNU_MANAGED_CP_ALLOCATIONS_PER_HOUR` | New managed MAC addresses per owner in any hour, default `16` |
 | `SNUSNU_ROUTER_CIRCUITS_PER_PEER` | Circuits, pending or active, from one owner's routers to one target router, default `16`, at most `64` |

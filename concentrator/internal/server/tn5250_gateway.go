@@ -79,6 +79,7 @@ type tn5250Gateway struct {
 	opens    map[uint64]*gatewayOwner
 	cnos     map[string]time.Time
 	lns      []net.Listener
+	ports    [2]int // listening ports, plain and TLS; 0 when off (under mu)
 	wg       sync.WaitGroup
 	draining atomic.Bool
 	nextDev  atomic.Uint32
@@ -297,6 +298,11 @@ func (g *tn5250Gateway) Start(ctx context.Context, cfg GatewayConfig) error {
 		}
 		g.lns = append(g.lns, ln)
 		secure := l.secure
+		if tcp, ok := ln.Addr().(*net.TCPAddr); ok {
+			g.mu.Lock()
+			g.ports[map[bool]int{false: 0, true: 1}[secure]] = tcp.Port
+			g.mu.Unlock()
+		}
 		g.wg.Add(1)
 		go g.serve(ctx, ln, secure, cfg.TLS)
 		log.Printf("TN5250 gateway listening on %s (%s)", ln.Addr(), map[bool]string{false: "plain Telnet", true: "TLS"}[secure])
@@ -306,6 +312,14 @@ func (g *tn5250Gateway) Start(ctx context.Context, cfg GatewayConfig) error {
 		go g.run(ctx)
 	}
 	return nil
+}
+
+// Ports returns the plain and TLS ports the gateway listens on; 0 means
+// that listener is off.
+func (g *tn5250Gateway) Ports() (plain, tls int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.ports[0], g.ports[1]
 }
 
 func (g *tn5250Gateway) closeListeners() {
@@ -417,8 +431,18 @@ func (g *tn5250Gateway) run(ctx context.Context) {
 			return
 		case <-t.C:
 			g.tick()
+			if g.draining.Load() && g.quiet() {
+				return // Shutdown waits for this loop
+			}
 		}
 	}
+}
+
+// quiet reports whether no connection or pass-through is left.
+func (g *tn5250Gateway) quiet() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.conns) == 0 && len(g.passes) == 0
 }
 
 func (g *tn5250Gateway) tick() {
@@ -571,7 +595,11 @@ func (c *gatewayConn) signOn(ctx context.Context) bool {
 		s.AddText(11, 4, c.originHost()+"/settings", tn5250.AttrTurquoise)
 		if !c.secure {
 			s.AddText(s.Rows-4, 2, "This connection is not encrypted. Your password and screens can be read", tn5250.AttrRed)
-			s.AddText(s.Rows-3, 2, "on the network. Use a TLS connection to port 5251 instead.", tn5250.AttrRed)
+			advice := "on the network."
+			if _, port := c.g.Ports(); port != 0 {
+				advice += " Use TLS on port " + strconv.Itoa(port) + " instead."
+			}
+			s.AddText(s.Rows-3, 2, advice, tn5250.AttrRed)
 		}
 		s.AddText(s.Rows-1, 2, "F3=Exit", tn5250.AttrBlue)
 		s.Message = message
@@ -842,6 +870,7 @@ func (c *gatewayConn) bridge(ctx context.Context, p *gatewayPass) (string, bool)
 	}
 	for {
 		if p.lost.Load() {
+			log.Printf("tn5250: user %s pass-through to %s ended: the client fell too far behind", p.userID, p.host.Name)
 			closeSource()
 			c.cancel()
 			return "", started
@@ -865,10 +894,11 @@ func (c *gatewayConn) bridge(ctx context.Context, p *gatewayPass) (string, bool)
 				p.mu.Lock()
 				p.events = nil
 				p.mu.Unlock()
-				log.Printf("tn5250: user %s pass-through to %s ended: %v", p.userID, p.host.Name, e.Err)
 				if e.Err == nil {
+					log.Printf("tn5250: user %s pass-through to %s ended by the target", p.userID, p.host.Name)
 					return "Pass-through to " + p.host.Name + " ended.", started
 				}
+				log.Printf("tn5250: user %s pass-through to %s ended: %v", p.userID, p.host.Name, e.Err)
 				return passThroughMessage(p.host.Name, e.Err), started
 			}
 		case r, ok := <-c.input:
@@ -890,6 +920,11 @@ func (c *gatewayConn) bridge(ctx context.Context, p *gatewayPass) (string, bool)
 				p.after()
 			}
 			p.mu.Unlock()
+			if err != nil {
+				// A record the target cannot take (for example input too
+				// short to hold the cursor and AID): drop it, keep going.
+				log.Printf("tn5250: user %s: dropped a client record for %s: %v", p.userID, p.host.Name, err)
+			}
 		case <-idle.C:
 			closeSource()
 			_ = c.tc.ShowError("Pass-through ended: no input for " + g.idle.String() + ".")
