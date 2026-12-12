@@ -93,3 +93,24 @@ func TestUserBindWithRouteSelectionVector(t *testing.T) {
 		t.Fatalf("unknown trailing vector admitted: %v", err)
 	}
 }
+
+// An IBM i over LLC sends the blank-mode PING BIND with the V4R4 RU sizes
+// and no adaptive pacing (X'00' at byte 25). Names, instance and PCID are
+// sanitized.
+func TestLLCIBMiBlankModePingBindWithoutAdaptivePacing(t *testing.T) {
+	request := readReducedBind(t, "llc_ibmi_blank_ping_bind.hex")
+	bind, err := ParseBind(request)
+	if err != nil || bind == nil || bind.PLU != "NETAAA.LUAAA" || bind.SLU != "SNUSNU.PING" || bind.Mode != "" {
+		t.Fatalf("BIND identity: %+v, %v", bind, err)
+	}
+	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); !errors.Is(err, ErrUserBind) {
+		t.Fatalf("strict native profile admitted byte 25 X'00': %v", err)
+	}
+	response, err := CandidateStandaloneUserResponse(request, bind.PLU, bind.SLU, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response[9+25] != 0 {
+		t.Fatalf("RSP(BIND) byte 25 = %#x, want the request's X'00'", response[9+25])
+	}
+}

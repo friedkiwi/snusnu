@@ -94,7 +94,11 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	// additional profile on the standalone V5 path only.
 	v5UserFixed40 := append([]byte(nil), v5UserFixed...)
 	v5UserFixed40[25] = 0x40
-	if !bytes.Equal(ru[:27], v4UserFixed) && !(allowV5 && (bytes.Equal(ru[:27], v5UserFixed) || bytes.Equal(ru[:27], v5UserFixed40))) {
+	// An IBM i over LLC sends the V4R4 RU sizes without adaptive pacing
+	// (X'00' at byte 25). The response below offers fixed pacing anyway.
+	v4UserFixed00 := append([]byte(nil), v4UserFixed...)
+	v4UserFixed00[25] = 0
+	if !bytes.Equal(ru[:27], v4UserFixed) && !(allowV5 && (bytes.Equal(ru[:27], v5UserFixed) || bytes.Equal(ru[:27], v5UserFixed40) || bytes.Equal(ru[:27], v4UserFixed00))) {
 		return nil, ErrUserBind
 	}
 	plu, err := encodeLUName(expectedPLU)
