@@ -30,7 +30,11 @@ func (a *App) dashboard(w http.ResponseWriter, r *http.Request, u store.User, s 
 		dbError(w, err)
 		return
 	}
-	a.render(w, "portal_dashboard", map[string]any{"User": u, "CSRF": s.CSRF, "Routers": routers, "Exports": exports})
+	ids := make([]string, 0, len(routers))
+	for _, router := range routers {
+		ids = append(ids, router.ID)
+	}
+	a.render(w, "portal_dashboard", map[string]any{"User": u, "CSRF": s.CSRF, "Routers": routers, "Exports": exports, "Updates": a.hub.outdatedRouters(ids)})
 }
 func (a *App) clients(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	rows, err := a.DB.Query(r.Context(), "SELECT id,name,created_at,revoked_at FROM api_clients WHERE user_id=? ORDER BY created_at DESC", u.ID)

@@ -280,3 +280,22 @@ func TestDirectoryNodePageShowsOS400Setup(t *testing.T) {
 		t.Fatalf("unknown node: %d", w.Code)
 	}
 }
+
+func TestDashboardMarksOutdatedRouters(t *testing.T) {
+	a := testApp(t)
+	owner, cookie, _ := uiUser(t, a, "pill@example.com", "user", "pill-password-123")
+	old, _, err := a.DB.CreateRouter(context.Background(), owner, "Old router")
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, _, err := a.DB.CreateRouter(context.Background(), owner, "Current router")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.hub.clients.Store(old.ID, &routerSession{router: old, softwareName: "sna_router", softwareVersion: "0.0.1"})
+	a.hub.clients.Store(current.ID, &routerSession{router: current, softwareName: "sna_router", softwareVersion: latestSnaRouterVersion})
+	body := uiGet(t, a, "/dashboard", cookie).Body.String()
+	if strings.Count(body, "Out of date: update to "+latestSnaRouterVersion) != 1 || !strings.Contains(body, `title="Running 0.0.1.`) {
+		t.Fatalf("dashboard pills: %s", body)
+	}
+}

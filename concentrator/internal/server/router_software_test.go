@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 )
 
 func TestCompiledRouterVersionMatchesCargoManifest(t *testing.T) {
@@ -47,5 +49,19 @@ func TestClientSoftwarePolicy(t *testing.T) {
 	got, err := inspectClientSoftware(req)
 	if err != nil || got.name != "another-router" || got.version != "0.0.1+custom" || got.updateVersion != "" {
 		t.Fatalf("third-party client: %+v, %v", got, err)
+	}
+}
+
+func TestOutdatedRoutersFlagsOnlyOldConnectedSnaRouters(t *testing.T) {
+	h := &routerHub{}
+	add := func(id, name, version string) {
+		h.clients.Store(id, &routerSession{router: store.Router{ID: id}, softwareName: name, softwareVersion: version})
+	}
+	add("old", "sna_router", "0.0.1")
+	add("current", "sna_router", latestSnaRouterVersion)
+	add("other", "solstice-meridian", "0.0.1")
+	got := h.outdatedRouters([]string{"old", "current", "other", "offline"})
+	if len(got) != 1 || got["old"] == nil || *got["old"] != (routerUpdate{Running: "0.0.1", Latest: latestSnaRouterVersion}) {
+		t.Fatalf("outdatedRouters = %+v", got)
 	}
 }

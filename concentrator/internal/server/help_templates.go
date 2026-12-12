@@ -15,7 +15,7 @@ var helpPages = map[string]string{
 <h2 class="h4 mt-4">2. Onboard a gateway</h2>
 <p>Go to <a href="/dashboard">My gateways</a> → <strong>Onboard a local gateway</strong>, and give it a name. You get a token and a configuration file. The token is shown only once, so download the file before leaving the page.</p>
 
-<h2 class="h4 mt-4">3. Install the router</h2>
+<h2 class="h4 mt-4" id="install">3. Install the router</h2>
 <p>Download the binary for your machine from the gateway page. Fill in the two values in the configuration:</p>
 <ul>
 <li><code>interface</code>: the Linux network interface on the OS/400 system's LAN, for example <code>eth0</code>.</li>
@@ -37,6 +37,9 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target</code></pre>
 <p>Save it as <code>/etc/systemd/system/snusnu-router.service</code>, then run <code>sudo systemctl enable --now snusnu-router</code>.</p>
+<p><strong>Updating.</strong> My gateways marks a router that runs an old release with an orange <em>Out of date</em> pill. Download the new binary from the gateway page, then:</p>
+<pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
+sudo systemctl restart snusnu-router</code></pre>
 
 <h2 class="h4 mt-4">4. Configure OS/400</h2>
 <p>Replace <code>ETHLINE</code> with your Ethernet line description.</p>

@@ -73,3 +73,27 @@ func softwareErrorStatus(err error) int {
 	}
 	return http.StatusBadRequest
 }
+
+// routerUpdate names the newer sna_router release a connected router should
+// install, for the orange pill on My gateways.
+type routerUpdate struct {
+	Running, Latest string
+}
+
+// outdatedRouters reports, for each connected sna_router older than the
+// latest release, what it runs and what to install. Other clients and
+// offline routers are left out: their version is not known.
+func (h *routerHub) outdatedRouters(ids []string) map[string]*routerUpdate {
+	out := map[string]*routerUpdate{}
+	for _, id := range ids {
+		c := h.session(id)
+		if c == nil || c.closed.Load() || c.softwareName != "sna_router" {
+			continue
+		}
+		client, err := evaluateSnaRouter(clientSoftware{name: c.softwareName, version: c.softwareVersion}, snaRouterPolicy, latestSnaRouterVersion)
+		if err == nil && client.updateVersion != "" {
+			out[id] = &routerUpdate{Running: c.softwareVersion, Latest: client.updateVersion}
+		}
+	}
+	return out
+}
