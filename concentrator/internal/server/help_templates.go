@@ -167,7 +167,7 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
 <p>Open the partner's page in the <a href="/directory">global directory</a> and compare its commands with your controller and remote location entry. <code>RMTNETID</code> must be the partner's full NETID, and the controller must be varied on. The partner's gateway must also be connected.</p>
 
 <h2 class="h5 mt-4">Do I need to list my LUs in the router configuration?</h2>
-<p>No. The router learns your control point from the link, and learns your LUs from the sessions that use them.</p>
+<p>No. Your system is reachable under its control point name (<code>LCLCPNAME</code>) as soon as its link is up. The router learns other LUs from the sessions that use them.</p>
 
 <h2 class="h5 mt-4">Prints are called <em>Untitled print</em></h2>
 <p>The writer was started without separator pages. Start it with <code>FILESEP(1)</code> and reply <kbd>G</kbd> to the separator message. See <a href="/help/printing">Printing</a>.</p>

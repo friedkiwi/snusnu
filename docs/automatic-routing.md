@@ -10,7 +10,7 @@ This page describes how the router finds routes when its configuration has no `[
 
 What each carrier needs as proof:
 
-- **LLC.** The adjacent OS/400 peer must dial out to a proxy MAC. The router answers XID, verifies the peer CP from XID3, and learns LUs from management and session evidence. A unique verified CP can start a local session before the target LU is known, but the exact LU is registered only after a positive BIND. A passive LLC peer that never dials out stays undiscovered.
+- **LLC.** The adjacent OS/400 peer must dial out to a proxy MAC. The router answers XID, verifies the peer CP from XID3, and publishes the verified CP name as an LU 6.2 location (on an APPN link OS/400 always accepts sessions for LCLCPNAME), and learns other LUs from management and session evidence. A unique verified CP can start a local session before the target LU is known, but the exact LU is registered only after a positive BIND. A passive LLC peer that never dials out stays undiscovered.
 - **MPTN.** Validates TCP62 management/BIND and tracks a lease on the adjacent peer.
 - **EE.** Validates XID3, HPR control and RouteSetup/BIND; an XID CP alone does not prove every LU.
 - **Configured names.** Optional CP/LU names are candidate hints and become reachable only with the required live proof. Exception: an LLC guest's configured `local_cp` and `lus` are advertised on demand when a concentrator is configured (see [Idle guests](#idle-guests-on-demand-state-and-dialling)).

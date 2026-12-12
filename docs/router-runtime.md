@@ -25,7 +25,7 @@ In automatic mode, [`--config`](router-config.md) starts LLC2, MPTN (AnyNet TCP6
 
 ### Discovery
 
-- **LLC:** discovery starts when a dialout guest sends XID to a local proxy MAC. The adapter verifies the peer CP from XID3, tracks its attachment association, and learns LU reachability from later management/session evidence. A passive LLC guest that never dials out cannot be discovered.
+- **LLC:** discovery starts when a dialout guest sends XID to a local proxy MAC. The adapter verifies the peer CP from XID3, tracks its attachment association, publishes the CP name as an LU 6.2 location, and learns other LU reachability from later management/session evidence. A passive LLC guest that never dials out cannot be discovered.
 - **MPTN:** validates TCP62 management/BIND and associates learned LUs with the peer CP. Confirmed shared transport loss withdraws that attachment's proof.
 - **EE:** validates its XID3 CP and RouteSetup/BIND evidence before making a user LU reachable.
 - Configured names are hints, not live proof.

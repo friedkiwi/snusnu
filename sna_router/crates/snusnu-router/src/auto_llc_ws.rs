@@ -174,6 +174,7 @@ impl AutoLlcWsBridge {
         local.configured_lus = configured_lus;
         if local.cp.as_ref() == Some(&cp) {
             local.lus.extend(local.configured_lus.clone());
+            add_cp_location(local);
         }
         Ok(())
     }
@@ -199,6 +200,7 @@ impl AutoLlcWsBridge {
         if local.cp == local.expected_cp {
             local.lus.extend(local.configured_lus.clone());
         }
+        add_cp_location(local);
         Ok(true)
     }
 
@@ -217,7 +219,8 @@ impl AutoLlcWsBridge {
     }
 
     /// Call only after a native BIND has established the LU on this guest's
-    /// private association. A CP name alone never implies an LU export.
+    /// private association. Only the CP's own name is implied (see
+    /// add_cp_location).
     pub(crate) fn observe_bound_lu(&mut self, id: &PortId, name: &str) -> io::Result<bool> {
         self.observe_bound_lu_typed(id, name, None)
     }
@@ -538,9 +541,62 @@ fn format_mac(mac: [u8; 6]) -> String {
         .join(":")
 }
 
+/// An OS/400 node on an APPN link always accepts LU 6.2 sessions for its
+/// control-point name: LCLCPNAME is one of its local location names
+/// (AS/400 APPN Support, SC41-3407-01, 2.4.3.3). Publishing it lets the
+/// concentrator reach a guest that has not yet bound a session itself.
+fn add_cp_location(local: &mut LocalLlcIdentity) {
+    let Some(cp) = &local.cp else {
+        return;
+    };
+    let lu62 = wire::LuType::LuType62 as i32;
+    let types = local
+        .lus
+        .entry((cp.netid.clone(), cp.name.clone()))
+        .or_default();
+    if !types.contains(&lu62) {
+        types.push(lu62);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The LUs besides each CP's own location (see add_cp_location).
+    fn other_lus(lus: Vec<wire::LuReachability>) -> Vec<wire::LuReachability> {
+        lus.into_iter()
+            .filter(|lu| lu.lu != lu.hosting_cp)
+            .collect()
+    }
+
+    #[test]
+    fn observed_cp_is_published_as_an_lu62_location() {
+        let mut bridge = AutoLlcWsBridge::default();
+        let id = PortId::new("peer");
+        bridge
+            .register(id.clone(), "tap0".into(), [2, 0, 0, 0, 0, 1])
+            .unwrap();
+        bridge.observe_cp(&id, "SOLNET.S1044444").unwrap();
+        let (_, lus) = bridge.advertisements("SOLNET").unwrap();
+        assert_eq!(lus.len(), 1);
+        assert_eq!(lus[0].lu, Some(parse_cp("SOLNET.S1044444").unwrap()));
+        assert_eq!(lus[0].supported_types, vec![wire::LuType::LuType62 as i32]);
+        assert_eq!(
+            bridge
+                .select_lu(&parse_cp("SOLNET.S1044444").unwrap())
+                .unwrap(),
+            id
+        );
+        // A later BIND naming the CP adds nothing; a changed CP moves it.
+        assert!(!bridge.observe_bound_lu62(&id, "SOLNET.S1044444").unwrap());
+        bridge.observe_cp(&id, "SOLNET.OTHER").unwrap();
+        let (_, lus) = bridge.advertisements("SOLNET").unwrap();
+        assert_eq!(lus.len(), 1);
+        assert_eq!(lus[0].lu, Some(parse_cp("SOLNET.OTHER").unwrap()));
+        assert!(bridge.withdraw(&id).unwrap());
+        assert!(bridge.advertisements("SOLNET").unwrap().1.is_empty());
+    }
 
     #[test]
     fn exports_only_observed_local_names_in_assigned_netid() {
@@ -566,6 +622,7 @@ mod tests {
         bridge.observe_cp(&bob, "NETB.CPB").unwrap();
         bridge.observe_bound_lu(&bob, "NETB.LUB").unwrap();
         let (cps, lus) = bridge.advertisements("NETA").unwrap();
+        let lus = other_lus(lus);
         assert_eq!(cps, vec![parse_cp("NETA.CPA").unwrap()]);
         assert_eq!(lus.len(), 1);
         assert_eq!(lus[0].lu, Some(parse_cp("NETA.LUA").unwrap()));
@@ -573,7 +630,7 @@ mod tests {
         assert!(lus[0].supported_types.is_empty());
         assert!(bridge.observe_bound_lu62(&alice, "NETA.LUA").unwrap());
         assert!(!bridge.observe_bound_lu(&alice, "NETA.LUA").unwrap());
-        let (_, typed_lus) = bridge.advertisements("NETA").unwrap();
+        let typed_lus = other_lus(bridge.advertisements("NETA").unwrap().1);
         assert_eq!(
             typed_lus[0].supported_types,
             vec![wire::LuType::LuType62 as i32]
@@ -605,14 +662,14 @@ mod tests {
             .unwrap();
         assert!(bridge.advertisements("SOLNET").unwrap().1.is_empty());
         bridge.observe_cp(&id, "SOLNET.OTHER").unwrap();
-        assert!(bridge.advertisements("SOLNET").unwrap().1.is_empty());
+        assert!(other_lus(bridge.advertisements("SOLNET").unwrap().1).is_empty());
         bridge.observe_cp(&id, "SOLNET.SNAA").unwrap();
-        let (_, lus) = bridge.advertisements("SOLNET").unwrap();
+        let lus = other_lus(bridge.advertisements("SOLNET").unwrap().1);
         assert_eq!(lus.len(), 1);
         assert_eq!(lus[0].lu, Some(parse_cp("SOLNET.APP1").unwrap()));
         assert_eq!(lus[0].supported_types, vec![wire::LuType::LuType62 as i32]);
         bridge.observe_cp(&id, "SOLNET.OTHER").unwrap();
-        assert!(bridge.advertisements("SOLNET").unwrap().1.is_empty());
+        assert!(other_lus(bridge.advertisements("SOLNET").unwrap().1).is_empty());
     }
 
     #[test]
@@ -626,13 +683,19 @@ mod tests {
             .configure_lu_hints(&id, "SOLNET.SNAA", &["SOLNET.APP1".into()], &HashMap::new())
             .unwrap();
         bridge.observe_cp(&id, "SOLNET.SNAA").unwrap();
-        assert_eq!(bridge.advertisements("SOLNET").unwrap().1.len(), 1);
+        assert_eq!(
+            other_lus(bridge.advertisements("SOLNET").unwrap().1).len(),
+            1
+        );
         assert!(bridge.withdraw(&id).unwrap());
         assert!(bridge.advertisements("SOLNET").unwrap().0.is_empty());
         assert!(bridge.local_addresses(&id).is_empty());
         assert!(!bridge.withdraw(&id).unwrap());
         bridge.observe_cp(&id, "SOLNET.SNAA").unwrap();
-        assert_eq!(bridge.advertisements("SOLNET").unwrap().1.len(), 1);
+        assert_eq!(
+            other_lus(bridge.advertisements("SOLNET").unwrap().1).len(),
+            1
+        );
     }
 
     #[test]
