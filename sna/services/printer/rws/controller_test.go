@@ -514,8 +514,11 @@ func TestDeviceSessionLUSTATIsNotGDSData(t *testing.T) {
 	expectOut(t, c, mustHex(t, "2c0001020017039120000ad8243d416b80000e"), grant,
 		mustHex(t, "2c0002010017039120000ad8243d41eb80000e"))
 	expectOut(t, c, mustHex(t, "2c00010200184b90010400060000"))
+	// A LUSTAT asking for a definite response is answered with the bracket
+	// identifier, as between LU 6.2s (SNA Formats, FID2 SNF): X'8000' for
+	// the session's first bracket, whose begin bracket was implied.
 	expectOut(t, c, mustHex(t, "2c00010200194b80000400060000"),
-		mustHex(t, "2c0002010019cb800004"))
+		mustHex(t, "2c0002018000cb800004"))
 	// The device session still carries GDS records afterwards.
 	expectOut(t, c, mustHex(t, "2c000102001a039120000cd8243d416b80000d0101"), grant,
 		mustHex(t, "2c000201001a0391200011d8243d41eb80000d01010084000000"))

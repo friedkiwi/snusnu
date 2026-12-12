@@ -86,3 +86,38 @@ func TestBuildBindRejectsBadParams(t *testing.T) {
 		}
 	}
 }
+
+// The FID2 BIND PIUs CandidateManagementBind and Candidate5494ControllerBind
+// built before they became wrappers around BuildBind.
+func TestCandidateBindPIUsMatchRecordedForms(t *testing.T) {
+	instance := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	token := [7]byte{0x23, 9, 10, 11, 12, 0x80, 0}
+	for _, tc := range []struct {
+		remote   string
+		daf, oaf byte
+		want     string
+	}{
+		{"SOLNET.S1054504", 0, 2, "2f00000200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c317000902e2d5c1e2e5c3d4c70b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f4601301020304050607080ae2d5e4e2d5e44be2e5c3"},
+		{"S1054504", 0, 2, "2f00000200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c317000902e2d5c1e2e5c3d4c70b04e2d5e4e2d5e44be2e5c30008e2f1f0f5f4f5f0f4601301020304050607080ae2d5e4e2d5e44be2e5c3"},
+		{"SOLNET.PRTGUEST", 1, 2, "2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c317000902e2d5c1e2e5c3d4c70b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3601301020304050607080ae2d5e4e2d5e44be2e5c3"},
+	} {
+		got, err := CandidateManagementBind("SNUSNU.SVC", tc.remote, tc.daf, tc.oaf, instance, token)
+		if err != nil || !bytes.Equal(got, mustHex(t, tc.want)) {
+			t.Fatalf("management BIND to %s: %v\n got %x\nwant %s", tc.remote, err, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		local, remote string
+		daf, oaf, ru  byte
+		want          string
+	}{
+		{"SNUSNU.SVC", "SOLNET.S1054504", 1, 2, 0x86, "2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f4601301020304050607080ae2d5e4e2d5e44be2e5c3"},
+		{"SNUSNU.PRINTER", "SOLNET.SNAB", 2, 2, 0x87, "2f00020200006b800031001307b0b0d0b3000087878000060200000000000000002300000ee2d5e4e2d5e44bd7d9c9d5e3c5d91a000802d8d9d4e3e6e2c30f04e2d5e4e2d5e44bd7d9c9d5e3c5d9000be2d6d3d5c5e34be2d5c1c2601301020304050607080ae2d5e4e2d5e44be2e5c3"},
+		{"SNUSNU.SVC", "SOLNET.S1054504", 2, 2, 0x85, "2f00020200006b800031001307b0b0d0b3000085858000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f4601301020304050607080ae2d5e4e2d5e44be2e5c3"},
+	} {
+		got, err := Candidate5494ControllerBind(tc.local, tc.remote, "SNUSNU.SVC", tc.daf, tc.oaf, tc.ru, instance)
+		if err != nil || !bytes.Equal(got, mustHex(t, tc.want)) {
+			t.Fatalf("controller BIND %s to %s: %v\n got %x\nwant %s", tc.local, tc.remote, err, got, tc.want)
+		}
+	}
+}

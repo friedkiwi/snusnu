@@ -68,6 +68,14 @@ func BuildBind(p BindParams) (Unit, []byte, error) {
 		return Unit{}, nil, ErrBindParams
 	}
 	slu, err := encodeLUName(p.SLU)
+	if err != nil && p.Mode == "SNASVCMG" && len(p.SLU) <= 8 {
+		// T2.1 permits the network-services SLU name to omit the NETID;
+		// its local component is still an EBCDIC type-A symbol string.
+		slu, err = encodeSymbol(p.SLU, 8)
+		if strings.ContainsAny(p.SLU, "@#$") || p.SLU == "" {
+			err = ErrBindParams
+		}
+	}
 	if err != nil || p.PLU == p.SLU {
 		return Unit{}, nil, ErrBindParams
 	}
@@ -209,6 +217,11 @@ func UnbindRequest(fqpcid []byte) Unit {
 	ru := []byte{0x32, 1, 0, 0, 0, 0}
 	ru = append(ru, fqpcid...)
 	return Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: ru}
+}
+
+// UnbindResponse is the positive response to an UNBIND request.
+func UnbindResponse(request Unit) Unit {
+	return Unit{Expedited: true, SNF: request.SNF, RH: [3]byte{0xeb, 0x80, 0}, RU: []byte{0x32}}
 }
 
 // envelopeUnit wraps a unit as a FID2 PIU on a fixed private address pair

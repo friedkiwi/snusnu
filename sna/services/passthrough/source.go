@@ -102,6 +102,7 @@ type Source struct {
 	startup   StartupResponse
 	queue     [][]byte // client records waiting for the turn
 	confirm   []bool
+	ack       byte // opcode of a target record to answer when the turn comes
 	signalled bool // RequestToSend sent, turn not yet received
 	closing   bool // the client went away
 	endCode   string
@@ -330,6 +331,11 @@ func (s *Source) conversationEvent(e lu62.ConversationEvent) error {
 		s.conv.Confirmed(e.Request)
 	case lu62.EventTurn:
 		s.signalled = false
+		if s.ack != 0 {
+			s.queue = append([][]byte{dataRecord(0, 0, s.ack, nil, nil)}, s.queue...)
+			s.confirm = append([]bool{false}, s.confirm...)
+			s.ack = 0
+		}
 		return s.flushQueue()
 	case lu62.EventSignal:
 		// The target wants the turn: give it unless client input waits.
@@ -404,6 +410,15 @@ func (s *Source) record(r []byte) error {
 			return err
 		}
 		s.events = append(s.events, Event{Kind: EventRecord, Record: c})
+		// A TN5250 client does not answer Output Only or Restore Screen
+		// (RFC 4777), but the target waits for the turn: like an IBM i
+		// source, answer each with an empty record of the same opcode,
+		// which passes the turn back.
+		// The answer goes out when the record hands over the turn.
+		s.ack = 0
+		if h.opcode == OpOutputOnly || h.opcode == OpRestoreScreen {
+			s.ack = h.opcode
+		}
 	default:
 		s.cfg.Logf("pass-through: ignored record type %04x", h.kind)
 	}

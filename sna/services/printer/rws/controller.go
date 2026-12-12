@@ -39,12 +39,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/friedkiwi/snusnu/sna/lu62"
 	"github.com/friedkiwi/snusnu/sna/services/printer"
-	"golang.org/x/text/encoding/charmap"
 )
 
 // ErrProtocol means the host sent a record that is invalid in the current
@@ -226,15 +224,20 @@ type SessionController struct {
 
 	management       *lu62.ManagementSession // host-initiated SNASVCMG session
 	managementHandle Session
-	sourceHandle     Session // the controller's source SNASVCMG session
-	fqpcid           []byte  // of the source SNASVCMG BIND
-	peerIPR          bool
-	controllerHandle Session // the controller QRMTWSC session
-	controllerID     []byte  // FQPCID of the controller BIND
+	source           *lu62.SourceCNOS // the controller's source SNASVCMG session
+	sourceHandle     Session
+	controllerHandle Session            // the controller QRMTWSC session
+	controllerBind   Unit               // its BIND request
+	controllerID     []byte             // FQPCID of the controller BIND
+	controller       *lu62.Conversation // on the bound controller session
 
-	controllerSequence uint16 // controller-session send sequence
-	controllerTurn     bool   // the controller holds the controller-session turn
-	controllerBound    bool   // the controller session is bound
+	// controllerSequence and controllerTurn report the bound controller
+	// session's last send sequence number and whether the controller holds
+	// its turn, as of the end of the last call (zero and false while it is
+	// not bound).
+	controllerSequence uint16
+	controllerTurn     bool
+	controllerBound    bool // the controller session is bound
 	retryAt            time.Time
 	retryDelay         time.Duration
 	refusals           int       // consecutive refused attempts
@@ -246,14 +249,13 @@ type SessionController struct {
 	displayWSFBytes    int
 
 	deviceBound    bool
-	deviceHandle   Session // the host-initiated QRMTWSC device session
+	deviceHandle   Session            // the host-initiated QRMTWSC device session
+	deviceConv     *lu62.Conversation // on the bound device session
 	deviceAttached bool
 	device         *printer.LU4Device
-	// Host GDS records continued from earlier RUs of an outer chain.
-	controllerPartial, devicePartial []byte
-	inChain                          bool
-	owedIPR                          *printer.LU4PIU // inner IPR owed until the host passes the outer turn
-	fileBytes                        int
+	inChain        bool
+	owedIPR        *printer.LU4PIU // inner IPR owed until the host passes the outer turn
+	fileBytes      int
 	// refusing discards the rest of a refused file: until its last chain,
 	// a CANCEL or session control. negativeOwed says the negative
 	// response waits for the outer turn; refusedRequest is the request
@@ -402,11 +404,22 @@ func (c *SessionController) finish(err error) ([]Output, error) {
 		c.Close()
 		return nil, err
 	}
+	c.controllerSequence, c.controllerTurn = 0, false
+	if c.controllerBound && c.controller != nil {
+		c.controllerSequence, c.controllerTurn = c.controller.HalfSession().LastSent(), c.controller.HasTurn()
+	}
 	return out, nil
 }
 
 func (c *SessionController) emit(s Session, u Unit) {
 	c.out = append(c.out, Output{Session: s, Unit: u})
+}
+
+// take sends what a half-session queued, in order.
+func (c *SessionController) take(s Session, hs *lu62.HalfSession) {
+	for _, u := range hs.Take() {
+		c.emit(s, u)
+	}
 }
 
 // emitPIU sends a unit an lu62 helper built as a PIU on the private envelope.
@@ -431,17 +444,17 @@ func (c *SessionController) emitGrantAndReply(s Session, grant, reply []byte) er
 	return c.emitPIU(s, reply)
 }
 
-// open starts a new local session whose first unit is the BIND PIU an lu62
-// helper built.
-func (c *SessionController) open(mode string, bind []byte) (Session, error) {
-	u, err := unwrap(bind)
-	if err != nil {
-		return Session{}, err
-	}
-	c.nextLocal++
-	s := Session{Initiator: LocalInitiated, Number: c.nextLocal}
-	c.out = append(c.out, Output{Session: s, Open: &Open{LocalLU: c.cfg.ControllerLU, PartnerLU: c.cfg.HostLU, Mode: mode}, Unit: u})
-	return s, nil
+// nextSession is the handle the next open assigns.
+func (c *SessionController) nextSession() Session {
+	return Session{Initiator: LocalInitiated, Number: c.nextLocal + 1}
+}
+
+// open starts a new local session whose first unit is its BIND.
+func (c *SessionController) open(mode string, bind Unit) Session {
+	s := c.nextSession()
+	c.nextLocal = s.Number
+	c.out = append(c.out, Output{Session: s, Open: &Open{LocalLU: c.cfg.ControllerLU, PartnerLU: c.cfg.HostLU, Mode: mode}, Unit: bind})
+	return s
 }
 
 func (c *SessionController) ignore(what string, s Session, u Unit) {
@@ -627,7 +640,28 @@ func (c *SessionController) event(e Event) {
 	}
 }
 
+// The 5494's conventions on its LU 6.2 sessions with IBM i, as the
+// captured V5R4 exchanges show them. Every request it sends carries the
+// pacing indicator, except where the conversation says otherwise; it does
+// not check the host's sequence numbers; on the device session its
+// requests reuse the sequence number of the host request they answer.
+var (
+	sourceForm     = lu62.HalfSessionForm{PaceEveryRequest: true, IgnoreSequence: true}
+	controllerForm = lu62.HalfSessionForm{PaceEveryRequest: true, IgnoreSequence: true}
+	deviceForm     = lu62.HalfSessionForm{PaceEveryRequest: true, EchoSequence: true, IgnoreSequence: true}
+	// gdsForm is the outer conversation on the controller and device
+	// sessions: one GDS record per RU, sent as each host record asks for
+	// it, the turn passed back with an empty request, BIS and SIGNAL
+	// answered as captured, and records outside the exchange ignored
+	// rather than fatal.
+	gdsForm = lu62.ConversationForm{RecordPerRU: true, NullTurn: true, BISReply: true, BareSignalResponse: true,
+		Tolerant: true, SendWithoutTurn: true, MinRecord: 4, MaxRecord: maxRecordBytes}
+)
+
 func (c *SessionController) beginSource() error {
+	// Twelve random bytes per source BIND: its PCID and four more that an
+	// earlier BIND builder drew for a session token this BIND does not
+	// carry. Seeded replays depend on that order.
 	var random [12]byte
 	if _, err := io.ReadFull(c.cfg.Rand, random[:]); err != nil {
 		return err
@@ -637,88 +671,83 @@ func (c *SessionController) beginSource() error {
 	if instance == [8]byte{} {
 		instance[7] = 1
 	}
-	token := [7]byte{0x23, random[8], random[9], random[10], random[11] | 1, 0x80, 0}
-	bind, err := lu62.CandidateManagementBind(c.cfg.ControllerLU, c.cfg.HostLU, envelopeDAF, envelopeOAF, instance, token)
+	cnos, err := lu62.New5494ControllerCNOS(56)
 	if err != nil {
 		return err
 	}
-	if c.fqpcid, err = lu62.RequestFQPCID(bind); err != nil {
+	source, bind, err := lu62.NewSourceCNOS(c.nextSession(), lu62.SourceCNOSParams{
+		LocalLU: c.cfg.ControllerLU, PartnerLU: c.cfg.HostLU, CNOS: cnos, PCID: instance,
+		Profile: lu62.Profile5494, Form: sourceForm, GrantReply: true})
+	if err != nil {
 		return err
 	}
-	if c.sourceHandle, err = c.open("SNASVCMG", bind); err != nil {
-		return err
-	}
+	c.source, c.sourceHandle = source, c.open("SNASVCMG", bind)
 	c.phase = AwaitSourceBindResponse
 	return nil
 }
 
-// sourceSetup runs the controller's source CNOS and its controller BIND.
-// Each step only accepts units of the session it waits on.
+// sourceSetup runs the controller's source CNOS (lu62.SourceCNOS) and its
+// controller BIND. Each step only accepts units of the session it waits on.
 func (c *SessionController) sourceSetup(s Session, u Unit) error {
-	switch c.phase {
-	case AwaitSourceBindResponse:
-		if s != c.sourceHandle || len(u.RU) < 28 || u.RH[0] != 0xeb || u.RU[0] != 0x31 {
-			c.ignore("record before source BIND response", s, u)
-			return nil
-		}
-		cnos, err := lu62.New5494ControllerCNOS(56)
-		if err != nil {
-			return err
-		}
-		gds, err := lu62.EncodeCNOS(cnos)
-		if err != nil {
-			return err
-		}
-		// The 12-byte control-operator Attach accepted by V5R4.
-		attach := []byte{12, 5, 2, 0xff, 0, 3, 0xd0, 0, 0, 2, 6, 0xf1}
-		c.emit(s, Unit{SNF: 1, RH: [3]byte{0x0b, 0x91, 0x20}, RU: append(attach, gds...)})
-		c.phase = AwaitCNOSReply
-	case AwaitCNOSReply:
-		if s != c.sourceHandle || len(u.RU) < 4 || u.RH[0] != 3 || u.RH[1]&0xfe != 0x90 || u.RH[2] != 1 {
-			c.ignore("record before CNOS reply", s, u)
-			return nil
-		}
-		if _, err := lu62.ParseCNOS(u.RU); err != nil {
-			return err
-		}
-		c.emit(s, Unit{RH: [3]byte{0x83, 1, 0}})
-		c.emit(s, Unit{SNF: 2, RH: [3]byte{0x4b, 0x91, 0}, RU: []byte{0x70}})
-		c.phase = AwaitBISReply
-	case AwaitBISReply:
-		if s == c.sourceHandle && len(u.RU) == 0 && u.RH[0] == 0x83 {
-			c.peerIPR = true
-			return nil
-		}
-		if s != c.sourceHandle || len(u.RU) != 1 || u.RH[0] != 0x4b || u.RU[0] != 0x70 || !c.peerIPR {
-			c.ignore("record before BIS reply", s, u)
-			return nil
-		}
-		c.emit(s, unbindRequest(c.fqpcid))
-		c.phase = AwaitSourceUnbindResponse
-	case AwaitSourceUnbindResponse:
-		// Any response ends the session; V5R4 answered the earlier,
-		// one-byte-short UNBIND negatively (sense 10020000).
-		if s != c.sourceHandle || len(u.RU) < 1 || u.RH[0] != 0xeb || u.RH[1]&0xef != 0x80 ||
-			(u.RU[0] != 0x32 && u.RU[len(u.RU)-1] != 0x32) {
-			c.ignore("record before source UNBIND response", s, u)
-			return nil
-		}
-		return c.bindController()
-	case AwaitControllerBindResponse:
-		if s == c.controllerHandle && len(u.RU) >= 1 && u.RH[0] == 0xeb && u.RH[1]&0x10 != 0 {
-			// IBM i refuses the controller session while the 5494
-			// controller description is varied off.
-			c.refused(fmt.Sprintf("BIND negative response %x", u.RU))
-			return nil
-		}
-		if s != c.controllerHandle || len(u.RU) < 27 || u.RH[0] != 0xeb || u.RU[0] != 0x31 {
-			c.ignore("record before controller BIND response", s, u)
-			return nil
-		}
-		c.controllerBound, c.controllerSequence = true, 0
-		return c.attachController()
+	switch {
+	case c.phase >= AwaitSourceBindResponse && c.phase <= AwaitSourceUnbindResponse && s == c.sourceHandle:
+		return c.sourceCNOS(u)
+	case c.phase == AwaitControllerBindResponse && s == c.controllerHandle:
+		return c.controllerBindResponse(u)
+	case c.phase >= AwaitSourceBindResponse && c.phase <= AwaitControllerBindResponse:
+		c.ignore("record of another session", s, u)
 	}
 	return nil
+}
+
+// sourceCNOS passes one unit of the source SNASVCMG session to its CNOS
+// exchange. A failed exchange is ignored like any unexpected record: the
+// controller waits on it until the carrier ends the session.
+func (c *SessionController) sourceCNOS(u Unit) error {
+	err := c.source.Receive(u)
+	for _, out := range c.source.Take() {
+		c.emit(c.sourceHandle, out)
+	}
+	if err != nil {
+		c.cfg.Notef("5494 controller source CNOS failed in %s: %v", c.phase, err)
+		return nil
+	}
+	switch c.source.Phase() {
+	case lu62.SourceAwaitReply:
+		c.phase = AwaitCNOSReply
+	case lu62.SourceAwaitBIS:
+		c.phase = AwaitBISReply
+	case lu62.SourceAwaitUnbindResponse:
+		c.phase = AwaitSourceUnbindResponse
+	case lu62.SourceDone:
+		// Any response ends the session; V5R4 answered an earlier,
+		// one-byte-short UNBIND negatively (sense 10020000).
+		return c.bindController()
+	}
+	return nil
+}
+
+// controllerBindResponse takes IBM i's answer to the controller BIND.
+func (c *SessionController) controllerBindResponse(u Unit) error {
+	if u.IsBindResponse() && u.Negative() {
+		// IBM i refuses the controller session while the 5494 controller
+		// description is varied off.
+		c.refused(fmt.Sprintf("BIND negative response %x", u.RU))
+		return nil
+	}
+	if !u.IsBindResponse() || len(u.RU) < 27 {
+		c.ignore("record before controller BIND response", c.controllerHandle, u)
+		return nil
+	}
+	hs, err := lu62.NewHalfSession(c.controllerHandle, true, c.controllerBind, u)
+	if err != nil {
+		return fmt.Errorf("%w: controller BIND response: %v", ErrProtocol, err)
+	}
+	hs.SetForm(controllerForm)
+	c.controller = lu62.NewConversation(hs)
+	c.controller.SetForm(gdsForm)
+	c.controllerBound = true
+	return c.attachController()
 }
 
 // attachController starts the controller conversation on the bound
@@ -730,9 +759,17 @@ func (c *SessionController) attachController() error {
 	if err != nil {
 		return err
 	}
-	c.controllerTurn, c.controllerPartial = false, nil
 	c.psid, c.psidProcedure, c.displayWSFBytes = psidIdle, 0, 0
-	c.sendController([3]byte{0x0b, 0x91, 0x20}, ru)
+	c.controller.Reset()
+	if len(ru) < 3 || int(ru[0]) > len(ru) {
+		return fmt.Errorf("%w: controller Attach", ErrProtocol)
+	}
+	if err := c.controller.Attach(ru[:ru[0]]); err != nil {
+		return err
+	}
+	if err := c.sendRecords(c.controllerHandle, c.controller, true, ru[ru[0]:]); err != nil {
+		return err
+	}
 	c.phase = ControllerActive
 	return nil
 }
@@ -747,24 +784,33 @@ func (c *SessionController) bindController() error {
 	if pcid == [8]byte{} {
 		pcid[7] = 1
 	}
-	bind, err := lu62.Candidate5494ControllerBind(c.cfg.ControllerLU, c.cfg.HostLU, c.cfg.ControllerLU, envelopeDAF, envelopeOAF, 0x86, pcid)
+	bind, fqpcid, err := lu62.BuildBind(lu62.BindParams{Profile: lu62.Profile5494, PLU: c.cfg.ControllerLU, SLU: c.cfg.HostLU,
+		Mode: "QRMTWSC", MaxRU: 0x86, PCID: pcid})
 	if err != nil {
 		return err
 	}
-	if c.controllerID, err = lu62.RequestFQPCID(bind); err != nil {
-		return err
-	}
-	if c.controllerHandle, err = c.open("QRMTWSC", bind); err != nil {
-		return err
-	}
+	c.controllerBind, c.controllerID, c.controller = bind, fqpcid, nil
+	c.controllerHandle = c.open("QRMTWSC", bind.Clone())
 	c.phase = AwaitControllerBindResponse
 	return nil
+}
+
+// unbindController ends the controller session with UNBIND, bound or
+// still waiting for its BIND response.
+func (c *SessionController) unbindController() {
+	if c.controller == nil {
+		c.emit(c.controllerHandle, lu62.UnbindRequest(c.controllerID))
+		return
+	}
+	hs := c.controller.HalfSession()
+	hs.Unbind()
+	c.take(c.controllerHandle, hs)
 }
 
 // endController forgets the ended controller session and schedules its
 // re-BIND. The host's device session is unaffected.
 func (c *SessionController) endController() {
-	c.controllerBound, c.controllerSequence, c.controllerTurn, c.controllerPartial = false, 0, false, nil
+	c.controllerBound, c.controller = false, nil
 	c.psid, c.psidProcedure, c.displayWSFBytes, c.refusalPending = psidIdle, 0, 0, false
 	if c.phase != ControllerStopped {
 		c.scheduleRetry()
@@ -788,7 +834,7 @@ func (c *SessionController) refused(reason string) {
 	}
 	c.cfg.Notef("5494 controller stopped after %d refusals (last: %s); vary the 5494 controller on, then ENDMOD and STRMOD QRMTWSC to retry", c.refusals, reason)
 	if c.controllerBound {
-		c.emit(c.controllerHandle, unbindRequest(c.controllerID))
+		c.unbindController()
 	}
 	c.phase = ControllerStopped
 	c.endController()
@@ -806,7 +852,7 @@ func (c *SessionController) conversationEnded() {
 	}
 	c.cfg.Notef("5494 controller conversation ended by IBM i; starting a new one")
 	c.refusals, c.retryDelay = 0, 0
-	c.controllerTurn, c.controllerPartial = false, nil
+	c.controller.Reset()
 	c.scheduleRetry()
 }
 
@@ -846,7 +892,7 @@ func (c *SessionController) Tick() ([]Output, error) {
 	switch {
 	case c.refusalPending && !now.Before(c.refusalDeadline):
 		// The FMH-7 never came: end the session and re-BIND later.
-		c.emit(c.controllerHandle, unbindRequest(c.controllerID))
+		c.unbindController()
 		c.controllerBound = false
 		c.refused(c.refusalReason + ", no FMH-7")
 	case c.phase == AwaitControllerRetry && !now.Before(c.retryAt) && c.controllerBound:
@@ -867,216 +913,174 @@ func (c *SessionController) isDevice(s Session) bool {
 	return c.deviceBound && s == c.deviceHandle
 }
 
-// sendController sends one normal-flow request on the controller session
-// with the controller's own send sequence number.
-func (c *SessionController) sendController(rh [3]byte, ru []byte) {
-	if rh[2]&0x20 != 0 {
-		c.controllerTurn = false
+// sendRecords sends GDS records on conversation conv of session s as one
+// chain that passes the turn to the host. paced false leaves the pacing
+// indicator off, as the 5494 does for its printer Reply PSID.
+func (c *SessionController) sendRecords(s Session, conv *lu62.Conversation, paced bool, records ...[]byte) error {
+	for _, r := range records {
+		if err := conv.Send(r); err != nil {
+			return fmt.Errorf("%w: %v", ErrProtocol, err)
+		}
 	}
-	c.controllerSequence++
-	c.emit(c.controllerHandle, Unit{SNF: c.controllerSequence, RH: rh, RU: ru})
-}
-
-func (c *SessionController) sendControllerGDS(rh [3]byte, inner printer.LU4PIU) error {
-	gds, err := printer.EncodeControllerDeviceGDS(inner)
+	var err error
+	if paced {
+		err = conv.Flush(lu62.FlushTurn, false)
+	} else {
+		err = conv.FlushUnpaced(lu62.FlushTurn)
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrProtocol, err)
 	}
-	c.sendController(rh, gds)
+	c.take(s, conv.HalfSession())
 	return nil
 }
 
-// sendDevice answers a device-session request; V5R4 accepted replies that
-// reuse the request's sequence number on this session.
-func (c *SessionController) sendDevice(s Session, request Unit, rh [3]byte, ru []byte) {
-	c.emit(s, Unit{Expedited: request.Expedited, SNF: request.SNF, RH: rh, RU: ru})
-}
-
-func (c *SessionController) sendDeviceGDS(s Session, request Unit, inner printer.LU4PIU) error {
-	gds, err := printer.EncodeControllerDeviceGDS(inner)
-	if err != nil {
-		return err
-	}
-	c.sendDevice(s, request, [3]byte{0x03, 0x91, 0x20}, gds)
-	return nil
-}
-
-// outerIPR grants the host's next LU 6.2 pacing window on its session.
-func (c *SessionController) outerIPR(s Session, request Unit) {
-	c.emit(s, Unit{Expedited: request.Expedited, RH: [3]byte{0x83, 1, 0}})
-}
-
-// respond sends a response that echoes the request's flow and sequence
-// number.
-func (c *SessionController) respond(s Session, request Unit, rh [3]byte, ru []byte) {
-	c.emit(s, Unit{Expedited: request.Expedited, SNF: request.SNF, RH: rh, RU: ru})
-}
-
-func (c *SessionController) controllerActive(s Session, u Unit) error {
-	request := u.IsRequest()
-	if request && u.RH[1]&0x01 != 0 && (c.isController(s) || c.isDevice(s)) {
-		c.outerIPR(s, u)
-	}
-	switch {
-	case u.IsPacingResponse():
-		return nil
-	case c.isController(s) && c.phase != ControllerActive:
-		c.ignore("controller-session record", s, u)
-		return nil
-	case u.Expedited && u.RH == [3]byte{0x4b, 0x80, 0} && len(u.RU) == 5 && u.RU[0] == 0xc9:
-		// SIGNAL C9 0001 0001 asks for the turn: positive response, and on
-		// the controller session (vary-off) the controller then gives the
-		// turn it holds with an empty change-direction request.
-		c.respond(s, u, [3]byte{0xcb, 0x80, 0}, nil)
-		if c.isController(s) && c.controllerTurn {
-			c.sendController([3]byte{0x03, 0x90, 0x20}, nil)
-		}
-		return nil
-	case u.IsBindRequest():
-		return c.deviceBind(s, u)
-	case c.isDevice(s) && !c.deviceAttached && u.RH == [3]byte{0x0b, 0x91, 0x20}:
-		return c.deviceAttach(s, u)
-	case !request && c.isController(s) && c.phase == ControllerActive && u.RH[1]&0x10 != 0:
-		c.refused(fmt.Sprintf("negative response %x", u.RU))
-		return nil
-	case !request:
-		c.ignore("response", s, u)
-		return nil
-	}
-	if !c.isController(s) && !c.isDevice(s) {
-		c.ignore("request", s, u)
-		return nil
-	}
-	if c.isController(s) && u.RH[2]&0x01 != 0 {
-		// A conditional end bracket ends the controller conversation; one
-		// carried by an FMH-7 is a refusal (below), handled there. IBM i sends it on
-		// VRYCFG *ON when the controller session stayed bound across
-		// the vary-off: SIGNAL for the turn, then DFC LUSTAT 0006 with CEB
-		// (RH 4B 90 01). The 5494 then starts a new conversation.
-		defer c.conversationEnded()
-	}
-	if u.RH[0]&0x60 != 0 {
-		return c.outerControlRequest(s, u)
-	}
-	if c.isController(s) && u.RH[2]&0x20 != 0 {
-		c.controllerTurn = true
-	}
-	ru := u.RU
-	if u.RH[0]&0x08 != 0 && len(ru) >= 2 {
-		// A function management header precedes the records. FMH-7
-		// reports an error: on the controller session IBM i rejects the
-		// controller conversation (sense 08640000 while the 5494 controller
-		// description is not usable).
-		n := int(ru[0])
-		if n < 2 || n > len(ru) {
-			return fmt.Errorf("%w: FMH length %d", ErrProtocol, n)
-		}
-		if ru[1]&0x7f == 7 && c.isController(s) {
-			// IBM i ends the refused conversation (sense 08640000; RH
-			// 09 80 01, conditional end bracket) and retries with a new
-			// Attach. The FMH-7 asks for a definite response, but IBM i
-			// answered every positive response to it with UNBIND FE,
-			// sense 200E0000 (response correlation error; V4R4,
-			// qa-final5.log 14:46-14:48), so none is sent.
-			reason := fmt.Sprintf("FMH-7 %x", ru[2:n])
-			if c.refusalPending {
-				reason = c.refusalReason + ", " + reason
-			}
-			c.refused(reason)
-			return nil
-		}
-		if ru[1]&0x7f != 7 {
-			c.ignoreBytes("FMH", ru[:n])
-		}
-		ru = ru[n:]
-		if len(ru) == 0 {
-			return nil
-		}
-	}
-	records, err := c.outerRecords(s, u.RH, ru)
-	if err != nil {
-		return err
-	}
-	for i, record := range records {
-		// Only the RU's final record sees its change direction.
-		q := u
-		if i < len(records)-1 {
-			q.RH[2] &^= 0x20
-		}
-		if err := c.record(s, q, record); err != nil {
+// sendControllerGDS sends D824 records wrapping inner PIUs on the
+// controller session, as one chain that passes the turn.
+func (c *SessionController) sendControllerGDS(paced bool, inners ...printer.LU4PIU) error {
+	records := make([][]byte, len(inners))
+	for i, inner := range inners {
+		gds, err := printer.EncodeControllerDeviceGDS(inner)
+		if err != nil {
 			return err
 		}
-		if c.isController(s) && (c.phase != ControllerActive || c.refusalPending) {
-			return nil // the conversation was refused; drop the rest
-		}
+		records[i] = gds
 	}
-	return nil
+	return c.sendRecords(c.controllerHandle, c.controller, paced, records...)
 }
 
-// outerControlRequest handles a non-FMD request on the controller or device
-// session that the cases above did not claim. It carries no GDS data. V5R4
-// sends DFC LUSTAT 0006 (RH 4B 90 01) on the device session when the 5494
-// controller is varied off; a definite-response DFC request gets a positive
-// response naming its request code, and an exception-response one gets none.
-func (c *SessionController) outerControlRequest(s Session, u Unit) error {
-	if u.RH[0]&0x60 != 0x40 || len(u.RU) == 0 {
-		c.ignore("session-control request", s, u)
+// sendDeviceGDS answers a device-session request with the D824 record
+// wrapping inner.
+func (c *SessionController) sendDeviceGDS(inner printer.LU4PIU) error {
+	gds, err := printer.EncodeControllerDeviceGDS(inner)
+	if err != nil {
+		return err
+	}
+	return c.sendRecords(c.deviceHandle, c.deviceConv, true, gds)
+}
+
+// controllerActive serves the outer conversation of the controller and
+// device sessions: lu62.Conversation reassembles the host's GDS records
+// and answers pacing, SIGNAL and status requests; the records go to record.
+func (c *SessionController) controllerActive(s Session, u Unit) error {
+	var conv *lu62.Conversation
+	switch {
+	case c.isDevice(s):
+		conv = c.deviceConv
+	case c.isController(s) && c.phase == ControllerActive:
+		conv = c.controller
+	}
+	if conv == nil || u.IsBindRequest() {
+		c.ignore("unit", s, u)
 		return nil
 	}
-	if u.RU[0] == 0x70 {
-		// BIS: the host will start no more brackets and is about to end
-		// the session. Agree with BIS of our own, in the form IBM i uses
-		// (DR1, DR2, exception response), so it can send UNBIND.
-		if c.isController(s) {
-			c.sendController([3]byte{0x4b, 0xb0, 0}, []byte{0x70})
-			return nil
+	isController := conv == c.controller
+	attachRH := !isController && !c.deviceAttached && u.RH == [3]byte{0x0b, 0x91, 0x20}
+	if attachRH && (len(u.RU) < 15 || !bytes.Equal(u.RU[10:14], []byte{0x30, 0xf0, 0xf6, 0xf3})) {
+		// Not an Attach to the 5494 device TP 30F0F6F3: paced, then ignored.
+		if _, err := conv.HalfSession().Receive(u); err != nil {
+			return fmt.Errorf("%w: %v", ErrProtocol, err)
 		}
-		c.sendDevice(s, u, [3]byte{0x4b, 0xb0, 0}, []byte{0x70})
+		c.take(s, conv.HalfSession())
+		c.ignoreBytes("device-session request before Attach", u.RU)
 		return nil
 	}
-	if u.RH[1]&0x80 == 0 || u.RH[1]&0x10 != 0 {
-		return nil
+	events, err := conv.Receive(u)
+	c.take(s, conv.HalfSession())
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrProtocol, err)
 	}
-	c.respond(s, u, [3]byte{0xcb, u.RH[1] &^ 0x11, 0}, u.RU[:1])
+	records := 0
+	for _, e := range events {
+		if e.Kind == lu62.EventRecord {
+			records++
+		}
+	}
+	attach := false // the device Attach RU, whose PIP is not GDS data
+	for _, e := range events {
+		switch e.Kind {
+		case lu62.EventSignal:
+			// SIGNAL C9 0001 0001 asks for the turn (answered): on the
+			// controller session (vary-off) the controller gives the turn
+			// it holds with an empty change-direction request.
+			if isController && conv.HasTurn() {
+				if err := conv.Flush(lu62.FlushTurn, false); err != nil {
+					return err
+				}
+			}
+		case lu62.EventConfirm:
+			// A definite-response DFC request (LUSTAT) gets a positive
+			// response. Outer FMD requests get none: the inner records
+			// carry the replies, and IBM i answers a positive response to
+			// its FMH-7 with UNBIND FE, sense 200E0000 (response
+			// correlation error; V4R4, qa-final5.log 14:46-14:48).
+			if e.Request.RH[0]&0x60 == 0x40 {
+				conv.Confirmed(e.Request)
+			}
+		case lu62.EventNegative:
+			if isController {
+				c.refused(fmt.Sprintf("negative response %x", u.RU))
+				return nil
+			}
+			c.ignore("response", s, u)
+		case lu62.EventError:
+			if isController {
+				// IBM i rejects the controller conversation (sense
+				// 08640000 while the 5494 controller description is not
+				// usable; RH 09 80 01, conditional end bracket) and
+				// expects a new Attach.
+				reason := fmt.Sprintf("FMH-7 %x", e.FMH[2:])
+				if c.refusalPending {
+					reason = c.refusalReason + ", " + reason
+				}
+				c.refused(reason)
+				return nil
+			}
+		case lu62.EventAttach:
+			if attachRH {
+				attach = true
+				if err := c.deviceAttach(u); err != nil {
+					return err
+				}
+				continue
+			}
+			c.ignoreBytes("FMH", e.Attach)
+		case lu62.EventIgnored:
+			c.ignore("request", s, u)
+		case lu62.EventRecord:
+			records--
+			if attach {
+				continue
+			}
+			// Only the RU's final record sees its change direction.
+			q := u
+			if records != 0 {
+				q.RH[2] &^= 0x20
+			}
+			if err := c.record(s, q, e.Record); err != nil {
+				return err
+			}
+			if isController && (c.phase != ControllerActive || c.refusalPending) {
+				return nil // the conversation was refused; drop the rest
+			}
+		case lu62.EventEnd:
+			if isController {
+				// A conditional end bracket ends the controller
+				// conversation. IBM i sends it on VRYCFG *ON when the
+				// controller session stayed bound across the vary-off:
+				// SIGNAL for the turn, then LUSTAT 0006 with CEB (RH 4B 90
+				// 01). The 5494 then starts a new conversation.
+				c.conversationEnded()
+			}
+		}
+		c.take(s, conv.HalfSession())
+	}
 	return nil
 }
 
 // maxRecordBytes bounds one host GDS record: a D824 around the largest
 // inner PIU.
 const maxRecordBytes = printer.MaxFID3PIUBytes + 4
-
-// outerRecords returns the GDS records an outer request RU completes. As in
-// any LU 6.2 conversation, a record's two-byte length includes itself and
-// the record may continue in the following RUs of the same outer chain:
-// with 1536-byte inner RUs (AnyNet) a 1545-byte D824 spans two outer RUs.
-// One RU may also carry several records. A record cannot outlive its chain.
-func (c *SessionController) outerRecords(s Session, rh [3]byte, ru []byte) ([][]byte, error) {
-	pending := &c.controllerPartial
-	if c.isDevice(s) {
-		pending = &c.devicePartial
-	}
-	buffer := append(*pending, ru...)
-	*pending = nil
-	var records [][]byte
-	for len(buffer) >= 2 {
-		n := int(buffer[0])<<8 | int(buffer[1])
-		if n < 4 || n > maxRecordBytes {
-			return nil, fmt.Errorf("%w: GDS record length %d", ErrProtocol, n)
-		}
-		if len(buffer) < n {
-			break
-		}
-		records = append(records, buffer[:n:n])
-		buffer = buffer[n:]
-	}
-	if len(buffer) != 0 {
-		if rh[0]&1 != 0 {
-			return nil, fmt.Errorf("%w: GDS record continues past the end of its outer chain", ErrProtocol)
-		}
-		*pending = append([]byte(nil), buffer...)
-	}
-	return records, nil
-}
 
 // record handles one complete host GDS record from an outer request u on
 // session s (the RU that completed it, whose turn and sequence number
@@ -1092,7 +1096,7 @@ func (c *SessionController) record(s Session, u Unit, record []byte) error {
 			// The trailer names the failing QND5MAIN job. Wait for the
 			// FMH-7 that ends the conversation before retrying.
 			c.refusalPending, c.refusalDeadline = true, c.cfg.Now().Add(fmh7Wait)
-			c.refusalReason = fmt.Sprintf("D822 status %x %q", record[4:6], ebcdicText(record[6:]))
+			c.refusalReason = fmt.Sprintf("D822 status %x %q", record[4:6], lu62.EBCDICText(record[6:]))
 			c.cfg.Notef("5494 controller conversation refused: %s", c.refusalReason)
 			return nil
 		}
@@ -1138,15 +1142,27 @@ func (c *SessionController) deviceBind(s Session, u Unit) error {
 		c.ignore("BIND", s, u)
 		return nil
 	}
-	response, err := lu62.Candidate5494DeviceResponse(data, bind.PLU, bind.SLU, 1)
+	responsePIU, err := lu62.Candidate5494DeviceResponse(data, bind.PLU, bind.SLU, 1)
 	if err != nil {
 		return err
 	}
+	response, err := unwrap(responsePIU)
+	if err != nil {
+		return err
+	}
+	hs, err := lu62.NewHalfSession(s, false, u, response)
+	if err != nil {
+		return err
+	}
+	hs.SetForm(deviceForm)
 	// A new device session replaces any earlier one and its partial file.
 	c.resetDevice()
 	c.deviceBound, c.deviceHandle = true, s
+	c.deviceConv = lu62.NewConversation(hs)
+	c.deviceConv.SetForm(gdsForm)
 	c.resume()
-	return c.emitPIU(s, response)
+	c.emit(s, response)
+	return nil
 }
 
 // unbind positively answers a host UNBIND for any session other than the
@@ -1164,7 +1180,7 @@ func (c *SessionController) unbind(s Session, u Unit) error {
 	default:
 		c.ignore("UNBIND", s, u)
 	}
-	c.respond(s, u, [3]byte{0xeb, 0x80, 0}, []byte{0x32})
+	c.emit(s, lu62.UnbindResponse(u))
 	return nil
 }
 
@@ -1177,35 +1193,11 @@ func (c *SessionController) unbind(s Session, u Unit) error {
 func (c *SessionController) endMode() {
 	switch {
 	case (c.phase == AwaitControllerBindResponse || c.phase == ControllerActive) && c.controllerID != nil:
-		c.emit(c.controllerHandle, unbindRequest(c.controllerID))
+		c.unbindController()
 	case c.phase >= AwaitSourceBindResponse && c.phase < AwaitSourceUnbindResponse:
-		c.emit(c.sourceHandle, unbindRequest(c.fqpcid))
+		c.emit(c.sourceHandle, lu62.UnbindRequest(c.source.FQPCID()))
 	}
 	c.restart()
-}
-
-// ebcdicText returns the printable EBCDIC text of b, with runs of other
-// bytes and blanks collapsed to single spaces.
-func ebcdicText(b []byte) string {
-	var text []rune
-	for _, x := range b {
-		r := charmap.CodePage037.DecodeByte(x)
-		if r <= ' ' || r > '~' {
-			r = ' '
-		}
-		if r == ' ' && (len(text) == 0 || text[len(text)-1] == ' ') {
-			continue
-		}
-		text = append(text, r)
-	}
-	return strings.TrimSpace(string(text))
-}
-
-// unbindRequest builds a normal UNBIND (type 01) for a session this
-// controller bound, in the form IBM i itself sends: four zero bytes, then
-// the session's FQPCID.
-func unbindRequest(fqpcid []byte) Unit {
-	return Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: append([]byte{0x32, 1, 0, 0, 0, 0}, fqpcid...)}
 }
 
 // restart returns to AwaitHostManagement, keeping any host management
@@ -1214,14 +1206,14 @@ func unbindRequest(fqpcid []byte) Unit {
 func (c *SessionController) restart() {
 	*c = SessionController{cfg: c.cfg, out: c.out, files: c.files, nextLocal: c.nextLocal,
 		management: c.management, managementHandle: c.managementHandle,
-		deviceBound: c.deviceBound, deviceHandle: c.deviceHandle, deviceAttached: c.deviceAttached, device: c.device, devicePartial: c.devicePartial,
+		deviceBound: c.deviceBound, deviceHandle: c.deviceHandle, deviceConv: c.deviceConv, deviceAttached: c.deviceAttached, device: c.device,
 		inChain: c.inChain, owedIPR: c.owedIPR, fileBytes: c.fileBytes,
 		refusing: c.refusing, negativeOwed: c.negativeOwed, refusedRequest: c.refusedRequest}
 }
 
 func (c *SessionController) resetDevice() {
 	c.discardFile()
-	c.deviceBound, c.deviceAttached, c.device, c.devicePartial = false, false, nil, nil
+	c.deviceBound, c.deviceAttached, c.device, c.deviceConv = false, false, nil, nil
 }
 
 func (c *SessionController) discardFile() {
@@ -1232,11 +1224,7 @@ func (c *SessionController) discardFile() {
 
 // deviceAttach accepts the host's Attach to the 5494 device TP 30F0F6F3.
 // Its PIP ends with the station address of the announced printer.
-func (c *SessionController) deviceAttach(s Session, u Unit) error {
-	if len(u.RU) < 15 || !bytes.Equal(u.RU[10:14], []byte{0x30, 0xf0, 0xf6, 0xf3}) {
-		c.ignoreBytes("device-session request before Attach", u.RU)
-		return nil
-	}
+func (c *SessionController) deviceAttach(u Unit) error {
 	if u.RU[len(u.RU)-1] != PrinterAddress {
 		return fmt.Errorf("%w: device Attach for station %d", ErrProtocol, u.RU[len(u.RU)-1])
 	}
@@ -1246,8 +1234,7 @@ func (c *SessionController) deviceAttach(s Session, u Unit) error {
 	}
 	c.device, c.deviceAttached = device, true
 	// VG0F 0x22ED: D822 with status zero accepts the device conversation.
-	c.sendDevice(s, u, [3]byte{0x03, 0x91, 0x20}, []byte{0, 6, 0xd8, 0x22, 0, 0})
-	return nil
+	return c.sendRecords(c.deviceHandle, c.deviceConv, true, []byte{0, 6, 0xd8, 0x22, 0, 0})
 }
 
 // psidRecord answers the host Request PSID on the controller's SS-PU
@@ -1264,7 +1251,8 @@ func (c *SessionController) psidRecord(inner printer.LU4PIU) error {
 		if err != nil {
 			return err
 		}
-		return c.sendControllerGDS([3]byte{0x03, 0x90, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
+		// The 5494 sends this record without the pacing indicator.
+		return c.sendControllerGDS(false, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
 	case ack && c.psid == psidAwaitPrinterAck:
 		// IBM i now binds the device session; nothing else is needed.
 		c.psid = psidDone
@@ -1285,14 +1273,11 @@ func (c *SessionController) psidRecord(inner printer.LU4PIU) error {
 	if err != nil {
 		return err
 	}
-	// Keep the turn: the positive response opens an outer chain and the node
-	// record closes it with change direction.
-	if err := c.sendControllerGDS([3]byte{0x02, 0x91, 0}, response); err != nil {
-		return err
-	}
+	// One outer chain: the positive response, then the node record, which
+	// passes the turn.
 	ru := c.nodePSIDRU(c.psidProcedure)
 	c.psid = psidAwaitNodeAck
-	return c.sendControllerGDS([3]byte{0x01, 0x91, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
+	return c.sendControllerGDS(true, response, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: ru})
 }
 
 // maintenanceStatistics answers REQMS (X'410304'), which IBM i sends on
@@ -1321,12 +1306,9 @@ func (c *SessionController) maintenanceStatistics(inner printer.LU4PIU) error {
 	} else {
 		recfms = append(recfms, 0, 0, 0, 0)
 	}
-	// As with the PSID reply: the response opens an outer chain and the
-	// RECFMS closes it, giving the turn back.
-	if err := c.sendControllerGDS([3]byte{0x02, 0x91, 0}, response); err != nil {
-		return err
-	}
-	return c.sendControllerGDS([3]byte{0x01, 0x91, 0x20}, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: recfms})
+	// As with the PSID reply: the response and the RECFMS form one outer
+	// chain, which gives the turn back.
+	return c.sendControllerGDS(true, response, printer.LU4PIU{Session: printer.LU4PhysicalSession, RH: [3]byte{0x0b, 0x80, 0}, RU: recfms})
 }
 
 func (c *SessionController) dateTime() [6]byte {
@@ -1405,8 +1387,7 @@ func (c *SessionController) displayRecord(inner printer.LU4PIU) error {
 	case inner.Session == printer.LU4PrintSession && chain == 2 && bytes.HasPrefix(inner.RU, displayWSFPrefix):
 		// VG0F notices the first fragment with a D823/02 record.
 		c.displayWSFBytes = len(inner.RU)
-		c.sendController([3]byte{0x03, 0x91, 0x20}, continuationNotice)
-		return nil
+		return c.sendRecords(c.controllerHandle, c.controller, true, continuationNotice)
 	case inner.Session == printer.LU4PrintSession && chain == 3 && len(inner.RU) >= 7 &&
 		bytes.Equal(inner.RU[4:7], []byte{0xd8, 0x22, 2}) && int(inner.RU[2])<<8|int(inner.RU[3]) == len(inner.RU)-2:
 		ru, query = displayWSFReply, true
@@ -1440,7 +1421,7 @@ func (c *SessionController) displayRecord(inner printer.LU4PIU) error {
 			return err
 		}
 	}
-	return c.sendControllerGDS([3]byte{0x03, 0x91, 0x20}, reply)
+	return c.sendControllerGDS(true, reply)
 }
 
 // printerRecord handles one inner FID3 PIU for the printer station.
@@ -1475,7 +1456,7 @@ func (c *SessionController) printerControl(s Session, u Unit, inner printer.LU4P
 	if err != nil {
 		return err
 	}
-	if err := c.sendDeviceGDS(s, u, response); err != nil {
+	if err := c.sendDeviceGDS(response); err != nil {
 		return err
 	}
 	return c.device.MarkSent(responseBytes)
@@ -1534,7 +1515,7 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 			return err
 		}
 		c.owedIPR = nil
-		if err := c.sendDeviceGDS(s, u, ipr); err != nil {
+		if err := c.sendDeviceGDS(ipr); err != nil {
 			return err
 		}
 		if !last {
@@ -1544,7 +1525,7 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 	if !last {
 		if turn {
 			// Hand the turn back mid-chain so the host keeps sending.
-			c.sendDevice(s, u, [3]byte{0x03, 0x91, 0x20}, continuationNotice)
+			return c.sendRecords(c.deviceHandle, c.deviceConv, true, continuationNotice)
 		}
 		return nil
 	}
@@ -1567,7 +1548,7 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 	if err != nil {
 		return err
 	}
-	return c.sendDeviceGDS(s, u, response)
+	return c.sendDeviceGDS(response)
 }
 
 // refuseFile drops the current file after the spool refused it.
@@ -1597,10 +1578,10 @@ func (c *SessionController) refusingData(s Session, u Unit, inner printer.LU4PIU
 			return err
 		}
 		c.owedIPR = nil
-		return c.sendDeviceGDS(s, u, ipr)
+		return c.sendDeviceGDS(ipr)
 	}
 	if turn && !last {
-		c.sendDevice(s, u, [3]byte{0x03, 0x91, 0x20}, continuationNotice)
+		return c.sendRecords(c.deviceHandle, c.deviceConv, true, continuationNotice)
 	}
 	return nil
 }
@@ -1619,7 +1600,7 @@ func (c *SessionController) sendNegative(s Session, u Unit, inner printer.LU4PIU
 		return err
 	}
 	c.owedIPR, c.negativeOwed = nil, false
-	return c.sendDeviceGDS(s, u, response)
+	return c.sendDeviceGDS(response)
 }
 
 // printerCancel ends the host's current chain: IBM i sends CANCEL after a
@@ -1637,5 +1618,5 @@ func (c *SessionController) printerCancel(s Session, u Unit, inner printer.LU4PI
 	if err != nil {
 		return err
 	}
-	return c.sendDeviceGDS(s, u, response)
+	return c.sendDeviceGDS(response)
 }

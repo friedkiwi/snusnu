@@ -42,10 +42,9 @@ const (
 	rhCEBI = 0x01
 )
 
-// expeditedID is the identifier IBM i puts in the sequence number field of
-// expedited-flow requests (SIGNAL): the high-order bit marks an identifier
-// rather than a sequence number.
-const expeditedID = 0x8000
+// firstBracket is the bracket identifier of a session's first bracket,
+// whose begin bracket is implied rather than sent (SNA Formats, FID2 SNF).
+const firstBracket = 0x8000
 
 // HalfSession is one end of a bound LU 6.2 session on a session carrier:
 // it numbers normal-flow requests, paces them with the windows the BIND
@@ -65,11 +64,45 @@ type HalfSession struct {
 	adaptive bool // adaptive pacing: a pacing response may size the next window
 	sendSNF  uint16
 	recvSNF  uint16
+	bracket  uint16 // identifier of the current bracket; see bracketOf
 	fqpcid   []byte
-	held     []Unit
+	form     HalfSessionForm
+	held     []heldRequest
 	out      []Unit
 	closed   bool
+	unbound  bool // this end sent UNBIND
 }
+
+// heldRequest is a normal-flow request waiting to be numbered and sent.
+type heldRequest struct {
+	unit    Unit
+	unpaced bool // never carries the pacing indicator (RequestUnpaced)
+}
+
+// HalfSessionForm selects conventions other than the architected defaults,
+// for partners whose captured behaviour needs them. The zero form is the
+// default: requests paced by the BIND windows, own sequence numbers, and
+// the partner's sequence numbers checked.
+type HalfSessionForm struct {
+	// PaceEveryRequest sets the pacing indicator on every normal-flow
+	// request, whatever the BIND windows, except those sent with
+	// RequestUnpaced. The partner's pacing responses are accepted at any
+	// time and never hold a request back. The IBM 5494 paces its SNASVCMG
+	// and QRMTWSC sessions this way; IBM i answers each paced request with
+	// a pacing response.
+	PaceEveryRequest bool
+	// EchoSequence numbers each normal-flow request with the sequence
+	// number of the partner's last normal-flow request instead of this
+	// end's own count. V5R4 accepts it on the 5494 device session, where
+	// every request this end sends answers one of the host's.
+	EchoSequence bool
+	// IgnoreSequence accepts the partner's normal-flow requests whatever
+	// their sequence numbers.
+	IgnoreSequence bool
+}
+
+// SetForm selects the half-session's conventions; see HalfSessionForm.
+func (h *HalfSession) SetForm(f HalfSessionForm) { h.form = f }
 
 // NewHalfSession starts the half-session of a positively answered BIND.
 // primary says this end sent the BIND. Both units are the reduced BIND
@@ -110,7 +143,7 @@ func NewHalfSession(handle Session, primary bool, bind, response Unit) (*HalfSes
 		maxSend = 256
 	}
 	fq, _ := RequestFQPCID(envelopeUnit(bind))
-	return &HalfSession{handle: handle, primary: primary, maxSend: maxSend, pacing: pacing, unpaced: unpaced, adaptive: n.Adaptive, fqpcid: fq}, nil
+	return &HalfSession{handle: handle, primary: primary, maxSend: maxSend, pacing: pacing, unpaced: unpaced, adaptive: n.Adaptive, fqpcid: fq, bracket: firstBracket}, nil
 }
 
 // decodeRUSize decodes X'ab' = a*2**b; zero means no limit was given.
@@ -127,6 +160,10 @@ func (h *HalfSession) MaxSendRU() int  { return h.maxSend }
 func (h *HalfSession) FQPCID() []byte  { return append([]byte(nil), h.fqpcid...) }
 func (h *HalfSession) Closed() bool    { return h.closed }
 
+// LastSent returns the sequence number of the last normal-flow request
+// sent, zero before the first.
+func (h *HalfSession) LastSent() uint16 { return h.sendSNF }
+
 // Take returns the units to send, in order, and empties the queue.
 func (h *HalfSession) Take() []Unit {
 	out := h.out
@@ -140,14 +177,25 @@ func (h *HalfSession) Pending() int { return len(h.held) }
 // Request queues one normal-flow request. Its sequence number and pacing
 // indicator are assigned when it is sent.
 func (h *HalfSession) Request(rh [3]byte, ru []byte) {
-	h.held = append(h.held, Unit{RH: rh, RU: append([]byte(nil), ru...)})
+	h.held = append(h.held, heldRequest{unit: Unit{RH: rh, RU: append([]byte(nil), ru...)}})
+	h.release()
+}
+
+// RequestUnpaced queues one normal-flow request that never carries the
+// pacing indicator. Under PaceEveryRequest it is the exception the
+// partner's convention calls for; otherwise it is the same as Request.
+func (h *HalfSession) RequestUnpaced(rh [3]byte, ru []byte) {
+	h.held = append(h.held, heldRequest{unit: Unit{RH: rh, RU: append([]byte(nil), ru...)}, unpaced: true})
 	h.release()
 }
 
 func (h *HalfSession) release() {
 	for len(h.held) != 0 && !h.closed {
 		pi := false
-		if !h.unpaced {
+		switch {
+		case h.form.PaceEveryRequest:
+			pi = !h.held[0].unpaced
+		case !h.unpaced:
 			var err error
 			pi, err = h.pacing.PrepareSendRequest()
 			if err != nil {
@@ -155,10 +203,17 @@ func (h *HalfSession) release() {
 			}
 			_ = h.pacing.MarkRequestSent(pi)
 		}
-		u := h.held[0]
+		u := h.held[0].unit
 		h.held = h.held[1:]
-		h.sendSNF++
+		if h.form.EchoSequence {
+			h.sendSNF = h.recvSNF
+		} else {
+			h.sendSNF++
+		}
 		u.SNF = h.sendSNF
+		if u.RH[2]&rhBBI != 0 {
+			h.bracket = bracketOf(u.SNF, h.primary)
+		}
 		u.RH[1] &^= rhPI
 		if pi {
 			u.RH[1] |= rhPI
@@ -167,26 +222,73 @@ func (h *HalfSession) release() {
 	}
 }
 
-// Expedited queues an expedited-flow request (SIGNAL); it is not paced.
-func (h *HalfSession) Expedited(rh [3]byte, ru []byte) {
-	h.out = append(h.out, Unit{Expedited: true, SNF: expeditedID, RH: rh, RU: append([]byte(nil), ru...)})
+// PacingResponse queues an isolated pacing response the partner did not
+// ask for. The 5494 sends one after the CNOS reply on its source SNASVCMG
+// session, although that reply carries no pacing indicator.
+func (h *HalfSession) PacingResponse() {
+	h.out = append(h.out, Unit{RH: [3]byte{0x83, 1, 0}})
 }
 
-// Respond queues a response to request on its flow with its sequence number.
+// Expedited queues an expedited-flow request; it is not paced. Between
+// LU 6.2s a SIGNAL carries the current bracket identifier; other
+// expedited requests carry the same value as an identifier.
+func (h *HalfSession) Expedited(rh [3]byte, ru []byte) {
+	h.out = append(h.out, Unit{Expedited: true, SNF: h.bracket, RH: rh, RU: append([]byte(nil), ru...)})
+}
+
+// Respond queues a response to request on its flow. Following the FID2
+// sequence number rules between LU 6.2s, a response to a normal-flow FMD
+// or LUSTAT request carries the current bracket identifier; any other
+// response echoes the request's sequence number.
 func (h *HalfSession) Respond(request Unit, rh [3]byte, ru []byte) {
-	h.out = append(h.out, Unit{Expedited: request.Expedited, SNF: request.SNF, RH: rh, RU: append([]byte(nil), ru...)})
+	snf := request.SNF
+	if bracketed(request) {
+		snf = h.bracket
+	}
+	h.out = append(h.out, Unit{Expedited: request.Expedited, SNF: snf, RH: rh, RU: append([]byte(nil), ru...)})
+}
+
+// bracketOf is the identifier of a bracket begun by a request numbered snf:
+// its low-order 15 bits, with the high-order bit set when the primary
+// half-session began it.
+func bracketOf(snf uint16, primary bool) uint16 {
+	id := snf & 0x7fff
+	if primary {
+		id |= 0x8000
+	}
+	return id
+}
+
+// bracketed reports whether a response to request carries the bracket
+// identifier rather than the request's sequence number: normal-flow FMD
+// requests and LUSTAT.
+func bracketed(request Unit) bool {
+	if request.Expedited || !request.IsRequest() {
+		return false
+	}
+	switch request.RH[0] & rhCategory {
+	case rhFMD:
+		return true
+	case rhDFC:
+		return len(request.RU) != 0 && request.RU[0] == 0x04
+	}
+	return false
 }
 
 // RespondPositive answers a request that asked for a definite response:
 // the response echoes its category and DR bits; DFC and SC responses carry
 // the request code.
 func (h *HalfSession) RespondPositive(request Unit) {
-	rh := [3]byte{rhResponse | request.RH[0]&rhCategory | request.RH[0]&rhFI | rhBC | rhEC, request.RH[1] & (rhDR1 | rhDR2), 0}
 	var ru []byte
 	if request.RH[0]&rhCategory != rhFMD && len(request.RU) != 0 {
 		ru = request.RU[:1]
 	}
-	h.Respond(request, rh, ru)
+	h.Respond(request, positiveRH(request), ru)
+}
+
+// positiveRH is the RH of a positive response to request.
+func positiveRH(request Unit) [3]byte {
+	return [3]byte{rhResponse | request.RH[0]&rhCategory | request.RH[0]&rhFI | rhBC | rhEC, request.RH[1] & (rhDR1 | rhDR2), 0}
 }
 
 // RespondNegative answers a request with a negative response and sense.
@@ -205,7 +307,7 @@ func (h *HalfSession) RespondNegative(request Unit, sense uint32) {
 // Unbind queues UNBIND (normal end) for this session.
 func (h *HalfSession) Unbind() {
 	h.out = append(h.out, UnbindRequest(h.fqpcid))
-	h.closed = true
+	h.closed, h.unbound = true, true
 	h.held = nil
 }
 
@@ -223,7 +325,8 @@ const (
 	InboundPacing
 	// InboundUnbind: the partner's UNBIND, already answered.
 	InboundUnbind
-	// InboundUnbindResponse: the response to our UNBIND.
+	// InboundUnbindResponse: the response to our UNBIND (any response
+	// naming UNBIND after this end sent one).
 	InboundUnbindResponse
 )
 
@@ -232,6 +335,8 @@ const (
 // sequence number; an UNBIND is answered here.
 func (h *HalfSession) Receive(u Unit) (Inbound, error) {
 	switch {
+	case u.IsPacingResponse() && h.form.PaceEveryRequest:
+		return InboundPacing, nil
 	case u.IsPacingResponse():
 		if err := h.pacing.ReceiveIPR(); err != nil {
 			return 0, fmt.Errorf("%w: unexpected pacing response", ErrHalfSession)
@@ -247,11 +352,11 @@ func (h *HalfSession) Receive(u Unit) (Inbound, error) {
 		h.release()
 		return InboundPacing, nil
 	case u.IsUnbindRequest():
-		h.out = append(h.out, Unit{Expedited: true, SNF: u.SNF, RH: [3]byte{0xeb, 0x80, 0}, RU: []byte{0x32}})
+		h.out = append(h.out, UnbindResponse(u))
 		h.closed = true
 		h.held = nil
 		return InboundUnbind, nil
-	case !u.IsRequest() && len(u.RU) != 0 && (u.RU[0] == 0x32 || u.Negative() && u.RU[len(u.RU)-1] == 0x32):
+	case h.unbound && !u.IsRequest() && len(u.RU) != 0 && (u.RU[0] == 0x32 || u.Negative() && u.RU[len(u.RU)-1] == 0x32):
 		h.closed = true
 		return InboundUnbindResponse, nil
 	case !u.IsRequest():
@@ -259,10 +364,13 @@ func (h *HalfSession) Receive(u Unit) (Inbound, error) {
 	case u.Expedited:
 		return InboundExpedited, nil
 	}
-	if u.SNF != h.recvSNF+1 {
+	if u.SNF != h.recvSNF+1 && !h.form.IgnoreSequence {
 		return 0, fmt.Errorf("%w: sequence %d after %d", ErrHalfSession, u.SNF, h.recvSNF)
 	}
 	h.recvSNF = u.SNF
+	if u.RH[2]&rhBBI != 0 {
+		h.bracket = bracketOf(u.SNF, !h.primary)
+	}
 	if err := h.pacing.ReceiveRequest(u.RH[1]&rhPI != 0); err != nil {
 		return 0, err
 	}

@@ -92,6 +92,12 @@ func clientFor(t *testing.T, r []byte) ClientRecord {
 // become credit, so they are dropped; the BIND's pacing and queued-response
 // bits are set by the carrier; a response's sequence number is not
 // compared (IBM i answered a normal-flow request with X'8000').
+// sourceAnswer reports whether a captured source record is the empty
+// Output Only or Restore Screen answer that the Source sends by itself.
+func sourceAnswer(ru []byte) bool {
+	return len(ru) == 10 && ru[7] == 0 && ru[8] == 0 && (ru[9] == OpOutputOnly || ru[9] == OpRestoreScreen)
+}
+
 func normal(u lu62.Unit) (lu62.Unit, bool) {
 	if u.IsPacingResponse() {
 		return u, false
@@ -100,9 +106,6 @@ func normal(u lu62.Unit) (lu62.Unit, bool) {
 	u.RH[1] &^= 0x01 // pacing indicator: the carrier paces
 	if u.IsBindRequest() {
 		u.RH[1] &^= 0x04
-	}
-	if !u.IsRequest() {
-		u.SNF = 0
 	}
 	return u, true
 }
@@ -150,7 +153,7 @@ func (r *replay) run(v []vectorPIU) {
 		u := p.unit
 		// Client input: a data record that is not the source's own answer
 		// to a request (those the Source sends by itself).
-		if n == sessionUser && u.IsRequest() && u.RH[0]&0x60 == 0 && u.RH[0]&0x08 == 0 && len(u.RU) >= 6 && u.RU[4] == 0 && u.RU[5] == 0 {
+		if n == sessionUser && u.IsRequest() && u.RH[0]&0x60 == 0 && u.RH[0]&0x08 == 0 && len(u.RU) >= 6 && u.RU[4] == 0 && u.RU[5] == 0 && !sourceAnswer(u.RU) {
 			r.take(r.s.Client(clientFor(t, u.RU)))
 		}
 		if u, ok := normal(u); ok {

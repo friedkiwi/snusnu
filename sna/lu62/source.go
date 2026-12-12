@@ -43,6 +43,8 @@ type SourceCNOS struct {
 	request    CNOS
 	hs         *HalfSession
 	conv       *Conversation
+	form       HalfSessionForm
+	grantReply bool
 	reply      []byte
 	Negotiated CNOS
 	failure    error
@@ -64,6 +66,12 @@ type SourceCNOSParams struct {
 	PCIDCP string
 	COS    string
 	TPF    byte
+	// Form selects the SNASVCMG half-session's conventions (the 5494 uses
+	// PaceEveryRequest).
+	Form HalfSessionForm
+	// GrantReply answers the CNOS reply with a pacing response even when
+	// it carries no pacing indicator, as the 5494 does.
+	GrantReply bool
 }
 
 // NewSourceCNOS returns the exchange and the SNASVCMG BIND to open the
@@ -76,7 +84,7 @@ func NewSourceCNOS(handle Session, p SourceCNOSParams) (*SourceCNOS, Unit, error
 	if err != nil {
 		return nil, Unit{}, err
 	}
-	return &SourceCNOS{handle: handle, bind: bind, request: p.CNOS}, bind.Clone(), nil
+	return &SourceCNOS{handle: handle, bind: bind, request: p.CNOS, form: p.Form, grantReply: p.GrantReply}, bind.Clone(), nil
 }
 
 func (s *SourceCNOS) Phase() SourceCNOSPhase { return s.phase }
@@ -120,6 +128,7 @@ func (s *SourceCNOS) Receive(u Unit) error {
 		if err != nil {
 			return s.fail(err)
 		}
+		hs.SetForm(s.form)
 		s.hs, s.conv = hs, NewConversation(hs)
 		if err := s.conv.Attach(cnosAttach); err != nil {
 			return s.fail(err)
@@ -153,6 +162,9 @@ func (s *SourceCNOS) Receive(u Unit) error {
 				return s.fail(fmt.Errorf("%w: CNOS reply %x", ErrSourceCNOS, s.reply))
 			}
 			s.Negotiated = c
+			if s.grantReply && u.RH[1]&rhPI == 0 {
+				s.hs.PacingResponse()
+			}
 			s.conv.BIS()
 			s.phase = SourceAwaitBIS
 		case EventBIS:

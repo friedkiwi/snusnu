@@ -1,6 +1,7 @@
 package lu62
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,8 +21,11 @@ type ConversationEvent struct {
 	Attach []byte
 	// Sense is the FMH-7 or negative-response sense data.
 	Sense uint32
+	// FMH is the partner's FMH-7 (EventError from an FMH-7).
+	FMH []byte
 	// Request is the unit that asked for a definite response
-	// (EventConfirm); answer it with Confirmed or SendError.
+	// (EventConfirm); answer it with Confirmed or SendError. For
+	// EventIgnored it is the ignored unit.
 	Request Unit
 }
 
@@ -49,10 +53,13 @@ const (
 	EventBIS
 	// EventUnbound: the session ended (UNBIND either way).
 	EventUnbound
+	// EventIgnored: a request the conversation does not interpret, under
+	// ConversationForm.Tolerant; Request is the unit.
+	EventIgnored
 )
 
 func (k EventKind) String() string {
-	names := [...]string{"", "attach", "record", "turn", "confirm", "signal", "error", "negative", "end", "bis", "unbound"}
+	names := [...]string{"", "attach", "record", "turn", "confirm", "signal", "error", "negative", "end", "bis", "unbound", "ignored"}
 	if int(k) < len(names) {
 		return names[k]
 	}
@@ -74,19 +81,78 @@ const maxRecord = 32 << 10
 // new one may start with Attach (or the partner's FMH-5).
 type Conversation struct {
 	hs      *HalfSession
+	form    ConversationForm
 	turn    bool // this end may send
 	active  bool // a bracket is open
 	inChain bool // receiving inside a partner chain
 	partial []byte
-	sendBuf []byte
-	fmh     []byte // FMH for the next chain's first RU
+	records [][]byte // buffered for the next chain
+	fmh     []byte   // FMH for the next chain's first RU
 	bisSent bool
 	bisSeen bool
+}
+
+// ConversationForm selects conventions other than the defaults, for
+// partners whose captured behaviour needs them. The zero form is the
+// default.
+type ConversationForm struct {
+	// RecordPerRU starts each logical record of a chain in a new RU; an
+	// FMH stays with the first record. The IBM 5494 sends one GDS record
+	// per RU.
+	RecordPerRU bool
+	// NullTurn passes the turn (or ends the bracket) without data in an
+	// empty FMD request that carries no pacing indicator, instead of
+	// LUSTAT X'0006'. The 5494 does this.
+	NullTurn bool
+	// BISReply answers each BIS from the partner at once, in the form
+	// IBM i uses: BIS with DR1, DR2 and exception response, and no pacing
+	// indicator. Without it the caller decides when to send its own BIS.
+	BISReply bool
+	// BareSignalResponse sends the positive response to SIGNAL without
+	// the request code, as the 5494 does.
+	BareSignalResponse bool
+	// Tolerant reports requests the conversation does not interpret as
+	// EventIgnored instead of failing: session-control and network-control
+	// requests, FMHs other than FMH-5 and FMH-7 (and an FMH-5 inside a
+	// conversation), and DFC requests other than SIGNAL (in its canonical
+	// form only), BIS and LUSTAT on either flow, which are answered
+	// positively when they ask for a definite response. Chain boundaries are not
+	// checked, and the partner's chains may restart without an end.
+	Tolerant bool
+	// SendWithoutTurn lets Send and Flush send whether or not this end
+	// holds the turn. The 5494 answers each host GDS record as it arrives,
+	// even one the host sent without passing the turn.
+	SendWithoutTurn bool
+	// MinRecord and MaxRecord bound the length field of an inbound logical
+	// record; zero selects 2 and 32768.
+	MinRecord, MaxRecord int
 }
 
 // NewConversation runs conversations on hs.
 func NewConversation(hs *HalfSession) *Conversation {
 	return &Conversation{hs: hs}
+}
+
+// SetForm selects the conversation's conventions; see ConversationForm.
+func (c *Conversation) SetForm(f ConversationForm) { c.form = f }
+
+// Reset abandons the current conversation, keeping the session: the
+// bracket, the turn, any partial inbound record and buffered output are
+// dropped. A refused conversation is followed by a new Attach this way.
+func (c *Conversation) Reset() {
+	c.turn, c.active, c.inChain = false, false, false
+	c.partial, c.records, c.fmh = nil, nil, nil
+}
+
+func (c *Conversation) recordLimits() (int, int) {
+	min, max := c.form.MinRecord, c.form.MaxRecord
+	if min == 0 {
+		min = 2
+	}
+	if max == 0 {
+		max = maxRecord
+	}
+	return min, max
 }
 
 func (c *Conversation) HalfSession() *HalfSession { return c.hs }
@@ -108,12 +174,15 @@ func (c *Conversation) Attach(fmh5 []byte) error {
 	return nil
 }
 
+// mayWrite reports whether this end may send now.
+func (c *Conversation) mayWrite() bool { return c.turn || c.form.SendWithoutTurn }
+
 // Send buffers one complete logical record (its length field included).
 func (c *Conversation) Send(record []byte) error {
-	if !c.turn || c.hs.closed || len(record) < 2 || int(binary.BigEndian.Uint16(record)) != len(record) {
+	if !c.mayWrite() || c.hs.closed || len(record) < 2 || int(binary.BigEndian.Uint16(record)) != len(record) {
 		return ErrConversation
 	}
-	c.sendBuf = append(c.sendBuf, record...)
+	c.records = append(c.records, append([]byte(nil), record...))
 	return nil
 }
 
@@ -131,44 +200,76 @@ const (
 
 // Flush sends the buffered records as one chain. confirm asks the partner
 // for a definite response on its last RU. A FlushTurn or FlushEnd with no
-// records sends LUSTAT X'0006' carrying the indicator.
+// records sends LUSTAT X'0006' carrying the indicator (an empty FMD
+// request under ConversationForm.NullTurn).
 func (c *Conversation) Flush(mode FlushMode, confirm bool) error {
-	if !c.turn || c.hs.closed {
+	return c.flush(mode, confirm, false)
+}
+
+// FlushUnpaced is Flush with no pacing indicator on the chain's RUs, for
+// a half-session in the PaceEveryRequest form whose partner convention
+// leaves some chains unpaced (the 5494's printer Reply PSID).
+func (c *Conversation) FlushUnpaced(mode FlushMode) error {
+	return c.flush(mode, false, true)
+}
+
+func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
+	if !c.mayWrite() || c.hs.closed {
 		return ErrConversation
 	}
-	data := c.sendBuf
-	c.sendBuf = nil
+	records := c.records
+	c.records = nil
 	fmh := c.fmh
 	c.fmh = nil
-	if len(data) == 0 && len(fmh) == 0 {
+	if len(records) == 0 && len(fmh) == 0 {
+		var indicator byte
 		switch mode {
 		case FlushKeep:
 			return nil
 		case FlushTurn:
-			c.hs.Request([3]byte{rhDFC | rhFI | rhBC | rhEC, rhDR1 | rhERI, rhCDI}, []byte{4, 0, 6, 0, 0})
+			indicator = rhCDI
 			c.turn = false
 		case FlushEnd:
-			c.hs.Request([3]byte{rhDFC | rhFI | rhBC | rhEC, rhDR1 | rhERI, rhCEBI}, []byte{4, 0, 6, 0, 0})
+			indicator = rhCEBI
 			c.turn, c.active = false, false
+		}
+		if c.form.NullTurn {
+			c.hs.RequestUnpaced([3]byte{rhFMD | rhBC | rhEC, rhDR1 | rhERI, indicator}, nil)
+		} else {
+			c.hs.Request([3]byte{rhDFC | rhFI | rhBC | rhEC, rhDR1 | rhERI, indicator}, []byte{4, 0, 6, 0, 0})
 		}
 		return nil
 	}
-	max := c.hs.maxSend
-	payload := append(fmh, data...)
-	first := true
-	for len(payload) != 0 {
-		n := min(len(payload), max)
-		ru := payload[:n]
-		payload = payload[n:]
-		last := len(payload) == 0
+	// Each payload is the data of one or more RUs: all records together,
+	// or one record each under RecordPerRU. The FMH leads the first.
+	var payloads [][]byte
+	if c.form.RecordPerRU && len(records) != 0 {
+		for i, r := range records {
+			if i == 0 {
+				r = append(append([]byte(nil), fmh...), r...)
+			}
+			payloads = append(payloads, r)
+		}
+	} else {
+		payloads = [][]byte{append(append([]byte(nil), fmh...), bytes.Join(records, nil)...)}
+	}
+	var rus [][]byte
+	for _, p := range payloads {
+		for len(p) != 0 {
+			n := min(len(p), c.hs.maxSend)
+			rus = append(rus, p[:n])
+			p = p[n:]
+		}
+	}
+	for i, ru := range rus {
 		rh := [3]byte{rhFMD, rhDR1 | rhERI, 0}
-		if first {
+		if i == 0 {
 			rh[0] |= rhBC
 			if len(fmh) != 0 {
 				rh[0] |= rhFI
 			}
 		}
-		if last {
+		if i == len(rus)-1 {
 			rh[0] |= rhEC
 			switch mode {
 			case FlushTurn:
@@ -180,8 +281,11 @@ func (c *Conversation) Flush(mode FlushMode, confirm bool) error {
 				rh[1] = rhDR1 | rhDR2
 			}
 		}
-		c.hs.Request(rh, ru)
-		first = false
+		if unpaced {
+			c.hs.RequestUnpaced(rh, ru)
+		} else {
+			c.hs.Request(rh, ru)
+		}
 	}
 	switch mode {
 	case FlushTurn:
@@ -225,6 +329,7 @@ func (c *Conversation) Receive(u Unit) ([]ConversationEvent, error) {
 	if err != nil {
 		return nil, err
 	}
+	ignored := []ConversationEvent{{Kind: EventIgnored, Request: u.Clone()}}
 	switch kind {
 	case InboundPacing:
 		return nil, nil
@@ -237,9 +342,19 @@ func (c *Conversation) Receive(u Unit) ([]ConversationEvent, error) {
 		}
 		return nil, nil
 	case InboundExpedited:
-		if u.RH[0]&rhCategory == rhDFC && len(u.RU) >= 1 && u.RU[0] == 0xc9 {
-			c.hs.RespondPositive(u)
+		if c.isSignal(u) {
+			if c.form.BareSignalResponse {
+				c.hs.Respond(u, positiveRH(u), nil)
+			} else {
+				c.hs.RespondPositive(u)
+			}
 			return []ConversationEvent{{Kind: EventSignal}}, nil
+		}
+		if c.form.Tolerant {
+			if u.RH[0]&rhCategory == rhDFC && len(u.RU) != 0 && c.wantsDefinite(u) {
+				c.hs.RespondPositive(u)
+			}
+			return ignored, nil
 		}
 		return nil, fmt.Errorf("%w: expedited request %s", ErrConversation, u)
 	}
@@ -248,6 +363,9 @@ func (c *Conversation) Receive(u Unit) ([]ConversationEvent, error) {
 	switch u.RH[0] & rhCategory {
 	case rhDFC:
 		if len(u.RU) == 0 {
+			if c.form.Tolerant {
+				return ignored, nil
+			}
 			return nil, fmt.Errorf("%w: empty DFC request", ErrConversation)
 		}
 		switch u.RU[0] {
@@ -257,64 +375,28 @@ func (c *Conversation) Receive(u Unit) ([]ConversationEvent, error) {
 			if c.wantsDefinite(u) {
 				c.hs.RespondPositive(u)
 			}
+			if c.form.BISReply && !c.hs.closed {
+				c.bisSent = true
+				c.hs.RequestUnpaced([3]byte{rhDFC | rhFI | rhBC | rhEC, rhDR1 | rhDR2 | rhERI, 0}, []byte{0x70})
+			}
 			return events, nil
 		case 0x04: // LUSTAT: carries change direction or end bracket
 		default:
+			if c.form.Tolerant {
+				if c.wantsDefinite(u) {
+					c.hs.RespondPositive(u)
+				}
+				return ignored, nil
+			}
 			if c.wantsDefinite(u) {
 				c.hs.RespondNegative(u, 0x10030000) // function not supported
 			}
 			return nil, nil
 		}
 	case rhFMD:
-		ru := u.RU
-		if u.RH[0]&rhBC != 0 {
-			if c.inChain {
-				return nil, fmt.Errorf("%w: chain begins inside a chain", ErrConversation)
-			}
-			c.inChain = true
-			if u.RH[0]&rhFI != 0 {
-				if len(ru) < 2 || int(ru[0]) < 2 || int(ru[0]) > len(ru) {
-					return nil, fmt.Errorf("%w: FMH length", ErrConversation)
-				}
-				n := int(ru[0])
-				fmh := ru[:n]
-				ru = ru[n:]
-				switch fmh[1] & 0x7f {
-				case 5:
-					if c.active {
-						return nil, fmt.Errorf("%w: Attach in an active conversation", ErrConversation)
-					}
-					c.active = true
-					c.partial = nil
-					events = append(events, ConversationEvent{Kind: EventAttach, Attach: append([]byte(nil), fmh...)})
-				case 7:
-					var sense uint32
-					if len(fmh) >= 6 {
-						sense = binary.BigEndian.Uint32(fmh[2:6])
-					}
-					c.partial = nil
-					events = append(events, ConversationEvent{Kind: EventError, Sense: sense})
-				default:
-					return nil, fmt.Errorf("%w: FMH type %d", ErrConversation, fmh[1]&0x7f)
-				}
-			}
-		} else if !c.inChain {
-			return nil, fmt.Errorf("%w: chain continues without a start", ErrConversation)
-		}
-		c.partial = append(c.partial, ru...)
-		if len(c.partial) > maxRecord+2 {
-			return nil, fmt.Errorf("%w: record too long", ErrConversation)
-		}
-		for len(c.partial) >= 2 {
-			n := int(binary.BigEndian.Uint16(c.partial))
-			if n < 2 || n > maxRecord {
-				return nil, fmt.Errorf("%w: record length %d", ErrConversation, n)
-			}
-			if len(c.partial) < n {
-				break
-			}
-			events = append(events, ConversationEvent{Kind: EventRecord, Record: append([]byte(nil), c.partial[:n]...)})
-			c.partial = c.partial[n:]
+		var err error
+		if events, err = c.receiveFMD(u); err != nil {
+			return nil, err
 		}
 		if u.RH[0]&rhEC == 0 {
 			return events, nil
@@ -327,6 +409,9 @@ func (c *Conversation) Receive(u Unit) ([]ConversationEvent, error) {
 			return nil, fmt.Errorf("%w: record split across chains", ErrConversation)
 		}
 	default:
+		if c.form.Tolerant {
+			return ignored, nil
+		}
 		return nil, fmt.Errorf("%w: request category %02x", ErrConversation, u.RH[0])
 	}
 	if c.wantsDefinite(u) {
@@ -340,6 +425,76 @@ func (c *Conversation) Receive(u Unit) ([]ConversationEvent, error) {
 		events = append(events, ConversationEvent{Kind: EventTurn})
 	}
 	return events, nil
+}
+
+// receiveFMD takes one FMD RU: its FMH, if any, and the logical records it
+// completes.
+func (c *Conversation) receiveFMD(u Unit) ([]ConversationEvent, error) {
+	var events []ConversationEvent
+	ru := u.RU
+	switch {
+	case u.RH[0]&rhBC != 0 && c.inChain && !c.form.Tolerant:
+		return nil, fmt.Errorf("%w: chain begins inside a chain", ErrConversation)
+	case u.RH[0]&rhBC == 0 && !c.inChain && !c.form.Tolerant:
+		return nil, fmt.Errorf("%w: chain continues without a start", ErrConversation)
+	}
+	c.inChain = true
+	// An FMH may lead any RU of a chain: IBM i ends a refused 5494
+	// conversation with an FMH-7 in the last RU of the chain it began.
+	if u.RH[0]&rhFI != 0 {
+		if len(ru) < 2 || int(ru[0]) < 2 || int(ru[0]) > len(ru) {
+			return nil, fmt.Errorf("%w: FMH length", ErrConversation)
+		}
+		n := int(ru[0])
+		fmh := ru[:n]
+		ru = ru[n:]
+		switch t := fmh[1] & 0x7f; {
+		case t == 5 && !c.active:
+			c.active = true
+			c.partial = nil
+			events = append(events, ConversationEvent{Kind: EventAttach, Attach: append([]byte(nil), fmh...)})
+		case t == 7:
+			var sense uint32
+			if len(fmh) >= 6 {
+				sense = binary.BigEndian.Uint32(fmh[2:6])
+			}
+			c.partial = nil
+			events = append(events, ConversationEvent{Kind: EventError, Sense: sense, FMH: append([]byte(nil), fmh...)})
+		case c.form.Tolerant:
+			events = append(events, ConversationEvent{Kind: EventIgnored, Request: u.Clone()})
+		case t == 5:
+			return nil, fmt.Errorf("%w: Attach in an active conversation", ErrConversation)
+		default:
+			return nil, fmt.Errorf("%w: FMH type %d", ErrConversation, t)
+		}
+	}
+	minLen, maxLen := c.recordLimits()
+	c.partial = append(c.partial, ru...)
+	if len(c.partial) > maxLen+2 {
+		return nil, fmt.Errorf("%w: record too long", ErrConversation)
+	}
+	for len(c.partial) >= 2 {
+		n := int(binary.BigEndian.Uint16(c.partial))
+		if n < minLen || n > maxLen {
+			return nil, fmt.Errorf("%w: record length %d", ErrConversation, n)
+		}
+		if len(c.partial) < n {
+			break
+		}
+		events = append(events, ConversationEvent{Kind: EventRecord, Record: append([]byte(nil), c.partial[:n]...)})
+		c.partial = c.partial[n:]
+	}
+	return events, nil
+}
+
+// isSignal reports a SIGNAL request. Under ConversationForm.Tolerant only
+// its canonical form (RH X'4B8000', a five-byte RU) is one; others are
+// unrecognized DFC requests.
+func (c *Conversation) isSignal(u Unit) bool {
+	if c.form.Tolerant {
+		return u.RH == [3]byte{0x4b, 0x80, 0} && len(u.RU) == 5 && u.RU[0] == 0xc9
+	}
+	return u.RH[0]&rhCategory == rhDFC && len(u.RU) >= 1 && u.RU[0] == 0xc9
 }
 
 // wantsDefinite reports a request that asks for a definite response.
