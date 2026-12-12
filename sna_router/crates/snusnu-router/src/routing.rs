@@ -1017,15 +1017,22 @@ impl Router {
                     tracing::info!(source_port = %source.0, target_port = %target.0, "route source ready");
                     self.port_mut(&target)?.on_peer_ready()?
                 }
-                RouterEvent::Closed => {
-                    tracing::info!(source_port = %source.0, target_port = %target.0, "route closed");
+                RouterEvent::Closed | RouterEvent::TimedOut => {
+                    if matches!(event, RouterEvent::TimedOut) {
+                        tracing::warn!(source_port = %source.0, target_port = %target.0, "router port timed out; closing route");
+                    } else {
+                        tracing::info!(source_port = %source.0, target_port = %target.0, "route closed");
+                    }
+                    // A timed-out port is as dead as a closed one. Ending both
+                    // sides releases the peer circuit; otherwise the far end
+                    // keeps sending into a route nobody serves.
                     self.port_mut(source)?.disconnect()?;
                     self.port_mut(&target)?.disconnect()?;
                     self.retired.insert(source.clone());
                     self.retired.insert(target.clone());
-                }
-                RouterEvent::TimedOut => {
-                    tracing::warn!(source_port = %source.0, target_port = %target.0, "router port timed out")
+                    // Anything after the close (an LLC Disconnected after
+                    // TimedOut, say) would reach a retired route.
+                    break;
                 }
             }
         }
@@ -1053,6 +1060,7 @@ mod tests {
         tick_failures_remaining: usize,
         disconnect_count: usize,
         next_event: Option<RouterEvent>,
+        next_tick_event: Option<RouterEvent>,
         send_failures_remaining: usize,
         shared_failure: bool,
         observations: Vec<IdentityObservation>,
@@ -1077,7 +1085,7 @@ mod tests {
                 state.tick_failures_remaining -= 1;
                 return Err(io::Error::other("simulated tick failure"));
             }
-            Ok(Vec::new())
+            Ok(state.next_tick_event.take().into_iter().collect())
         }
         fn send(&mut self, _: RoutedUnit) -> io::Result<bool> {
             let mut state = self.0.borrow_mut();
@@ -1821,6 +1829,45 @@ mod tests {
         let count = live.borrow().poll_count;
         fabric.poll_once().unwrap();
         assert_eq!(live.borrow().poll_count, count + 1);
+    }
+
+    #[test]
+    fn automatic_fabric_closes_both_sides_when_a_port_times_out() {
+        let mut fabric = AutomaticFabric::new();
+        let ingress = PortId::new("ingress");
+        let egress = PortId::new("egress");
+        let destination = RouteAddress::ControlPoint {
+            netid: "NETA".into(),
+            name: "CPA".into(),
+        };
+        fabric
+            .directory_mut()
+            .replace(egress.clone(), [destination.clone()])
+            .unwrap();
+        let llc = Rc::new(RefCell::new(State {
+            free_slots: 1,
+            next_tick_event: Some(RouterEvent::TimedOut),
+            ..State::default()
+        }));
+        let circuit = Rc::new(RefCell::new(State {
+            free_slots: 1,
+            ..State::default()
+        }));
+        fabric
+            .open_pair(
+                1,
+                &ingress,
+                &destination,
+                &egress,
+                Box::new(FakePort(llc.clone())),
+                Box::new(FakePort(circuit.clone())),
+            )
+            .unwrap();
+        fabric.poll_once().unwrap();
+        assert_eq!(fabric.take_closed_sessions(), [1]);
+        assert!(fabric.sessions.is_empty());
+        assert_eq!(llc.borrow().disconnect_count, 1);
+        assert_eq!(circuit.borrow().disconnect_count, 1);
     }
 
     #[test]
