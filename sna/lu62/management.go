@@ -126,6 +126,24 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 	return response, nil
 }
 
+// managementResponse is CandidateManagementResponse; keepProfile copies the
+// request's bytes 23-25 into it. The guest accepts the CP response when
+// these negotiated profile bytes retain its supported security,
+// synchronization, and limited-resource settings; the response still
+// selects a bounded receive window. V5R4 accepted the seven-frame
+// management window in the live exchange and aborted the BIND when offered
+// three frames.
+func managementResponse(request []byte, remotePLU, localSLU string, receiveWindow byte, keepProfile bool) ([]byte, error) {
+	response, err := CandidateManagementResponse(request, remotePLU, localSLU, receiveWindow)
+	if err != nil {
+		return nil, err
+	}
+	if keepProfile {
+		copy(response[9+23:9+26], request[9+23:9+26])
+	}
+	return response, nil
+}
+
 func encodeLUName(name string) ([]byte, error) {
 	parts := strings.Split(name, ".")
 	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[0]) > 8 || len(parts[1]) == 0 || len(parts[1]) > 8 {

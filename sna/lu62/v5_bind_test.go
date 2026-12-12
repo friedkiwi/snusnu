@@ -28,11 +28,7 @@ func TestSanitizedV5R4EEBindNegotiatesFixedPacing(t *testing.T) {
 	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); err != ErrUserBind {
 		t.Fatalf("native V4 profile accepted V5 EE BIND: %v", err)
 	}
-	user, err := NewStandaloneUserSession(bind.PLU, bind.SLU)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := user.PrepareBind(request)
+	response, err := CandidateStandaloneUserResponse(request, bind.PLU, bind.SLU, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,12 +40,29 @@ func TestSanitizedV5R4EEBindNegotiatesFixedPacing(t *testing.T) {
 	if ru[8] != 3 || ru[9] != 1 || ru[10] != 0x8c || ru[11] != 0x8c || ru[12] != 0x81 || ru[13] != 3 || ru[25] != 0 {
 		t.Fatalf("unexpected V5 pacing/security negotiation: %x", ru[:27])
 	}
-	if err := user.MarkBindSent(response); err != nil {
+	hs := boundTarget(t, request, response)
+	if hs.pacing.sendWindow != 3 || hs.adaptive || hs.unpaced {
+		t.Fatalf("V5 half-session pacing: %+v", hs.pacing)
+	}
+}
+
+// boundTarget starts the target half-session of a BIND PIU and its
+// positive response PIU.
+func boundTarget(t *testing.T, request, response []byte) *HalfSession {
+	t.Helper()
+	bind, err := ParseReducedUnit(request[4:], true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := user.AckBind(); err != nil {
+	rsp, err := ParseReducedUnit(response[4:], true)
+	if err != nil {
 		t.Fatal(err)
 	}
+	hs, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, bind, rsp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hs
 }
 
 // Captured from the V5R4 EE APING BIND following RouteSetup. This guest
@@ -68,11 +81,7 @@ func TestLiveV5R4EEBlankModePingBind(t *testing.T) {
 	if err != nil || bind == nil || bind.Management || bind.Mode != "" || bind.PLU != "SOLNET.SNAB" || bind.SLU != "SNUSNU.PING" {
 		t.Fatalf("live V5R4 APING BIND identity: %+v, %v", bind, err)
 	}
-	user, err := NewStandaloneUserSession(bind.PLU, bind.SLU)
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := user.PrepareBind(request)
+	response, err := CandidateStandaloneUserResponse(request, bind.PLU, bind.SLU, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,11 +131,13 @@ func TestLiveV5R4EESNASVCMGPingBindIsStandaloneOnly(t *testing.T) {
 	if !bytes.Contains(response, snaSvcMode) || !bytes.Contains(response, []byte{0xe2, 0xd5, 0xe4, 0xe2, 0xd5, 0xe4, 0x4b, 0xd7, 0xc9, 0xd5, 0xc7}) {
 		t.Fatalf("PING RSP(BIND) lost mode or SLU: %x", response)
 	}
-	user, err := NewStandaloneUserSession(bind.PLU, bind.SLU)
+	bindUnit, err := ParseReducedUnit(reduced, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := user.PrepareBind(request); err != nil {
-		t.Fatalf("standalone PING session rejected live BIND: %v", err)
+	target, rsp, err := NewTargetCNOS(Session{Initiator: PartnerInitiated, Number: 1}, bindUnit,
+		TargetCNOSParams{PartnerLU: bind.PLU, LocalLU: bind.SLU, KeepProfile: true})
+	if err != nil || !bytes.Equal(rsp.Reduced(), response[4:]) || target.Phase() != TargetAwaitCNOS {
+		t.Fatalf("SNASVCMG target rejected live BIND: %v", err)
 	}
 }

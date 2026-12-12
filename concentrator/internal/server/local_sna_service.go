@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log"
@@ -11,7 +10,6 @@ import (
 	"github.com/friedkiwi/snusnu/sna"
 	"github.com/friedkiwi/snusnu/sna/lu62"
 	"github.com/friedkiwi/snusnu/sna/piu"
-	"github.com/friedkiwi/snusnu/sna/services/apingd"
 	"github.com/friedkiwi/snusnu/sna/xid3"
 )
 
@@ -29,10 +27,10 @@ type localSNACircuit struct {
 	profile          wire.CircuitProfile
 	xid              *xid3.Activation
 	linkReady        bool
-	management       *lu62.ManagementSession
-	user             *lu62.UserSession
-	aping            *apingd.Conversation
-	appVersioned     bool
+	management       *lu62.TargetCNOS // the partner's SNASVCMG session
+	managementPath   nativeSession
+	user             *localAPING // the APINGD session
+	userPath         nativeSession
 	inboundAllowance uint64
 	outboundBase     uint64
 	outboundSent     uint64
@@ -198,7 +196,7 @@ func (s *localSNAService) handle(envelope *wire.WsEnvelope, source LocalPeer) {
 		err = s.credit(c, credit.AllowanceBytes)
 	}
 	if err != nil {
-		log.Printf("local SNA circuit %s reset: %v (XID ready=%t, link ready=%t, management phase=%d, user active=%t)", id, err, c.xid.Ready(), c.linkReady, c.management.Phase(), c.user != nil)
+		log.Printf("local SNA circuit %s reset: %v (XID ready=%t, link ready=%t, management phase=%s, user active=%t)", id, err, c.xid.Ready(), c.linkReady, c.managementPhase(), c.user != nil)
 		delete(s.circuits, id)
 		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
 	}
@@ -224,12 +222,7 @@ func (s *localSNAService) open(open *wire.IncomingOpen, source LocalPeer) {
 		reject()
 		return
 	}
-	management, err := lu62.NewManagementSession(peer.NetID+"."+peer.CP, "SNUSNU.SVC")
-	if err != nil {
-		reject()
-		return
-	}
-	c := &localSNACircuit{id: id, peer: peer, profile: open.Profile, xid: activation, management: management, inboundAllowance: 1500, outboundBase: open.SourceReceiveAllowanceBytes}
+	c := &localSNACircuit{id: id, peer: peer, profile: open.Profile, xid: activation, inboundAllowance: 1500, outboundBase: open.SourceReceiveAllowanceBytes}
 	s.circuits[id] = c
 	s.debugState(c, "open")
 	if err := s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: c.inboundAllowance}); err != nil {
@@ -372,192 +365,105 @@ func isLocalIPR(data []byte) bool {
 	return lu62.IsPacingResponse(data)
 }
 
-func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
-	if isLocalIPR(data) {
-		if c.management.ReceiveIPR(data) == nil {
-			return nil
-		}
-		if c.user != nil && c.user.ReceiveIPR(data) == nil {
-			return nil
-		}
-		return errLocalSNA
+// managementPhase names the SNASVCMG session's progress for diagnostics.
+func (c *localSNACircuit) managementPhase() string {
+	if c.management == nil {
+		return "await-bind"
 	}
+	return c.management.Phase().String()
+}
+
+// managementUnbindable reports a SNASVCMG session past its BIS exchange,
+// after which the partner binds its user session.
+func (c *localSNACircuit) managementUnbindable() bool {
+	return c.management != nil && (c.management.Phase() == lu62.TargetAwaitUnbind || c.management.Phase() == lu62.TargetDone)
+}
+
+func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 	bind, err := lu62.ParseBind(data)
 	if err != nil {
 		return err
 	}
 	if bind != nil {
+		u, err := nativeUnit(data)
+		if err != nil {
+			return err
+		}
 		if bind.Management {
+			if c.management != nil {
+				return errLocalSNA
+			}
 			// V4R4 addresses SNASVCMG to the selected remote location LU
 			// when that LU differs from the adjacent CP.
-			if c.management.Phase() == lu62.ManagementAwaitBind && bind.SLU == "SNUSNU.PING" {
-				management, err := lu62.NewManagementSession(c.peer.NetID+"."+c.peer.CP, bind.SLU)
-				if err != nil {
-					return err
-				}
-				c.management = management
+			localLU := "SNUSNU.SVC"
+			if bind.SLU == "SNUSNU.PING" {
+				localLU = bind.SLU
 			}
-			response, err := c.management.PrepareBind(data)
+			management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{
+				PartnerLU: c.peer.NetID + "." + c.peer.CP, LocalLU: localLU, Accept: lu62.CNOSLimit("", 8),
+				Form: localManagementForm, Conversation: localAPINGConversation})
 			if err != nil {
 				return err
 			}
-			if err := s.sendInformation(c, response, c.management.AckBind); err != nil {
-				return err
-			}
-			return c.management.MarkBindSent(response)
+			c.management, c.managementPath = management, nativeSessionOf(data)
+			return s.sendInformation(c, c.managementPath.piu(response), noAck)
 		}
-		if c.management.Phase() < lu62.ManagementBISComplete {
+		if !c.managementUnbindable() {
 			return errLocalEarly
 		}
 		if c.user != nil {
 			return errLocalSNA
 		}
-		user, err := lu62.NewUserSession(c.peer.NetID+"."+c.peer.LU, "SNUSNU.PING", c.management.FQPCID())
-		if err != nil {
-			return err
-		}
-		response, err := user.PrepareBind(data)
+		response, err := lu62.CandidateUserResponse(data, c.peer.NetID+"."+c.peer.LU, "SNUSNU.PING", c.management.FQPCID(), 1)
 		if err != nil {
 			log.Printf("local SNA user BIND rejected: %v (peer=%s.%s, PLU=%s, SLU=%s, mode=%q)", err, c.peer.NetID, c.peer.LU, bind.PLU, bind.SLU, bind.Mode)
 			return err
 		}
-		c.user = user
-		if err := s.sendInformation(c, response, user.AckBind); err != nil {
+		rsp, err := nativeUnit(response)
+		if err != nil {
 			return err
 		}
-		return user.MarkBindSent(response)
+		user, err := newLocalAPING(c.peer, u, rsp)
+		if err != nil {
+			return err
+		}
+		c.user, c.userPath = user, nativeSessionOf(data)
+		return s.sendInformation(c, response, noAck)
 	}
-	if len(data) < 10 {
+	if len(data) < 10 && !isLocalIPR(data) {
 		return errLocalSNA
 	}
-	if data[6] == 0x6b && data[9] == 0x32 {
-		if c.user != nil && c.user.Phase() == lu62.UserBISComplete && len(data) >= 15 && bytes.Equal(data[15:], c.user.FQPCID()) {
-			response, err := c.user.PrepareUnbind(data)
-			if err != nil {
-				return err
-			}
-			if err := s.sendInformation(c, response, c.user.AckUnbind); err != nil {
-				return err
-			}
-			return c.user.MarkUnbindSent(response)
-		}
-		if c.management.Phase() != lu62.ManagementBISComplete {
+	u, err := nativeUnit(data)
+	if err != nil {
+		return err
+	}
+	switch {
+	case c.management != nil && c.management.Phase() != lu62.TargetDone && c.managementPath.carries(data):
+		if u.IsUnbindRequest() && !c.managementUnbindable() {
 			return errLocalEarly
 		}
-		response, err := c.management.PrepareUnbind(data)
+		err := c.management.Receive(u)
 		if err != nil {
 			return err
 		}
-		if err := s.sendInformation(c, response, c.management.AckUnbind); err != nil {
+		return s.sendNative(c, c.managementPath, c.management.Take())
+	case c.user != nil && c.userPath.carries(data):
+		if err := c.user.Receive(u); err != nil {
 			return err
 		}
-		return c.management.MarkUnbindSent(response)
-	}
-	if c.management.Phase() == lu62.ManagementAwaitCNOS && data[6] == 0x0b {
-		ipr, response, err := c.management.PrepareCNOS(data)
-		if err != nil {
-			return err
-		}
-		if err := s.sendInformation(c, ipr, c.management.AckCNOS); err != nil {
-			return err
-		}
-		if err := s.sendInformation(c, response, c.management.AckCNOS); err != nil {
-			return err
-		}
-		return c.management.MarkCNOSSent(ipr, response)
-	}
-	if c.management.Phase() == lu62.ManagementCNOSComplete && data[6] == 0x4b {
-		ipr, response, err := c.management.PrepareBIS(data, 2, true)
-		if err != nil {
-			return err
-		}
-		if err := s.sendInformation(c, ipr, c.management.AckBIS); err != nil {
-			return err
-		}
-		if err := s.sendInformation(c, response, c.management.AckBIS); err != nil {
-			return err
-		}
-		return c.management.MarkBISSent(ipr, response)
-	}
-	if c.user == nil {
-		return errLocalEarly
-	}
-	if c.user.Phase() == lu62.UserAwaitAttach {
-		attach, grant, err := c.user.PrepareAttach(data)
-		if err != nil || attach.TPName != "APINGD" {
-			return errLocalSNA
-		}
-		app, err := apingd.NewConversation(c.peer, apingd.SystemType)
-		if err != nil {
-			return err
-		}
-		c.aping = app
-		if err := s.sendInformation(c, grant, func() error { return nil }); err != nil {
-			return err
-		}
-		return c.user.MarkAttachGrantSent(grant)
-	}
-	if c.user.Phase() == lu62.UserActive {
-		if len(data) >= 12 && data[6] == 0x4b && data[7]&^byte(1) == 0xa0 && data[8] == 1 {
-			grant, response, err := c.user.PrepareConfirm(data)
-			if err != nil {
-				return err
-			}
-			if len(grant) != 0 {
-				if err := s.sendInformation(c, grant, c.user.AckConfirm); err != nil {
-					return err
-				}
-			}
-			if err := s.sendInformation(c, response, c.user.AckConfirm); err != nil {
-				return err
-			}
-			return c.user.MarkConfirmSent(grant, response)
-		}
-		var responseRU []byte
-		if !c.appVersioned {
-			responseRU, err = c.aping.Version(data[9:])
-			if err == nil {
-				c.appVersioned = true
-			}
-		} else {
-			noEcho := data[7]&0x20 != 0
-			var records [][]byte
-			records, err = c.aping.Data(data[9:], !noEcho)
-			for _, record := range records {
-				responseRU = append(responseRU, record...)
-			}
-		}
-		if err != nil {
-			return err
-		}
-		grant, response, err := c.user.PrepareMappedTurn(data, responseRU)
-		if err != nil {
-			return err
-		}
-		if len(grant) != 0 {
-			if err := s.sendInformation(c, grant, c.user.AckTurn); err != nil {
-				return err
-			}
-		}
-		if len(response) != 0 {
-			if err := s.sendInformation(c, response, c.user.AckTurn); err != nil {
-				return err
-			}
-		}
-		return c.user.MarkTurnSent(grant, response)
-	}
-	if c.user.Phase() == lu62.UserConfirmed {
-		grant, response, err := c.user.PrepareBIS(data)
-		if err != nil {
-			return err
-		}
-		if err := s.sendInformation(c, grant, c.user.AckBIS); err != nil {
-			return err
-		}
-		if err := s.sendInformation(c, response, c.user.AckBIS); err != nil {
-			return err
-		}
-		return c.user.MarkBISSent(grant, response)
+		return s.sendNative(c, c.userPath, c.user.Take())
+	case isLocalIPR(data):
+		return errLocalSNA
 	}
 	return errLocalEarly
+}
+
+// sendNative sends what a session queued, in order, as PIUs.
+func (s *localSNAService) sendNative(c *localSNACircuit, path nativeSession, units []lu62.Unit) error {
+	for _, u := range units {
+		if err := s.sendInformation(c, path.piu(u), noAck); err != nil {
+			return err
+		}
+	}
+	return nil
 }

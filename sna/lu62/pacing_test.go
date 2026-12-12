@@ -22,24 +22,9 @@ func TestPacingResponseForms(t *testing.T) {
 	}
 }
 
-func TestFixedPacingNeedsExplicitWindowGrants(t *testing.T) {
-	p, err := NewFixedPacing(3, 1)
+func TestFixedPacingSendWindows(t *testing.T) {
+	p, err := newFixedPacing(3)
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := p.ReceiveRequest(false); err == nil {
-		t.Fatal("accepted missing PI")
-	}
-	if err := p.ReceiveRequest(true); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.ReceiveRequest(true); err == nil {
-		t.Fatal("accepted without grant")
-	}
-	if err := p.GrantReceiveWindow(); err != nil {
-		t.Fatal(err)
-	}
-	if err := p.ReceiveRequest(true); err != nil {
 		t.Fatal(err)
 	}
 	pi, err := p.PrepareSendRequest()
@@ -71,13 +56,16 @@ func TestFixedPacingNeedsExplicitWindowGrants(t *testing.T) {
 	if err := p.MarkRequestSent(false); err == nil || p.SendRemaining() != 0 {
 		t.Fatal("mismatched PI committed")
 	}
-	p.CancelPreparedRequest()
-	pi, err = p.PrepareSendRequest()
-	if err != nil || !pi {
-		t.Fatalf("retry: %v %v", pi, err)
-	}
 	if err := p.MarkRequestSent(pi); err != nil {
 		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if pi, err := p.PrepareSendRequest(); err != nil || pi || p.MarkRequestSent(pi) != nil {
+			t.Fatalf("window send %d: %v %v", i, pi, err)
+		}
+	}
+	if _, err := p.PrepareSendRequest(); err == nil {
+		t.Fatal("sent past the window before its pacing response")
 	}
 }
 
@@ -104,11 +92,10 @@ func TestNegotiateBindPacingReadsTheResponseWindows(t *testing.T) {
 }
 
 func TestCarrierPacedReceiveOwesOneGrantPerIndicator(t *testing.T) {
-	p, err := NewFixedPacing(3, 1)
+	p, err := newFixedPacing(3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.carrierPaced = true
 	// Without the indicator nothing is owed, however many arrive.
 	for i := 0; i < 3; i++ {
 		if err := p.ReceiveRequest(false); err != nil || p.GrantPending() {
@@ -126,10 +113,5 @@ func TestCarrierPacedReceiveOwesOneGrantPerIndicator(t *testing.T) {
 	}
 	if err := p.GrantReceiveWindow(); err != nil || p.GrantPending() {
 		t.Fatalf("grant: %v", err)
-	}
-	// Strict pacing still requires the indicator on a window's first request.
-	strict, _ := NewFixedPacing(3, 1)
-	if err := strict.ReceiveRequest(false); err == nil {
-		t.Fatal("strict pacing accepted an unpaced first request")
 	}
 }

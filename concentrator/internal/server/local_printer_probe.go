@@ -31,7 +31,8 @@ type printerProbeCircuit struct {
 	initiated               bool
 	managementPhase         uint8
 	nmvtSent                bool
-	management              *lu62.ManagementSession
+	management              *lu62.TargetCNOS
+	managementPath          nativeSession
 	fqpcid                  []byte
 	peerIPR                 bool
 	device                  *printer.LU4Device
@@ -398,102 +399,46 @@ func (p *localPrinterProbe) passiveManagementInformation(id string, c *printerPr
 		if os.Getenv("SNUSNU_PRINTER_PROBE_PASSIVE_QRMTWSC") == "1" || os.Getenv("SNUSNU_PRINTER_PROBE_PASSIVE_SOURCE_BIND") == "1" {
 			mode, sessions = "QRMTWSC", 57
 		}
-		management, err := lu62.NewManagementSessionWithMode(bind.PLU, bind.SLU, mode, sessions)
+		u, err := nativeUnit(data)
 		if err != nil {
 			return err
 		}
-		response, err := management.PrepareBind(data)
+		management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{PartnerLU: bind.PLU, LocalLU: bind.SLU,
+			Accept: lu62.CNOSLimit(mode, sessions), Form: localManagementForm, Conversation: localAPINGConversation})
 		if err != nil {
 			return err
 		}
-		if err := p.sendInformation(id, response); err != nil {
+		path := nativeSessionOf(data)
+		if err := p.sendInformation(id, path.piu(response)); err != nil {
 			return err
 		}
-		if err := management.MarkBindSent(response); err != nil {
-			return err
-		}
-		if err := management.AckBind(); err != nil {
-			return err
-		}
-		c.management = management
+		c.management, c.managementPath = management, path
 		log.Printf("printer probe passive management BIND: circuit=%s plu=%s slu=%s", id, bind.PLU, bind.SLU)
 		return nil
 	}
-	if c.management == nil {
+	if c.management == nil || c.management.Phase() == lu62.TargetDone || !c.managementPath.carries(data) {
 		return nil
 	}
-	if lu62.IsPacingResponse(data) {
-		return c.management.ReceiveIPR(data)
+	u, err := nativeUnit(data)
+	if err != nil {
+		return err
 	}
-	switch c.management.Phase() {
-	case lu62.ManagementAwaitCNOS:
-		if len(data) < 10 || data[6] != 0x0b {
-			return nil
-		}
-		ipr, reply, err := c.management.PrepareCNOS(data)
-		if err != nil {
+	answered := c.management.Answered()
+	if err := c.management.Receive(u); err != nil {
+		return err
+	}
+	for _, o := range c.management.Take() {
+		if err := p.sendInformation(id, c.managementPath.piu(o)); err != nil {
 			return err
 		}
-		if err := p.sendInformation(id, ipr); err != nil {
-			return err
-		}
-		if err := p.sendInformation(id, reply); err != nil {
-			return err
-		}
-		if err := c.management.MarkCNOSSent(ipr, reply); err != nil {
-			return err
-		}
-		if err := c.management.AckCNOS(); err != nil {
-			return err
-		}
-		if err := c.management.AckCNOS(); err != nil {
-			return err
-		}
+	}
+	if !answered && c.management.Answered() {
 		if os.Getenv("SNUSNU_PRINTER_PROBE_NMVT") == "1" && os.Getenv("SNUSNU_PRINTER_PROBE_NMVT_AFTER_ATTACH") != "1" {
 			return p.sendExperimentalNMVT(id, c)
 		}
 		return nil
-	case lu62.ManagementCNOSComplete:
-		if len(data) != 10 || data[6] != 0x4b {
-			return nil
-		}
-		ipr, reply, err := c.management.PrepareBIS(data, 2, true)
-		if err != nil {
-			return err
-		}
-		if err := p.sendInformation(id, ipr); err != nil {
-			return err
-		}
-		if err := p.sendInformation(id, reply); err != nil {
-			return err
-		}
-		if err := c.management.MarkBISSent(ipr, reply); err != nil {
-			return err
-		}
-		if err := c.management.AckBIS(); err != nil {
-			return err
-		}
-		if err := c.management.AckBIS(); err != nil {
-			return err
-		}
-		return nil
-	case lu62.ManagementBISComplete:
-		if len(data) < 10 || data[6] != 0x6b || data[9] != 0x32 {
-			return nil
-		}
-		reply, err := c.management.PrepareUnbind(data)
-		if err != nil {
-			return err
-		}
-		if err := p.sendInformation(id, reply); err != nil {
-			return err
-		}
-		if err := c.management.MarkUnbindSent(reply); err != nil {
-			return err
-		}
-		if err := c.management.AckUnbind(); err != nil {
-			return err
-		}
+	}
+	if c.management.Phase() == lu62.TargetDone {
 		if os.Getenv("SNUSNU_PRINTER_PROBE_PASSIVE_THEN_SOURCE") == "1" {
 			c.initiated = true
 			c.management = nil

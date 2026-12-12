@@ -256,7 +256,7 @@ func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
 	var rus [][]byte
 	for _, p := range payloads {
 		for len(p) != 0 {
-			n := min(len(p), c.hs.maxSend)
+			n := min(len(p), c.hs.MaxSendRU())
 			rus = append(rus, p[:n])
 			p = p[n:]
 		}

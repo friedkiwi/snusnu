@@ -105,11 +105,6 @@ type Config struct {
 	// Notef reports events an operator should see: refused controller
 	// attempts, retries and stops. Nil selects Logf.
 	Notef func(format string, args ...any)
-	// CarrierPaced: the sessions arrive on SessionV1 circuits, whose
-	// carriers deliver the host's pacing indicator as sent (none on TCP62).
-	// The host's SNASVCMG session then owes a pacing response only for a
-	// request that carries the indicator (lu62.FixedPacing).
-	CarrierPaced bool
 	// OnEvent, if set, is called synchronously, from within the call that
 	// caused it, for each Event.
 	OnEvent func(Event)
@@ -222,7 +217,7 @@ type SessionController struct {
 	out       []Output
 	nextLocal uint32 // last LocalInitiated session number assigned
 
-	management       *lu62.ManagementSession // host-initiated SNASVCMG session
+	management       *lu62.TargetCNOS // host-initiated SNASVCMG session
 	managementHandle Session
 	source           *lu62.SourceCNOS // the controller's source SNASVCMG session
 	sourceHandle     Session
@@ -422,28 +417,6 @@ func (c *SessionController) take(s Session, hs *lu62.HalfSession) {
 	}
 }
 
-// emitPIU sends a unit an lu62 helper built as a PIU on the private envelope.
-func (c *SessionController) emitPIU(s Session, data []byte) error {
-	u, err := unwrap(data)
-	if err != nil {
-		return err
-	}
-	c.emit(s, u)
-	return nil
-}
-
-// emitGrantAndReply sends a management reply after the pacing response its
-// request asked for; a carrier-paced session has none for a request without
-// the pacing indicator.
-func (c *SessionController) emitGrantAndReply(s Session, grant, reply []byte) error {
-	if len(grant) != 0 {
-		if err := c.emitPIU(s, grant); err != nil {
-			return err
-		}
-	}
-	return c.emitPIU(s, reply)
-}
-
 // nextSession is the handle the next open assigns.
 func (c *SessionController) nextSession() Session {
 	return Session{Initiator: LocalInitiated, Number: c.nextLocal + 1}
@@ -496,118 +469,47 @@ func (c *SessionController) managementRecord(s Session, u Unit) bool {
 // hostManagement answers the SNASVCMG session that IBM i starts for STRMOD
 // (a QRMTWSC CNOS) and ENDMOD (a CNOS reset), in any phase.
 func (c *SessionController) hostManagement(s Session, u Unit) error {
-	data := envelope(u)
 	if c.management == nil {
-		bind, err := lu62.ParseBind(data)
+		bind, err := lu62.ParseBind(envelope(u))
 		if err != nil {
 			return err
 		}
 		if bind.PLU != c.cfg.HostLU || !c.acceptsManagementLU(bind.SLU) {
 			return fmt.Errorf("%w: management BIND from %s to %s", ErrProtocol, bind.PLU, bind.SLU)
 		}
-		management, err := lu62.NewManagementSessionWithMode(bind.PLU, bind.SLU, "QRMTWSC", 57)
+		management, response, err := lu62.NewTargetCNOS(s, u, lu62.TargetCNOSParams{PartnerLU: bind.PLU, LocalLU: bind.SLU,
+			Accept: lu62.CNOSLimit("QRMTWSC", 57), Form: hostManagementForm, Conversation: hostManagementConversation})
 		if err != nil {
 			return err
 		}
-		if c.cfg.CarrierPaced {
-			management.SetCarrierPaced()
-		}
-		response, err := management.PrepareBind(data)
-		if err != nil {
-			return err
-		}
-		if err := c.emitPIU(s, response); err != nil {
-			return err
-		}
-		if err := management.MarkBindSent(response); err != nil {
-			return err
-		}
-		if err := management.AckBind(); err != nil {
-			return err
-		}
+		c.emit(s, response)
 		c.management, c.managementHandle = management, s
 		c.resume() // a stopped controller retries after a new STRMOD
 		return nil
 	}
-	if u.IsPacingResponse() {
-		return c.management.ReceiveIPR(data)
+	answered := c.management.Answered()
+	err := c.management.Receive(u)
+	c.take(s, c.management.HalfSession())
+	if err != nil {
+		return err
 	}
-	switch c.management.Phase() {
-	case lu62.ManagementAwaitCNOS:
-		if len(u.RU) < 1 || u.RH[0] != 0x0b {
-			c.ignore("record before CNOS", s, u)
-			return nil
-		}
-		ipr, reply, err := c.management.PrepareCNOS(data)
-		if err != nil {
-			return err
-		}
-		if err := c.emitGrantAndReply(s, ipr, reply); err != nil {
-			return err
-		}
-		if err := c.management.MarkCNOSSent(ipr, reply); err != nil {
-			return err
-		}
-		for range 1 + len(ipr)/9 {
-			if err := c.management.AckCNOS(); err != nil {
-				return err
-			}
-		}
-		if c.management.CNOSReset() {
+	if !answered && c.management.Answered() {
+		if c.management.Reset() {
 			c.endMode()
 			c.event(EventModeReset)
 		} else {
 			c.event(EventModeStarted)
 		}
-		return nil
-	case lu62.ManagementCNOSComplete:
-		if len(u.RU) != 1 || u.RH[0] != 0x4b {
-			c.ignore("record before BIS", s, u)
-			return nil
-		}
-		ipr, reply, err := c.management.PrepareBIS(data, 2, true)
-		if err != nil {
-			return err
-		}
-		if err := c.emitGrantAndReply(s, ipr, reply); err != nil {
-			return err
-		}
-		if err := c.management.MarkBISSent(ipr, reply); err != nil {
-			return err
-		}
-		for range 1 + len(ipr)/9 {
-			if err := c.management.AckBIS(); err != nil {
-				return err
-			}
-		}
-		return nil
-	case lu62.ManagementBISComplete:
-		if len(u.RU) < 1 || u.RH[0] != 0x6b || u.RU[0] != 0x32 {
-			c.ignore("record before management UNBIND", s, u)
-			return nil
-		}
-		reply, err := c.management.PrepareUnbind(data)
-		if err != nil {
-			return err
-		}
-		if err := c.emitPIU(s, reply); err != nil {
-			return err
-		}
-		if err := c.management.MarkUnbindSent(reply); err != nil {
-			return err
-		}
-		if err := c.management.AckUnbind(); err != nil {
-			return err
-		}
-		reset := c.management.CNOSReset()
-		c.management = nil
-		if reset || c.phase != AwaitHostManagement {
-			return nil
-		}
-		return c.beginSource()
 	}
-	c.ignore("management record", s, u)
-	return nil
+	if c.management.Phase() != lu62.TargetDone {
+		return nil
+	}
+	reset := c.management.Reset()
+	c.management = nil
+	if reset || c.phase != AwaitHostManagement {
+		return nil
+	}
+	return c.beginSource()
 }
 
 // Initiate starts the controller's sessions toward IBM i without a host
@@ -646,9 +548,14 @@ func (c *SessionController) event(e Event) {
 // not check the host's sequence numbers; on the device session its
 // requests reuse the sequence number of the host request they answer.
 var (
-	sourceForm     = lu62.HalfSessionForm{PaceEveryRequest: true, IgnoreSequence: true}
-	controllerForm = lu62.HalfSessionForm{PaceEveryRequest: true, IgnoreSequence: true}
-	deviceForm     = lu62.HalfSessionForm{PaceEveryRequest: true, EchoSequence: true, IgnoreSequence: true}
+	sourceForm = lu62.HalfSessionForm{PaceEveryRequest: true, IgnoreSequence: true}
+	// hostManagementForm is the SNASVCMG session IBM i binds: its pacing
+	// responses go on the expedited flow and its BIS reply asks for a
+	// definite response, as captured.
+	hostManagementForm         = lu62.HalfSessionForm{ExpeditedPacing: true}
+	hostManagementConversation = lu62.ConversationForm{BISReply: true}
+	controllerForm             = lu62.HalfSessionForm{PaceEveryRequest: true, IgnoreSequence: true}
+	deviceForm                 = lu62.HalfSessionForm{PaceEveryRequest: true, EchoSequence: true, IgnoreSequence: true}
 	// gdsForm is the outer conversation on the controller and device
 	// sessions: one GDS record per RU, sent as each host record asks for
 	// it, the turn passed back with an empty request, BIS and SIGNAL

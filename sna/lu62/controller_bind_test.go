@@ -47,16 +47,8 @@ func TestQRMTWSCCNOSRequest(t *testing.T) {
 	if err != nil || decoded != request {
 		t.Fatalf("QRMTWSC CNOS: %+v %v, data=%x", decoded, err, encoded)
 	}
-	attach, err := CandidateCNOSAttach(1, 2, 1, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	responder, err := NewCNOSResponder("QRMTWSC", 57)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := responder.AcceptAttach(attach); err != nil {
-		t.Fatalf("CNOS Attach rejected by responder: %v", err)
+	if _, err := CNOSLimit("QRMTWSC", 57)(request); err != nil {
+		t.Fatalf("CNOS rejected by the target limits: %v", err)
 	}
 	request.TargetWinners = 57
 	if _, err := EncodeCNOS(request); err == nil {

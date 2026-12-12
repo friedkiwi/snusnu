@@ -58,17 +58,10 @@ func CandidateStandaloneUserResponse(request []byte, expectedPLU, expectedSLU st
 	// The carrier adapter must already have authorized that LU and CP pair.
 	bind, err := ParseBind(request)
 	if err == nil && bind != nil && bind.Mode == "SNASVCMG" {
-		response, err := CandidateManagementResponse(request, expectedPLU, expectedSLU, receiveWindow)
+		response, err := managementResponse(request, expectedPLU, expectedSLU, receiveWindow, true)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrUserBind, err)
 		}
-		// The guest accepts the CP response when these negotiated profile
-		// bytes retain its supported security, synchronization, and
-		// limited-resource settings. The response still selects a bounded
-		// receive window in CandidateManagementResponse.
-		copy(response[9+23:9+26], request[9+23:9+26])
-		// V5R4 accepted the seven-frame management window in the live
-		// exchange and aborted the BIND when offered three frames.
 		return response, nil
 	}
 	return candidateUserResponse(request, expectedPLU, expectedSLU, nil, receiveWindow, true)

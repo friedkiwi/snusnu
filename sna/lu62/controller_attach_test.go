@@ -15,10 +15,9 @@ func Test5494ControllerAttachCandidateAndAllocation(t *testing.T) {
 	if err != nil || !bytes.Equal(ru[:17], wantPrefix) || !bytes.Equal(ru[17:], allocation) {
 		t.Fatalf("controller Attach: %x %v", ru, err)
 	}
-	piu := append([]byte{0x2e, 0, 1, 2, 0, 1, 0x0a, 0x91, 0}, ru...)
-	parsed, err := ParseFirstArchitectureAttach(piu)
-	if err != nil || parsed == nil || parsed.TPN != [4]byte{0x30, 0xf0, 0xf6, 0xf6} ||
-		!parsed.PIPPresent || !bytes.Equal(parsed.Raw, ru) {
+	parsed, err := ParseAttach(ru[:ru[0]])
+	if err != nil || !bytes.Equal(parsed.TPN, []byte{0x30, 0xf0, 0xf6, 0xf6}) ||
+		!parsed.PIP || !bytes.Equal(parsed.Raw, ru[:17]) {
 		t.Fatalf("controller Attach roundtrip: %+v %v", parsed, err)
 	}
 	allocation[1] = 5

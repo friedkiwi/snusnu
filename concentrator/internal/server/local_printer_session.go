@@ -132,7 +132,7 @@ func (s *localPrinterService) controllerFor(key printerControllerKey, source Loc
 	}
 	controller, err := rws.NewSessionController(rws.Config{
 		ControllerLU: key.controller, ManagementLUs: []string{printerServiceLU},
-		HostLU: key.host, Spool: spool, Rand: random, Now: s.now, CarrierPaced: true,
+		HostLU: key.host, Spool: spool, Rand: random, Now: s.now,
 		Logf: func(format string, args ...any) {
 			s.hub.a.debugSNA("printer controller=%s "+format, append([]any{name}, args...)...)
 		},

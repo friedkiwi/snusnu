@@ -48,7 +48,7 @@ const firstBracket = 0x8000
 
 // HalfSession is one end of a bound LU 6.2 session on a session carrier:
 // it numbers normal-flow requests, paces them with the windows the BIND
-// exchange negotiated (FixedPacing, carrier-paced), owes the partner its
+// exchange negotiated (fixedPacing, carrier-paced), owes the partner its
 // pacing responses, and checks the partner's sequence numbers. It knows
 // nothing about conversations; Conversation builds on it.
 //
@@ -59,7 +59,7 @@ type HalfSession struct {
 	handle   Session
 	primary  bool
 	maxSend  int
-	pacing   *FixedPacing
+	pacing   *fixedPacing
 	unpaced  bool // the send direction is not paced
 	adaptive bool // adaptive pacing: a pacing response may size the next window
 	sendSNF  uint16
@@ -99,6 +99,15 @@ type HalfSessionForm struct {
 	// IgnoreSequence accepts the partner's normal-flow requests whatever
 	// their sequence numbers.
 	IgnoreSequence bool
+	// ExpeditedPacing sends this end's isolated pacing responses on the
+	// expedited flow. The captured target-side SNASVCMG and APING sessions
+	// (V4R4 and V5R4 over LLC) carry them there; IBM i sends its own on
+	// either flow.
+	ExpeditedPacing bool
+	// MaxSendRU, when nonzero, replaces the negotiated maximum send RU
+	// size: the largest RU the carrier's frame holds, where the BIND allows
+	// more or names a size above 4096.
+	MaxSendRU int
 }
 
 // SetForm selects the half-session's conventions; see HalfSessionForm.
@@ -115,7 +124,7 @@ func NewHalfSession(handle Session, primary bool, bind, response Unit) (*HalfSes
 	if err != nil {
 		return nil, err
 	}
-	send, receive := n.SendWindow, n.ReceiveWindow
+	send := n.SendWindow
 	// Under adaptive pacing a zero window means the partner sizes each
 	// window in its pacing responses (IBM i grants one request at a time);
 	// the carrier hides those sizes, so send one request per window.
@@ -125,14 +134,10 @@ func NewHalfSession(handle Session, primary bool, bind, response Unit) (*HalfSes
 		send = 1
 		unpaced = !n.Adaptive
 	}
-	if receive == 0 {
-		receive = 63
-	}
-	pacing, err := NewFixedPacing(send, receive)
+	pacing, err := newFixedPacing(send)
 	if err != nil {
 		return nil, err
 	}
-	pacing.carrierPaced = true
 	// BIND byte 10 is the secondary's maximum send RU, byte 11 the
 	// primary's (negotiated in the response).
 	maxSend := decodeRUSize(response.RU[10])
@@ -156,9 +161,17 @@ func decodeRUSize(b byte) int {
 
 func (h *HalfSession) Handle() Session { return h.handle }
 func (h *HalfSession) Primary() bool   { return h.primary }
-func (h *HalfSession) MaxSendRU() int  { return h.maxSend }
 func (h *HalfSession) FQPCID() []byte  { return append([]byte(nil), h.fqpcid...) }
 func (h *HalfSession) Closed() bool    { return h.closed }
+
+// MaxSendRU is the largest RU this end sends: the BIND's maximum, or the
+// form's MaxSendRU.
+func (h *HalfSession) MaxSendRU() int {
+	if h.form.MaxSendRU > 0 {
+		return h.form.MaxSendRU
+	}
+	return h.maxSend
+}
 
 // LastSent returns the sequence number of the last normal-flow request
 // sent, zero before the first.
@@ -226,7 +239,12 @@ func (h *HalfSession) release() {
 // ask for. The 5494 sends one after the CNOS reply on its source SNASVCMG
 // session, although that reply carries no pacing indicator.
 func (h *HalfSession) PacingResponse() {
-	h.out = append(h.out, Unit{RH: [3]byte{0x83, 1, 0}})
+	h.out = append(h.out, h.pacingResponse())
+}
+
+// pacingResponse is an isolated pacing response on the form's flow.
+func (h *HalfSession) pacingResponse() Unit {
+	return Unit{Expedited: h.form.ExpeditedPacing, RH: [3]byte{0x83, 1, 0}}
 }
 
 // Expedited queues an expedited-flow request; it is not paced. Between
@@ -376,7 +394,7 @@ func (h *HalfSession) Receive(u Unit) (Inbound, error) {
 	}
 	if h.pacing.GrantPending() {
 		_ = h.pacing.GrantReceiveWindow()
-		h.out = append(h.out, Unit{RH: [3]byte{0x83, 1, 0}})
+		h.out = append(h.out, h.pacingResponse())
 	}
 	return InboundRequest, nil
 }

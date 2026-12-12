@@ -40,28 +40,6 @@ func NegotiateBindPacing(requestRU, responseRU []byte, localPrimary bool) (Negot
 	return n, nil
 }
 
-// newBindPacing paces one session end with the windows its BIND exchange
-// negotiated. Both sides of a bound session pace with those windows whether
-// the exchange chose fixed or adaptive pacing: an adaptive window only
-// changes through IPMs, and a SessionV1 carrier answers each solicited IPM
-// with the negotiated window. carrierPaced selects ReceiveRequest's SessionV1
-// form (see FixedPacing).
-func newBindPacing(requestPIU, responsePIU []byte, localPrimary, carrierPaced bool) (*FixedPacing, error) {
-	if len(requestPIU) < 9 || len(responsePIU) < 9 {
-		return nil, ErrPacing
-	}
-	n, err := NegotiateBindPacing(requestPIU[9:], responsePIU[9:], localPrimary)
-	if err != nil {
-		return nil, err
-	}
-	p, err := NewFixedPacing(n.SendWindow, n.ReceiveWindow)
-	if err != nil {
-		return nil, err
-	}
-	p.carrierPaced = carrierPaced
-	return p, nil
-}
-
 // IsPacingResponse recognizes the empty form and the three-byte pacing
 // parameters observed from V4R4. Session code validates the FID2 addresses.
 func IsPacingResponse(data []byte) bool {
@@ -69,34 +47,32 @@ func IsPacingResponse(data []byte) bool {
 		len(data) == 12 && bytes.Equal(data[6:11], []byte{0x83, 1, 0, 0, 0}) && (data[11] == 3 || data[11] == 6)
 }
 
-// FixedPacing tracks one-stage session pacing in both directions. The caller
-// validates FID2 addresses and commits grants only after transport egress.
-//
-// A carrier-paced session (a SessionV1 circuit) receives as the SessionV1
-// contract says: the partner's pacing indicator arrives as it was sent, and
-// one pacing response is owed for each request that carries it. A request
-// without it is accepted, because a carrier without session pacing (TCP62)
-// delivers none; the carrier and the circuit's byte credit bound what
-// arrives. Sending is paced the same way in both forms.
-type FixedPacing struct {
-	carrierPaced                                  bool
-	sendWindow, receiveWindow                     byte
-	sendLeft, receiveLeft                         byte
-	sendFirst, receiveFirst                       bool
-	awaiting, nextSend, grantPending, nextReceive bool
-	pendingSend, pendingPI                        bool
+// fixedPacing is a HalfSession's one-stage session pacing. Sending, the
+// first request of each window carries the pacing indicator and the next
+// window opens with the partner's pacing response. Receiving, it follows
+// the SessionV1 contract: the partner's pacing indicator arrives as it was
+// sent, and one pacing response is owed for each request that carries it.
+// A request without it is accepted, because a carrier without session
+// pacing (TCP62) delivers none; the carrier and the circuit's byte credit
+// bound what arrives.
+type fixedPacing struct {
+	sendWindow                       byte
+	sendLeft                         byte
+	sendFirst                        bool
+	awaiting, nextSend, grantPending bool
+	pendingSend, pendingPI           bool
 }
 
-func NewFixedPacing(sendWindow, receiveWindow byte) (*FixedPacing, error) {
-	if sendWindow < 1 || sendWindow > 63 || receiveWindow < 1 || receiveWindow > 63 {
+func newFixedPacing(sendWindow byte) (*fixedPacing, error) {
+	if sendWindow < 1 || sendWindow > 63 {
 		return nil, ErrPacing
 	}
-	return &FixedPacing{sendWindow: sendWindow, receiveWindow: receiveWindow, sendLeft: sendWindow, receiveLeft: receiveWindow, sendFirst: true, receiveFirst: true}, nil
+	return &fixedPacing{sendWindow: sendWindow, sendLeft: sendWindow, sendFirst: true}, nil
 }
 
-// PrepareSendRequest selects the PI bit without consuming pacing credit.
-// MarkRequestSent follows a successful transport send of that request.
-func (p *FixedPacing) PrepareSendRequest() (bool, error) {
+// PrepareSendRequest selects the PI bit without consuming pacing credit;
+// MarkRequestSent commits it.
+func (p *fixedPacing) PrepareSendRequest() (bool, error) {
 	if p.pendingSend || p.sendLeft == 0 && !p.nextSend {
 		return false, ErrPacing
 	}
@@ -105,7 +81,7 @@ func (p *FixedPacing) PrepareSendRequest() (bool, error) {
 	return p.pendingPI, nil
 }
 
-func (p *FixedPacing) MarkRequestSent(pi bool) error {
+func (p *fixedPacing) MarkRequestSent(pi bool) error {
 	if !p.pendingSend || pi != p.pendingPI {
 		return ErrPacing
 	}
@@ -121,11 +97,7 @@ func (p *FixedPacing) MarkRequestSent(pi bool) error {
 	return nil
 }
 
-func (p *FixedPacing) CancelPreparedRequest() {
-	p.pendingSend = false
-}
-
-func (p *FixedPacing) ReceiveIPR() error {
+func (p *fixedPacing) ReceiveIPR() error {
 	if !p.awaiting || p.nextSend {
 		return ErrPacing
 	}
@@ -133,50 +105,23 @@ func (p *FixedPacing) ReceiveIPR() error {
 	return nil
 }
 
-func (p *FixedPacing) ReceiveRequest(pi bool) error {
-	if p.carrierPaced {
-		if pi {
-			if p.grantPending {
-				return ErrPacing
-			}
-			p.grantPending = true
-		}
-		return nil
-	}
-	next := p.receiveLeft == 0
-	if next && !p.nextReceive {
-		return ErrPacing
-	}
-	first := next || p.receiveFirst
-	if first != pi {
-		return ErrPacing
-	}
-	if next {
-		p.nextReceive, p.receiveLeft = false, p.receiveWindow
-	}
-	p.receiveFirst = false
-	p.receiveLeft--
+func (p *fixedPacing) ReceiveRequest(pi bool) error {
 	if pi {
+		if p.grantPending {
+			return ErrPacing
+		}
 		p.grantPending = true
 	}
 	return nil
 }
 
-func (p *FixedPacing) GrantReceiveWindow() error {
-	if p.carrierPaced {
-		if !p.grantPending {
-			return ErrPacing
-		}
-		p.grantPending = false
-		return nil
-	}
-	if !p.grantPending || p.nextReceive {
+func (p *fixedPacing) GrantReceiveWindow() error {
+	if !p.grantPending {
 		return ErrPacing
 	}
-	p.grantPending, p.nextReceive = false, true
+	p.grantPending = false
 	return nil
 }
 
-func (p *FixedPacing) GrantPending() bool     { return p.grantPending }
-func (p *FixedPacing) SendRemaining() byte    { return p.sendLeft }
-func (p *FixedPacing) ReceiveRemaining() byte { return p.receiveLeft }
+func (p *fixedPacing) GrantPending() bool  { return p.grantPending }
+func (p *fixedPacing) SendRemaining() byte { return p.sendLeft }

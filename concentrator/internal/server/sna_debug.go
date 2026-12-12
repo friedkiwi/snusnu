@@ -70,18 +70,21 @@ func (s *localSNAService) debugState(c *localSNACircuit, action string) {
 	if !s.hub.a.Config.SNADebug {
 		return
 	}
-	userPhase := -1
-	userFQPCID := []byte(nil)
+	userPhase := "none"
+	userFQPCID, managementFQPCID := []byte(nil), []byte(nil)
+	versioned := false
 	if c.user != nil {
-		userPhase = int(c.user.Phase())
-		userFQPCID = c.user.FQPCID()
+		userPhase, userFQPCID, versioned = c.user.Phase(), c.user.FQPCID(), c.user.Versioned()
 	}
-	s.hub.a.debugSNA("local circuit=%s action=%s peer=%s.%s.%s profile=%s xid_ready=%t link_ready=%t management_phase=%d management_fqpcid=%x user_phase=%d user_fqpcid=%x app_versioned=%t inbound_allowance=%d outbound_base=%d outbound_sent=%d pending_acks=%d queued_pius=%d queued_sessions=%d",
+	if c.management != nil {
+		managementFQPCID = c.management.FQPCID()
+	}
+	s.hub.a.debugSNA("local circuit=%s action=%s peer=%s.%s.%s profile=%s xid_ready=%t link_ready=%t management_phase=%s management_fqpcid=%x user_phase=%s user_fqpcid=%x app_versioned=%t inbound_allowance=%d outbound_base=%d outbound_sent=%d pending_acks=%d queued_pius=%d queued_sessions=%d",
 		c.id, action, c.peer.NetID, c.peer.CP, c.peer.LU, c.profile, c.xid.Ready(), c.linkReady,
-		c.management.Phase(), c.management.FQPCID(), userPhase, userFQPCID, c.appVersioned,
+		c.managementPhase(), managementFQPCID, userPhase, userFQPCID, versioned,
 		c.inboundAllowance, c.outboundBase, c.outboundSent, len(c.acks), len(c.early), len(c.earlySession))
-	s.hub.a.debugSNA("local circuit=%s action=%s xid=%+v management=%+v user=%+v application=%+v",
-		c.id, action, c.xid, c.management, c.user, c.aping)
+	s.hub.a.debugSNA("local circuit=%s action=%s xid=%+v management=%+v user=%+v",
+		c.id, action, c.xid, c.management, c.user)
 	for i, queued := range c.early {
 		s.hub.a.debugSNA("local circuit=%s action=%s queued_piu=%d data=%x", c.id, action, i, queued)
 	}

@@ -1,7 +1,6 @@
 package passthrough
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/friedkiwi/snusnu/sna/lu62"
@@ -14,9 +13,6 @@ const partnerReceiveWindow = 3
 // maxPartnerSessions bounds the sessions one target keeps bound to the
 // gateway LU (IBM i's blank mode allows eight).
 const maxPartnerSessions = 16
-
-// cnosTP is the CNOS transaction program, X'06F1'.
-var cnosTP = []byte{0x06, 0xf1}
 
 // Partner answers the sessions a target IBM i binds to the gateway LU on
 // its own: SNASVCMG sessions carrying CNOS (it changes or resets the
@@ -33,11 +29,9 @@ type Partner struct {
 }
 
 type partnerSession struct {
-	hs         *lu62.HalfSession
-	conv       *lu62.Conversation
-	management bool
-	attached   bool
-	cnos       []byte
+	hs   *lu62.HalfSession
+	conv *lu62.Conversation
+	cnos *lu62.TargetCNOS // on SNASVCMG sessions
 }
 
 // NewPartner answers sessions bound to localLU.
@@ -90,6 +84,17 @@ func (p *Partner) Receive(session lu62.Session, u lu62.Unit) ([]lu62.Output, err
 	if ps == nil {
 		return nil, fmt.Errorf("%w: unit on unbound session %s", ErrSource, session)
 	}
+	if ps.cnos != nil {
+		if err := ps.cnos.Receive(u); err != nil {
+			p.logf("pass-through partner session %s: %v; unbinding", session, err)
+			ps.hs.Unbind()
+		}
+		if ps.cnos.Phase() == lu62.TargetDone {
+			delete(p.sessions, session.Number)
+		}
+		p.flush(session, ps)
+		return p.take(), nil
+	}
 	events, err := ps.conv.Receive(u)
 	if err != nil {
 		p.logf("pass-through partner session %s: %v; unbinding", session, err)
@@ -114,6 +119,18 @@ func (p *Partner) bind(session lu62.Session, u lu62.Unit) {
 		p.emit(session, negativeBind(u, 0x08210000))
 		return
 	}
+	if b.Mode == "SNASVCMG" {
+		cnos, rsp, err := lu62.NewTargetCNOS(session, u, lu62.TargetCNOSParams{PartnerLU: b.PLU, LocalLU: p.localLU,
+			ReceiveWindow: partnerReceiveWindow, KeepProfile: true, Accept: partnerLimits})
+		if err != nil {
+			p.logf("pass-through partner BIND from %s mode %q refused: %v", b.PLU, b.Mode, err)
+			p.emit(session, negativeBind(u, 0x08210000))
+			return
+		}
+		p.sessions[session.Number] = &partnerSession{hs: cnos.HalfSession(), conv: cnos.Conversation(), cnos: cnos}
+		p.emit(session, rsp)
+		return
+	}
 	response, err := lu62.CandidateStandaloneUserResponse(fid2(u), b.PLU, p.localLU, partnerReceiveWindow)
 	if err != nil || len(response) < 9 {
 		p.logf("pass-through partner BIND from %s mode %q refused: %v", b.PLU, b.Mode, err)
@@ -130,40 +147,20 @@ func (p *Partner) bind(session lu62.Session, u lu62.Unit) {
 		p.emit(session, negativeBind(u, 0x08210000))
 		return
 	}
-	p.sessions[session.Number] = &partnerSession{hs: hs, conv: lu62.NewConversation(hs), management: b.Mode == "SNASVCMG"}
+	p.sessions[session.Number] = &partnerSession{hs: hs, conv: lu62.NewConversation(hs)}
 	p.emit(session, rsp)
 }
 
+// event handles the idle user sessions: nothing runs on them.
 func (p *Partner) event(session lu62.Session, ps *partnerSession, e lu62.ConversationEvent) {
 	switch e.Kind {
 	case lu62.EventAttach:
-		// Only CNOS (TP X'06F1') on SNASVCMG; nothing else runs here.
-		if !ps.management || !bytes.Contains(e.Attach, cnosTP) {
-			p.logf("pass-through partner session %s: Attach %x refused; unbinding", session, e.Attach)
-			ps.hs.Unbind()
-			return
-		}
-		ps.attached, ps.cnos = true, nil
-	case lu62.EventRecord:
-		if ps.attached && ps.cnos == nil {
-			ps.cnos = e.Record
-		}
+		p.logf("pass-through partner session %s: Attach %x refused; unbinding", session, e.Attach)
+		ps.hs.Unbind()
 	case lu62.EventConfirm:
 		ps.conv.Confirmed(e.Request)
 	case lu62.EventTurn:
-		if !ps.attached || ps.cnos == nil {
-			_ = ps.conv.Flush(lu62.FlushTurn, false)
-			return
-		}
-		reply, err := cnosReply(ps.cnos)
-		ps.attached, ps.cnos = false, nil
-		if err != nil {
-			p.logf("pass-through partner session %s: %v; unbinding", session, err)
-			ps.hs.Unbind()
-			return
-		}
-		_ = ps.conv.Send(reply)
-		_ = ps.conv.Flush(lu62.FlushEnd, false)
+		_ = ps.conv.Flush(lu62.FlushTurn, false)
 	case lu62.EventSignal:
 		if ps.conv.HasTurn() {
 			_ = ps.conv.Flush(lu62.FlushTurn, false)
@@ -175,32 +172,16 @@ func (p *Partner) event(session lu62.Session, ps *partnerSession, e lu62.Convers
 	}
 }
 
-// cnosReply accepts a CNOS request: limits up to eight sessions, the
+// partnerLimits accepts a CNOS request: limits up to eight sessions, the
 // winners scaled down with it. A reset (ENDMOD) is accepted as requested;
 // the gateway's own pass-throughs set the limits again when they start.
-func cnosReply(request []byte) ([]byte, error) {
-	c, err := lu62.ParseCNOS(request)
-	if err != nil {
-		return nil, err
-	}
+func partnerLimits(c lu62.CNOS) (lu62.CNOS, error) {
 	if !c.IsReset() && c.SessionLimit > 8 {
 		c.SourceWinners = min(c.SourceWinners, 4)
 		c.TargetWinners = min(c.TargetWinners, 8-c.SourceWinners)
 		c.SessionLimit = 8
 	}
-	if c.IsReset() {
-		// ENDMOD at the target: accept the reset as requested.
-		reply := append([]byte(nil), request...)
-		reply[4] = 0x0a
-		return reply, nil
-	}
-	c.Service, c.Modifier = 2, 0
-	reply, err := lu62.EncodeCNOS(c)
-	if err != nil {
-		return nil, err
-	}
-	reply[4] = 0x0a // the reply: limits accepted as given
-	return reply, nil
+	return c, nil
 }
 
 func (p *Partner) flush(session lu62.Session, ps *partnerSession) {
