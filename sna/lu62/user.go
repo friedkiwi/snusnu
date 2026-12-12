@@ -3,6 +3,7 @@ package lu62
 import (
 	"bytes"
 	"errors"
+	"fmt"
 )
 
 var ErrUserBind = errors.New("unsupported user LU 6.2 BIND")
@@ -59,7 +60,7 @@ func CandidateStandaloneUserResponse(request []byte, expectedPLU, expectedSLU st
 	if err == nil && bind != nil && bind.Mode == "SNASVCMG" {
 		response, err := CandidateManagementResponse(request, expectedPLU, expectedSLU, receiveWindow)
 		if err != nil {
-			return nil, ErrUserBind
+			return nil, fmt.Errorf("%w: %w", ErrUserBind, err)
 		}
 		// The guest accepts the CP response when these negotiated profile
 		// bytes retain its supported security, synchronization, and
@@ -122,7 +123,10 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	}
 	o += 2 + len(slu)
 	fq, err := RequestFQPCID(request)
-	if err != nil || (len(managementFQPCID) != 0 && bytes.Equal(fq, managementFQPCID)) || o+len(fq)+12 != len(ru) || !bytes.Equal(ru[o:o+len(fq)], fq) || ru[o+len(fq)] != 0x2c || ru[o+len(fq)+1] != 0x0a {
+	if err != nil || (len(managementFQPCID) != 0 && bytes.Equal(fq, managementFQPCID)) || o+len(fq) > len(ru) || !bytes.Equal(ru[o:o+len(fq)], fq) {
+		return nil, ErrUserBind
+	}
+	if cos, ok := bindTrailingVectors(ru[o+len(fq):]); !ok || !cos {
 		return nil, ErrUserBind
 	}
 	responseUser := []byte{0, 9, 2, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 2, 3, 2, byte(1 + len(slu)), 5}

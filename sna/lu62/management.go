@@ -99,7 +99,7 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 		return nil, ErrManagement
 	}
 	vectorEnd := 2 + int(fq[1])
-	if tail := fq[vectorEnd:]; len(tail) != 0 && (len(tail) != 12 || tail[0] != 0x2c || tail[1] != 0x0a) {
+	if _, ok := bindTrailingVectors(fq[vectorEnd:]); !ok {
 		return nil, ErrManagement
 	}
 	fq = fq[:vectorEnd]
@@ -161,4 +161,40 @@ func equalFixedBind(ru, fixed []byte) bool {
 		return false
 	}
 	return bytes.Equal(ru[:25], fixed[:25]) && bytes.Equal(ru[26:], fixed[26:])
+}
+
+// bindTrailingVectors checks the control vectors that follow a BIND's
+// FQPCID (X'60'): an optional COS/TPF (X'2C', ten bytes), and an optional
+// Route Selection (X'2B') or X'66' vector, each at most once and within the
+// RU. An APPN guest appends X'2B' when it routes the BIND itself; the
+// concentrator ends the route, so the vector is checked for bounds only and
+// not echoed in RSP(BIND). It reports whether X'2C' was present.
+func bindTrailingVectors(tail []byte) (cos bool, ok bool) {
+	seen := map[byte]bool{}
+	for len(tail) > 0 {
+		if len(tail) < 2 || len(tail) < 2+int(tail[1]) {
+			return false, false
+		}
+		key, n := tail[0], int(tail[1])
+		if seen[key] {
+			return false, false
+		}
+		seen[key] = true
+		switch key {
+		case 0x2c:
+			if n != 10 {
+				return false, false
+			}
+		case 0x2b:
+			// Maximum and current hop counts, then X'46' TG descriptors.
+			if n < 2 || tail[3] > tail[2] {
+				return false, false
+			}
+		case 0x66:
+		default:
+			return false, false
+		}
+		tail = tail[2+n:]
+	}
+	return seen[0x2c], true
 }

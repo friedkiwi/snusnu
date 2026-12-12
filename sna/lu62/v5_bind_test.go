@@ -3,6 +3,7 @@ package lu62
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -97,7 +98,7 @@ func TestLiveV5R4EESNASVCMGPingBindIsStandaloneOnly(t *testing.T) {
 	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); err != ErrUserBind {
 		t.Fatalf("native user path admitted SNASVCMG: %v", err)
 	}
-	if _, err := CandidateStandaloneUserResponse(request, bind.PLU, "SNUSNU.OTHER", 1); err != ErrUserBind {
+	if _, err := CandidateStandaloneUserResponse(request, bind.PLU, "SNUSNU.OTHER", 1); !errors.Is(err, ErrUserBind) {
 		t.Fatalf("non-PING standalone path admitted SNASVCMG: %v", err)
 	}
 	cpBind := append([]byte(nil), request...)
@@ -106,7 +107,7 @@ func TestLiveV5R4EESNASVCMGPingBindIsStandaloneOnly(t *testing.T) {
 		t.Fatal("live BIND lacks mode field")
 	}
 	copy(cpBind[modeAt:modeAt+len(snaSvcMode)], []byte{0xc3, 0xd7, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7, 0x40}) // CPSVCMG
-	if _, err := CandidateStandaloneUserResponse(cpBind, bind.PLU, bind.SLU, 1); err != ErrUserBind {
+	if _, err := CandidateStandaloneUserResponse(cpBind, bind.PLU, bind.SLU, 1); !errors.Is(err, ErrUserBind) {
 		t.Fatalf("standalone PING path admitted CPSVCMG: %v", err)
 	}
 	response, err := CandidateStandaloneUserResponse(request, bind.PLU, bind.SLU, 1)
