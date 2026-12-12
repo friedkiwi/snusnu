@@ -126,7 +126,7 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
 
 <h2 class="h4 mt-4">3. Pick a system</h2>
 <p>The list shows every OS/400 system you can reach. Type its number or its location name (<code>NETID.LU</code>) and press Enter. You then see that system's own sign-on display. Sign on there with a user profile on that system.</p>
-<p>To come back to the list, run <code>ENDPASTHR</code> on the remote system. F3 on the list disconnects.</p>
+<p>To come back to the list, run <code>ENDPASTHR</code> on the remote system. F12 on the list logs you out.</p>
 
 <h2 class="h4 mt-4">Let others connect to your system</h2>
 <p>Finish the <a href="/help/setup">initial setup</a>, then allow automatic virtual devices:</p>

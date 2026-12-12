@@ -517,12 +517,13 @@ func (g *tn5250Gateway) connection(parent context.Context, nc net.Conn, ip netip
 		g.mu.Unlock()
 	}()
 	go c.read(ctx)
-	if !c.signOn(ctx) {
-		return
-	}
-	c.menu(ctx)
-	if c.user.ID != "" {
-		log.Printf("tn5250: user %s from %s disconnected", c.user.ID, ip)
+	for c.signOn(ctx) {
+		if !c.menu(ctx) {
+			log.Printf("tn5250: user %s from %s disconnected", c.user.ID, ip)
+			return
+		}
+		log.Printf("tn5250: user %s from %s logged out", c.user.ID, ip)
+		c.user = store.User{}
 	}
 }
 
@@ -602,13 +603,12 @@ func (c *gatewayConn) signOn(ctx context.Context) bool {
 			}
 			s.AddText(s.Rows-3, 2, advice, tn5250.AttrRed)
 		}
-		s.AddText(s.Rows-1, 2, "F3=Exit", tn5250.AttrBlue)
 		s.Message = message
 		if c.tc.ShowScreen(s) != nil {
 			return false
 		}
 		in, ok := c.next(ctx, gatewaySignOnIdle)
-		if !ok || in.AID == tn5250.AIDF1+2 {
+		if !ok {
 			return false
 		}
 		if in.AID != tn5250.AIDEnter {
@@ -647,8 +647,9 @@ func (c *gatewayConn) signOn(ctx context.Context) bool {
 	return false
 }
 
-// menu shows the host list and runs pass-throughs until the user exits.
-func (c *gatewayConn) menu(ctx context.Context) {
+// menu shows the host list and runs pass-throughs. It returns true when the
+// user logs out with F12, and false when the connection ends.
+func (c *gatewayConn) menu(ctx context.Context) bool {
 	term := c.tc.Terminal()
 	page, message := 0, ""
 	for ctx.Err() == nil {
@@ -680,19 +681,19 @@ func (c *gatewayConn) menu(ctx context.Context) {
 			more = "More..."
 		}
 		s.AddText(18, s.Cols-10, more, tn5250.AttrNormal)
-		s.AddText(s.Rows-1, 2, "F3=Exit   F5=Refresh", tn5250.AttrBlue)
+		s.AddText(s.Rows-1, 2, "F5=Refresh   F12=Logout", tn5250.AttrBlue)
 		s.Message = message
 		message = ""
 		if c.tc.ShowScreen(s) != nil {
-			return
+			return false
 		}
 		in, ok := c.next(ctx, gatewayMenuIdle)
 		if !ok {
-			return
+			return false
 		}
 		switch in.AID {
-		case tn5250.AIDF1 + 2:
-			return
+		case tn5250.AIDF12:
+			return true
 		case tn5250.AIDF1 + 4:
 			continue
 		case tn5250.AIDPageDown:
@@ -745,9 +746,10 @@ func (c *gatewayConn) menu(ctx context.Context) {
 		}
 		message = c.passThrough(ctx, *host)
 		if c.readErr != nil {
-			return
+			return false
 		}
 	}
+	return false
 }
 
 // gatewayPass is one pass-through: a passthrough.Source and its circuits.

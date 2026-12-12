@@ -132,6 +132,55 @@ func TestGatewaySignOnAndHostList(t *testing.T) {
 	}
 }
 
+// The sign-on display offers no function keys; F12 on the host list logs
+// out and shows the sign-on display again.
+func TestGatewayLogoutReturnsToSignOn(t *testing.T) {
+	a, _, addr := startTestGateway(t)
+	gatewayTestUser(t, a, "viewer", "VIEWNET", "GATEWAY1")
+	c, err := tn5250test.Dial(addr, "IBM-3179-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	screen, err := c.WaitText("Telnet password", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(screen, "F3=") {
+		t.Fatalf("sign-on display offers F3: %q", screen)
+	}
+	// F3 is not an exit on the sign-on display.
+	if err := c.Send(tn5250.AIDF1 + 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WaitText("Telnet password", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "viewer"}, tn5250test.Field{Row: 7, Col: 35, Text: "GATEWAY1"}); err != nil {
+		t.Fatal(err)
+	}
+	list, err := c.WaitText("Start Pass-Through", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(list, "F12=Logout") || strings.Contains(list, "F3=") {
+		t.Fatalf("host list keys: %q", list)
+	}
+	if err := c.Send(tn5250.AIDF12); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WaitText("Sign on with your snusnu username", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The connection is still usable: sign on again.
+	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "viewer"}, tn5250test.Field{Row: 7, Col: 35, Text: "GATEWAY1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.WaitText("Start Pass-Through", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Three wrong passwords end the connection.
 func TestGatewaySignOnAttemptsAreLimited(t *testing.T) {
 	a, _, addr := startTestGateway(t)
