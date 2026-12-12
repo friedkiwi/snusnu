@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -76,7 +75,7 @@ func (a *App) routerCreate(w http.ResponseWriter, r *http.Request, u store.User,
 		return
 	}
 	data := map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "NetID": u.NetID}
-	a.renderRouterToken(w, data, item.DisplayName, u.NetID, token)
+	a.renderRouterToken(w, data, item.DisplayName, token)
 }
 func (a *App) routerDetails(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	item, ok := a.routerForUser(w, r, u)
@@ -149,7 +148,7 @@ func (a *App) routerRotate(w http.ResponseWriter, r *http.Request, u store.User,
 		return
 	}
 	data := map[string]any{"User": u, "CSRF": s.CSRF, "Router": item, "Token": token, "WebSocketURL": a.websocketURL(), "Release": a.routerRelease(), "Rotated": true, "NetID": u.NetID}
-	a.renderRouterToken(w, data, item.DisplayName, u.NetID, token)
+	a.renderRouterToken(w, data, item.DisplayName, token)
 }
 
 // routerRemovePage asks for confirmation before a gateway is removed.
@@ -227,7 +226,16 @@ func (a *App) adminRouters(w http.ResponseWriter, r *http.Request, u store.User,
 		dbError(w, err)
 		return
 	}
-	a.render(w, "admin_routers", map[string]any{"User": u, "CSRF": s.CSRF, "Routers": items})
+	ids := make([]string, 0, len(items))
+	for _, x := range items {
+		ids = append(ids, x.OwnerID)
+	}
+	names, err := a.DB.UserLabels(r.Context(), ids)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	a.render(w, "admin_routers", map[string]any{"User": u, "CSRF": s.CSRF, "Routers": items, "OwnerNames": names})
 }
 func (a *App) flows(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -398,8 +406,8 @@ func (a *App) profileBlock(w http.ResponseWriter, r *http.Request, u store.User,
 }
 
 // renderRouterToken shows a new token with a ready-made router configuration.
-func (a *App) renderRouterToken(w http.ResponseWriter, data map[string]any, displayName, netID, token string) {
-	config := routerConfigTemplate(a.Config.Origin, displayName, netID, token, a.websocketURL(), time.Now())
+func (a *App) renderRouterToken(w http.ResponseWriter, data map[string]any, displayName, token string) {
+	config := routerConfigTemplate(displayName, token, a.websocketURL())
 	data["RouterConfig"] = config
 	data["RouterConfigURL"] = routerConfigDataURL(config)
 	a.render(w, "router_token", data)

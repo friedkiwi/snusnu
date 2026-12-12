@@ -548,7 +548,7 @@ func TestRouterOnboardingProfileAndDirectory(t *testing.T) {
 	if !strings.Contains(onboarded, "Download the gateway software") {
 		t.Fatal("onboarding page lacks the gateway software heading")
 	}
-	if !strings.Contains(onboarded, `download="snusnu-router.toml" href="data:application/toml;charset=utf-8,`) || !strings.Contains(onboarded, "local_cp = &#34;SOLNET.CPNAME&#34;") {
+	if !strings.Contains(onboarded, `download="snusnu-router.toml" href="data:application/toml;charset=utf-8,`) || !strings.Contains(onboarded, "guest_mac = &#34;00:00:00:00:00:00&#34;") {
 		t.Fatalf("onboarding page lacks the router configuration and its download link")
 	}
 	var routerID string

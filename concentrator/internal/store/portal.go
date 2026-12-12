@@ -143,6 +143,47 @@ func (s *Store) ListBlocks(ctx context.Context, ownerID string) ([]BlockEntry, e
 type LogEntry struct {
 	ID, RouterID, OwnerID, PeerUserID, Direction, Level, EventType, NetID, NodeName, SourceIP, Summary, DetailsJSON string
 	OccurredAt                                                                                                      int64
+	// Display names filled in by searches: the router's name and the
+	// owner's and peer's usernames, or their NETID when they have none.
+	RouterName, OwnerName, PeerName string
+}
+
+// userLabelSQL is a user's display label for column prefix p: the
+// username, or the NETID when no username is set.
+func userLabelSQL(p string) string {
+	return "COALESCE(NULLIF(" + p + ".username,'')," + p + ".netid,'')"
+}
+
+// UserLabels returns the display label of each listed user that exists.
+func (s *Store) UserLabels(ctx context.Context, ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := map[string]bool{}
+	args := []any{}
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			args = append(args, id)
+		}
+	}
+	if len(args) == 0 {
+		return out, nil
+	}
+	rows, err := s.Query(ctx, "SELECT u.id,"+userLabelSQL("u")+" FROM users u WHERE u.id IN (?"+strings.Repeat(",?", len(args)-1)+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, label string
+		if err = rows.Scan(&id, &label); err != nil {
+			return nil, err
+		}
+		out[id] = label
+	}
+	return out, rows.Err()
 }
 
 var ErrLogTargetGone = errors.New("router log target no longer exists")
@@ -208,7 +249,7 @@ func (s *Store) SearchFlows(ctx context.Context, ownerID, q string) ([]LogEntry,
 	return s.searchLogs(ctx, filter, args, q)
 }
 func (s *Store) searchLogs(ctx context.Context, filter string, args []any, q string) ([]LogEntry, error) {
-	query := "SELECT l.id,l.router_id,l.owner_id,COALESCE(l.peer_user_id,''),l.direction,l.level,l.event_type,l.netid,l.node_name,l.source_ip,l.summary,l.details_json,l.occurred_at FROM router_logs l WHERE " + filter
+	query := "SELECT l.id,l.router_id,l.owner_id,COALESCE(l.peer_user_id,''),l.direction,l.level,l.event_type,l.netid,l.node_name,l.source_ip,l.summary,l.details_json,l.occurred_at,COALESCE(r.display_name,'')," + userLabelSQL("o") + "," + userLabelSQL("p") + " FROM router_logs l LEFT JOIN routers r ON r.id=l.router_id LEFT JOIN users o ON o.id=l.owner_id LEFT JOIN users p ON p.id=l.peer_user_id WHERE " + filter
 	if q = strings.TrimSpace(q); q != "" {
 		if len(q) > 100 {
 			q = q[:100]
@@ -228,7 +269,7 @@ func (s *Store) searchLogs(ctx context.Context, filter string, args []any, q str
 	var items []LogEntry
 	for rows.Next() {
 		var x LogEntry
-		if err = rows.Scan(&x.ID, &x.RouterID, &x.OwnerID, &x.PeerUserID, &x.Direction, &x.Level, &x.EventType, &x.NetID, &x.NodeName, &x.SourceIP, &x.Summary, &x.DetailsJSON, &x.OccurredAt); err != nil {
+		if err = rows.Scan(&x.ID, &x.RouterID, &x.OwnerID, &x.PeerUserID, &x.Direction, &x.Level, &x.EventType, &x.NetID, &x.NodeName, &x.SourceIP, &x.Summary, &x.DetailsJSON, &x.OccurredAt, &x.RouterName, &x.OwnerName, &x.PeerName); err != nil {
 			return nil, err
 		}
 		items = append(items, x)

@@ -114,7 +114,14 @@ func TestFlowsAndBlocklistsAreScoped(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := a.DB.Exec(ctx, "UPDATE users SET username='bobby' WHERE id=?", bob); err != nil {
+		t.Fatal(err)
+	}
 	aliceFlows := uiGet(t, a, "/flows", aliceCookie).Body.String()
+	// Router and peer columns name what they link to.
+	if !strings.Contains(aliceFlows, ">Alice router</a>") || !strings.Contains(aliceFlows, ">bobby</a>") || strings.Contains(aliceFlows, "View router") || strings.Contains(aliceFlows, "View peer") {
+		t.Fatalf("flow links are not named: %s", aliceFlows)
+	}
 	for _, want := range []string{`table-layout:fixed`, `white-space:pre-wrap`, "&#34;information_hex_prefix&#34;: &#34;0102&#34;", "\n  &#34;bytes&#34;: 2"} {
 		if !strings.Contains(aliceFlows, want) {
 			t.Fatalf("flow presentation missing %q: %s", want, aliceFlows)
@@ -229,5 +236,19 @@ func TestAdminUserSearchPaginationAndDeletion(t *testing.T) {
 	}
 	if _, err := a.DB.UserByID(ctx, self); err == nil {
 		t.Fatal("self-deleted user remains")
+	}
+}
+
+func TestHelpPagesArePublic(t *testing.T) {
+	a := testApp(t)
+	for path, want := range map[string]string{"/help/setup": "CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)", "/help/printing": "STRMOD RMTLOCNAME(SVC)", "/help/faq": "no answer in NullXid"} {
+		w := uiGet(t, a, path, nil)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) || !strings.Contains(w.Body.String(), `href="/help/faq">FAQ</a>`) || !strings.Contains(w.Body.String(), ">Sign in</a>") {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	_, cookie, _ := uiUser(t, a, "help@example.com", "user", "help-password-123")
+	if w := uiGet(t, a, "/help/faq", cookie); w.Code != 200 || !strings.Contains(w.Body.String(), ">My gateways</a>") {
+		t.Fatalf("signed-in help page lacks the user navigation: %d", w.Code)
 	}
 }
