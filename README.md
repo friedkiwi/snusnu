@@ -1,15 +1,32 @@
 # snusnu
 
-Snusnu connects SNA sites with a Rust router and an optional Go concentrator. Routers handle local links and authenticated WebSocket circuits. The concentrator publishes live CP/LU reachability and embeds an APING responder at `SNUSNU.PING` under `SNUSNU.SVC`, and an IBM 5494 printer controller at `SNUSNU.SVC` that stores IBM i spool files in each owner's print queue.
+Snusnu connects SNA sites over authenticated WebSocket circuits. To join, register at [snusnu.crusty.computer](https://snusnu.crusty.computer) and run the Rust router, `snusnu-router`, on a Linux machine on your IBM i system's LAN. The site's Help pages walk through setup.
+
+## Getting started
+
+1. Register at [snusnu.crusty.computer](https://snusnu.crusty.computer) and follow its [initial setup](https://snusnu.crusty.computer/help/setup) page.
+2. Download the router binary from your gateway page. Linux release binaries are also published on GitHub Releases from `vX.Y.Z` tags; see [Releasing](docs/releasing.md).
+3. Configure it: [router configuration](docs/router-config.md) and [runtime status](docs/router-runtime.md).
+
+## What it does
+
+- The router handles local links (LLC2, Enterprise Extender, AnyNet) and authenticated WebSocket circuits.
+- The concentrator publishes live CP/LU reachability.
+- It embeds an APING responder at `SNUSNU.PING` under `SNUSNU.SVC`.
+- It runs an IBM 5494 printer controller at `SNUSNU.SVC` that stores IBM i spool files in each owner's print queue. See [Printing from IBM i](docs/printer.md) (5494 remote workstation controller over LLC).
+
+## Documentation
 
 - [Architecture and current scope](docs/architecture.md)
-- [Rust router configuration](docs/router-config.md) and [runtime status](docs/router-runtime.md)
-- [Go concentrator setup](concentrator/README.md) and [isolated QA environment](concentrator/QA.md)
-- [Reusable Go SNA packages](sna/README.md) and [APING lab evidence](docs/test-vectors/aping-v4r4.md)
-- [Printing from IBM i](docs/printer.md) (5494 remote workstation controller over LLC)
 - [Route advertisements](docs/route-advertisements.md) and [WebSocket protocol](docs/websocket-protocol.md)
-- [LLC2](docs/llc-lab.md), [Enterprise Extender](docs/ee-lab.md), [AnyNet](docs/anynet-lab.md), and [cross-NETID gateway](docs/cross-netid-lab.md) lab records
+- [Reusable Go SNA packages](sna/README.md) and [APING lab evidence](docs/test-vectors/aping-v4r4.md)
+- [Go concentrator setup](concentrator/README.md) and [isolated QA environment](concentrator/QA.md)
+- Lab records: [LLC2](docs/llc-lab.md), [Enterprise Extender](docs/ee-lab.md), [AnyNet](docs/anynet-lab.md), and [cross-NETID gateway](docs/cross-netid-lab.md)
 
-Enable the repository's staged-tree CI checks in a clone with `git config core.hooksPath .githooks`.
+## Development
 
-Release binaries for Linux are published on GitHub Releases from `vX.Y.Z` tags; see [Releasing](docs/releasing.md).
+Enable the repository's staged-tree CI checks in a clone:
+
+```sh
+git config core.hooksPath .githooks
+```

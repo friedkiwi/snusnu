@@ -1,21 +1,48 @@
 # Rust router ↔ Go concentrator WebSocket protocol
 
-The WebSocket is an optional route hop. A Rust router can still route between local endpoints without Go. On a remote route, Go authenticates routers, distributes SNA CP/LU reachability, pairs circuits, and forwards bounded circuit events without parsing their SNA payloads. The same hub also exposes an embedded APING endpoint that does parse its own traffic. The protobuf messages are in [`snusnu_ws_v1.proto`](../proto/snusnu_ws_v1.proto) and the [route schema](../proto/snusnu_routes_v1.proto). Both Go and Rust implement the protocol; a two-V4R4 guest pass-through through Go has completed.
+This page specifies the WebSocket protocol between a Rust router and the Go concentrator. The protobuf messages are in [`snusnu_ws_v1.proto`](../proto/snusnu_ws_v1.proto) and the [route schema](../proto/snusnu_routes_v1.proto).
+
+- The WebSocket is an optional route hop. A Rust router can still route between local endpoints without Go.
+- On a remote route, Go authenticates routers, distributes SNA CP/LU reachability, pairs circuits, and forwards bounded circuit events without parsing their SNA payloads.
+- The same hub exposes an embedded APING endpoint that does parse its own traffic.
+- Go and Rust both implement the protocol; a two-V4R4 guest pass-through through Go has completed.
 
 ## Connection
 
-1. Rust opens `wss://<concentrator>/router/v1/ws` with `Authorization: Bearer <router credential>` and requests `Sec-WebSocket-Protocol: snusnu.v1` or `snusnu.v2`. The bundled router also sends `X-Snusnu-Software-Name: sna_router` and `X-Snusnu-Software-Version` with its Cargo package version. Other clients should send their own name and version in these headers; older clients without either header remain accepted and appear as `unknown`. A partial or malformed identity is rejected. Go authenticates the token to its server-owned router UUID **before** the WebSocket upgrade and selects the offered subprotocol. `snusnu.v2` requires a source LU route reference on each open; v1 native CP opens omit it. The token is never placed in the URL, WebSocket subprotocol value, or application messages. [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html) permits authentication headers and defines subprotocol selection; [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html) defines bearer header use.
-2. Go sends `RouterWelcome` as the first application message: router UUID, owner-selected display name, owner-assigned NETID, fresh server-generated 16-byte connection epoch and limits (`max_message_bytes`, `max_circuits`, `max_information_bytes` and `max_circuit_window_bytes`; see [Limits](#limits-applied-by-go)). For `sna_router` only, an older allowed version receives `SoftwareUpdateAvailable.latest_version` in this welcome; the router logs a warning. The concentrator's compiled latest version is kept in sync with the router Cargo manifest by a Go test. A newer version is accepted without an update notice. Server code defines a minimum and an exact-version blacklist for `sna_router`; third-party names receive no first-party update notice or version restriction. Go logs every connecting client's reported name and version, including third-party clients, and shows them on the admin router sessions page. Rust logs the assigned UUID, display name and NETID but cannot set them. The server fences any older WebSocket using that UUID and rejects advertisements outside the assigned NETID.
-   If the owner renames an active router, Go sends `RouterIdentityUpdate` with the new display name; a reconnect always receives the latest name in `RouterWelcome`.
-3. Rust sends a complete `RouteSnapshot` echoing the server epoch, revision 1. Go stamps the authenticated router UUID, filters each recipient's view and sends `OriginRouteSnapshot`/`OriginWithdraw`. Subsequent changes are complete atomic snapshots with increasing revisions. Go rejects an epoch mismatch or stale revision. Go applies at most one snapshot per second per router: a snapshot that arrives sooner waits, replacing any snapshot already waiting, and is applied when the second has passed. A fast publisher is therefore coalesced, not disconnected.
+1. **Upgrade.** Rust opens `wss://<concentrator>/router/v1/ws` with `Authorization: Bearer <router credential>` and requests `Sec-WebSocket-Protocol: snusnu.v1` or `snusnu.v2`.
+   - The bundled router also sends `X-Snusnu-Software-Name: sna_router` and `X-Snusnu-Software-Version` with its Cargo package version. Other clients should send their own name and version in these headers. Clients without either header are still accepted and appear as `unknown`; a partial or malformed identity is rejected.
+   - Go authenticates the token to its server-owned router UUID **before** the upgrade and selects the offered subprotocol.
+   - `snusnu.v2` requires a source LU route reference on each open; v1 native CP opens omit it.
+   - The token never appears in the URL, the subprotocol value, or application messages. [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html) permits authentication headers and defines subprotocol selection; [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750.html) defines bearer header use.
+2. **Welcome.** Go's first application message is `RouterWelcome`: router UUID, owner-selected display name, owner-assigned NETID, a fresh server-generated 16-byte connection epoch, and limits (`max_message_bytes`, `max_circuits`, `max_information_bytes` and `max_circuit_window_bytes`; see [Limits](#limits-applied-by-go)).
+   - **Update notice.** For `sna_router` only, an older allowed version gets `SoftwareUpdateAvailable.latest_version` in the welcome, and the router logs a warning. A newer version is accepted without a notice. A Go test keeps the concentrator's compiled latest version in sync with the router Cargo manifest. Server code defines a minimum and an exact-version blacklist for `sna_router`; third-party names get no first-party update notice or version restriction.
+   - Go logs every client's reported name and version, third-party clients included, and shows them on the admin router sessions page.
+   - Rust logs the assigned UUID, display name and NETID but cannot set them. The server fences any older WebSocket using that UUID and rejects advertisements outside the assigned NETID.
+   - If the owner renames an active router, Go sends `RouterIdentityUpdate` with the new display name; a reconnect always gets the latest name in `RouterWelcome`.
+3. **Routes.** Rust sends a complete `RouteSnapshot` echoing the server epoch, revision 1. Go stamps the authenticated router UUID, filters each recipient's view and sends `OriginRouteSnapshot`/`OriginWithdraw`.
+   - Later changes are complete atomic snapshots with increasing revisions. Go rejects an epoch mismatch or stale revision.
+   - Go applies at most one snapshot per second per router. A snapshot that arrives sooner waits, replacing any snapshot already waiting, and is applied when the second has passed. A fast publisher is coalesced, not disconnected.
 
-Managed virtual LLC addresses are a separate server-owned address book, described in [virtual-llc-mac.md](virtual-llc-mac.md). A Rust `RouteSnapshot` and `RouteExport` remain MAC-free. For every authorized recipient, Go sends `ManagedCpBindingSnapshot` (schema version 2) alongside or after the server-stamped reachability view. Each revision is a full replacement scoped to the recipient's current connection epoch with increasing revision; an empty revision withdraws all bindings from that view. A revision that does not fit one message is split into parts: every part repeats `schema_version`, `recipient_epoch` and `revision`, `part` counts 0, 1, 2, … in order, and only the last part has `complete = true`. The recipient accumulates the parts and applies the set atomically on the complete part; an out-of-order part, a different revision or a new connection discards an unfinished accumulation. Go never sends an incomplete revision on purpose: if one part is withheld because authorization changed after it was queued, the rest of that revision is withheld too and a new revision follows. Each binding carries the durable CP address-book UUID, qualified CP, six-byte `02:53:4E` local MAC and up to 64 currently authorized route references. LUs receive no separate MAC and use their hosting CP's link address. A router uses the bindings only for LLC endpoints it configures; one without LLC ports ignores them.
+### Managed CP bindings
 
-A recipient receives only the bindings it can use: those of other owners that currently have at least one connected, published router the recipient is allowed to reach, plus `SNUSNU.SVC`. Go does not send bindings to IP-only recipients, for an owner blocked by either side (including a block still being committed), or for an owner with no live router.
+Managed virtual LLC addresses are a separate server-owned address book, described in [virtual-llc-mac.md](virtual-llc-mac.md). A Rust `RouteSnapshot` and `RouteExport` stay MAC-free.
 
-The managed prefix validates a server-issued local address; it does not authenticate Go. TLS server authentication and the router bearer credential remain the trust boundary. An offline or withdrawn CP route removes its live candidates but keeps the binding while another router of the same owner is live, allowing an LLC peer to dial out and identify itself. A router opens a circuit only after a live candidate route exists. Pausing all routers for an owner or changing authorization withdraws that owner's binding from the recipient. The concentrator reserves `02:53:4E:FF:FF:FF` for its own `SNUSNU.SVC` CP and publishes `SNUSNU.PING` as a hosted LU 6.2 service.
+- **Snapshots.** For every authorized recipient, Go sends `ManagedCpBindingSnapshot` (schema version 2) alongside or after the server-stamped reachability view. Each revision is a full replacement scoped to the recipient's current connection epoch, with increasing revision. An empty revision withdraws all bindings from that view.
+- **Parts.** A revision that does not fit one message is split. Every part repeats `schema_version`, `recipient_epoch` and `revision`; `part` counts 0, 1, 2, … in order; only the last part has `complete = true`. The recipient accumulates the parts and applies the set atomically on the complete part. An out-of-order part, a different revision or a new connection discards an unfinished accumulation.
+- **No partial revisions.** If one part is withheld because authorization changed after it was queued, the rest of that revision is withheld too and a new revision follows.
+- **Binding contents.** The durable CP address-book UUID, qualified CP, six-byte `02:53:4E` local MAC and up to 64 currently authorized route references. LUs get no separate MAC and use their hosting CP's link address.
+- **Use.** A router uses the bindings only for LLC endpoints it configures; one without LLC ports ignores them.
+- **Who gets which.** A recipient gets only bindings it can use: those of other owners that have at least one connected, published router the recipient may reach, plus `SNUSNU.SVC`. Go sends none to IP-only recipients, for an owner blocked by either side (including a block still being committed), or for an owner with no live router.
+- **Trust.** The managed prefix validates a server-issued local address; it does not authenticate Go. TLS server authentication and the router bearer credential remain the trust boundary.
+- **Withdrawal.** An offline or withdrawn CP route removes its live candidates but keeps the binding while another router of the same owner is live, so an LLC peer can dial out and identify itself. A router opens a circuit only after a live candidate route exists. Pausing all of an owner's routers or changing authorization withdraws that owner's binding from the recipient.
+- **Concentrator CP.** `02:53:4E:FF:FF:FF` is reserved for the concentrator's own `SNUSNU.SVC` CP, which publishes `SNUSNU.PING` as a hosted LU 6.2 service.
 
-One `WsEnvelope` protobuf is encoded into one **binary WebSocket message**. No second length prefix, text message or per-event sequence number is used. WebSocket supplies message boundaries and connection order; Go must maintain FIFO for each circuit when forwarding between two sockets. WebSocket Ping/Pong checks connection liveness. Circuits are never resumed or replayed after a connection loss. [RFC 6455, sections 5.4–5.5](https://www.rfc-editor.org/rfc/rfc6455.html)
+### Framing
+
+- One `WsEnvelope` protobuf is one **binary WebSocket message**. There is no second length prefix, no text message and no per-event sequence number.
+- WebSocket supplies message boundaries and connection order; Go must keep FIFO per circuit when forwarding between two sockets.
+- WebSocket Ping/Pong checks liveness.
+- Circuits are never resumed or replayed after a connection loss. [RFC 6455, sections 5.4–5.5](https://www.rfc-editor.org/rfc/rfc6455.html)
 
 ## Circuit lifecycle
 
@@ -28,84 +55,54 @@ One `WsEnvelope` protobuf is encoded into one **binary WebSocket message**. No s
 | 5 | `CircuitEvent`, `CircuitCredit` | Go relays to the other bound router, checks sender and credit, and maintains bounded queues. |
 | 6 | `CircuitClose` or `CircuitReset` | Close is a full, orderly close of the whole circuit in both directions after the sender's earlier events; afterwards neither side sends anything for that circuit ID. Reset aborts and discards queued events. Either router or Go can reset. |
 
-Messages for a circuit that was closed or reset recently can still be in flight. Go keeps closed circuit IDs for 60 seconds and ignores late messages for them; a message for a circuit ID it no longer knows, a pending circuit or another router's circuit is also ignored, with a rate-limited log, and does not end the connection. Only a malformed circuit ID ends it. Likewise, a target that accepts an open after the route or authorization changed receives `CircuitReset(ROUTE_GONE)` while the source receives `OpenResult(ROUTE_GONE)`; an acceptance with an allowance of 0 or above `max_circuit_window_bytes` is answered with `OPEN_FAILURE_PROTOCOL` and `RESET_REASON_PROTOCOL`. A malformed event on an open circuit resets that circuit with `RESET_REASON_PROTOCOL`. An envelope with no known body is ignored for forward compatibility; a known server-to-router message sent by a router is a protocol violation.
+Late and unexpected messages:
 
-The route advertisement contains only the SNA resource identity. `OpenRequest` names the target route handle and carries no claim about the target's local encapsulation. The current circuit event profile is the native DLC/PIU representation: structured XID/TEST command or response with P/F and SAPs, a link-ready event, and the opaque SNA information field accepted from an LLC2 I frame. MAC headers, LLC2 sequence numbers, SABME/UA/RR and retransmission timers stay with each local Rust adapter. The information field is not guaranteed to be one complete PIU; converters must parse/reassemble when required. The embedded APING endpoint currently requires one complete PIU of at most 1496 bytes.
+- **Closed circuits.** Messages for a circuit closed or reset recently can still be in flight. Go keeps closed circuit IDs for 60 seconds and ignores late messages for them.
+- **Unknown circuits.** A message for a circuit ID Go no longer knows, a pending circuit or another router's circuit is ignored with a rate-limited log and does not end the connection. Only a malformed circuit ID ends it.
+- **Stale accept.** A target that accepts an open after the route or authorization changed gets `CircuitReset(ROUTE_GONE)`; the source gets `OpenResult(ROUTE_GONE)`.
+- **Bad allowance.** An acceptance with an allowance of 0 or above `max_circuit_window_bytes` is answered with `OPEN_FAILURE_PROTOCOL` and `RESET_REASON_PROTOCOL`.
+- **Malformed event.** On an open circuit, it resets that circuit with `RESET_REASON_PROTOCOL`.
+- **Unknown body.** An envelope with no known body is ignored for forward compatibility. A known server-to-router message sent by a router is a protocol violation.
 
-This native event profile is a **data-plane contract**, not a claim that every CP or LU uses LLC2 locally. The constrained MPTN gateway can convert an LU 6.2 session into this native profile. The EE/HPR gateway has its own link, RTP and session adapter and uses the session profile below for verified LU 6.2 routes. The owning router rejects unsupported opens. Go's relay checks message validity, route authorization, size, circuit binding, and credit without parsing SNA; the concentrator-owned APING endpoint is a distinct local consumer.
+### Native DLC/PIU profile
 
-`OpenRequest.profile = CIRCUIT_PROFILE_SESSION_V1` selects a second, carrier-neutral
-event profile for one LU session per circuit. It requires `snusnu.v2`, a live
-authenticated source LU route, and a live target LU route. `SessionEvent`
-carries complete reduced SNA units (two-byte SNF, three-byte RH, then RU) for
-BIND, BIND result, information, and UNBIND; an explicit pacing-credit event
-keeps carrier pacing separate from `CircuitCredit` byte-queue accounting. The
-Go embedded `SNUSNU.PING` service accepts this profile and handles APINGD
-without a synthetic DLC exchange on the WebSocket. Its private FID2 envelope
-only adapts the established Go LU 6.2 responder's internal API; no FID2
-address appears in the session event. The default profile remains the native
-DLC/PIU profile used by existing LLC routes. Rust emits HPR/IP session events
-only after a verified EE/RTP session.
+- The route advertisement contains only the SNA resource identity. `OpenRequest` names the target route handle and makes no claim about the target's local encapsulation.
+- The default circuit event profile is the native DLC/PIU representation: structured XID/TEST command or response with P/F and SAPs, a link-ready event, and the opaque SNA information field accepted from an LLC2 I frame. Existing LLC routes use it.
+- MAC headers, LLC2 sequence numbers, SABME/UA/RR and retransmission timers stay with each local Rust adapter.
+- The information field is not guaranteed to be one complete PIU; converters must parse and reassemble when required. The embedded APING endpoint requires one complete PIU of at most 1496 bytes.
+- This profile is a **data-plane contract**, not a claim that every CP or LU uses LLC2 locally. The constrained MPTN gateway can convert an LU 6.2 session into it. The EE/HPR gateway has its own link, RTP and session adapter and uses the session profile below for verified LU 6.2 routes.
+- The owning router rejects unsupported opens. Go's relay checks message validity, route authorization, size, circuit binding and credit without parsing SNA; the concentrator-owned APING endpoint is a separate local consumer.
+
+### Session profile
+
+`OpenRequest.profile = CIRCUIT_PROFILE_SESSION_V1` selects a carrier-neutral event profile with one LU session per circuit.
+
+- It requires `snusnu.v2`, a live authenticated source LU route, and a live target LU route.
+- `SessionEvent` carries complete reduced SNA units (two-byte SNF, three-byte RH, then RU) for BIND, BIND result, information, and UNBIND. An explicit pacing-credit event keeps carrier pacing separate from `CircuitCredit` byte-queue accounting.
+- The Go embedded `SNUSNU.PING` service accepts this profile and handles APINGD without a synthetic DLC exchange on the WebSocket. Its private FID2 envelope only adapts the existing Go LU 6.2 responder's internal API; no FID2 address appears in the session event.
+- Rust emits HPR/IP session events only after a verified EE/RTP session.
 
 #### Session pacing
 
-Session pacing runs between the session partner and the concentrator end of
-the circuit; the carrier adapter only translates it. The full contract is
-the comment on `SessionPacingCredit` in
-[`proto/snusnu_ws_v1.proto`](../proto/snusnu_ws_v1.proto); in short:
+Session pacing runs between the session partner and the concentrator end of the circuit; the carrier adapter only translates it. The full contract is the comment on `SessionPacingCredit` in [`proto/snusnu_ws_v1.proto`](../proto/snusnu_ws_v1.proto). In short:
 
-- Units cross with the RH the partner sent, pacing indicator included. The
-  concentrator owes one pacing response for each request that carries it and
-  sends `pacing_credit{normal: 1}` per pacing response. A request without it
-  owes nothing and is accepted: TCP62 carries no session pacing.
-- A `pacing_credit` counts pacing responses (`normal`, one per event;
-  `expedited` is zero), never window sizes. Each one the concentrator
-  receives refills its send window, which, like its receive window, comes
-  from the BIND exchange.
-- LLC and relayed EE carry pacing end to end (partner IPR or solicited IPM
-  to one credit, one credit to one IPR or solicited IPM). Hop-local EE paces
-  its own hop with the same windows and keeps the peer's indicator toward
-  the circuit. TCP62 clears the indicator of concentrator requests and
-  credits each at once.
+- Units cross with the RH the partner sent, pacing indicator included. The concentrator owes one pacing response for each request that carries it and sends `pacing_credit{normal: 1}` per pacing response. A request without it owes nothing and is accepted: TCP62 carries no session pacing.
+- A `pacing_credit` counts pacing responses (`normal`, one per event; `expedited` is zero), never window sizes. Each one the concentrator receives refills its send window, which, like its receive window, comes from the BIND exchange.
+- LLC and relayed EE carry pacing end to end (partner IPR or solicited IPM to one credit, one credit to one IPR or solicited IPM). Hop-local EE paces its own hop with the same windows and keeps the peer's indicator toward the circuit. TCP62 clears the indicator of concentrator requests and credits each at once.
 
-[`test-vectors/session_v1_llc_aping.txt`](test-vectors/session_v1_llc_aping.txt)
-and [`session_v1_llc_snasvcmg.txt`](test-vectors/session_v1_llc_snasvcmg.txt)
-hold whole LLC sessions to `SNUSNU.PING` as circuit events; the Rust carrier
-and the Go concentrator tests both replay them.
+[`test-vectors/session_v1_llc_aping.txt`](test-vectors/session_v1_llc_aping.txt) and [`session_v1_llc_snasvcmg.txt`](test-vectors/session_v1_llc_snasvcmg.txt) hold whole LLC sessions to `SNUSNU.PING` as circuit events; the Rust carrier and the Go concentrator tests both replay them.
 
 ### Session circuits to the printer service
 
-The concentrator's 5494 printer controller (`SNUSNU.SVC`, with `SNUSNU.PRINTER`
-accepted for SNASVCMG) accepts `CIRCUIT_PROFILE_SESSION_V1` as well as the
-native DLC profile. No router carries printer sessions over it yet: the LLC,
-AnyNet and EE adapters still use the native profile or do not reach the
-printer, and are moved over one at a time. This section is the contract
-they implement.
+The concentrator's 5494 printer controller (`SNUSNU.SVC`, with `SNUSNU.PRINTER` accepted for SNASVCMG) accepts `CIRCUIT_PROFILE_SESSION_V1` as well as the native DLC profile. No router carries printer sessions over it yet: the LLC, AnyNet and EE adapters still use the native profile or do not reach the printer, and move over one at a time. This section is the contract they implement.
 
-- **One circuit per LU-LU session.** IBM i's sessions (its SNASVCMG session
-  for `STRMOD`/`ENDMOD` and its QRMTWSC device session) arrive as circuits the
-  router opens from the IBM i LU route to `SNUSNU.SVC` or `SNUSNU.PRINTER`;
-  the first event is `bind_request`. SNASVCMG and CNOS are relayed end to end,
-  not answered by the router.
-- **Sessions the controller starts.** The controller opens its own SNASVCMG
-  and QRMTWSC controller sessions: Go sends the router an `IncomingOpen`
-  whose `source_route` is the `SNUSNU.SVC` service route and whose `target` is
-  the IBM i LU route that the controller's sessions came from, with
-  `source_receive_allowance_bytes` 65536. After the router accepts, the first
-  event Go sends is `bind_request`, and the router answers with
-  `bind_result`. Go opens only toward the same router, owner and LU as the
-  sessions IBM i started; the open needs a live route and counts against the
-  owner's service circuits (`SNUSNU_SERVICE_CIRCUITS_PER_OWNER`), like the
-  owner's own opens to the services. A refused open or a reset before the
-  BIND result counts as a refused controller attempt (retried after 5, 10
-  and 20 s, stopped after 6 in a row).
-- **One controller per owner and LU.** All circuits of one owner from one
-  IBM i LU (`NETID.LU` of the source route) share one controller; different
-  owners never share one, even with equal LU names. At most 4 controllers per
-  owner and 64 in all are kept; one without circuits for 10 minutes is
-  dropped, and the next `STRMOD` starts a new one.
-- **Units.** Every unit is the SNA unit as the session partner sent it
-  (SNF, RH, RU), RH bits unchanged, *including the pacing indicator*:
+- **One circuit per LU-LU session.** IBM i's sessions (its SNASVCMG session for `STRMOD`/`ENDMOD` and its QRMTWSC device session) arrive as circuits the router opens from the IBM i LU route to `SNUSNU.SVC` or `SNUSNU.PRINTER`; the first event is `bind_request`. SNASVCMG and CNOS are relayed end to end, not answered by the router.
+- **Sessions the controller starts.** The controller opens its own SNASVCMG and QRMTWSC controller sessions. Go sends the router an `IncomingOpen` whose `source_route` is the `SNUSNU.SVC` service route and whose `target` is the IBM i LU route the controller's sessions came from, with `source_receive_allowance_bytes` 65536. After the router accepts, Go's first event is `bind_request`, and the router answers with `bind_result`.
+  - Go opens only toward the same router, owner and LU as the sessions IBM i started.
+  - The open needs a live route and counts against the owner's service circuits (`SNUSNU_SERVICE_CIRCUITS_PER_OWNER`), like the owner's own opens to the services.
+  - A refused open or a reset before the BIND result counts as a refused controller attempt (retried after 5, 10 and 20 s, stopped after 6 in a row).
+- **One controller per owner and LU.** All circuits of one owner from one IBM i LU (`NETID.LU` of the source route) share one controller; different owners never share one, even with equal LU names. At most 4 controllers per owner and 64 in all are kept. One without circuits for 10 minutes is dropped, and the next `STRMOD` starts a new one.
+- **Units.** Every unit is the SNA unit as the session partner sent it (SNF, RH, RU), RH bits unchanged, *including the pacing indicator*:
 
   | Unit | Event |
   | --- | --- |
@@ -115,31 +112,25 @@ they implement.
   | Isolated pacing response (RH `83 01 00`) | `pacing_credit` |
   | Any other unit | `information`, with its flow |
 
-  Inbound, Go treats `bind_request`, `bind_result` and `unbind` as expedited.
-  Each `pacing_credit` from the router stands for `normal` isolated pacing
-  responses from IBM i (routers send one event per pacing response; see
-  [Session pacing](#session-pacing)). Go sends `pacing_credit{normal: 1}` for each pacing response the
-  controller grants: the router sends IBM i the pacing response its
-  transport needs for the oldest request that carried the pacing indicator.
-  A pacing response IBM i piggybacks on a normal response stays in that
-  response's RH and is not repeated as credit. The controller relies on the
-  pacing indicator of IBM i's requests to grant windows; a router that paces
-  its own hop differently must still deliver IBM i's indicator.
-- **Ending a session.** After the `unbind` exchange completes in either
-  direction, Go closes the circuit (`CircuitClose`); a circuit whose UNBIND
-  is not answered within 30 s is closed too. A `CircuitClose` or
-  `CircuitReset` from the router without that exchange ends the session as
-  if the link to it had failed: a lost device session drops its partial
-  file, a lost controller session is retried. A BIND the controller does
-  not accept (for example a second SNASVCMG session while one is active)
-  and any malformed or out-of-place event reset that circuit only; a
-  controller protocol error resets all of that controller's circuits.
-- **Credit.** Go grants 65536 bytes on each session circuit and returns
-  credit as it consumes units.
+  - Inbound, Go treats `bind_request`, `bind_result` and `unbind` as expedited.
+  - Each `pacing_credit` from the router stands for `normal` isolated pacing responses from IBM i (routers send one event per pacing response; see [Session pacing](#session-pacing)).
+  - Go sends `pacing_credit{normal: 1}` for each pacing response the controller grants; the router sends IBM i the pacing response its transport needs for the oldest request that carried the pacing indicator.
+  - A pacing response IBM i piggybacks on a normal response stays in that response's RH and is not repeated as credit.
+  - The controller relies on the pacing indicator of IBM i's requests to grant windows; a router that paces its own hop differently must still deliver IBM i's indicator.
+- **Ending a session.** After the `unbind` exchange completes in either direction, Go closes the circuit (`CircuitClose`); a circuit whose UNBIND is not answered within 30 s is closed too.
+  - A `CircuitClose` or `CircuitReset` from the router without that exchange ends the session as if its link had failed: a lost device session drops its partial file, a lost controller session is retried.
+  - A BIND the controller does not accept (for example a second SNASVCMG session while one is active) and any malformed or out-of-place event reset that circuit only.
+  - A controller protocol error resets all of that controller's circuits.
+- **Credit.** Go grants 65536 bytes on each session circuit and returns credit as it consumes units.
 
 ## Pressure and failure
 
-Each direction has an absolute cumulative `allowance_bytes` for data bytes (`sna_information`, or the reduced units of session events) since circuit creation. The opening messages grant the initial allowance; the receiving router increases it with `CircuitCredit` after it has consumed data from bounded storage. A grant must strictly increase. There is no lifetime cap; instead the window, the allowance minus the bytes already sent in that direction, may never exceed `max_circuit_window_bytes`. Go resets the circuit with `RESET_REASON_CREDIT` for data beyond the allowance or a credit that does not increase or opens too large a window; the connection stays up. XID/TEST, link-ready, session pacing credit, `CircuitCredit`, close and reset are uncredited control messages with their own size, rate and queue bounds (below).
+Each direction has an absolute cumulative `allowance_bytes` for data bytes (`sna_information`, or the reduced units of session events) since circuit creation.
+
+- The opening messages grant the initial allowance; the receiving router raises it with `CircuitCredit` after consuming data from bounded storage. A grant must strictly increase.
+- There is no lifetime cap. Instead the window, the allowance minus the bytes already sent in that direction, may never exceed `max_circuit_window_bytes`.
+- Go resets the circuit with `RESET_REASON_CREDIT` for data beyond the allowance, or a credit that does not increase or opens too large a window; the connection stays up.
+- XID/TEST, link-ready, session pacing credit, `CircuitCredit`, close and reset are uncredited control messages with their own size, rate and queue bounds (below).
 
 ### Limits applied by Go
 
@@ -159,7 +150,8 @@ Each direction has an absolute cumulative `allowance_bytes` for data bytes (`sna
 | Circuits from one owner to the concentrator's services | 8 by default (`SNUSNU_SERVICE_CIRCUITS_PER_OWNER`) |
 | Idle router-to-router circuit | reset with `RESET_REASON_IDLE` after 24 hours without an event or credit in either direction (`SNUSNU_CIRCUIT_IDLE_TIMEOUT`); circuits to the concentrator's services rely on their own timers |
 
-A router's outbound queue holds every circuit's budget; a router that stops reading until the queue is full is disconnected with 1013. Go never drops an oversized message silently: it logs and counts it and does not send it.
+- A router's outbound queue holds every circuit's budget; a router that stops reading until the queue is full is disconnected with 1013.
+- Go never drops an oversized message silently: it logs and counts it and does not send it.
 
 ### Close codes
 
@@ -178,16 +170,24 @@ Go sends a WebSocket Close frame with one of these codes before it closes a rout
 
 Failures before the upgrade are HTTP errors: 401 for a missing or invalid credential, 403 for an owner without a NETID or a wrong `Origin`, 426 without a supported subprotocol and 503 while draining.
 
-Go preserves event order within each circuit while scheduling many circuits. Rust's LLC2 adapter uses local busy/RNR for receive pressure and bounded queues. Source and target treat `CircuitClose`/`CircuitReset` as terminal. A WebSocket loss or credential revocation withdraws that router's routes and resets all circuits bound to its connection; reconnect receives a new epoch and starts new circuits. Route withdrawal prevents new opens; a lost local endpoint also resets its active circuits.
+### Ordering and connection loss
 
-Go and Rust tests cover welcome and epoch handling, snapshot replacement, route authorization, circuit opens, credit, event ordering, size limits, reset, and reconnect. The V4R4 LLC2 pass-through through two Rust routers and Go is an end-to-end regression path; standalone two-TAP behavior remains another.
+- Go preserves event order within each circuit while scheduling many circuits.
+- Rust's LLC2 adapter uses local busy/RNR for receive pressure and bounded queues.
+- Source and target treat `CircuitClose`/`CircuitReset` as terminal.
+- A WebSocket loss or credential revocation withdraws that router's routes and resets all circuits bound to its connection; a reconnect gets a new epoch and starts new circuits.
+- Route withdrawal prevents new opens; a lost local endpoint also resets its active circuits.
+
+Go and Rust tests cover welcome and epoch handling, snapshot replacement, route authorization, circuit opens, credit, event ordering, size limits, reset, and reconnect. The V4R4 LLC2 pass-through through two Rust routers and Go is an end-to-end regression path; standalone two-TAP behavior is another.
 
 ## Rust router behaviour
 
-These notes describe how the Rust router applies the protocol.
+How the Rust router applies the protocol:
 
-- **Sizes and credit.** Rust accepts `sna_information` events of 1 to 16384 bytes and never sends more than `RouterWelcome.max_information_bytes` when that field is set. Its initial receive allowance is 16384 bytes, capped by `max_circuit_window_bytes` when set, and each `CircuitCredit` restores the window only for data it has consumed, so its outstanding window never exceeds that allowance. Rust has no lifetime cap on cumulative allowance. A local LLC2 link still carries at most 1496 bytes per I-field; a larger unit for an LLC2 port fails that route rather than the connection.
-- **Per-circuit faults.** Data beyond the receive allowance, or a credit that decreases or exceeds the unacknowledged bytes, resets only that circuit with `RESET_REASON_CREDIT`. A per-circuit receive queue overflow resets it with `RESET_REASON_QUEUE`. A repeated credit with an unchanged allowance is ignored. `CircuitClose` ends the whole circuit in both directions. Late messages for recently closed circuits, and messages for circuit IDs Rust does not know, are ignored.
-- **Forward compatibility.** Envelopes with an empty or unknown body, circuit or session events with an unknown kind, Type 1 events Rust cannot deliver, server-to-router messages sent in the wrong direction, and managed CP binding snapshots with an unknown `schema_version` are ignored with a rate-limited debug log. Multi-part managed CP binding revisions (schema 2) are applied when their `complete` part arrives; schema 1 snapshots are still accepted as one message.
-- **Directory limits.** Rust keeps at most 1024 origin routers and 65536 routes from one connection, and at most 4096 undelivered messages for one local port. Snapshots beyond the directory limits are ignored with a warning; a full port queue ends the connection.
-- **Liveness and close codes.** Rust sends a Ping every 5 seconds and closes the connection after 15 seconds without any received frame. It logs the code and reason of a server Close frame. It assumes that close code 1008 and every code from 4000 to 4999 mean an administrative refusal, for example a revoked credential or a paused router, and then waits 5 to 10 minutes before reconnecting. Codes 1001, 1002, 1011, 1012 and 1013 and a close without a code are treated as transient and retried promptly with jittered exponential backoff. The concentrator should use the 4000–4999 range only for such administrative decisions.
+- **Sizes and credit.** Rust accepts `sna_information` events of 1 to 16384 bytes and never sends more than `RouterWelcome.max_information_bytes` when that field is set. Its initial receive allowance is 16384 bytes, capped by `max_circuit_window_bytes` when set. Each `CircuitCredit` restores the window only for data it has consumed, so its outstanding window never exceeds that allowance. There is no lifetime cap on cumulative allowance. A local LLC2 link still carries at most 1496 bytes per I-field; a larger unit for an LLC2 port fails that route, not the connection.
+- **Per-circuit faults.** Data beyond the receive allowance, or a credit that decreases or exceeds the unacknowledged bytes, resets only that circuit with `RESET_REASON_CREDIT`. A per-circuit receive queue overflow resets it with `RESET_REASON_QUEUE`. A repeated credit with an unchanged allowance is ignored. `CircuitClose` ends the whole circuit in both directions. Late messages for recently closed circuits, and messages for unknown circuit IDs, are ignored.
+- **Forward compatibility.** Ignored with a rate-limited debug log: envelopes with an empty or unknown body, circuit or session events of unknown kind, Type 1 events Rust cannot deliver, server-to-router messages sent in the wrong direction, and managed CP binding snapshots with an unknown `schema_version`. Multi-part managed CP binding revisions (schema 2) are applied when their `complete` part arrives; schema 1 snapshots are still accepted as one message.
+- **Directory limits.** At most 1024 origin routers and 65536 routes from one connection, and at most 4096 undelivered messages for one local port. Snapshots beyond the directory limits are ignored with a warning; a full port queue ends the connection.
+- **Liveness and close codes.** Rust sends a Ping every 5 seconds and closes the connection after 15 seconds without any received frame. It logs the code and reason of a server Close frame.
+  - Close code 1008 and every code from 4000 to 4999 are treated as an administrative refusal (for example a revoked credential or a paused router); Rust waits 5 to 10 minutes before reconnecting. The concentrator should use the 4000–4999 range only for such administrative decisions.
+  - Codes 1001, 1002, 1011, 1012 and 1013, and a close without a code, are transient and retried promptly with jittered exponential backoff.
