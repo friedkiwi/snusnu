@@ -25,3 +25,27 @@ func TestManagementResponseAcceptsAnyNetBindWithoutAdaptivePacing(t *testing.T) 
 		t.Fatal("unexpected byte 25 value accepted")
 	}
 }
+
+// Issue #7: OS/400 V3R2 (EQUINOX.B10V3R2) sends SNASVCMG BINDs that match
+// the V4R4 form except byte 23, the security support indicators: X'80' (a
+// retired bit) where V4R4 sends X'94'. It is accepted, and the response
+// still declares no security support.
+func TestManagementResponseAcceptsV3R2SecurityIndicators(t *testing.T) {
+	request, err := hex.DecodeString("2d00010200006b800031001307b0b05133078786868707060200000000000000944300000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147ba19100700001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047ba1910070000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184baa10fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request[9+23] = 0x80
+	response, err := CandidateManagementResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 7)
+	if err != nil {
+		t.Fatalf("V3R2 management BIND rejected: %v", err)
+	}
+	if response[9+23] != 0 {
+		t.Fatalf("response byte 23 = %#x, want 00", response[9+23])
+	}
+	// The rest of the fixed part is still checked.
+	request[9+22] = 1
+	if _, err := CandidateManagementResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 7); err == nil {
+		t.Fatal("changed byte 22 accepted")
+	}
+}

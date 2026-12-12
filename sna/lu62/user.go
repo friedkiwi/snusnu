@@ -91,7 +91,7 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	// (X'00' at byte 25). The response below offers fixed pacing anyway.
 	v4UserFixed00 := append([]byte(nil), v4UserFixed...)
 	v4UserFixed00[25] = 0
-	if !bytes.Equal(ru[:27], v4UserFixed) && !(allowV5 && (bytes.Equal(ru[:27], v5UserFixed) || bytes.Equal(ru[:27], v5UserFixed40) || bytes.Equal(ru[:27], v4UserFixed00))) {
+	if !sameFixedBind(ru[:27], v4UserFixed) && !(allowV5 && (sameFixedBind(ru[:27], v5UserFixed) || sameFixedBind(ru[:27], v5UserFixed40) || sameFixedBind(ru[:27], v4UserFixed00))) {
 		return nil, ErrUserBind
 	}
 	plu, err := encodeLUName(expectedPLU)

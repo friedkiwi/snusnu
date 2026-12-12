@@ -16,6 +16,12 @@ func TestCandidateUserResponse(t *testing.T) {
 	if len(response) != 89 || response[2] != 2 || response[3] != 2 || response[6] != 0xeb || response[9] != 0x31 {
 		t.Fatalf("response envelope: %x", response)
 	}
+	// Issue #7: V3R2's security indicators (byte 23 X'80') are accepted.
+	v3r2 := append([]byte(nil), request...)
+	v3r2[9+23] = 0x80
+	if rsp, err := CandidateUserResponse(v3r2, "SOLNET.SNAA", "SOLNET.SNAB", management, 1); err != nil || rsp[9+23] != 0 {
+		t.Fatalf("V3R2 user BIND: %v", err)
+	}
 	fq, err := RequestFQPCID(request)
 	if err != nil {
 		t.Fatal(err)

@@ -174,11 +174,29 @@ func encodeLUName(name string) ([]byte, error) {
 // template. Byte 25 bit 1 offers adaptive session pacing: native V5R4 links
 // set it, while an AnyNet (TCP62) node clears it in the BIND it carries, so
 // either value is accepted and the response echoes the request's value.
+// Byte 23 is ignored as in sameFixedBind.
 func equalFixedBind(ru, fixed []byte) bool {
 	if len(ru) != len(fixed) || (ru[25] != 0 && ru[25] != 0x40) {
 		return false
 	}
-	return bytes.Equal(ru[:25], fixed[:25]) && bytes.Equal(ru[26:], fixed[26:])
+	return sameFixedBind(ru[:25], fixed[:25]) && bytes.Equal(ru[26:], fixed[26:])
+}
+
+// sameFixedBind compares the fixed part of two BIND RUs (from byte 0) except
+// byte 23, the security support indicators (SNA Formats, BIND): bits 0-1
+// are retired and the rest offer conversation-level security functions the
+// concentrator's services never use; their responses declare none. OS/400
+// V3R2 sends X'80' there, V4R4 and later X'94'.
+func sameFixedBind(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if i != 23 && a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // bindTrailingVectors checks the control vectors that follow a BIND's

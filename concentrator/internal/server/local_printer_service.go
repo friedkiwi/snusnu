@@ -185,8 +185,11 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 		case *wire.CircuitEvent_Type1:
 			err = s.type1(c, value.Type1)
 		case *wire.CircuitEvent_LinkReady:
-			if !c.xid.Ready() || c.xid.PeerName() != c.source.NetID+"."+c.source.CP {
-				err = fmt.Errorf("link ready before XID3 activation with %s.%s (ready=%t peer=%s)", c.source.NetID, c.source.CP, c.xid.Ready(), c.xid.PeerName())
+			switch want := c.source.NetID + "." + c.source.CP; {
+			case !c.xid.Ready():
+				err = fmt.Errorf("link ready before XID3 activation with %s", want)
+			case c.xid.PeerName() != want:
+				err = fmt.Errorf("XID3 named CP %s, but the printer is configured for %s: check the system's network attributes (DSPNETA LCLNETID, LCLCPNAME)", c.xid.PeerName(), want)
 			}
 		case *wire.CircuitEvent_SnaInformation:
 			err = s.information(c, value.SnaInformation)
