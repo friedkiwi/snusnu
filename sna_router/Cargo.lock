@@ -406,7 +406,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "link-linux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "router-core",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "router-core"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "rustix"
@@ -906,7 +906,7 @@ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
 name = "snusnu-router"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "link-linux",
  "prost",
@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "transport-ip-sna"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "router-core",
  "tracing",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "transport-ws"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "prost",
  "prost-build",

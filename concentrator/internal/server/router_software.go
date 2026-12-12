@@ -14,7 +14,7 @@ const softwareVersionHeader = "X-Snusnu-Software-Version"
 // The latest sna_router release. scripts/bump-router-version.sh sets it
 // together with the workspace version in sna_router/Cargo.toml; a test
 // checks that the two match.
-const latestSnaRouterVersion = "0.2.0"
+const latestSnaRouterVersion = "0.2.1"
 
 type softwarePolicy struct {
 	minimumVersion  string
