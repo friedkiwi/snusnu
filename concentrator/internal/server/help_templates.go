@@ -57,7 +57,7 @@ VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
 <p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>. A successful test means your system can reach the network.</p>
 
 <h2 class="h4 mt-4">6. Reach another system</h2>
-<p>Look the system up in the <a href="/directory">global directory</a>. Every system there has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough:</p>
+<p>Click the system's name in the <a href="/directory">global directory</a>. Its page shows these commands with the right values filled in. Every system has its own LLC address; create a controller for that address and a remote location entry, then start passthrough:</p>
 <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(<var>name</var>) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
            RMTNETID(<var>netid</var>) RMTCPNAME(<var>cp</var>) ADPTADR(<var>address</var>)
 ADDCFGLE TYPE(*APPNRMT)
@@ -124,7 +124,7 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
 <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
 
 <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
-<p>You need a controller pointing at the partner's directory address, and a remote location list entry for it. See <a href="/help/setup">setup step 6</a>. The partner's gateway must also be connected.</p>
+<p>Open the partner's page in the <a href="/directory">global directory</a> and compare its commands with your controller and remote location entry. <code>RMTNETID</code> must be the partner's full NETID, and the controller must be varied on. The partner's gateway must also be connected.</p>
 
 <h2 class="h5 mt-4">Do I need to list my LUs in the router configuration?</h2>
 <p>No. The router learns your control point from the link, and learns your LUs from the sessions that use them.</p>

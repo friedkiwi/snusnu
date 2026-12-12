@@ -248,6 +248,7 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("POST /clients", a.full(a.createClient))
 	m.HandleFunc("POST /clients/revoke", a.full(a.revokeClient))
 	m.HandleFunc("GET /directory", a.full(a.globalDirectory))
+	m.HandleFunc("GET /directory/{kind}/{netid}/{name}", a.full(a.directoryNode))
 	m.HandleFunc("GET /admin/users", a.admin(a.users))
 	m.HandleFunc("GET /admin/users/{id}/delete", a.admin(a.adminDeleteUserPage))
 	m.HandleFunc("POST /admin/users/{id}/delete", a.admin(a.adminDeleteUser))

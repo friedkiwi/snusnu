@@ -252,3 +252,31 @@ func TestHelpPagesArePublic(t *testing.T) {
 		t.Fatalf("signed-in help page lacks the user navigation: %d", w.Code)
 	}
 }
+
+func TestDirectoryNodePageShowsOS400Setup(t *testing.T) {
+	a := testApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := a.StartLocalSNA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, cookie, _ := uiUser(t, a, "node@example.com", "user", "node-password-123")
+	if w := uiGet(t, a, "/directory", cookie); !strings.Contains(w.Body.String(), `href="/directory/LU/SNUSNU/PING"`) {
+		t.Fatalf("directory does not link node names: %s", w.Body.String())
+	}
+	w := uiGet(t, a, "/directory/LU/SNUSNU/PING", cookie)
+	for _, want := range []string{"CRTCTLAPPC CTLD(SNUSVC)", "RMTNETID(SNUSNU) RMTCPNAME(SVC) ADPTADR(02534EFFFFFF)", "APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))", "VFYAPPCCNN RMTLOCNAME(SNUSNU.PING)"} {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("PING page lacks %q: %d %s", want, w.Code, w.Body.String())
+		}
+	}
+	if w := uiGet(t, a, "/directory/CP/SNUSNU/SVC", cookie); w.Code != 200 || !strings.Contains(w.Body.String(), "ADPTADR(02534EFFFFFF)") {
+		t.Fatalf("SVC page: %d %s", w.Code, w.Body.String())
+	}
+	if w := uiGet(t, a, "/directory/LU/SNUSNU/PRINTER", cookie); w.Code != 200 || !strings.Contains(w.Body.String(), `href="/help/printing"`) {
+		t.Fatalf("printer page: %d", w.Code)
+	}
+	if w := uiGet(t, a, "/directory/LU/NOPE/NOPE", cookie); w.Code != 404 {
+		t.Fatalf("unknown node: %d", w.Code)
+	}
+}
