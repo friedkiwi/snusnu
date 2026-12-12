@@ -850,8 +850,13 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 }
 
 // SessionEnded ends the splice when either half is lost: resetting the
-// other circuit makes its router end the session toward its partner.
+// other circuit makes its router end the session toward its partner. A
+// destination lost before it answered the BIND refuses the origin's BIND.
 func (sp *appnSplice) SessionEnded(session lu62.Session) ([]lu62.Output, error) {
+	if session == sp.b && len(sp.originBind.RU) != 0 {
+		log.Printf("%s: refused: %s ended the session before answering the BIND", sp.label, sp.slu)
+		return sp.refuseOrigin(), nil
+	}
 	return nil, fmt.Errorf("session %s ended", session)
 }
 
@@ -862,9 +867,14 @@ func (sp *appnSplice) OpenFailed(session lu62.Session) ([]lu62.Output, error) {
 	if session != sp.b || len(sp.originBind.RU) == 0 {
 		return nil, errors.New("destination circuit failed")
 	}
+	return sp.refuseOrigin(), nil
+}
+
+// refuseOrigin answers the origin's pending BIND with -RSP X'0801'.
+func (sp *appnSplice) refuseOrigin() []lu62.Output {
 	refusal := lu62.NegativeBindResponse(sp.originBind, senseResourceUnavailable)
 	sp.originBind, sp.b = lu62.Unit{}, lu62.Session{}
-	return []lu62.Output{{Session: sp.a, Unit: refusal}}, nil
+	return []lu62.Output{{Session: sp.a, Unit: refusal}}
 }
 
 func (sp *appnSplice) Tick() ([]lu62.Output, error) { return nil, nil }

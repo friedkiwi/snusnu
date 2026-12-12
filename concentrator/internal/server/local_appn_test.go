@@ -279,6 +279,27 @@ func TestAPPNServerDestinationUnavailable(t *testing.T) {
 	}
 }
 
+// A destination whose router closes the circuit before the BIND is
+// answered (its guest's link failed) refuses the origin's BIND with X'0801'.
+func TestAPPNServerDestinationEndsBeforeBindResponse(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enb := connectTestLURouter(t, a, url, "CYBER", "ENB", "ENB")
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	ce, cc := newSessionCarrier(t, a, enb), newSessionCarrier(t, a, enc)
+	ce.open(3, "SVC")
+	cc.pendingOpens = append(cc.pendingOpens, 1)
+	ce.send(3, sessionEventFor(appnVector(t, "b2_enb_bind"), true, true))
+	awaitOpen(cc, 1)
+	if forward := unitFromEvent(t, cc.nextOn(1)); !forward.IsBindRequest() {
+		t.Fatalf("forwarded %v, want the BIND", forward)
+	}
+	sendTestEnvelope(t, enc.conn, &wire.WsEnvelope_CircuitClose{CircuitClose: &wire.CircuitClose{CircuitId: uuidBytes(cc.circuits[1])}})
+	got := unitFromEvent(t, ce.nextOn(3))
+	if !got.IsBindResponse() || !got.Negative() || !bytes.Equal(got.RU[:4], []byte{0x08, 0x01, 0, 0}) {
+		t.Fatalf("BIND whose destination ended answered %v", got)
+	}
+}
+
 func mustName(t *testing.T, name string) []byte {
 	t.Helper()
 	b, err := appn.EncodeName(name)
