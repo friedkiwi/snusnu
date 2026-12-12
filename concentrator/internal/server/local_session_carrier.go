@@ -19,6 +19,17 @@ type sessionMachine interface {
 	Tick() ([]lu62.Output, error)
 }
 
+// A carrier runs each LU-LU session over its own SESSION_V1 circuit.
+// Inbound, bind_request, bind_result and unbind carry expedited units;
+// information keeps its flow; each pacing_credit is `normal` isolated
+// pacing responses (RH 83 01 00). Outbound, a BIND is bind_request, a BIND
+// response bind_result (accepted unless negative), an UNBIND request or
+// response unbind, an isolated pacing response pacing_credit{normal: 1},
+// and every other unit information. Units keep their RH as the session
+// partner sent it, including the pacing indicator: the machine grants its
+// partner's pacing windows itself, and the carrier turns its
+// pacing_credit into the pacing response its transport needs.
+
 // carrierBacklog bounds the events one session circuit queues for credit.
 const carrierBacklog = 256 << 10
 
@@ -47,8 +58,8 @@ type carrierCircuit struct {
 
 // circuitCarrier runs one sessionMachine's sessions over SESSION_V1
 // circuits of the hub's local service origin, one session per circuit
-// (the mapping is described in local_printer_session.go). It is not safe
-// for concurrent use: its owner serializes every call with its own lock.
+// (mapped as described above). It is not safe for concurrent use: its
+// owner serializes every call with its own lock.
 type circuitCarrier struct {
 	hub         *routerHub
 	machine     sessionMachine
@@ -66,13 +77,19 @@ type circuitCarrier struct {
 	// fail ends the owner after a machine error; the carrier is already
 	// marked ended and its circuits reset.
 	fail func(why string)
-	now  func() time.Time
+	// onLoss runs after a session ended without its UNBIND exchange or an
+	// open failed, once the machine has been told; the carrier is live.
+	onLoss func()
+	// debugf traces circuit opens, ends and dropped outputs.
+	debugf func(format string, args ...any)
+	now    func() time.Time
 }
 
 func newCircuitCarrier(h *routerHub, m sessionMachine, label string) *circuitCarrier {
 	return &circuitCarrier{hub: h, machine: m, label: label, sessions: make(map[lu62.Session]*carrierCircuit),
 		allowance: printerSessionAllowance, now: time.Now,
-		track: func(*carrierCircuit) {}, untrack: func(*carrierCircuit) {}, fail: func(string) {}}
+		track: func(*carrierCircuit) {}, untrack: func(*carrierCircuit) {}, fail: func(string) {},
+		onLoss: func() {}, debugf: func(string, ...any) {}}
 }
 
 // circuit returns the live circuit with id.
@@ -120,12 +137,15 @@ func (k *circuitCarrier) openResult(result *wire.OpenResult) {
 	if !result.Accepted || !valid {
 		log.Printf("%s: open of session %s failed: %s", k.label, c.session, result.Reason)
 		k.drop(c)
-		k.deliver(k.machine.OpenFailed(c.session))
+		if k.deliver(k.machine.OpenFailed(c.session)) {
+			k.lost()
+		}
 		return
 	}
 	k.untrack(c)
 	c.id, c.outboundLimit = id, result.PeerReceiveAllowanceBytes
 	k.track(c)
+	k.debugf("open %s circuit=%s", c.session, id)
 	held := c.held
 	c.held = nil
 	for _, o := range held {
@@ -144,7 +164,10 @@ func (k *circuitCarrier) envelope(c *carrierCircuit, envelope *wire.WsEnvelope) 
 	if envelope.GetCircuitClose() != nil || envelope.GetCircuitReset() != nil {
 		k.drop(c)
 		if !c.done {
-			k.deliver(k.machine.SessionEnded(c.session))
+			k.debugf("session %s circuit=%s ended", c.session, c.id)
+			if k.deliver(k.machine.SessionEnded(c.session)) {
+				k.lost()
+			}
 		}
 		return
 	}
@@ -290,6 +313,7 @@ func (k *circuitCarrier) dispatch(outs []lu62.Output) {
 		c := k.sessions[o.Session]
 		switch {
 		case c == nil || c.ended:
+			k.debugf("dropped output for ended session: %s", o)
 		case c.id == "":
 			c.held = append(c.held, o)
 		default:
@@ -302,6 +326,9 @@ func (k *circuitCarrier) dispatch(outs []lu62.Output) {
 		if !k.deliver(k.machine.OpenFailed(s)) {
 			return
 		}
+	}
+	if len(failed) != 0 {
+		k.lost()
 	}
 }
 
@@ -425,9 +452,20 @@ func (k *circuitCarrier) reset(c *carrierCircuit, why error) {
 	if id != "" {
 		k.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
 	}
-	if !c.done {
-		k.deliver(k.machine.SessionEnded(c.session))
+	if !c.done && k.deliver(k.machine.SessionEnded(c.session)) {
+		k.lost()
 	}
+}
+
+// lost runs onLoss while the carrier is live.
+func (k *circuitCarrier) lost() {
+	if !k.ended {
+		k.onLoss()
+	}
+}
+
+func isUnbindResponse(u lu62.Unit) bool {
+	return !u.IsRequest() && len(u.RU) != 0 && (u.RU[0] == 0x32 || u.Negative() && u.RU[len(u.RU)-1] == 0x32)
 }
 
 func (k *circuitCarrier) drop(c *carrierCircuit) {

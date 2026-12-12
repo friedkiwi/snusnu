@@ -55,12 +55,22 @@ type circuitHistoryPage struct {
 	PrevURL, NextURL                string
 }
 
+// routerSnapshots returns the circuit's two routers. A circuit a local
+// service opened for a user is that user's: the source owner is the actor.
+func (c *wsCircuit) routerSnapshots() (store.Router, store.Router) {
+	source, target := c.source.routerSnapshot(), c.target.routerSnapshot()
+	if c.actor != "" {
+		source.OwnerID = c.actor
+	}
+	return source, target
+}
+
 func (h *routerHub) archiveCircuitLocked(id string, c *wsCircuit, reason, actorType, actorID string) {
 	state := "closed"
 	if reason != "normal close" {
 		state = "reset"
 	}
-	sourceRouter, targetRouter := c.source.routerSnapshot(), c.target.routerSnapshot()
+	sourceRouter, targetRouter := c.routerSnapshots()
 	record := circuitHistoryRecord{
 		ID: id, SourceRouterID: sourceRouter.ID, SourceRouterName: sourceRouter.DisplayName, SourceOwnerID: sourceRouter.OwnerID,
 		TargetRouterID: targetRouter.ID, TargetRouterName: targetRouter.DisplayName, TargetOwnerID: targetRouter.OwnerID,
@@ -140,7 +150,7 @@ func (h *routerHub) liveCircuits(ownerID string, all bool) []circuitView {
 		id, c := key.(string), value.(*wsCircuit)
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		sourceRouter, targetRouter := c.source.routerSnapshot(), c.target.routerSnapshot()
+		sourceRouter, targetRouter := c.routerSnapshots()
 		if !all && sourceRouter.OwnerID != ownerID && targetRouter.OwnerID != ownerID {
 			return true
 		}
@@ -437,7 +447,7 @@ func (a *App) resetCircuitFor(w http.ResponseWriter, r *http.Request, u store.Us
 		http.Error(w, "SNA circuit is no longer active", http.StatusConflict)
 		return false
 	}
-	sourceRouter, targetRouter := c.source.routerSnapshot(), c.target.routerSnapshot()
+	sourceRouter, targetRouter := c.routerSnapshots()
 	if !admin && sourceRouter.OwnerID != u.ID && targetRouter.OwnerID != u.ID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return false

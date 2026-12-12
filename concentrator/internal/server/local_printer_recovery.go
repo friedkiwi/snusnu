@@ -372,7 +372,7 @@ func (s *localPrinterService) resume(key printerControllerKey, target printerHos
 		s.endController(ctl, "initiate: "+err.Error())
 		return
 	}
-	_ = s.dispatch(ctl, outs)
+	ctl.dispatch(outs)
 	s.checkLost(ctl)
 }
 

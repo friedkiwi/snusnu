@@ -597,7 +597,7 @@ func (h *routerHub) event(sender *routerSession, event *wire.CircuitEvent) error
 	if queued > c.peakQueued {
 		c.peakQueued = queued
 	}
-	h.logEvent(sender, peer, event)
+	h.logEvent(sender, peer, event, c.actor)
 	return nil
 }
 
@@ -704,8 +704,8 @@ func (h *routerHub) resetCircuitValue(id string, c *wsCircuit, reason wire.Reset
 	h.archiveCircuitLocked(id, c, archivedReason, actorType, actorID)
 	h.retireCircuit(id, c)
 }
-func (h *routerHub) logEvent(sender, peer *routerSession, event *wire.CircuitEvent) {
-	if sender.local || peer.local {
+func (h *routerHub) logEvent(sender, peer *routerSession, event *wire.CircuitEvent, actor string) {
+	if (sender.local || peer.local) && actor == "" {
 		return // local services have no user-owned router log row
 	}
 	// Keep previews bounded. The LLC endpoints own full SNA packet decoding.
@@ -734,6 +734,18 @@ func (h *routerHub) logEvent(sender, peer *routerSession, event *wire.CircuitEve
 	}
 	details["bytes"] = size
 	encoded, _ := json.Marshal(details)
+	if sender.local || peer.local {
+		// A local service acting for a user (a TN5250 pass-through): the
+		// router's owner sees the user as the flow's peer.
+		router, direction := peer, "inbound"
+		if peer.local {
+			router, direction = sender, "outbound"
+		}
+		entry := storeLog(router, router, direction, kind, string(encoded))
+		entry.PeerUserID = actor
+		h.a.enqueueRouterLog(entry)
+		return
+	}
 	for _, x := range []struct {
 		router, peer *routerSession
 		direction    string
