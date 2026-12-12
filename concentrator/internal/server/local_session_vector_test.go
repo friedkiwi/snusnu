@@ -230,6 +230,17 @@ func TestLocalAPINGManagementSessionLLCVector(t *testing.T) {
 	replaySessionVector(t, "session_v1_llc_snasvcmg.txt", loadSessionVector(t, "session_v1_llc_snasvcmg.txt"))
 }
 
+// A live IBM i asked for 16 blank-mode sessions and was refused (central
+// instance, 2026-12-12); the limits are negotiated now.
+func TestLocalAPINGNegotiatesCNOSLimits(t *testing.T) {
+	replaySessionVector(t, "session_v1_cnos_negotiated.txt", loadSessionVector(t, "session_v1_cnos_negotiated.txt"))
+}
+
+// A live APING session, then IBM i's UNBIND: answered, not reset.
+func TestLocalAPINGAnswersLateUnbind(t *testing.T) {
+	replaySessionVector(t, "session_v1_aping_unbind.txt", loadSessionVector(t, "session_v1_aping_unbind.txt"))
+}
+
 // The same sessions over TCP62 (no session pacing): accepted without the
 // pacing indicator, and no pacing response is owed.
 func TestLocalAPINGSessionTransportForm(t *testing.T) {

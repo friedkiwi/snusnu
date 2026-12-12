@@ -363,6 +363,7 @@ func (h *routerHub) read(c *routerSession) {
 	for {
 		kind, payload, err := c.conn.ReadMessage()
 		if err != nil {
+			h.readEnded(c, err)
 			return
 		}
 		if kind != websocket.BinaryMessage {
@@ -383,6 +384,25 @@ func (h *routerHub) read(c *routerSession) {
 			return
 		}
 	}
+}
+
+// readEnded logs a connection the router side ended: a close frame, a
+// timeout (no message or pong within wsReadTimeout) or a broken transport.
+// A connection the hub closed itself has already been logged.
+func (h *routerHub) readEnded(c *routerSession, err error) {
+	c.mu.Lock()
+	closing := c.closeCode != 0
+	c.mu.Unlock()
+	if closing {
+		return
+	}
+	level, summary := "warning", "connection lost: "+err.Error()
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) && (ce.Code == websocket.CloseNormalClosure || ce.Code == websocket.CloseGoingAway) {
+		level, summary = "info", fmt.Sprintf("router closed the connection (%d %s)", ce.Code, ce.Text)
+	}
+	log.Printf("router %s (%s %s) from %s: %s", c.router.ID, c.softwareName, c.softwareVersion, c.ip, summary)
+	h.a.enqueueRouterLog(store.LogEntry{RouterID: c.router.ID, Direction: "system", Level: level, EventType: "connection", SourceIP: c.ip, Summary: summary})
 }
 
 // endSession logs why the hub ends a router connection and records the

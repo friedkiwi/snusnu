@@ -132,17 +132,38 @@ func TestTargetCNOSNegotiates5494Mode(t *testing.T) {
 func TestTargetCNOSRefusesOtherLimits(t *testing.T) {
 	bind, _ := hex.DecodeString("2f00010200006b850031001307b0b05133078786868707060200000000000000944340000be2d6d3d5c5e34be2d5c1c12d000902e2d5c1e2e5c3d4c7090301000000000000000c04e2d6d3d5c5e34be2d5c1c10a13000000000000000000000be2d6d3d5c5e34be2d5c1c2601411111111111111110b11111111111111111111112c0a00000000000000000000")
 	cnos, _ := hex.DecodeString("2e00010200010b91200c0502ff0003d000000206f100191210020000000000080004000400084040404040404040")
-	for name, limit := range map[string]func(CNOS) (CNOS, error){
-		"mode":     CNOSLimit("QRMTWSC", 57),
-		"sessions": CNOSLimit("", 7),
-	} {
-		x, _ := newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Accept: limit, Form: targetForm, Conversation: targetConversation})
-		if _, err := x.receive(cnos); !errors.Is(err, ErrTargetCNOS) || x.target.Phase() != TargetFailed {
-			t.Fatalf("%s: %v %s", name, err, x.target.Phase())
+	ipr := []byte{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0}
+	// reply is the request's CNOS GDS variable as the target answers it:
+	// service flag, reply modifier and limits replaced.
+	reply := func(service, modifier byte, limits ...uint16) []byte {
+		b, _ := hex.DecodeString("2e0002010001039101")
+		gds := append([]byte(nil), cnos[21:]...)
+		gds[4], gds[5] = service, modifier
+		for i, v := range limits {
+			gds[9+2*i], gds[10+2*i] = byte(v>>8), byte(v)
 		}
+		return append(b, gds...)
+	}
+	// SNA Formats X'1210': another mode is refused with an abnormal reply,
+	// modifier X'02'; the session carries on to BIS and UNBIND.
+	x, _ := newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Accept: CNOSLimit("QRMTWSC", 57), Form: targetForm, Conversation: targetConversation})
+	x.expect(cnos, ipr, reply(0x08, 0x02))
+	if x.target.Answered() || !errors.Is(x.target.Refused(), ErrCNOSModeNotRecognized) || x.target.Phase() != TargetAwaitBIS {
+		t.Fatalf("mode: answered=%t refused=%v %s", x.target.Answered(), x.target.Refused(), x.target.Phase())
+	}
+	// More sessions than served: a negotiated reply, modifier X'04'.
+	x, _ = newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Accept: CNOSLimit("", 7), Form: targetForm, Conversation: targetConversation})
+	x.expect(cnos, ipr, reply(0x0a, 0x04, 7, 4, 3))
+	if !x.target.Answered() || x.target.Negotiated.SessionLimit != 7 {
+		t.Fatalf("sessions: %+v", x.target.Negotiated)
+	}
+	// A policy may not raise the limits.
+	x, _ = newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Accept: func(c CNOS) (CNOS, error) { c.SessionLimit++; return c, nil }, Form: targetForm, Conversation: targetConversation})
+	if _, err := x.receive(cnos); !errors.Is(err, ErrTargetCNOS) || x.target.Phase() != TargetFailed {
+		t.Fatalf("raised: %v %s", err, x.target.Phase())
 	}
 	// A BIS before the CNOS reply is out of order.
-	x, _ := newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Form: targetForm, Conversation: targetConversation})
+	x, _ = newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Form: targetForm, Conversation: targetConversation})
 	bis, _ := hex.DecodeString("2e00010200014b910070")
 	if _, err := x.receive(bis); !errors.Is(err, ErrTargetCNOS) {
 		t.Fatalf("early BIS: %v", err)
@@ -183,7 +204,7 @@ func TestTargetCNOSCapsLimits(t *testing.T) {
 		return c, nil
 	}
 	x, _ := newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", ReceiveWindow: 3, Accept: half})
-	reply, _ := hex.DecodeString("2e0002010001039101001912100a0000000000040002000200084040404040404040")
+	reply, _ := hex.DecodeString("2e0002010001039101001912100a0400000000040002000200084040404040404040")
 	ipr := []byte{0x2e, 0, 2, 1, 0, 0, 0x83, 1, 0}
 	x.expect(cnos, ipr, reply)
 	x.expect([]byte{0x2e, 0, 1, 2, 0, 0, 0x83, 1, 0})

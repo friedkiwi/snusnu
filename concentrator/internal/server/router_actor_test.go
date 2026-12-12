@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
@@ -90,5 +93,42 @@ func TestActorCircuitIsAttributedToTheUser(t *testing.T) {
 	a.hub.logEvent(a.hub.local, target, event, "")
 	if _, ok := a.routerLogs.pop(done); ok {
 		t.Fatal("logged a flow for a circuit without an actor")
+	}
+}
+
+// A router connection that drops without a close frame is logged, both in
+// the concentrator log and the router's own log.
+func TestRouterConnectionLossIsLogged(t *testing.T) {
+	a := testApp(t)
+	ctx := context.Background()
+	owner := store.RandomUUID()
+	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "drop@example.com", "unused", store.Now(), "DROPNET"); err != nil {
+		t.Fatal(err)
+	}
+	router, token, err := a.DB.CreateRouter(ctx, owner, "drop router")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.Handler())
+	defer srv.Close()
+	conn, _ := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
+	conn.UnderlyingConn().Close()
+	deadline := time.After(5 * time.Second)
+	for {
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-deadline:
+			case <-time.After(5 * time.Second):
+			}
+			close(done)
+		}()
+		entry, ok := a.routerLogs.pop(done)
+		if !ok {
+			t.Fatal("no connection-lost entry")
+		}
+		if entry.RouterID == router.ID && entry.EventType == "connection" && entry.Level == "warning" && strings.HasPrefix(entry.Summary, "connection lost: ") {
+			return
+		}
 	}
 }

@@ -315,6 +315,37 @@ func TestFileSizeAndDurabilityFailures(t *testing.T) {
 	t.Fatal("append failure was acknowledged")
 }
 
+// A blank-mode CNOS reaching the controller's LU (seen on the central
+// instance, 2026-12-12: an APPC request for SNUSNU.SVC with mode BLANK,
+// limits 8/4/4) is answered "mode name not recognized" (SNA Formats X'1210', byte
+// 4 X'08', modifier X'02'). The SNASVCMG session ends normally and the
+// controller keeps waiting for STRMOD QRMTWSC instead of ending.
+func TestCNOSForAnotherModeIsRefusedNotFatal(t *testing.T) {
+	bind := mustHex(t, "2d00010200006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147abbd93e780001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047abbd93e78000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba8f0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3")
+	bindResponse := mustHex(t, "2d0002010000eb800031001307b0b0513307018686810706020000000000000000234000001a000902e2d5c1e2e5c3d4c70203020b05e2d5e4e2d5e44be2e5c300006018d35b3e4ae184ba8f0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3")
+	cnos := mustHex(t, "2c00010200010b91200c0502ff0003d000000206f100191210020000000000080004000400084040404040404040")
+	refusal := mustHex(t, "2c000201000103910100191210080200000000080004000400084040404040404040")
+	fq, err := lu62.RequestFQPCID(bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unbind := append(mustHex(t, "2d00010200006b8000320100000000"), fq...)
+	steps := loadExchange(t, "v5r4_llc_minimal.txt")
+	c, _ := newReplay(t, steps, &testSpool{})
+	expectOut(t, c, bind, bindResponse)
+	ipr := []byte{0x2d, 0, 2, 1, 0, 0, 0x83, 1, 0}
+	out, err := c.Receive(cnos)
+	if err != nil || len(out) != 2 || !bytes.Equal(out[0], ipr) || !bytes.Equal(out[1], refusal) {
+		t.Fatalf("blank-mode CNOS: %x %v", out, err)
+	}
+	expectOut(t, c, []byte{0x2c, 0, 1, 2, 0, 0, 0x83, 1, 0})
+	expectOut(t, c, []byte{0x2c, 0, 1, 2, 0, 2, 0x4b, 0x91, 0, 0x70}, ipr, []byte{0x2c, 0, 2, 1, 0, 2, 0x4b, 0xb0, 0, 0x70})
+	expectOut(t, c, unbind, []byte{0x2d, 0, 2, 1, 0, 0, 0xeb, 0x80, 0, 0x32})
+	if c.Phase() != AwaitHostManagement {
+		t.Fatalf("phase after a refused mode %s", c.Phase())
+	}
+}
+
 // ENDMOD QRMTWSC makes IBM i send a CNOS reset (captured 2026-11-30 on a
 // fresh link, circuit 404663a8). The controller accepts it, ends its own
 // sessions and waits for the next STRMOD, keeping the link up.

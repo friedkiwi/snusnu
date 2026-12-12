@@ -1,0 +1,24 @@
+# SessionV1 SNASVCMG session with a 16-session CNOS, as the central
+# instance received it from an IBM i for SNUSNU.PING (blank mode,
+# 2026-12-12; node names replaced). The BIND, its response and the
+# CNOS Attach are verbatim from that trace; the concentrator then negotiates
+# the limits down to its 8 sessions (SNA LU 6.2 Peer Protocols,
+# NEGOTIATE_REPLY; SNA Formats X'1210' reply modifier X'04'), and the
+# session ends with BIS and UNBIND as in session_v1_llc_snasvcmg.txt.
+#
+# Format as in session_v1_llc_aping.txt.
+source PEERNA.SYSTEMA
+> bind_request 00006b800031001307b0b05133078786868707060200000000000000944300000ed7c5c5d9d5c14be2e8e2e3c5d4c130000902e2d5c1e2e5c3d4c7090301572f9f71c700000f04d7c5c5d9d5c14be2e8e2e3c5d4c10a1300b0572f9f71c70000000be2d5e4e2d5e44bd7c9d5c76017fd3b1c47b1ee2f1e0ed7c5c5d9d5c14be2e8e2e3c5d4c1660505810040112c0a04087bc3d6d5d5c5c3e32b13010111460f80010ae2d5e4e2d5e44be2e5c300
+pacing fixed 1 7
+< bind_result 0000eb800031001307b0b0513307018686810706020000000000000094430000001b000902e2d5c1e2e5c3d4c70203020c05e2d5e4e2d5e44bd7c9d5c700006017fd3b1c47b1ee2f1e0ed7c5c5d9d5c14be2e8e2e3c5d4c1
+> information 00010b91200c0502ff0003d000000206f100191210020000000000100008000800084040404040404040
+< pacing_credit 1
+# Negotiated: 8 sessions, the source's 8 contention winners, none for the
+# target.
+< information 0001039101 001912100a0400000000080008000000084040404040404040
+> pacing_credit 1
+> information 00024b9100 70
+< pacing_credit 1
+< information 00024bb000 70
+> unbind 00006b8000 320100000000 6017fd3b1c47b1ee2f1e0ed7c5c5d9d5c14be2e8e2e3c5d4c1
+< unbind 0000eb800032

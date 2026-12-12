@@ -504,9 +504,11 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 	if c.management.Phase() != lu62.TargetDone {
 		return nil
 	}
-	reset := c.management.Reset()
+	reset, refused := c.management.Reset(), c.management.Refused() != nil
 	c.management = nil
-	if reset || c.phase != AwaitHostManagement {
+	// A CNOS for another mode (a blank-mode APPC request for this LU) was
+	// answered "mode name not recognized": QRMTWSC is still to start.
+	if reset || refused || c.phase != AwaitHostManagement {
 		return nil
 	}
 	return c.beginSource()
