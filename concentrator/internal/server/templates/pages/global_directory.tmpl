@@ -1,7 +1,12 @@
 {{define "content"}}
 <h1>Global directory</h1>
 <p>Live CP and LU exports from all connected routers. LU types are publisher-declared capabilities; Unknown means the publisher did not declare one.</p>
-<table class="table table-striped">
+<div class="mb-3" id="directory-tools" hidden>
+  <label class="visually-hidden" for="directory-filter">Filter the directory</label>
+  <input class="form-control" type="search" id="directory-filter" placeholder="Filter by name, LU type, router, owner or description" aria-controls="directory-table">
+  <div class="form-text" id="directory-count" aria-live="polite"></div>
+</div>
+<table class="table table-striped" id="directory-table">
   <thead>
     <tr>
       <th>Kind</th>
@@ -14,16 +19,15 @@
   </thead>
   <tbody>
     {{range .Exports}}
-      <tr>
+      <tr data-node>
         <td>{{.Kind}}</td>
-        <td><a href="/directory/{{.Kind}}/{{.NetID}}/{{.Name}}"><code>{{.NetID}}.{{.Name}}</code></a></td>
+        <td>
+          <a href="/directory/{{.Kind}}/{{.NetID}}/{{.Name}}"><code>{{.NetID}}.{{.Name}}</code></a>
+          {{if .Description}}<div class="small text-muted text-truncate" style="max-width:22rem" title="{{.Description}}">{{.Description}}</div>{{end}}
+        </td>
         <td>
           {{if eq .Kind "LU"}}
-            {{range $i, $type := .LUTypes}}
-              {{if $i}}, {{end}}{{$type}}
-            {{else}}
-              Unknown
-            {{end}}
+            {{range $i, $type := .LUTypes}}{{if $i}}, {{end}}{{$type}}{{else}}Unknown{{end}}
           {{else}}
             —
           {{end}}
@@ -45,4 +49,5 @@
     {{end}}
   </tbody>
 </table>
+<script src="/assets/directory.js" defer></script>
 {{end}}

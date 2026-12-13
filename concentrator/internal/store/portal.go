@@ -14,6 +14,9 @@ type Export struct {
 	RouteID, Generation, Revision                                                                  int64
 	ManagedMAC, ADPTADR                                                                            string
 	LUTypes                                                                                        []string
+	// Description is the owner's description of the CP, or of an LU's
+	// hosting CP.
+	Description string
 }
 
 func (s *Store) ListRouters(ctx context.Context, ownerID string) ([]Router, error) {
@@ -46,7 +49,7 @@ func (s *Store) ListExports(ctx context.Context, ownerID string) ([]Export, erro
 	return s.listExports(ctx, ownerID, "")
 }
 func (s *Store) listExports(ctx context.Context, ownerID, routerID string) ([]Export, error) {
-	q := "SELECT e.router_id,r.display_name,r.owner_id,u.username,e.kind,e.netid,e.name,e.hosting_cp_netid,e.hosting_cp_name,e.route_id,e.generation,e.revision,COALESCE(m.mac_suffix,0),e.lu_types FROM router_advertisements e JOIN routers r ON r.id=e.router_id JOIN users u ON u.id=r.owner_id LEFT JOIN managed_cp_addresses m ON m.owner_id=r.owner_id AND ((e.kind='CP' AND m.netid=e.netid AND m.cp_name=e.name) OR (e.kind='LU' AND m.netid=e.hosting_cp_netid AND m.cp_name=e.hosting_cp_name)) AND m.enabled=1 AND m.retired_at=0 WHERE r.paused=0"
+	q := "SELECT e.router_id,r.display_name,r.owner_id,u.username,e.kind,e.netid,e.name,e.hosting_cp_netid,e.hosting_cp_name,e.route_id,e.generation,e.revision,COALESCE(m.mac_suffix,0),e.lu_types,COALESCE(d.description,'') FROM router_advertisements e JOIN routers r ON r.id=e.router_id JOIN users u ON u.id=r.owner_id LEFT JOIN managed_cp_addresses m ON m.owner_id=r.owner_id AND ((e.kind='CP' AND m.netid=e.netid AND m.cp_name=e.name) OR (e.kind='LU' AND m.netid=e.hosting_cp_netid AND m.cp_name=e.hosting_cp_name)) AND m.enabled=1 AND m.retired_at=0 LEFT JOIN node_descriptions d ON d.owner_id=r.owner_id AND ((e.kind='CP' AND d.netid=e.netid AND d.cp_name=e.name) OR (e.kind='LU' AND d.netid=e.hosting_cp_netid AND d.cp_name=e.hosting_cp_name)) WHERE r.paused=0"
 	args := []any{}
 	if ownerID != "" {
 		q += " AND r.owner_id=?"
@@ -67,7 +70,7 @@ func (s *Store) listExports(ctx context.Context, ownerID, routerID string) ([]Ex
 		var x Export
 		var suffix int64
 		var luTypes string
-		if err = rows.Scan(&x.RouterID, &x.RouterName, &x.OwnerID, &x.OwnerUsername, &x.Kind, &x.NetID, &x.Name, &x.HostingCPNetID, &x.HostingCPName, &x.RouteID, &x.Generation, &x.Revision, &suffix, &luTypes); err != nil {
+		if err = rows.Scan(&x.RouterID, &x.RouterName, &x.OwnerID, &x.OwnerUsername, &x.Kind, &x.NetID, &x.Name, &x.HostingCPNetID, &x.HostingCPName, &x.RouteID, &x.Generation, &x.Revision, &suffix, &luTypes, &x.Description); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(luTypes), &x.LUTypes); err != nil {

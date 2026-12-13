@@ -22,6 +22,10 @@ type directoryNodeView struct {
 	Service  bool // the concentrator's own SNUSNU.SVC
 	Ping     bool // SNUSNU.PING answers VFYAPPCCNN
 	Printer  bool // the 5494 controller LU
+	// CanDescribe is set when the viewer owns the node and may describe
+	// its CP.
+	CanDescribe    bool
+	DescriptionMax int
 }
 
 // directoryNode shows one directory entry and the OS/400 configuration that
@@ -77,5 +81,47 @@ func (a *App) directoryNode(w http.ResponseWriter, r *http.Request, u store.User
 	v.Location = v.Node.Name
 	v.Ping = v.Node.NetID == "SNUSNU" && v.Node.Name == "PING"
 	v.Printer = v.Node.NetID == "SNUSNU" && (v.Node.Name == "SVC" || v.Node.Name == "PRINTER") && kind == "LU"
+	v.CanDescribe = v.CPName != "" && v.Node.OwnerID == u.ID && v.Node.OwnerID != serviceOwnerID
+	v.DescriptionMax = store.NodeDescriptionMax
 	a.render(w, "directory_node", map[string]any{"User": u, "CSRF": s.CSRF, "V": v, "ServiceOwnerID": serviceOwnerID})
+}
+
+// directoryDescribe stores the owner's description of one of their CPs. The
+// owner must have a router advertising that CP, or an LU it hosts, now.
+func (a *App) directoryDescribe(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
+	key := store.NodeKey{OwnerID: u.ID, NetID: strings.ToUpper(r.FormValue("netid")), CPName: strings.ToUpper(r.FormValue("cp"))}
+	text, err := store.NormalizeNodeDescription(r.FormValue("description"))
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	exports, err := a.DB.ListExports(r.Context(), u.ID)
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	owned := false
+	for _, e := range exports {
+		cpNetID, cpName := e.NetID, e.Name
+		if e.Kind == "LU" {
+			cpNetID, cpName = e.HostingCPNetID, e.HostingCPName
+		}
+		if cpNetID == key.NetID && cpName == key.CPName {
+			owned = true
+			break
+		}
+	}
+	if !owned || key.CPName == "" {
+		http.Error(w, "you can describe only a system your routers advertise now", 403)
+		return
+	}
+	if err := a.DB.SetNodeDescription(r.Context(), key, text); err != nil {
+		dbError(w, err)
+		return
+	}
+	back := r.FormValue("back")
+	if !strings.HasPrefix(back, "/directory/") || strings.HasPrefix(back, "//") || strings.ContainsAny(back, "\\\r\n") {
+		back = "/directory/CP/" + key.NetID + "/" + key.CPName
+	}
+	http.Redirect(w, r, back, 303)
 }
