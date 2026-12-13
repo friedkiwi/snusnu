@@ -1,0 +1,8 @@
+{{define "print_usage" -}}
+<p class="text-muted" id="print-usage">Storage: {{.Used}}{{if .QuotaBytes}} of {{.QuotaBytes}}{{end}} used, {{.Jobs}}{{if .QuotaJobs}} of {{.QuotaJobs}}{{end}} prints.</p>
+{{if .Full}}
+  <div class="alert alert-warning" role="alert">
+    Your print storage is full. New prints are refused until you delete some; IBM i keeps them on the output queue and prints them again when you restart the writer.
+  </div>
+{{end}}
+{{- end}}

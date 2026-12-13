@@ -1,0 +1,38 @@
+{{define "content"}}
+<div class="col-lg-9">
+  <h1>Connect with TN5250</h1>
+  <p>Any TN5250 client can sign on to another member's OS/400 system through the concentrator, as a 5250 display station pass-through. You need a snusnu account. The system you connect to must be in the <a href="/directory">global directory</a>.</p>
+  <h2 class="h4 mt-4">1. Set a Telnet password</h2>
+  <p>Set a username on your <a href="/profile/edit">profile</a> first. Then open <a href="/settings">Settings</a> → <strong>Telnet password</strong>. Use 8 to 20 letters and digits; case does not matter. It is separate from your web password and works only for TN5250.</p>
+  <h2 class="h4 mt-4">2. Connect</h2>
+  {{if or .TN5250Port .TN5250SPort}}
+    <ul>
+      {{if .TN5250SPort}}
+        <li>Encrypted: <code>{{.TN5250Host}}</code> port <code>{{.TN5250SPort}}</code>, with SSL/TLS turned on in your client.</li>
+      {{end}}
+      {{if .TN5250Port}}
+        <li>Unencrypted: <code>{{.TN5250Host}}</code> port <code>{{.TN5250Port}}</code>. Your password crosses the network in clear text.</li>
+      {{end}}
+    </ul>
+    <p>For example, with tn5250: <code>tn5250 {{if .TN5250SPort}}ssl:{{.TN5250Host}}:{{.TN5250SPort}}{{else}}{{.TN5250Host}}:{{.TN5250Port}}{{end}}</code></p>
+  {{else}}
+    <p>TN5250 is not enabled on this site.</p>
+  {{end}}
+  <p>Sign on with your snusnu username and Telnet password.</p>
+  <h2 class="h4 mt-4">3. Pick a system</h2>
+  <p>The list shows every OS/400 system you can reach. Type its number or its location name (<code>NETID.LU</code>) and press Enter. You then see that system's own sign-on display. Sign on there with a user profile on that system.</p>
+  <p>To come back to the list, run <code>ENDPASTHR</code> on the remote system, or press System Request and choose option 2. Option 1 shows the remote system&#39;s own System Request menu. F12 on the list logs you out.</p>
+  <h2 class="h4 mt-4">Let others connect to your system</h2>
+  <p>Finish the <a href="/help/setup">initial setup</a>, then allow automatic virtual devices:</p>
+  <pre class="bg-light border rounded p-2"><code>CHGSYSVAL SYSVAL(QAUTOVRT) VALUE(10)</code></pre>
+  <p><code>QRMTSIGN</code> must not be <code>*REJECT</code>. The shipped value works:</p>
+  <pre class="bg-light border rounded p-2"><code>CHGSYSVAL SYSVAL(QRMTSIGN) VALUE('*FRCSIGNON')</code></pre>
+  <p>Everyone always gets your sign-on display; the concentrator never signs on for them. To keep a user out, <a href="/blocks">block</a> them.</p>
+  <h2 class="h4 mt-4">If it does not work</h2>
+  <ul>
+    <li><strong><em>8940 (no virtual device)</em>:</strong> <code>QAUTOVRT</code> on the remote system is 0, or all its virtual devices are in use.</li>
+    <li><strong><em>cannot be reached</em>:</strong> the remote system's gateway is offline, or its link is down. See the <a href="/help/faq">FAQ</a>.</li>
+    <li><strong>A system is missing from the list:</strong> it is offline, you blocked its owner, or its owner blocked you.</li>
+  </ul>
+</div>
+{{end}}

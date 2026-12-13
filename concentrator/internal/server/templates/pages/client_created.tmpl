@@ -1,0 +1,6 @@
+{{define "content"}}
+<h1>Client created</h1>
+<p>Copy this token for {{.Name}}. It will not be shown again.</p>
+<div class="alert alert-warning text-break"><code>{{.Secret}}</code></div>
+<a href="/clients" class="btn btn-primary">Done</a>
+{{end}}

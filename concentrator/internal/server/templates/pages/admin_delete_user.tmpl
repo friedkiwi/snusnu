@@ -1,0 +1,21 @@
+{{define "content"}}
+<div class="col-lg-7">
+  <h1>Delete user</h1>
+  <div class="alert alert-danger">
+    Permanently delete <strong>{{.Target.Email}}</strong> and their account data. Their managed CP addresses will be retired and remain reserved.
+  </div>
+  <form method="post" action="/admin/users/{{.Target.ID}}/delete">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <div class="mb-3">
+      <label class="form-label" for="admin-delete-password">Your admin password</label>
+      <input class="form-control" id="admin-delete-password" type="password" name="password" required>
+    </div>
+    <div class="mb-3">
+      <label class="form-label" for="admin-delete-confirm">Type DELETE to confirm</label>
+      <input class="form-control" id="admin-delete-confirm" name="confirm" autocomplete="off" required>
+    </div>
+    <button class="btn btn-danger">Delete user</button>
+    <a class="btn btn-link" href="/admin/users">Cancel</a>
+  </form>
+</div>
+{{end}}

@@ -1,0 +1,93 @@
+{{define "content"}}
+<div class="d-flex flex-wrap justify-content-between gap-2 mb-3">
+  <div>
+    <a href="/prints">← Prints</a>
+    <h1>{{.Job.DisplayTitle}}</h1>
+  </div>
+  <div class="d-flex gap-2 align-self-center">
+    {{if .Pages}}
+      <a class="btn btn-primary" href="/prints/{{.Job.ID}}/pdf">Download greenbar PDF</a>
+    {{end}}
+    <a class="btn btn-outline-secondary" href="/prints/{{.Job.ID}}/scs">Download raw SCS</a>
+    <form method="post" action="/prints/delete">
+      <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="id" value="{{.Job.ID}}"><button class="btn btn-outline-danger">Delete…</button>
+    </form>
+  </div>
+</div>
+{{if not .Job.Spool -}}
+  {{template "print_metadata_notice" "one"}}
+{{- end -}}
+{{if not .Pages}}
+  <div class="alert alert-warning">
+    No preview is available: this file uses SCS data the renderer does not support, or is too large to preview. The raw print data is kept unchanged.
+  </div>
+{{end}}
+<dl class="row">
+  <dt class="col-sm-2">Received</dt>
+  <dd class="col-sm-10">{{date .Job.CreatedAt}}</dd>
+  <dt class="col-sm-2">Source</dt>
+  <dd class="col-sm-10"><code>{{.Job.SourceNetID}}.{{.Job.SourceCP}} / {{.Job.SourceLU}}</code></dd>
+  <dt class="col-sm-2">Device</dt>
+  <dd class="col-sm-10">{{.Job.DeviceName}}</dd>
+  <dt class="col-sm-2">Pages</dt>
+  <dd class="col-sm-10">{{.Job.PageCount}}</dd>
+  {{with .Job.Spool}}
+    <dt class="col-sm-2">Spool file</dt>
+    <dd class="col-sm-10">{{if .FileName}}<code>{{.FileName}}</code>{{else}}<span class="text-muted">Not printed</span>{{end}}{{if .FileNumber}}, file number {{.FileNumber}}{{end}}</dd>
+    <dt class="col-sm-2">Job</dt>
+    <dd class="col-sm-10">{{if .QualifiedJob}}<code>{{.QualifiedJob}}</code>{{else}}<span class="text-muted">Not printed</span>{{end}}</dd>
+    <dt class="col-sm-2">User</dt>
+    <dd class="col-sm-10">{{if .JobUser}}{{.JobUser}}{{else}}<span class="text-muted">Not printed</span>{{end}}</dd>
+    {{if .JobSystemName}}
+      <dt class="col-sm-2">Job system</dt>
+      <dd class="col-sm-10">{{.JobSystemName}}</dd>
+    {{end -}}
+    {{if .Created}}
+      <dt class="col-sm-2">Spool file created</dt>
+      <dd class="col-sm-10">{{.Created}} <span class="text-muted">(host time, as printed)</span></dd>
+    {{end}}
+    <dt class="col-sm-2">Metadata</dt>
+    <dd class="col-sm-10">
+      From the IBM i separator page
+      {{- if .Fields}}
+        <details>
+          <summary>Separator page as printed</summary>
+          <table class="table table-sm w-auto mt-2">
+            <tbody>
+              {{range .Fields}}
+                <tr>
+                  <th scope="row" class="fw-normal">{{.Label}}</th>
+                  <td><code>{{.Value}}</code></td>
+                </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </details>
+      {{end}}
+    </dd>
+  {{end}}
+</dl>
+<link href="/assets/print.css" rel="stylesheet">
+{{if .MorePages}}
+  <div class="alert alert-info">
+    The preview shows the first {{len .Pages}} of {{.TotalPages}} pages. Download the greenbar PDF for the whole print.
+  </div>
+{{end -}}
+{{range $index, $page := .Pages}}
+  <figure class="greenbar">
+    <figcaption class="h6">
+      Page {{add $index 1}} <span class="text-muted">({{$page.Width}} × {{$page.Height}})</span>
+    </figcaption>
+    <div class="greenbar-scroll" tabindex="0" role="region" aria-label="Page {{add $index 1}} of the print job">
+      <div class="greenbar-sheet">
+        <div class="greenbar-strip" aria-hidden="true"></div>
+        <div class="greenbar-paper">
+          <pre style="--cols:{{$page.Width}};--rows:{{$page.Height}}">{{range $page.Lines}}{{.}}
+{{end}}</pre>
+        </div>
+        <div class="greenbar-strip" aria-hidden="true"></div>
+      </div>
+    </div>
+  </figure>
+{{end}}
+{{end}}

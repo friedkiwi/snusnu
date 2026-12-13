@@ -1,0 +1,31 @@
+{{define "content"}}
+<h1>All user blocklists</h1>
+<div class="table-responsive">
+  <table class="table table-striped">
+    <thead>
+      <tr>
+        <th>Owner</th>
+        <th>Blocked user</th>
+        <th>Since</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Items}}
+        <tr>
+          <td>
+            <a href="/profiles/{{.OwnerID}}" class="d-inline-flex align-items-center gap-2">{{avatar .OwnerID .OwnerEmail .OwnerHasPicture 24}}<span>{{.OwnerEmail}}</span></a>
+          </td>
+          <td>
+            <a href="/profiles/{{.BlockedID}}" class="d-inline-flex align-items-center gap-2">{{avatar .BlockedID .BlockedEmail .BlockedHasPicture 24}}<span>{{.BlockedEmail}}</span></a>
+          </td>
+          <td>{{date .CreatedAt}}</td>
+        </tr>
+      {{else}}
+        <tr>
+          <td colspan="3">No users are blocked.</td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}

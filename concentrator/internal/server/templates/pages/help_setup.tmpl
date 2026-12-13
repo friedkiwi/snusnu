@@ -1,0 +1,65 @@
+{{define "content"}}
+<div class="col-lg-9">
+  <h1>Initial setup for OS/400</h1>
+  <p>You need an OS/400 system on Ethernet and a Linux machine on the same LAN segment to run the gateway. The gateway, <code>snusnu-router</code>, bridges the OS/400 system's LAN link to this site.</p>
+  <h2 class="h4 mt-4">1. Register</h2>
+  <p>Your NETID must match the OS/400 system's local network ID. Check it with <code>DSPNETA</code> (<em>Local network ID</em>). It applies to all your gateways; you can change it later on your profile.</p>
+  <h2 class="h4 mt-4">2. Onboard a gateway</h2>
+  <p>Go to <a href="/dashboard">My gateways</a> → <strong>Onboard a local gateway</strong>, and give it a name. You get a token and a configuration file. The token is shown only once, so download the file before leaving the page.</p>
+  <h2 class="h4 mt-4" id="install">3. Install the router</h2>
+  <p>Download the binary for your machine from the gateway page. Fill in the two values in the configuration:</p>
+  <ul>
+    <li><code>interface</code>: the Linux network interface on the OS/400 system's LAN, for example <code>eth0</code>.</li>
+    <li><code>guest_mac</code>: the OS/400 system's adapter address. <code>DSPLIND LIND(<var>line</var>)</code> shows it as <em>Local adapter address</em>; write it with colons, for example <code>00:20:35:b5:ea:a9</code>.</li>
+  </ul>
+  <pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
+sudo install -m 600 snusnu-router.toml /etc/
+sudo snusnu-router --config /etc/snusnu-router.toml</code></pre>
+  <p>It needs root (or <code>CAP_NET_RAW</code>) to send raw Ethernet frames. The gateway page shows <strong>Connected</strong> once it is up. To run it as a service:</p>
+  <pre class="bg-light border rounded p-2"><code>[Unit]
+Description=snusnu-router
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/snusnu-router --config /etc/snusnu-router.toml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target</code></pre>
+  <p>Save it as <code>/etc/systemd/system/snusnu-router.service</code>, then run <code>sudo systemctl enable --now snusnu-router</code>.</p>
+  <p><strong>Updating.</strong> My gateways marks a router that runs an old release with an orange <em>Out of date</em> pill. Download the new binary from the gateway page, then:</p>
+  <pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
+sudo systemctl restart snusnu-router</code></pre>
+  <h2 class="h4 mt-4">4. Configure OS/400</h2>
+  <p>Replace <code>ETHLINE</code> with your Ethernet line description.</p>
+  <p><strong>Accept calls from other systems.</strong> Without this, nobody else can start a session with you:</p>
+  <pre class="bg-light border rounded p-2"><code>CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)</code></pre>
+  <p>If the command refuses because the line is active, vary the line off and on (<code>VRYCFG CFGOBJ(ETHLINE) CFGTYPE(*LIN) STATUS(*OFF)</code>, then <code>*ON</code>). That drops every session on the line, including your own Telnet session if it uses this line.</p>
+  <p><strong>Link to the concentrator.</strong> This controller connects to <code>SNUSNU.SVC</code>, the concentrator's control point. When it varies on, the router learns your system's name and lists it in the <a href="/directory">global directory</a>:</p>
+  <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
+           RMTNETID(SNUSNU) RMTCPNAME(SVC) ADPTADR(02534EFFFFFF)
+VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
+  <p>Your system then appears in the directory, and other users can reach it.</p>
+  <h2 class="h4 mt-4">5. Test the connection</h2>
+  <p>The concentrator answers APPC connection tests at <code>SNUSNU.PING</code>. Add it to the remote location list and test it:</p>
+  <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT)
+         APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))
+VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
+  <p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>. A successful test means your system can reach the network.</p>
+  <h2 class="h4 mt-4">6. Reach another system</h2>
+  <p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID.</p>
+  <p><strong>Let <code>SNUSNU.SVC</code> find it.</strong> If <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code>, make <code>SNUSNU.SVC</code> your network node server. This needs the <code>SNUSVC</code> controller from step 4 and nothing else per system:</p>
+  <pre class="bg-light border rounded p-2"><code>CHGNETA NETSERVER((SNUSNU SVC) (*LCLNETID *ANY))
+DSPMODSTS DEV(SVC) MODE(CPSVCMG)
+STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
+  <p><code>DSPMODSTS</code> must show mode <code>CPSVCMG</code> as <em>Started</em> within a few seconds. If it says the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server. It gives no other message, so check <code>NETSERVER</code> in <code>DSPNETA</code> again.</p>
+  <p><strong>Without a network node server</strong> (a <code>*NETNODE</code> system, for example): every system has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough. The system's directory page shows these commands with the values filled in:</p>
+  <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(<var>name</var>) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
+           RMTNETID(<var>netid</var>) RMTCPNAME(<var>cp</var>) ADPTADR(<var>address</var>)
+ADDCFGLE TYPE(*APPNRMT)
+         APPNRMTE((<var>location</var> <var>netid</var> *NETATR <var>cp</var> <var>netid</var> *NONE *NO))
+STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
+  <p>Next: <a href="/help/printing">set up printing</a>, or see the <a href="/help/faq">FAQ</a> if something does not connect.</p>
+</div>
+{{end}}

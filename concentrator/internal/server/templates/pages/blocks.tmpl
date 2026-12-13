@@ -1,0 +1,34 @@
+{{define "content"}}
+<h1>My blocklist</h1>
+<p>Users on this list cannot exchange data with your routers. You can also block a user from their profile.</p>
+<div class="table-responsive">
+  <table class="table table-striped align-middle">
+    <thead>
+      <tr>
+        <th>User</th>
+        <th>Blocked since</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Items}}
+        <tr>
+          <td>
+            <a href="/profiles/{{.BlockedID}}" class="d-inline-flex align-items-center gap-2">{{avatar .BlockedID .BlockedEmail .BlockedHasPicture 24}}<span>{{.BlockedName}}</span></a>
+          </td>
+          <td>{{date .CreatedAt}}</td>
+          <td>
+            <form method="post" action="/blocks/{{.BlockedID}}/remove">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn btn-outline-success btn-sm">Unblock</button>
+            </form>
+          </td>
+        </tr>
+      {{else}}
+        <tr>
+          <td colspan="3">No blocked users.</td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}

@@ -1,0 +1,13 @@
+{{define "content"}}
+<div class="col-md-6 mx-auto">
+  <h1>Verify email</h1>
+  <p>Enter the six-digit code sent to your email. It expires in 10 minutes.</p>
+  <form method="post" action="/verify">
+    <label class="form-label">Email<input class="form-control" type="email" name="email" value="{{.Email}}" required></label><br><label class="form-label">Code<input class="form-control" name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
+    <div><button class="btn btn-primary mt-3">Verify</button></div>
+  </form>
+  <form method="post" action="/verify/resend" class="mt-4">
+    <input type="hidden" name="email" value="{{.Email}}"><button class="btn btn-link p-0">Send another code</button>
+  </form>
+</div>
+{{end}}

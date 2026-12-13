@@ -1,0 +1,81 @@
+{{define "content"}}
+<h1>Prints</h1>
+<p>Spool files received by your printer service.</p>
+<p class="text-muted">{{template "print_retention" .Retention}} <a href="/settings#print-retention">Change</a></p>
+{{template "print_usage" .Usage}}
+<form method="get" action="/prints" class="d-flex gap-2 mb-3">
+  <input class="form-control" type="search" name="q" value="{{.Search}}" maxlength="80" placeholder="Search title, spool file, job, source LU, or device" aria-label="Search prints">
+  <button class="btn btn-outline-primary">Search</button>
+</form>
+{{if .MissingMetadata}}
+  {{template "print_metadata_notice" "some"}}
+{{end}}
+<form method="post" action="/prints/mark">
+  <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="q" value="{{.Search}}"><input type="hidden" name="page" value="{{.Page}}">
+  {{- if .Items}}
+    <div class="d-flex flex-wrap gap-2 mb-2">
+      <button class="btn btn-outline-secondary btn-sm" name="action" value="read">Mark selected read</button>
+      <button class="btn btn-outline-secondary btn-sm" name="action" value="unread">Mark selected unread</button>
+      <button class="btn btn-outline-danger btn-sm" formaction="/prints/delete">Delete selected…</button>
+      <a class="btn btn-link btn-sm" href="/prints/delete-read">Delete all read prints…</a>
+    </div>
+  {{end}}
+  <div class="table-responsive">
+    <table class="table table-striped">
+      <thead>
+        <tr>
+          <th scope="col"><span class="visually-hidden">Select</span></th>
+          <th>Received</th>
+          <th>Title</th>
+          <th>Spool file</th>
+          <th>Job</th>
+          <th>Source</th>
+          <th>Device</th>
+          <th>Pages</th>
+          <th>Bytes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Items}}
+          <tr{{if not .ViewedAt}} class="fw-bold"{{end}}>
+            <td><input class="form-check-input" type="checkbox" name="id" value="{{.ID}}" aria-label="Select {{.DisplayTitle}}"></td>
+            <td>{{date .CreatedAt}}</td>
+            <td>
+              <a href="/prints/{{.ID}}"{{if not .Title}} class="fst-italic"{{end}}>{{.DisplayTitle}}</a>
+              {{- if not .ViewedAt}} <span class="badge text-bg-primary">unread</span>{{end}}
+            </td>
+            {{with .Spool}}
+              <td>
+                {{if .FileName -}}
+                  <code>{{.FileName}}</code>
+                {{- end -}}
+                {{if .FileNumber}} <span class="text-muted">file {{.FileNumber}}</span>{{end}}
+              </td>
+              <td>{{if .JobUser}}{{.JobUser}}<br>{{end}}<code>{{.QualifiedJob}}</code></td>
+            {{else}}
+              <td colspan="2" class="text-muted">Unavailable</td>
+            {{end}}
+            <td><code>{{.SourceNetID}}.{{.SourceCP}} / {{.SourceLU}}</code></td>
+            <td>{{.DeviceName}}</td>
+            <td>{{.PageCount}}</td>
+            <td>{{.ByteCount}}</td>
+          </tr>
+        {{else}}
+          <tr>
+            <td colspan="9">No prints found.</td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</form>
+<nav aria-label="Print pages" class="d-flex gap-3">
+  {{if .HasPrev}}
+    <a href="/prints?q={{urlquery .Search}}&page={{.PrevPage}}">Previous</a>
+  {{end}}
+  <span>Page {{.Page}}</span>
+  {{if .HasNext}}
+    <a href="/prints?q={{urlquery .Search}}&page={{.NextPage}}">Next</a>
+  {{end}}
+</nav>
+{{end}}

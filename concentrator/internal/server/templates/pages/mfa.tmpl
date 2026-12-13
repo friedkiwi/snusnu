@@ -1,0 +1,16 @@
+{{define "content"}}
+<div class="col-md-6 mx-auto">
+  <h1>Second factor</h1>
+  {{if .TOTP}}
+    <form method="post" action="/mfa/totp">
+      <input type="hidden" name="csrf" value="{{.CSRF}}"><label class="form-label">Authenticator code<input class="form-control" name="code" inputmode="numeric" pattern="[0-9]{6}" required></label>
+      <div><button class="btn btn-primary mt-2">Verify code</button></div>
+    </form>
+  {{end -}}
+  {{if .Passkeys -}}
+    <button class="btn btn-outline-primary mt-3" id="passkey-login">Use passkey</button>
+  {{- end}}
+  <div id="passkey-error" class="text-danger mt-2"></div>
+</div>
+<script src="/assets/passkeys.js" defer></script>
+{{end}}

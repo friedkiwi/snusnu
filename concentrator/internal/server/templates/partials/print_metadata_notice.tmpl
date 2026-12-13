@@ -1,0 +1,6 @@
+{{define "print_metadata_notice" -}}
+<div class="alert alert-info">
+  <p class="mb-1"><strong>{{if eq . "one"}}This print has no job or spool file details.{{else}}Some prints have no job or spool file details.{{end}}</strong> They come from the IBM i file separator page, which IBM i sends before each spool file only when file separators are on. Prints received without one are listed as <em>Untitled print</em>.</p>
+  <p class="mb-0">To turn them on, start the printer writer with <code>STRPRTWTR DEV(<var>printer</var>) FILESEP(1)</code> and, when IBM i asks “Print 1 separator pages for writer …”, reply <kbd>G</kbd>. Alternatively set <code>FILESEP(1)</code> on the printer file (<code>CHGPRTF</code> or <code>OVRPRTF</code>) and start the writer with its default <code>FILESEP(*FILE)</code>. The separator page itself is not stored.</p>
+</div>
+{{- end}}

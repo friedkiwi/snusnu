@@ -1,0 +1,32 @@
+{{define "content"}}
+<div class="col-lg-9">
+  <h1>Printing from OS/400</h1>
+  <p>The concentrator acts as a 5494 remote workstation controller with one 3812 printer. Anything your OS/400 system prints to it appears under <a href="/prints">Prints</a>, with a preview and a PDF download. Finish the <a href="/help/setup">initial setup</a> first. You need the <code>SNUSVC</code> controller from step 4.</p>
+  <h2 class="h4 mt-4">1. Allow automatic device creation</h2>
+  <p><code>WRKSYSVAL QAUTOCFG</code> must be <code>1</code>, so that OS/400 creates the printer device itself.</p>
+  <h2 class="h4 mt-4">2. Create the 5494 controller</h2>
+  <pre class="bg-light border rounded p-2"><code>CRTCTLRWS CTLD(SNUPRT) TYPE(5494) MODEL(1) LINKTYPE(*NONE)
+          RMTLOCNAME(SVC) RMTNETID(SNUSNU)
+VRYCFG CFGOBJ(SNUPRT) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
+  <p>If your system uses an APPN remote location list, add an entry for <code>SVC</code>:</p>
+  <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT) APPNRMTE((SVC SNUSNU *NETATR SVC SNUSNU *NONE *NO))</code></pre>
+  <h2 class="h4 mt-4">3. Start the mode</h2>
+  <pre class="bg-light border rounded p-2"><code>STRMOD RMTLOCNAME(SVC) DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)</code></pre>
+  <p>Do not leave out <code>RMTNETID</code>. Within a few seconds OS/400 creates and varies on printer device <code>SVCPRT01</code>. <code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUPRT)</code> shows it as active.</p>
+  <h2 class="h4 mt-4">4. Start a writer and print</h2>
+  <pre class="bg-light border rounded p-2"><code>STRPRTWTR DEV(SVCPRT01) FORMTYPE(*ALL *NOMSG) FILESEP(1)
+DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
+  <p>When it asks <em>Print 1 separator pages for writer SVCPRT01</em>, reply <kbd>G</kbd>. The separator page gives each print its title, job and spool file name. Without it, prints are listed as <em>Untitled print</em>.</p>
+  <p>To get an email for each new print, turn it on in <a href="/settings">Settings</a>.</p>
+  <h2 class="h4 mt-4">Stopping</h2>
+  <p><code>ENDWTR SVCPRT01</code> stops the writer. <code>ENDMOD RMTLOCNAME(SVC) DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)</code> takes the printer offline until the next <code>STRMOD</code>.</p>
+  <h2 class="h4 mt-4">If it does not work</h2>
+  <ul>
+    <li><strong><code>SNUPRT</code> stays at VARY ON PENDING:</strong> <code>STRMOD</code> has not run, or ran without <code>RMTNETID(SNUSNU)</code>.</li>
+    <li><strong><em>Mode QRMTWSC already started</em>:</strong> vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
+    <li><strong>The writer waits with <em>Device SVCPRT01 not available</em>:</strong> it was started before the device was active. Reply <kbd>R</kbd> once <code>SVCPRT01</code> is active.</li>
+    <li><strong><code>QSYSOPR</code> keeps getting <code>CPF9357</code>, or varying <code>SNUPRT</code> off takes a minute or more:</strong> try these in order until the printer returns. End any <code>QND5MAIN</code> jobs, vary <code>SNUPRT</code> off and on, vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
+    <li><strong>Storage full:</strong> new prints are refused, and OS/400 keeps them on the output queue. Delete old prints, then restart the writer.</li>
+  </ul>
+</div>
+{{end}}

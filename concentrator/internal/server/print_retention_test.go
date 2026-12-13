@@ -452,7 +452,7 @@ func TestPrintJobDelete(t *testing.T) {
 		return w.Body
 	}
 
-	page := uiGet(t, a, "/prints/"+single.ID, cookie).Body.String()
+	page := joinTags(uiGet(t, a, "/prints/"+single.ID, cookie).Body.String())
 	if !strings.Contains(page, `<form method="post" action="/prints/delete"><input type="hidden" name="csrf" value="`+session.CSRF+`"><input type="hidden" name="id" value="`+single.ID+`">`) {
 		t.Fatalf("job page delete button: %s", page)
 	}

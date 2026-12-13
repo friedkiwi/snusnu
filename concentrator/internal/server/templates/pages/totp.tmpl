@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="col-md-7">
+  <h1>Set up authenticator app</h1>
+  <p>Add this secret to your authenticator app, then confirm with a current code. Keep the secret private.</p>
+  <p><code>{{.Secret}}</code></p>
+  <p class="small text-muted text-break">{{.URL}}</p>
+  <form method="post" action="/settings/totp/finish">
+    <input type="hidden" name="csrf" value="{{.CSRF}}"><label>Six-digit code<input class="form-control" name="code" inputmode="numeric" pattern="[0-9]{6}" required></label><button class="btn btn-primary mt-2">Enable TOTP</button>
+  </form>
+</div>
+{{end}}

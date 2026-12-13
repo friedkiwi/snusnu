@@ -1,0 +1,41 @@
+{{define "content"}}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <h1 class="mb-0">API keys</h1>
+  <a class="btn btn-outline-primary" href="/openapi.json">OpenAPI specification</a>
+</div>
+<p class="text-muted">Keys inherit your current permissions and can read the global directory, your planning connections, and your flows. An administrator's key can read all connections and flows.</p>
+<form method="post" action="/clients" class="row g-2 mb-4">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <div class="col-auto">
+    <input class="form-control" name="name" placeholder="Key name" maxlength="80" required>
+  </div>
+  <div class="col-auto"><button class="btn btn-primary">Create key</button></div>
+</form>
+<table class="table table-striped">
+  <thead>
+    <tr>
+      <th>Name</th>
+      <th>Created</th>
+      <th>Status</th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Items}}
+      <tr>
+        <td>{{.Name}}</td>
+        <td>{{.CreatedAt}}</td>
+        <td>{{if .RevokedAt}}Revoked{{else}}Active{{end}}</td>
+        <td>
+          {{if not .RevokedAt}}
+            <form method="post" action="/clients/revoke">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-outline-danger btn-sm">Revoke</button>
+            </form>
+          {{end}}
+        </td>
+      </tr>
+    {{end}}
+  </tbody>
+</table>
+</div>
+{{end}}

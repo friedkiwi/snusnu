@@ -1,0 +1,78 @@
+{{define "content"}}
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-3">
+  <h1 class="mb-0">Users</h1>
+  <form method="get" action="/admin/users" class="d-flex gap-2">
+    <input class="form-control" type="search" name="q" value="{{.Search}}" placeholder="Search email or username" aria-label="Search users">
+    <button class="btn btn-outline-primary">Search</button>
+  </form>
+</div>
+<div class="table-responsive">
+  <table class="table table-striped align-middle">
+    <thead>
+      <tr>
+        <th>Email</th>
+        <th>Username</th>
+        <th>Verified</th>
+        <th>Role</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Items}}
+        <tr>
+          <td>
+            <a href="/profiles/{{.ID}}" class="d-inline-flex align-items-center gap-2">{{avatar .ID .Email .HasPicture 24}}<span>{{.Email}}</span></a>
+          </td>
+          <td>{{.Username}}</td>
+          <td>
+            {{if .VerifiedAt}}
+              Yes
+            {{else}}
+              <form method="post" action="/admin/users/verify" class="d-flex align-items-center gap-2">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <span>No</span>
+                <button class="btn btn-outline-success btn-sm" type="submit" aria-label="Verify {{.Email}}">Verify</button>
+              </form>
+            {{end}}
+          </td>
+          <td>
+            <form method="post" action="/admin/users/role" class="d-flex gap-2">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="id" value="{{.ID}}">
+              <select class="form-select form-select-sm" name="role">
+                <option value="user" {{if eq .Role "user"}}selected{{end}}>User</option>
+                <option value="admin" {{if eq .Role "admin"}}selected{{end}}>Admin</option>
+              </select>
+              <button class="btn btn-outline-primary btn-sm">Save</button>
+            </form>
+          </td>
+          <td>
+            <div class="d-flex gap-2">
+              <form method="post" action="/admin/users/reset-password">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><button class="btn btn-outline-secondary btn-sm">Reset password</button>
+              </form>
+              <a class="btn btn-outline-danger btn-sm" href="/admin/users/{{.ID}}/delete">Delete</a>
+            </div>
+          </td>
+        </tr>
+      {{else}}
+        <tr>
+          <td colspan="5">No matching users.</td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+<nav aria-label="User pages">
+  <div class="d-flex align-items-center gap-3">
+    {{if .HasPrev}}
+      <a class="btn btn-outline-primary btn-sm" href="/admin/users?q={{urlquery .Search}}&page={{.PrevPage}}">Previous</a>
+    {{end}}
+    <span>Page {{.Page}}</span>
+    {{if .HasNext}}
+      <a class="btn btn-outline-primary btn-sm" href="/admin/users?q={{urlquery .Search}}&page={{.NextPage}}">Next</a>
+    {{end}}
+  </div>
+</nav>
+{{end}}

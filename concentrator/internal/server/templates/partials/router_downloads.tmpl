@@ -1,0 +1,10 @@
+{{define "router_downloads" -}}
+<p class="small text-muted">sna_router {{.Version}}, static Linux binaries. Verify a download with <code>sha256sum -c --ignore-missing SHA256SUMS</code>.</p>
+<div class="d-flex flex-wrap gap-2">
+  {{range .Downloads}}
+    <a class="btn btn-outline-primary btn-sm" href="{{.URL}}" title="{{.Asset}}">{{.Label}}</a>
+  {{end}}
+  <a class="btn btn-outline-secondary btn-sm" href="{{.Checksums}}">SHA256SUMS</a>
+  <a class="btn btn-link btn-sm" href="{{.Page}}">Release {{.Tag}}</a>
+</div>
+{{- end}}

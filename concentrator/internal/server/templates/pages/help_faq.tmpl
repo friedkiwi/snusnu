@@ -1,0 +1,32 @@
+{{define "content"}}
+<div class="col-lg-9">
+  <h1>FAQ</h1>
+  <h2 class="h5 mt-4">Nobody can start a session with my system</h2>
+  <p>Look at the gateway log on your gateway's page. If it says <em>XID3 dial: no answer in NullXid</em>, your system ignored the call. Each partner calls from its own LLC address, and OS/400 only answers addresses it has a controller for. Set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> so OS/400 creates controllers for new callers. See <a href="/help/setup">setup step 4</a>.</p>
+  <h2 class="h5 mt-4">My system is not in the global directory</h2>
+  <ul>
+    <li>The gateway must show <strong>Connected</strong> on <a href="/dashboard">My gateways</a>.</li>
+    <li>Your system must have connected at least once. Vary on the <code>SNUSVC</code> controller from setup step 4.</li>
+    <li>The OS/400 system's local network ID must be your account's NETID. Systems with any other NETID are not published.</li>
+    <li><code>guest_mac</code> in the router configuration must be the OS/400 system's adapter address, not the Linux machine's.</li>
+  </ul>
+  <h2 class="h5 mt-4">The link drops when idle</h2>
+  <p>This is normal. OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session. That only works with <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
+  <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
+  <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
+  <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
+  <p>If you use <code>SNUSNU.SVC</code> as network node server (<a href="/help/setup">setup step 6</a>):</p>
+  <ol>
+    <li>Run <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. It must show the mode as <em>Started</em>.</li>
+    <li>If the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server, and it says nothing about it. Check that <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code> and <code>SNUSNU SVC</code> under the server list. Then vary <code>SNUSVC</code> off and on.</li>
+    <li>Check that <code>RMTNETID</code> is the partner's full NETID and that the partner's gateway is connected.</li>
+  </ol>
+  <p>Otherwise, open the partner's page in the <a href="/directory">global directory</a> and compare its commands with your controller and remote location entry. <code>RMTNETID</code> must be the partner's full NETID, and the controller must be varied on. The partner's gateway must also be connected.</p>
+  <h2 class="h5 mt-4">Do I need to list my LUs in the router configuration?</h2>
+  <p>No. Your system is reachable under its control point name (<code>LCLCPNAME</code>) as soon as its link is up. The router learns other LUs from the sessions that use them.</p>
+  <h2 class="h5 mt-4">Prints are called <em>Untitled print</em></h2>
+  <p>The writer was started without separator pages. Start it with <code>FILESEP(1)</code> and reply <kbd>G</kbd> to the separator message. See <a href="/help/printing">Printing</a>.</p>
+  <h2 class="h5 mt-4">Where can I see what is happening?</h2>
+  <p>Your gateway's page shows its log. <a href="/flows">Flows</a> lists traffic between you and other users, and <a href="/circuits">SNA circuits</a> lists open and recent sessions.</p>
+</div>
+{{end}}

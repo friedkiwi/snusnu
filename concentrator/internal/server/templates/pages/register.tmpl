@@ -1,0 +1,17 @@
+{{define "content"}}
+<div class="col-md-6 mx-auto">
+  <h1>Create account</h1>
+  <form method="post" action="/register">
+    <label class="form-label w-100">Email<input class="form-control" type="email" name="email" required maxlength="254"></label><label class="form-label w-100">SNA NETID (1–8 characters)<input class="form-control text-uppercase" name="netid" minlength="1" maxlength="8" pattern="[A-Za-z@#$][A-Za-z0-9@#$]{0,7}" required></label>
+    <div class="form-text mb-3">
+      This globally unique NETID belongs to your user account and applies to all of your routers.
+    </div>
+    <label class="form-label w-100">Password (12–72 characters)<input class="form-control" type="password" name="password" autocomplete="new-password" required minlength="12" maxlength="72"></label><label class="form-label w-100">Confirm password<input class="form-control" type="password" name="password_confirm" autocomplete="new-password" required minlength="12" maxlength="72"></label>
+    {{- if .CaptchaKey}}
+      <div class="g-recaptcha my-3" data-sitekey="{{.CaptchaKey}}" data-action="REGISTER"></div>
+      <script src="{{captchaScript}}" async defer></script>
+    {{- end}}
+    <div><button class="btn btn-primary mt-3">Register</button></div>
+  </form>
+</div>
+{{end}}

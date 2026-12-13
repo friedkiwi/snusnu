@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"log"
 	"math/big"
 	"mime"
@@ -67,6 +66,10 @@ type Config struct {
 	// RouterLimits bounds router circuits and managed CP allocation (see
 	// RouterLimitsFromEnv). Zero fields select their defaults.
 	RouterLimits RouterLimits
+	// TemplateDir, when set, serves the web UI templates from this
+	// directory instead of the embedded copy and parses them on every
+	// request, so template edits show on reload.
+	TemplateDir string
 }
 type App struct {
 	captchaAPIOrigin  string // tests override the reCAPTCHA Cloud API origin
@@ -106,6 +109,8 @@ type App struct {
 	printNoticeQueue  int // tests shrink the notice queue; 0 selects the default
 	// mailHook replaces SMTP delivery in tests.
 	mailHook func(email, subject, body string) error
+	// pages are the parsed web UI templates (see templates.go).
+	pages pageTemplates
 }
 
 func NewApp(db *store.Store, cfg Config) (*App, error) {
@@ -158,6 +163,9 @@ func NewApp(db *store.Store, cfg Config) (*App, error) {
 		return nil, err
 	}
 	a := &App{DB: db, Config: cfg, webauthn: w, client: &http.Client{Timeout: 5 * time.Second}, circuitHistory: newDynamicQueue[circuitHistoryRecord](4096, 0, nil), routerLogs: newDynamicQueue[store.LogEntry](65536, 64<<20, func(x store.LogEntry) int { return len(x.Summary) + len(x.DetailsJSON) + 256 }), fatal: make(chan error, 1), historyPending: make(map[string]pendingCircuitHistory), printDir: printDir}
+	if a.pages, err = a.parseTemplates(); err != nil {
+		return nil, fmt.Errorf("web templates: %w", err)
+	}
 	a.hub = newRouterHub(a)
 	if a.maintenance, err = newMaintenanceManager(a, cfg.Tasks); err != nil {
 		return nil, err
@@ -895,18 +903,7 @@ func dbError(w http.ResponseWriter, err error) {
 	}
 }
 func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
-	pageLayout := strings.Replace(layout, `<a class="nav-link" href="/llc-macs">LLC MACs</a>`, "", 1)
-	pageLayout = strings.Replace(pageLayout, `<a class="nav-link" href="/clients">API clients</a>`, "", 1)
-	pageLayout = strings.Replace(pageLayout, `<a class="nav-link" href="/flows">Flows</a>`, `<a class="nav-link" href="/flows">Flows</a><a class="nav-link" href="/circuits">SNA circuits</a><a class="nav-link" href="/prints">Prints{{if .PrintUnread}} <span class="badge rounded-pill text-bg-light">{{.PrintUnread}}<span class="visually-hidden"> unread</span></span>{{end}}</a>`, 1)
-	pageLayout = strings.Replace(pageLayout, `>All MACs</a>`, `>LLC allocations</a>`, 1)
-	pageLayout = strings.Replace(pageLayout, `<a class="dropdown-item" href="/admin/routers">All routers</a>`, `<a class="dropdown-item" href="/admin/routers">All routers</a><a class="dropdown-item" href="/admin/router-sessions">Router sessions</a><a class="dropdown-item" href="/admin/circuits">All SNA circuits</a><a class="dropdown-item" href="/admin/operations">Operations</a>`, 1)
-	pageLayout = strings.Replace(pageLayout, `<a class="dropdown-item" href="/settings">Settings</a>`, `<a class="dropdown-item" href="/settings">Settings</a><a class="dropdown-item" href="/clients">API keys</a>`, 1)
-	t, err := template.New("page").Funcs(template.FuncMap{"date": func(unix int64) string {
-		if unix == 0 {
-			return "Never"
-		}
-		return time.Unix(unix, 0).UTC().Format(time.RFC3339)
-	}, "prettyJSON": prettyJSON, "add": func(a, b int) int { return a + b }, "avatar": avatarImg, "captchaScript": a.captchaScript, "buildVersion": BuildVersion}).Parse(pageLayout + nodeAddressTemplate + printRetentionTemplate + printUsageTemplate + printMetadataTemplate + pages[name])
+	t, err := a.page(name)
 	if err != nil {
 		log.Print(err)
 		http.Error(w, "template error", 500)
@@ -930,7 +927,7 @@ func (a *App) render(w http.ResponseWriter, name string, data map[string]any) {
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err = t.Execute(w, data); err != nil {
+	if err = t.ExecuteTemplate(w, "layout", data); err != nil {
 		log.Print(err)
 	}
 }

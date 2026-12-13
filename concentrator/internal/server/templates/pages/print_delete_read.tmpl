@@ -1,0 +1,17 @@
+{{define "content"}}
+<div class="col-lg-8">
+  <h1>Delete read prints</h1>
+  {{if .Count}}
+    <p>Permanently delete all {{.Count}} {{if eq .Count 1}}print job{{else}}print jobs{{end}} you have opened or downloaded? Unread prints are kept. This cannot be undone.</p>
+    <form method="post" action="/prints/delete-read" class="d-flex gap-2">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <input type="hidden" name="confirm" value="yes">
+      <button class="btn btn-danger">Delete {{.Count}} read {{if eq .Count 1}}print{{else}}prints{{end}}</button>
+      <a class="btn btn-outline-secondary" href="/prints">Cancel</a>
+    </form>
+  {{else}}
+    <p>You have no read prints.</p>
+    <a class="btn btn-outline-secondary" href="/prints">Back to Prints</a>
+  {{end}}
+</div>
+{{end}}

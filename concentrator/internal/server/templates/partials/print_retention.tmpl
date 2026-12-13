@@ -1,0 +1,7 @@
+{{define "print_retention" -}}
+{{if lt .Effective 0 -}}
+  Prints are kept until you delete them.
+{{- else -}}
+  Prints are deleted after {{.Effective}} {{if eq .Effective 1}}day{{else}}days{{end}}.
+{{- end}}
+{{- end}}

@@ -133,7 +133,7 @@ func TestSeparatorPageMetadataIsAttachedToNextFile(t *testing.T) {
 	}
 
 	// The job page and the list show the metadata, without the notice.
-	page := uiGet(t, s.a, "/prints/"+job.ID, s.cookie).Body.String()
+	page := joinTags(uiGet(t, s.a, "/prints/"+job.ID, s.cookie).Body.String())
 	for _, want := range []string{
 		"<h1>QPRTLIBL (job 003207/QSECOFR/DSP04, file 6)</h1>",
 		`<dt class="col-sm-2">Spool file</dt><dd class="col-sm-10"><code>QPRTLIBL</code>, file number 6</dd>`,

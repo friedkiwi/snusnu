@@ -1,0 +1,14 @@
+{{define "node_address" -}}
+{{if .ManagedMAC -}}
+  <code>{{.ManagedMAC}}</code> / SAP <code>04</code><br>
+{{- end -}}
+{{if eq .Kind "CP" -}}
+  {{if .ManagedMAC}}<small>ADPTADR <code>{{.ADPTADR}}</code></small>{{else}}Address pending{{end}}
+{{- else -}}
+  {{if .HostingCPName -}}
+    <small>Hosted by <code>{{.HostingCPNetID}}.{{.HostingCPName}}</code></small>
+  {{- else -}}
+    Hosting CP unknown
+  {{- end}}
+{{- end}}
+{{- end}}

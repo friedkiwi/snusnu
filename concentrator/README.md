@@ -2,7 +2,7 @@
 
 This page is the concentrator's build and configuration reference. For an isolated database with test accounts and router clients, use the [QA binary](QA.md).
 
-The Go binary contains the HTML templates, passkey browser code, and Bootstrap 5.3.8 CSS/JS, and serves them from `/assets/`; no CDN is needed. If reCAPTCHA is enabled, its widget still loads Google's live script, as the [reCAPTCHA v2 integration](https://developers.google.com/recaptcha/docs/display) requires.
+The Go binary contains the HTML templates (`internal/server/templates/`), passkey browser code, and Bootstrap 5.3.8 CSS/JS, and serves them from `/assets/`; no CDN is needed. If reCAPTCHA is enabled, its widget still loads Google's live script, as the [reCAPTCHA v2 integration](https://developers.google.com/recaptcha/docs/display) requires.
 
 ## Local development
 
@@ -42,6 +42,28 @@ If a user loses every MFA factor, an operator with database access can clear the
 go run ./cmd/snusnu-concentrator -reset-mfa-email user@example.com
 ```
 
+### Edit the web pages
+
+The pages are Go [`html/template`](https://pkg.go.dev/html/template) files under `internal/server/templates/`, embedded in the binary at build time:
+
+| Path | Holds |
+|---|---|
+| `layout.tmpl` | Page shell and navigation; defines `layout` |
+| `partials/*.tmpl` | Shared fragments, one `{{define}}` each |
+| `pages/<name>.tmpl` | One page; defines `content`. The code renders it as `<name>` |
+
+1. Serve the templates from the checkout instead of the binary:
+
+   ```sh
+   export SNUSNU_TEMPLATE_DIR=internal/server/templates
+   go run ./cmd/snusnu-concentrator
+   ```
+
+2. Edit a file and reload the page. No restart is needed.
+3. Run `go test ./internal/server -run TestTemplates`. A broken template stops the concentrator at startup.
+
+`{{-` and `-}}` trim the whitespace beside them. They keep line breaks out of the output where a space would show, such as between inline elements.
+
 ### Build version
 
 The page footer, the startup log and `-version` show the build version. Stamp it as the latest tag and the short commit, for example `v0.1.0-8048556`:
@@ -77,6 +99,7 @@ An unstamped build shows `dev`, or `dev-<commit>` when built in a git checkout.
 | `SNUSNU_PRINT_QUOTA_JOBS` | Print jobs each account may store, default `10000`; `-1` means no limit |
 | `SNUSNU_PRINT_MIN_FREE_BYTES` | Free space the data volume keeps: print data that would leave less is refused, default `1G`; same suffixes, `0` turns the check off |
 | `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` | Days a revoked or expired router credential is kept before the `revoked-router-credentials` task deletes it, default `7`; 1 to 36500 |
+| `SNUSNU_TEMPLATE_DIR` | Development only: serve web page templates from this directory and reread them on every request (see [Edit the web pages](#edit-the-web-pages)). Default empty: the templates built into the binary |
 | `SNUSNU_RELEASE_BASE_URL` | Repository base for router download links on the onboarding and router pages, default `https://github.com/friedkiwi/snusnu`; links are `<base>/releases/download/v<version>/<asset>`, so a fork or mirror must keep that layout (see [Releasing](../docs/releasing.md)) |
 | `SNUSNU_TRUSTED_PROXIES` | Comma-separated IP addresses and CIDR prefixes of reverse proxies whose `X-Forwarded-For` header gives the client IP, for example `127.0.0.1,10.0.0.0/8`; default empty (trust none, use the TCP peer address). See [Running behind a reverse proxy](#running-behind-a-reverse-proxy) |
 | `SNUSNU_TLS_CERT_FILE`, `SNUSNU_TLS_KEY_FILE` | PEM certificate chain and private key; setting both serves HTTPS with them. Default empty |

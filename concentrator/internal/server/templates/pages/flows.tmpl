@@ -1,0 +1,62 @@
+{{define "content"}}
+<h1>Flows</h1>
+<p class="text-muted">{{if .All}}Recent flow records across all users.{{else}}Recent flow records for your routers.{{end}}</p>
+<form method="get" class="mb-3">
+  <div class="input-group">
+    <input class="form-control" type="search" name="q" value="{{.Search}}" placeholder="Search event, node, summary or source IP">
+    <button class="btn btn-outline-primary">Search</button>
+  </div>
+</form>
+<div class="table-responsive">
+  <table class="table table-sm table-striped" style="table-layout:fixed;width:100%">
+    <thead>
+      <tr>
+        <th>Time (UTC)</th>
+        {{if .All}}
+          <th>Owner</th>
+        {{end}}
+        <th>Direction</th>
+        <th>Router</th>
+        <th>Peer</th>
+        <th>Event</th>
+        <th>Source IP</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Logs}}
+        <tr>
+          <td style="overflow-wrap:anywhere">{{date .OccurredAt}}</td>
+          {{if $.All}}
+            <td style="overflow-wrap:anywhere">
+              <a href="/profiles/{{.OwnerID}}">{{or .OwnerName "Unknown user"}}</a>
+            </td>
+          {{end}}
+          <td style="overflow-wrap:anywhere">{{.Direction}}</td>
+          <td style="overflow-wrap:anywhere">
+            <a href="/routers/{{.RouterID}}">{{or .RouterName "Unnamed router"}}</a>
+          </td>
+          <td style="overflow-wrap:anywhere">
+            {{if .PeerUserID}}
+              <a href="/profiles/{{.PeerUserID}}">{{or .PeerName "Unknown user"}}</a>
+            {{end}}
+          </td>
+          <td style="overflow-wrap:anywhere">
+            <strong>{{.EventType}}</strong>: {{.Summary}}
+            {{- if .DetailsJSON}}
+              <details style="max-width:100%">
+                <summary>Fields</summary>
+                <pre style="max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;overflow:auto;margin:.5rem 0 0">{{prettyJSON .DetailsJSON}}</pre>
+              </details>
+            {{end}}
+          </td>
+          <td style="overflow-wrap:anywhere"><code>{{.SourceIP}}</code></td>
+        </tr>
+      {{else}}
+        <tr>
+          <td colspan="{{if .All}}7{{else}}6{{end}}">No matching flows.</td>
+        </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}

@@ -1,0 +1,27 @@
+{{define "content"}}
+<h1>All routers</h1>
+<table class="table table-striped">
+  <thead>
+    <tr>
+      <th>Router</th>
+      <th>Owner</th>
+      <th>Status</th>
+      <th>Last seen</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Routers}}
+      <tr>
+        <td><a href="/routers/{{.ID}}">{{.DisplayName}}</a></td>
+        <td><a href="/profiles/{{.OwnerID}}">{{or (index $.OwnerNames .OwnerID) "Unknown user"}}</a></td>
+        <td>{{if .Paused}}Paused{{else if .Connected}}Connected{{else}}Offline{{end}}</td>
+        <td>{{date .LastSeenAt}}</td>
+      </tr>
+    {{else}}
+      <tr>
+        <td colspan="4">No routers.</td>
+      </tr>
+    {{end}}
+  </tbody>
+</table>
+{{end}}

@@ -1,0 +1,48 @@
+{{define "content"}}
+<h1>Global directory</h1>
+<p>Live CP and LU exports from all connected routers. LU types are publisher-declared capabilities; Unknown means the publisher did not declare one.</p>
+<table class="table table-striped">
+  <thead>
+    <tr>
+      <th>Kind</th>
+      <th>SNA name</th>
+      <th>LU type</th>
+      <th>LLC address / hosting CP</th>
+      <th>Router</th>
+      <th>Owner</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{range .Exports}}
+      <tr>
+        <td>{{.Kind}}</td>
+        <td><a href="/directory/{{.Kind}}/{{.NetID}}/{{.Name}}"><code>{{.NetID}}.{{.Name}}</code></a></td>
+        <td>
+          {{if eq .Kind "LU"}}
+            {{range $i, $type := .LUTypes}}
+              {{if $i}}, {{end}}{{$type}}
+            {{else}}
+              Unknown
+            {{end}}
+          {{else}}
+            —
+          {{end}}
+        </td>
+        <td>{{template "node_address" .}}</td>
+        <td>{{.RouterName}}</td>
+        <td>
+          {{if eq .OwnerID $.ServiceOwnerID}}
+            <span class="text-muted">snusnu service</span>
+          {{else}}
+            <a href="/profiles/{{.OwnerID}}" class="d-inline-flex align-items-center gap-2">{{index $.Avatars .OwnerID}}<span>{{if .OwnerUsername}}{{.OwnerUsername}}{{else}}{{.NetID}}{{end}}</span></a>
+          {{end}}
+        </td>
+      </tr>
+    {{else}}
+      <tr>
+        <td colspan="6">No live advertised nodes yet.</td>
+      </tr>
+    {{end}}
+  </tbody>
+</table>
+{{end}}
