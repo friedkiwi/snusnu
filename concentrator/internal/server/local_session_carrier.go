@@ -54,6 +54,10 @@ type carrierCircuit struct {
 	held             []lu62.Output // units before the open result
 	closeAfterFlush  bool
 	unbindSent       time.Time
+	// link, when set, carries the session on a native link to SVC at the
+	// FID2 addresses key instead of on a circuit of its own.
+	link *nativeLink
+	key  linkKey
 }
 
 // circuitCarrier runs one sessionMachine's sessions over SESSION_V1
@@ -86,6 +90,11 @@ type circuitCarrier struct {
 	// relay lets the machine answer a partner's BIND or UNBIND later,
 	// from another session: a splice forwards it and relays the answer.
 	relay bool
+	// linkOpen, when set, may place a session the machine opens on a
+	// native link (see nativeLink) instead of a circuit of its own.
+	linkOpen func(o lu62.Output) *nativeLink
+	// owner receives the units of the carrier's sessions on native links.
+	owner linkOwner
 }
 
 func newCircuitCarrier(h *routerHub, m sessionMachine, label string) *circuitCarrier {
@@ -267,6 +276,12 @@ func (k *circuitCarrier) sessionEvent(c *carrierCircuit, event *wire.SessionEven
 	if err != nil {
 		return err
 	}
+	return k.deliverUnit(c, unit, rejected, unbindResponse)
+}
+
+// deliverUnit gives the machine one unit of session c: rejected marks a
+// negative BIND response, unbindResponse an UNBIND response.
+func (k *circuitCarrier) deliverUnit(c *carrierCircuit, unit lu62.Unit, rejected, unbindResponse bool) error {
 	if !c.bindSeen && !unit.IsBindRequest() && !unit.IsBindResponse() {
 		return fmt.Errorf("session %s unit before its BIND", c.session)
 	}
@@ -330,7 +345,7 @@ func (k *circuitCarrier) dispatch(outs []lu62.Output) {
 		switch {
 		case c == nil || c.ended:
 			k.debugf("dropped output for ended session: %s", o)
-		case c.id == "":
+		case c.id == "" && c.link == nil:
 			c.held = append(c.held, o)
 		default:
 			if err := k.sendUnit(c, o.Unit); err != nil {
@@ -352,6 +367,22 @@ func (k *circuitCarrier) open(o lu62.Output) error {
 	if o.Session.Initiator != lu62.LocalInitiated || k.sessions[o.Session] != nil {
 		return fmt.Errorf("open of session %s", o.Session)
 	}
+	if k.linkOpen != nil {
+		if link := k.linkOpen(o); link != nil {
+			c := &carrierCircuit{session: o.Session, link: link}
+			key, err := link.assign(k.owner, c)
+			if err != nil {
+				return err
+			}
+			c.key = key
+			k.sessions[o.Session] = c
+			k.debugf("open %s on native link %s at %s", c.session, link.id, key)
+			if err := k.sendUnit(c, o.Unit); err != nil {
+				k.reset(c, err)
+			}
+			return nil
+		}
+	}
 	c := &carrierCircuit{session: o.Session, inboundAllowance: k.allowance, held: []lu62.Output{o}}
 	k.sessions[o.Session] = c
 	requestID, err := k.openCircuit(o)
@@ -367,6 +398,9 @@ func (k *circuitCarrier) open(o lu62.Output) error {
 
 // sendUnit queues one unit as its session event.
 func (k *circuitCarrier) sendUnit(c *carrierCircuit, u lu62.Unit) error {
+	if c.link != nil {
+		return k.sendLinkUnit(c, u)
+	}
 	reduced := u.Reduced()
 	var event *wire.SessionEvent
 	switch {
@@ -444,6 +478,67 @@ func (k *circuitCarrier) tick() {
 	}
 }
 
+// sendLinkUnit sends one unit of a session on a native link. A session
+// whose negative BIND response or UNBIND response goes out is over.
+func (k *circuitCarrier) sendLinkUnit(c *carrierCircuit, u lu62.Unit) error {
+	if err := c.link.send(c.key, u); err != nil {
+		return err
+	}
+	switch {
+	case u.IsBindResponse() && u.Negative(), isUnbindResponse(u):
+		c.done = true
+		k.close(c)
+	case u.IsUnbindRequest():
+		c.unbindSent = k.now()
+	}
+	return nil
+}
+
+// adoptLink takes a session the partner starts on a native link with the
+// BIND u at key.
+func (k *circuitCarrier) adoptLink(link *nativeLink, key linkKey, u lu62.Unit) {
+	k.nextPartner++
+	c := &carrierCircuit{session: lu62.Session{Initiator: lu62.PartnerInitiated, Number: k.nextPartner}, link: link, key: key}
+	if err := link.claim(k.owner, c, key); err != nil {
+		log.Printf("%s: %v", k.label, err)
+		return
+	}
+	k.sessions[c.session] = c
+	k.linkUnit(c, u)
+}
+
+// linkUnit handles one unit of session c on its native link.
+func (k *circuitCarrier) linkUnit(c *carrierCircuit, u lu62.Unit) {
+	if k.ended || c.ended {
+		return
+	}
+	partner := c.session.Initiator == lu62.PartnerInitiated
+	var err error
+	switch {
+	case u.IsBindRequest() && (!partner || c.bindSeen):
+		err = fmt.Errorf("BIND on session %s", c.session)
+	case u.IsBindResponse() && (partner || c.bindSeen):
+		err = fmt.Errorf("BIND response on session %s", c.session)
+	default:
+		err = k.deliverUnit(c, u, u.IsBindResponse() && u.Negative(), isUnbindResponse(u))
+	}
+	if err != nil && !k.ended {
+		k.reset(c, err)
+	}
+}
+
+// linkLost ends session c with its native link: the partner's node lost
+// it too, so nothing is sent.
+func (k *circuitCarrier) linkLost(c *carrierCircuit) {
+	if k.ended || c.ended {
+		return
+	}
+	k.drop(c)
+	if !c.done && k.deliver(k.machine.SessionEnded(c.session)) {
+		k.lost()
+	}
+}
+
 // close ends a circuit whose session is over.
 func (k *circuitCarrier) close(c *carrierCircuit) {
 	if c.ended {
@@ -464,6 +559,7 @@ func (k *circuitCarrier) reset(c *carrierCircuit, why error) {
 	}
 	log.Printf("%s: session %s circuit %s reset: %v", k.label, c.session, c.id, why)
 	id := c.id
+	k.abortLink(c)
 	k.drop(c)
 	if id != "" {
 		k.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
@@ -484,7 +580,18 @@ func isUnbindResponse(u lu62.Unit) bool {
 	return !u.IsRequest() && len(u.RU) != 0 && (u.RU[0] == 0x32 || u.Negative() && u.RU[len(u.RU)-1] == 0x32)
 }
 
+// abortLink ends a bound session on a native link toward the partner with
+// UNBIND type X'0F' (cleanup), as resetting its circuit would.
+func (k *circuitCarrier) abortLink(c *carrierCircuit) {
+	if c.link != nil && c.bindSeen && !c.done && !c.ended {
+		_ = c.link.send(c.key, lu62.Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: []byte{0x32, 0x0f, 0x08, 0x64, 0, 0}})
+	}
+}
+
 func (k *circuitCarrier) drop(c *carrierCircuit) {
+	if c.link != nil && !c.ended {
+		c.link.forget(c.key, c)
+	}
 	c.ended = true
 	c.backlog, c.held = nil, nil
 	if k.sessions[c.session] == c {
@@ -507,6 +614,7 @@ func (k *circuitCarrier) closeAll() {
 	k.ended = true
 	for _, c := range k.sessions {
 		id := c.id
+		k.abortLink(c)
 		k.drop(c)
 		if id != "" {
 			k.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)

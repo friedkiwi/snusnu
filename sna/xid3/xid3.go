@@ -135,6 +135,15 @@ func (x *XID) SetState(state State) error {
 	x.Fixed[9] = x.Fixed[9]&^byte(0x0c) | byte(state)
 	return nil
 }
+
+// NetworkNode reports a node that presents itself as an APPN network node
+// providing CP services with CP-CP session support (byte 9 bits X'70').
+func (x XID) NetworkNode() bool { return x.Fixed[9]&0x70 == 0x70 }
+
+// SetNetworkNode presents the node as such a network node, so that an end
+// node may take it as its network node server.
+func (x *XID) SetNetworkNode() { x.Fixed[9] |= 0x70 }
+
 func (x XID) NodeID() [4]byte { var out [4]byte; copy(out[:], x.Fixed[2:6]); return out }
 
 func NewLocal(cp, station string, nodeID [4]byte, tg byte, role Role) (XID, error) {

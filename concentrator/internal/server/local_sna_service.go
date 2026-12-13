@@ -67,6 +67,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	}
 	go printers.run(ctx)
 	appnServer := newAPPNService(a.hub)
+	appnServer.printers, printers.appn = printers, appnServer
 	go appnServer.run(ctx)
 	svc := newSVCDispatcher(a.hub, printers, appnServer)
 	a.gateway = newTN5250Gateway(a)

@@ -184,15 +184,33 @@ func appnPIU(u lu62.Unit) []byte {
 // service's mu may be taken while holding it, never the reverse.
 type appnOwner struct {
 	mu    sync.Mutex
+	svc   *appnService
 	k     *circuitCarrier
 	label string
 	// key is the CP server's key; empty for a splice.
 	key string
 }
 
+// linkReceive and linkEnded take the units and the loss of o's sessions on
+// a native link (nativeLink).
+func (o *appnOwner) linkReceive(c *carrierCircuit, u lu62.Unit) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.k.linkUnit(c, u)
+	o.svc.settle(o)
+}
+
+func (o *appnOwner) linkEnded(c *carrierCircuit) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.k.linkLost(c)
+	o.svc.settle(o)
+}
+
 // appnService runs the CP servers and splices.
 type appnService struct {
 	hub      *routerHub
+	printers *localPrinterService // native links to SVC; nil in some tests
 	mu       sync.Mutex
 	servers  map[string]*appnOwner // by owner and end node CP
 	owners   map[*appnOwner]struct{}
@@ -206,8 +224,9 @@ func newAPPNService(h *routerHub) *appnService {
 }
 
 func (s *appnService) newOwner(m sessionMachine, label, key string) (*appnOwner, error) {
-	o := &appnOwner{label: label, key: key}
+	o := &appnOwner{svc: s, label: label, key: key}
 	k := newCircuitCarrier(s.hub, m, label)
+	k.owner = o
 	k.track = func(c *carrierCircuit) {
 		s.mu.Lock()
 		if c.id != "" {
@@ -340,12 +359,22 @@ func (s *appnService) run(ctx context.Context) {
 
 // cpSession starts or refuses an end node's CPSVCMG session to SVC.
 func (s *appnService) cpSession(id string, p svcPending, envelope *wire.WsEnvelope, b *lu62.Bind) {
-	guest := p.source
+	o, reason := s.newCPServer(p.source, p.open.SourceRoute, b)
+	if o == nil {
+		s.hub.resetCircuit(id, reason)
+		return
+	}
+	s.adopt(o, id, p, envelope)
+}
+
+// newCPServer makes the CP server of the end node that sent the CPSVCMG
+// BIND b on guest's route, replacing an earlier one; on refusal it
+// returns the reason to reset the session's circuit with.
+func (s *appnService) newCPServer(guest LocalPeer, route *wire.RouteReference, b *lu62.Bind) (*appnOwner, wire.ResetReason) {
 	key := guest.OwnerID + "/" + b.PLU
 	if guest.NetID+"."+guest.CP != b.PLU && guest.NetID+"."+guest.LU != b.PLU {
 		log.Printf("APPN: CPSVCMG BIND from %s on the route of %s.%s refused", b.PLU, guest.NetID, guest.LU)
-		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
-		return
+		return nil, wire.ResetReason_RESET_REASON_PROTOCOL
 	}
 	s.mu.Lock()
 	old := s.servers[key]
@@ -358,34 +387,76 @@ func (s *appnService) cpSession(id string, p svcPending, envelope *wire.WsEnvelo
 		s.settle(old)
 		old.mu.Unlock()
 	}
-	cp := &cpServer{svc: s, guest: guest, guestCP: b.PLU, guestRoute: proto.Clone(p.open.SourceRoute).(*wire.RouteReference), registered: map[string]bool{}}
+	cp := &cpServer{svc: s, guest: guest, guestCP: b.PLU, registered: map[string]bool{}}
+	if route != nil {
+		cp.guestRoute = proto.Clone(route).(*wire.RouteReference)
+	}
 	label := fmt.Sprintf("APPN CP server owner=%s end node=%s", guest.OwnerID, b.PLU)
 	o, err := s.newOwner(cp, label, key)
 	if err != nil {
 		log.Printf("%s: %v", label, err)
-		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_QUEUE)
-		return
+		return nil, wire.ResetReason_RESET_REASON_QUEUE
 	}
 	cp.owner = o
 	o.k.openCircuit = cp.openCircuit
 	log.Printf("%s: CP-CP session from the end node", label)
-	s.adopt(o, id, p, envelope)
+	return o, 0
 }
 
 // splice starts relaying an LU-LU session through SVC.
 func (s *appnService) splice(id string, p svcPending, envelope *wire.WsEnvelope, b *lu62.Bind) {
-	sp := &appnSplice{svc: s, origin: p.source, plu: b.PLU, slu: b.SLU, mode: b.Mode}
-	label := fmt.Sprintf("APPN session owner=%s %s->%s mode %q", p.source.OwnerID, b.PLU, b.SLU, b.Mode)
+	o := s.newSplice(p.source, b)
+	if o == nil {
+		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_QUEUE)
+		return
+	}
+	s.adopt(o, id, p, envelope)
+}
+
+// newSplice makes the splice of the LU-LU session origin binds with b. Its
+// session toward the destination goes on the destination end node's
+// native link to SVC when it has one, otherwise on a circuit.
+func (s *appnService) newSplice(origin LocalPeer, b *lu62.Bind) *appnOwner {
+	sp := &appnSplice{svc: s, origin: origin, plu: b.PLU, slu: b.SLU, mode: b.Mode}
+	label := fmt.Sprintf("APPN session owner=%s %s->%s mode %q", origin.OwnerID, b.PLU, b.SLU, b.Mode)
 	o, err := s.newOwner(sp, label, "")
 	if err != nil {
 		log.Printf("%s: %v", label, err)
-		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_QUEUE)
-		return
+		return nil
 	}
 	sp.label, sp.owner = label, o
 	o.k.relay = true
 	o.k.openCircuit = sp.openCircuit
-	s.adopt(o, id, p, envelope)
+	o.k.linkOpen = func(lu62.Output) *nativeLink {
+		if s.printers == nil {
+			return nil
+		}
+		return s.printers.linkFor(sp.dest.peer)
+	}
+	return o
+}
+
+// linkBind starts the APPN session an end node binds on its native link
+// to SVC (see linkAPPNBind): the CP server of its CPSVCMG session, whose
+// own CPSVCMG session goes on the same link, or a splice.
+func (s *appnService) linkBind(link *nativeLink, key linkKey, u lu62.Unit, b *lu62.Bind) {
+	guest := link.pc.source
+	var o *appnOwner
+	if b.Mode == "CPSVCMG" {
+		o, _ = s.newCPServer(guest, link.pc.route, b)
+		if o == nil {
+			link.refuse(key, u, senseRouteSelection)
+			return
+		}
+		o.k.linkOpen = func(lu62.Output) *nativeLink { return link }
+	} else if o = s.newSplice(guest, b); o == nil {
+		link.refuse(key, u, senseResourceUnavailable)
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.k.adoptLink(link, key, u)
+	s.settle(o)
 }
 
 // appnDestination is where an LU is in the directory a user sees.

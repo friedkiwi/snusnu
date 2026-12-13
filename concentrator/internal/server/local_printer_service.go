@@ -14,6 +14,7 @@ import (
 	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/services/printer/rws"
 	"github.com/friedkiwi/snusnu/sna/xid3"
+	"google.golang.org/protobuf/proto"
 )
 
 // The printer service emulates an IBM 5494 remote workstation controller
@@ -51,10 +52,17 @@ type printerCircuit struct {
 	segments         *piu.Reassembler
 	spool            *printerCircuitSpool
 	inboundAllowance uint64
-	outboundLimit    uint64 // cumulative bytes the router allows us to send
-	outboundSent     uint64
-	backlog          [][]byte
-	backlogBytes     int
+	// link carries the APPN sessions of the circuit (local_native_link.go).
+	link *nativeLink
+	// route is the source LU route the circuit was opened with.
+	route *wire.RouteReference
+	// tx guards the outbound state below: the circuit's APPN sessions send
+	// from their owners' contexts, without mu.
+	tx            sync.Mutex
+	outboundLimit uint64 // cumulative bytes the router allows us to send
+	outboundSent  uint64
+	backlog       [][]byte
+	backlogBytes  int
 }
 
 // localPrinterService is invoked by the hub's per-circuit delivery workers
@@ -64,6 +72,7 @@ type printerCircuit struct {
 type localPrinterService struct {
 	mu       sync.Mutex
 	hub      *routerHub
+	appn     *appnService               // set once, before circuits arrive
 	circuits map[string]*printerCircuit // native DLC circuits
 	// Session (SESSION_V1) controllers, their circuits by ID and their
 	// pending opens by request ID; see local_printer_session.go.
@@ -175,10 +184,12 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	}
 	var err error
 	if credit := envelope.GetCircuitCredit(); credit != nil {
+		c.tx.Lock()
 		if credit.AllowanceBytes > c.outboundLimit {
 			c.outboundLimit = credit.AllowanceBytes
 		}
 		err = s.flush(c)
+		c.tx.Unlock()
 	}
 	if event := envelope.GetCircuitEvent(); event != nil {
 		switch value := event.Event.(type) {
@@ -190,6 +201,8 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 				err = fmt.Errorf("link ready before XID3 activation with %s", want)
 			case c.xid.PeerName() != want:
 				err = fmt.Errorf("XID3 named CP %s, but the printer is configured for %s: check the system's network attributes (DSPNETA LCLNETID, LCLCPNAME)", c.xid.PeerName(), want)
+			default:
+				c.link.up.Store(true)
 			}
 		case *wire.CircuitEvent_SnaInformation:
 			err = s.information(c, value.SnaInformation)
@@ -204,6 +217,19 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 	}
 }
 
+// linkFor returns the live native link of the end node peer, or nil.
+func (s *localPrinterService) linkFor(peer LocalPeer) *nativeLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.circuits {
+		if c.source.RouterID == peer.RouterID && c.source.OwnerID == peer.OwnerID &&
+			c.source.NetID == peer.NetID && c.source.CP == peer.CP && c.link.up.Load() {
+			return c.link
+		}
+	}
+	return nil
+}
+
 // end requires c.mu.
 func (s *localPrinterService) end(c *printerCircuit, why string) {
 	if c.ended {
@@ -211,6 +237,7 @@ func (s *localPrinterService) end(c *printerCircuit, why string) {
 	}
 	c.ended = true
 	c.controller.Close()
+	c.link.end()
 	s.mu.Lock()
 	if s.circuits[c.id] == c {
 		delete(s.circuits, c.id)
@@ -244,6 +271,9 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
 		return
 	}
+	// SVC is the network node server of the end nodes behind native
+	// circuits too, as on the routers' links (set_network_node).
+	local.SetNetworkNode()
 	activation, err := xid3.NewActivation(local)
 	if err != nil {
 		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
@@ -267,6 +297,10 @@ func (s *localPrinterService) open(open *wire.IncomingOpen, source LocalPeer) {
 	spool.device = controller.DeviceName()
 	c := &printerCircuit{id: id, source: source, xid: activation, controller: controller, spool: spool, segments: piu.NewReassembler(printerMaxPIU),
 		inboundAllowance: printerReceiveAllowance, outboundLimit: open.SourceReceiveAllowanceBytes}
+	if open.SourceRoute != nil {
+		c.route = proto.Clone(open.SourceRoute).(*wire.RouteReference)
+	}
+	c.link = newNativeLink(s, c)
 	s.mu.Lock()
 	s.circuits[id] = c
 	s.mu.Unlock()
@@ -332,7 +366,7 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 		return err
 	}
 	var out [][]byte
-	if whole != nil {
+	if whole != nil && !c.link.receive(whole) {
 		if out, err = c.controller.Receive(whole); err != nil {
 			return err
 		}
@@ -348,6 +382,8 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 // send queues controller output, segmented to the circuit BTU, and sends
 // what the router's credit allows.
 func (s *localPrinterService) send(c *printerCircuit, out [][]byte) error {
+	c.tx.Lock()
+	defer c.tx.Unlock()
 	for _, reply := range out {
 		segments, err := piu.Segment(reply, printerMaxBTU)
 		if err != nil {
@@ -410,7 +446,8 @@ func (s *localPrinterService) tick() {
 	}
 }
 
-// flush sends queued PIUs, in order, within the router's credit.
+// flush sends queued PIUs, in order, within the router's credit. It
+// requires c.tx.
 func (s *localPrinterService) flush(c *printerCircuit) error {
 	for len(c.backlog) != 0 {
 		next := c.backlog[0]
