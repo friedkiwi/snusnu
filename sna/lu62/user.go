@@ -8,6 +8,51 @@ import (
 
 var ErrUserBind = errors.New("unsupported user LU 6.2 BIND")
 
+// blankMode is the user data's mode name of a default-mode session.
+var blankMode = []byte{0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40}
+
+// bindUserData checks the structured user data of an LU 6.2 BIND (SNA
+// Formats, BIND user data): a leading X'00', then subfields led by their
+// length. The mode name (X'02') must be mode; the network-qualified PLU
+// name (X'04'), when present, must be plu, and needIdentity requires it
+// and the session instance identifier (X'03'). The random data (X'13'), which V3R2
+// omits, and subfields this end does not use are skipped.
+func bindUserData(user, mode, plu []byte, needIdentity bool) error {
+	if len(user) < 1 || user[0] != 0 {
+		return ErrUserBind
+	}
+	var hasMode, instance, identity bool
+	for cursor := 1; cursor < len(user); {
+		n := int(user[cursor])
+		if n < 1 || cursor+1+n > len(user) {
+			return ErrUserBind
+		}
+		field := user[cursor+1 : cursor+1+n]
+		switch field[0] {
+		case 2:
+			if !bytes.Equal(bytes.TrimRight(field[1:], "\x40"), bytes.TrimRight(mode, "\x40")) || hasMode {
+				return ErrUserBind
+			}
+			hasMode = true
+		case 3:
+			if n < 2 || field[1] != 1 || instance {
+				return ErrUserBind
+			}
+			instance = true
+		case 4:
+			if !bytes.Equal(field[1:], plu) || identity {
+				return ErrUserBind
+			}
+			identity = true
+		}
+		cursor += 1 + n
+	}
+	if !hasMode || needIdentity && (!instance || !identity) {
+		return ErrUserBind
+	}
+	return nil
+}
+
 var v4UserFixed = []byte{
 	0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 3, 0x83, 0xc7, 0xc7, 0x83, 3, 6, 2,
 	0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0x40, 0,
@@ -77,22 +122,16 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 		return nil, ErrUserBind
 	}
 	ru := request[9:]
-	// V5R4 EE uses the same LU 6.2 default-mode BIND with a larger normal
-	// flow RU encoding (X'8C') and no compression in byte 25. IBM SNA Formats
-	// permits the SLU to negotiate the pacing and supported synchronization
-	// fields in RSP(BIND). Keep the older V4R4 profile strict and distinct.
-	v5UserFixed := append([]byte(nil), v4UserFixed...)
-	v5UserFixed[10], v5UserFixed[11], v5UserFixed[25] = 0x8c, 0x8c, 0
-	// Live V5R4 EE APING also offers X'40' at byte 25. Keep this
-	// additional profile on the standalone V5 path only.
-	v5UserFixed40 := append([]byte(nil), v5UserFixed...)
-	v5UserFixed40[25] = 0x40
-	// An IBM i over LLC sends the V4R4 RU sizes without adaptive pacing
-	// (X'00' at byte 25). The response below offers fixed pacing anyway.
-	v4UserFixed00 := append([]byte(nil), v4UserFixed...)
-	v4UserFixed00[25] = 0
-	if !sameFixedBind(ru[:27], v4UserFixed) && !(allowV5 && (sameFixedBind(ru[:27], v5UserFixed) || sameFixedBind(ru[:27], v5UserFixed40) || sameFixedBind(ru[:27], v4UserFixed00))) {
+	// V4R4 offers 1536-byte RUs (X'C7'), V5R4 EE 32768 (X'8C'), both with
+	// or without adaptive pacing; see fixedBindMatches. The native FID2
+	// service takes RUs up to 1536 bytes, a carrier's standalone service up
+	// to 32768.
+	if !fixedBindMatches(ru, v4UserFixed) {
 		return nil, ErrUserBind
+	}
+	maxRU := byte(0xc7)
+	if allowV5 {
+		maxRU = 0x8c
 	}
 	plu, err := encodeLUName(expectedPLU)
 	if err != nil || len(ru) < 28+len(plu) || int(ru[27]) != len(plu) || !bytes.Equal(ru[28:28+len(plu)], plu) {
@@ -104,13 +143,7 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	}
 	n := int(ru[o])
 	o++
-	if o+n >= len(ru) || n != 34+len(plu) {
-		return nil, ErrUserBind
-	}
-	user := ru[o : o+n]
-	if !bytes.Equal(user[:11], []byte{0, 9, 2, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40}) ||
-		!bytes.Equal(user[11:14], []byte{9, 3, 1}) || user[21] != byte(1+len(plu)) || user[22] != 4 ||
-		!bytes.Equal(user[23:23+len(plu)], plu) || !bytes.Equal(user[23+len(plu):25+len(plu)], []byte{10, 0x13}) {
+	if o+n >= len(ru) || bindUserData(ru[o:o+n], blankMode, plu, false) != nil {
 		return nil, ErrUserBind
 	}
 	o += n
@@ -130,6 +163,7 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	responseUser = append(responseUser, slu...)
 	fixed := append([]byte(nil), ru[:27]...)
 	fixed[8], fixed[9], fixed[12], fixed[13] = 3, receiveWindow, 0x80|receiveWindow, 3
+	negotiateRUSizes(fixed, ru, maxRU)
 	fixed[23], fixed[24] = 0, 0x23
 	response := []byte{request[0], 0, b.OAF, b.DAF, 0, 0, 0xeb, 0x80, 0}
 	response = append(response, fixed...)

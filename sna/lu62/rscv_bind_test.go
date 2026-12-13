@@ -62,7 +62,8 @@ func TestBindTrailingVectors(t *testing.T) {
 		{"short cos", "2c0904087bc3d6d5d5c5c3", false, false},
 		{"route overruns", cos + "2b1301", false, false},
 		{"hop count above maximum", "2b020102", false, false},
-		{"unknown vector", cos + "0e0100", false, false},
+		{"unknown vector skipped", cos + "0e0100", true, true},
+		{"unknown vector overruns", cos + "0e0300", false, false},
 		{"truncated key", "2c", false, false},
 	} {
 		tail, err := hex.DecodeString(tc.tail)
@@ -88,9 +89,14 @@ func TestUserBindWithRouteSelectionVector(t *testing.T) {
 	if _, err := CandidateStandaloneUserResponse(withRoute, bind.PLU, bind.SLU, 1); err != nil {
 		t.Fatalf("user BIND with X'2B': %v", err)
 	}
+	// A vector this end does not use is skipped; one past the RU is not.
 	unknown := append(append([]byte(nil), request...), 0x0e, 1, 0)
-	if _, err := CandidateStandaloneUserResponse(unknown, bind.PLU, bind.SLU, 1); !errors.Is(err, ErrUserBind) {
-		t.Fatalf("unknown trailing vector admitted: %v", err)
+	if _, err := CandidateStandaloneUserResponse(unknown, bind.PLU, bind.SLU, 1); err != nil {
+		t.Fatalf("unknown trailing vector refused: %v", err)
+	}
+	overrun := append(append([]byte(nil), request...), 0x0e, 3, 0)
+	if _, err := CandidateStandaloneUserResponse(overrun, bind.PLU, bind.SLU, 1); !errors.Is(err, ErrUserBind) {
+		t.Fatalf("overrunning trailing vector admitted: %v", err)
 	}
 }
 
@@ -103,8 +109,8 @@ func TestLLCIBMiBlankModePingBindWithoutAdaptivePacing(t *testing.T) {
 	if err != nil || bind == nil || bind.PLU != "NETAAA.LUAAA" || bind.SLU != "SNUSNU.PING" || bind.Mode != "" {
 		t.Fatalf("BIND identity: %+v, %v", bind, err)
 	}
-	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); !errors.Is(err, ErrUserBind) {
-		t.Fatalf("strict native profile admitted byte 25 X'00': %v", err)
+	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); err != nil {
+		t.Fatalf("native profile refused byte 25 X'00': %v", err)
 	}
 	response, err := CandidateStandaloneUserResponse(request, bind.PLU, bind.SLU, 1)
 	if err != nil {

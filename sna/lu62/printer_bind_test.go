@@ -27,3 +27,39 @@ func TestCandidate5494DeviceResponseV5R4(t *testing.T) {
 		t.Fatalf("response lost FQPCID: %x %v", response, err)
 	}
 }
+
+// Issue #9: OS/400 V3R2's device BIND, after its 5494 bring-up, as its line
+// trace shows it with the node renamed. It differs from V5R4's in the
+// maximum RU sizes (X'86', 512 bytes, against X'C7'), byte 23 (X'80') and
+// byte 25 (no adaptive pacing). The response keeps the host's RU sizes.
+func TestCandidate5494DeviceResponseV3R2(t *testing.T) {
+	request, err := hex.DecodeString("2d00010200006b800031001307b0b051330787868687070602000000000000008043000" +
+		"00fe2d6d3d5c5e34be2f1f0f5f4f5f0f4" + "25000802d8d9d4e3e6e2c3" + "09030156edd96db9aab8" +
+		"1004e2d6d3d5c5e34be2f1f0f5f4f5f0f4" + "000ae2d5e4e2d5e44be2e5c3" +
+		"6018f8436900" + "1a3495610fe2d6d3d5c5e34be2f1f0f5f4f5f0f4" + "2c0a01087bc3d6d5d5c5c3e3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := Candidate5494DeviceResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 1)
+	if err != nil {
+		t.Fatalf("V3R2 device BIND rejected: %v", err)
+	}
+	if response[9+10] != 0x86 || response[9+11] != 0x86 || response[9+23] != 0x90 || response[9+25] != 0 {
+		t.Fatalf("unexpected V3R2 device response: %x", response)
+	}
+	fq, err := RequestFQPCID(request)
+	if err != nil || !bytes.Equal(response[len(response)-len(fq):], fq) {
+		t.Fatalf("response lost FQPCID: %x %v", response, err)
+	}
+	// An RU size above what the controller receives is lowered to 1536
+	// bytes; an invalid one is refused.
+	request[9+10] = 0xc8
+	response, err = Candidate5494DeviceResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 1)
+	if err != nil || response[9+10] != 0xc7 || response[9+11] != 0x86 {
+		t.Fatalf("3072-byte RU size: %x %v", response, err)
+	}
+	request[9+10] = 0x08
+	if _, err := Candidate5494DeviceResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 1); err == nil {
+		t.Fatal("invalid RU size accepted")
+	}
+}

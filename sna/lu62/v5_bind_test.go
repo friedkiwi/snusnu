@@ -25,8 +25,11 @@ func TestSanitizedV5R4EEBindNegotiatesFixedPacing(t *testing.T) {
 	if err != nil || bind == nil || bind.PLU != "NETAAA.LUAA" || bind.SLU != "SNUSNU.PING" || bind.Mode != "" {
 		t.Fatalf("sanitized V5 BIND classification: %+v, %v", bind, err)
 	}
-	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); err != ErrUserBind {
-		t.Fatalf("native V4 profile accepted V5 EE BIND: %v", err)
+	// The native FID2 service takes it too, lowering the RU sizes to the
+	// 1536 bytes it receives.
+	native, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1)
+	if err != nil || native[9+10] != 0xc7 || native[9+11] != 0xc7 {
+		t.Fatalf("native V5 EE BIND response: %x %v", native, err)
 	}
 	response, err := CandidateStandaloneUserResponse(request, bind.PLU, bind.SLU, 1)
 	if err != nil {
