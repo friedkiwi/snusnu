@@ -170,7 +170,9 @@ func (t *TargetCNOS) Receive(u Unit) error {
 	for _, e := range events {
 		switch e.Kind {
 		case EventAttach:
-			if t.phase != TargetAwaitCNOS || t.attached || !isCNOSAttach(e.Attach) {
+			// A further CNOS (changed limits, or a reset before the
+			// partner ends the session) may follow an answered one.
+			if (t.phase != TargetAwaitCNOS && t.phase != TargetAwaitBIS) || t.attached || !isCNOSAttach(e.Attach) {
 				return t.fail(fmt.Errorf("%w: Attach %x in %s", ErrTargetCNOS, e.Attach, t.phase))
 			}
 			t.attached = true

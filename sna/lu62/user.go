@@ -65,20 +65,11 @@ func RequestFQPCID(request []byte) ([]byte, error) {
 	if err != nil || b == nil {
 		return nil, ErrUserBind
 	}
+	// The X'60' vector is found among the control vectors by key: other
+	// vectors (X'2C', X'2B') may come before it.
 	ru := request[9:]
-	o := 27
-	for i := 0; i < 4; i++ {
-		if o >= len(ru) {
-			return nil, ErrUserBind
-		}
-		n := int(ru[o])
-		o++
-		if o+n > len(ru) {
-			return nil, ErrUserBind
-		}
-		o += n
-	}
-	if len(ru[o:]) < 14 || ru[o] != 0x60 || int(ru[o+1]) < 12 || int(ru[o+1]) > 26 || o+2+int(ru[o+1]) > len(ru) {
+	o, err := bindVector(ru, 0x60)
+	if err != nil || o < 0 || int(ru[o+1]) < 12 || int(ru[o+1]) > 26 {
 		return nil, ErrUserBind
 	}
 	v := ru[o : o+2+int(ru[o+1])]

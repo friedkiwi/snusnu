@@ -379,13 +379,22 @@ func (s *localPrinterService) information(c *printerCircuit, data []byte) error 
 	return s.hub.credit(s.hub.local, &wire.CircuitCredit{CircuitId: uuidBytes(c.id), AllowanceBytes: c.inboundAllowance})
 }
 
+// maxBTU is the largest BTU sent on the circuit: printerMaxBTU, or less
+// when the guest's XID3 asks for smaller ones.
+func (c *printerCircuit) maxBTU() int {
+	if n := c.xid.PeerMaxBTU(); n >= 16 && n < printerMaxBTU {
+		return n
+	}
+	return printerMaxBTU
+}
+
 // send queues controller output, segmented to the circuit BTU, and sends
 // what the router's credit allows.
 func (s *localPrinterService) send(c *printerCircuit, out [][]byte) error {
 	c.tx.Lock()
 	defer c.tx.Unlock()
 	for _, reply := range out {
-		segments, err := piu.Segment(reply, printerMaxBTU)
+		segments, err := piu.Segment(reply, c.maxBTU())
 		if err != nil {
 			return err
 		}

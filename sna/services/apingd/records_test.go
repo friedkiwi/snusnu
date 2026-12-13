@@ -62,3 +62,15 @@ func TestMappedRecordBoundaries(t *testing.T) {
 		}
 	}
 }
+
+// Another APING release's version numbers and system type, with more
+// bytes, are answered with this APINGD's version.
+func TestAPINGVersionRecordOfAnotherRelease(t *testing.T) {
+	request, _ := hex.DecodeString("001212ff02052c0ad7c3c1d7d7d3000000")
+	want, _ := hex.DecodeString("000e12ff01022b024f532f343030")
+	request[1] = byte(len(request))
+	got, err := VersionResponse(request, "OS/400")
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("other release: %x, %v", got, err)
+	}
+}

@@ -885,8 +885,11 @@ func (c *SessionController) controllerActive(s Session, u Unit) error {
 		return nil
 	}
 	isController := conv == c.controller
-	attachRH := !isController && !c.deviceAttached && u.RH == [3]byte{0x0b, 0x91, 0x20}
-	if attachRH && (len(u.RU) < 15 || !bytes.Equal(u.RU[10:14], []byte{0x30, 0xf0, 0xf6, 0xf3})) {
+	attachRH, device := false, false
+	if !isController && !c.deviceAttached {
+		attachRH, device = deviceAttachRU(u)
+	}
+	if attachRH && !device {
 		// Not an Attach to the 5494 device TP 30F0F6F3: paced, then ignored.
 		if _, err := conv.HalfSession().Receive(u); err != nil {
 			return fmt.Errorf("%w: %v", ErrProtocol, err)
@@ -1134,6 +1137,19 @@ func (c *SessionController) discardFile() {
 
 // deviceAttach accepts the host's Attach to the 5494 device TP 30F0F6F3.
 // Its PIP ends with the station address of the announced printer.
+// deviceAttachRU reports whether u begins with an FMH-5 Attach (format
+// indicator set, then an FMH of type 5) and whether it is the Attach to
+// the 5494 device TP X'30F0F6F3'. The pacing, response and bracket
+// indicators vary by release (V5R4 sends RH 0B 91 20) and are not
+// matched, and the Attach is read by its field lengths.
+func deviceAttachRU(u Unit) (attach, device bool) {
+	if u.RH[0]&0x08 == 0 || len(u.RU) < 4 || u.RU[1]&0x7f != 5 || int(u.RU[0]) > len(u.RU) {
+		return false, false
+	}
+	a, err := lu62.ParseAttach(u.RU[:u.RU[0]])
+	return true, err == nil && a.PIP && bytes.Equal(a.TPN, []byte{0x30, 0xf0, 0xf6, 0xf3})
+}
+
 func (c *SessionController) deviceAttach(u Unit) error {
 	if u.RU[len(u.RU)-1] != PrinterAddress {
 		return fmt.Errorf("%w: device Attach for station %d", ErrProtocol, u.RU[len(u.RU)-1])
@@ -1152,7 +1168,9 @@ func (c *SessionController) deviceAttach(u Unit) error {
 // printer record. Every record stays on an LU 6.2 session, so the exchange
 // needs no SSCP-PU (non-session) NMVT.
 func (c *SessionController) psidRecord(inner printer.LU4PIU) error {
-	ack := inner.Response && inner.RH == [3]byte{0x8b, 0x80, 0} && bytes.Equal(inner.RU, []byte{0x41, 3, 0x8d})
+	// A positive response (no sense data) to our NMVT, whatever its
+	// response-type and pacing bits.
+	ack := inner.Response && inner.RH[0]&0x10 == 0 && len(inner.RU) >= 3 && bytes.Equal(inner.RU[:3], []byte{0x41, 3, 0x8d})
 	switch {
 	case ack && c.psid == psidAwaitNodeAck:
 		c.psid = psidAwaitPrinterAck
@@ -1172,9 +1190,11 @@ func (c *SessionController) psidRecord(inner printer.LU4PIU) error {
 		c.ignoreBytes("SS-PU response", inner.RU)
 		return nil
 	}
-	if inner.Session != printer.LU4PhysicalSession || len(inner.RU) != 17 ||
-		!bytes.Equal(inner.RU[:5], []byte{0x41, 3, 0x8d, 0, 0}) ||
-		!bytes.Equal(inner.RU[7:], []byte{0, 0, 9, 0x80, 0x90, 2, 0x83, 3, 0x85, 1}) {
+	// An NMVT (41038D) whose procedure-related ID follows the two flag
+	// bytes; the request's major vector, which says which data it wants
+	// (X'0090' Request PSID in every release seen), is not matched.
+	if inner.Session != printer.LU4PhysicalSession || len(inner.RU) < 7 ||
+		!bytes.Equal(inner.RU[:3], []byte{0x41, 3, 0x8d}) {
 		c.ignoreBytes("SS-PU request", inner.RU)
 		return nil
 	}
@@ -1260,9 +1280,7 @@ func (c *SessionController) nodePSIDRU(procedure uint16) []byte {
 
 // LU 7 station 56 setup replies, copied from the 5494 VG03 templates.
 var (
-	displayQuery       = []byte{4, 0xf3, 0, 5, 0xd8, 0x20, 2}
 	displayQueryReply  = []byte{0, 0, 0x88, 0, 0x17, 0xd8, 0x21, 2, 0, 0x12, 1, 1, 0, 0x0e, 2, 1, 0, 0x0a, 3, 3, 3, 0x10, 0, 4, 0x40, 0xff}
-	displayState       = []byte{4, 0xf3, 0, 0x17, 0xd8, 0x21, 0x10, 0, 0x12, 1, 1, 0, 0x0e, 2, 1, 0, 0x0a, 3, 3, 3, 0x10, 0, 4, 0x40, 0xff}
 	displayStateReply  = []byte{0, 0, 0x88, 0, 5, 0xd8, 0x20, 0x10}
 	displayWSFReply    = []byte{0, 0, 0x88, 0, 5, 0xd8, 0x22, 0x10}
 	continuationNotice = []byte{0, 5, 0xd8, 0x23, 2}
@@ -1274,6 +1292,15 @@ const displayWSFMaxBytes = 4096
 
 // displayWSFStart returns the total length of a chained D822/02 structured
 // field whose first fragment is ru (X'04F3', LL, X'D822', X'02'), or 0.
+// displayRecord reports a whole station 56 write structured field (04 F3)
+// whose structured field, of the length its LL gives, is X'D8' key with
+// the subtype: the D820/02 query and the D821/10 state. Their contents,
+// which the host chooses, are not matched.
+func displayRecord(ru []byte, key, subtype byte) bool {
+	return len(ru) >= 7 && ru[0] == 4 && ru[1] == 0xf3 && int(ru[2])<<8|int(ru[3]) == len(ru)-2 &&
+		ru[4] == 0xd8 && ru[5] == key && ru[6] == subtype
+}
+
 func displayWSFStart(ru []byte) int {
 	if len(ru) < 7 || ru[0] != 4 || ru[1] != 0xf3 || !bytes.Equal(ru[4:7], []byte{0xd8, 0x22, 2}) {
 		return 0
@@ -1319,15 +1346,15 @@ func (c *SessionController) displayRecord(inner printer.LU4PIU) error {
 			return err
 		}
 		ru[5] = 0x80 // LU 7 display: type bits 10 in the ACTLU status byte
-	case inner.Session == printer.LU4SystemSession && bytes.Equal(inner.RU, []byte{0x0e}):
-		ru = []byte{0x0e}
-	case inner.Session == printer.LU4PrintSession && inner.RU[0] == 0x31 && len(inner.RU) == 26 && inner.RU[14] == 7:
-		ru = inner.RU
-	case inner.Session == printer.LU4PrintSession && inner.RU[0] == 0x32 && len(inner.RU) == 2:
-		ru = inner.RU
-	case inner.Session == printer.LU4PrintSession && bytes.Equal(inner.RU, displayQuery):
+	case inner.Session == printer.LU4SystemSession && inner.RU[0] == 0x0e:
+		ru = []byte{0x0e} // DACTLU, with or without a type byte
+	case inner.Session == printer.LU4PrintSession && inner.RU[0] == 0x31 && len(inner.RU) >= 26 && inner.RU[14] == 7:
+		ru = inner.RU[:26] // the LU 7 BIND's fixed part, without optional fields
+	case inner.Session == printer.LU4PrintSession && inner.RU[0] == 0x32 && len(inner.RU) >= 2:
+		ru = inner.RU[:2]
+	case inner.Session == printer.LU4PrintSession && displayRecord(inner.RU, 0x20, 2):
 		ru, query = displayQueryReply, true
-	case inner.Session == printer.LU4PrintSession && bytes.Equal(inner.RU, displayState):
+	case inner.Session == printer.LU4PrintSession && displayRecord(inner.RU, 0x21, 0x10):
 		ru, query = displayStateReply, true
 	default:
 		c.ignoreBytes("station 56 request", inner.RU)

@@ -29,7 +29,9 @@ func ParseBind(data []byte) (*Bind, error) {
 		return nil, nil
 	}
 	r := p.RU
-	if len(r) < 28 || len(r) > 256 {
+	// An APPN BIND with a route (X'2B') and long names can pass 256
+	// bytes; 4096 bounds what a partner may send.
+	if len(r) < 28 || len(r) > 4096 {
 		return nil, ErrBind
 	}
 	if r[2] != 0x13 || r[3] != 0x07 || r[14] != 6 || r[15] != 2 || r[26] != 0 {
@@ -46,7 +48,7 @@ func ParseBind(data []byte) (*Bind, error) {
 	}
 	userLen := int(r[o])
 	o++
-	if o+userLen >= len(r) {
+	if o+userLen > len(r) {
 		return nil, ErrBind
 	}
 	end := o + userLen
@@ -57,18 +59,20 @@ func ParseBind(data []byte) (*Bind, error) {
 		}
 		o++
 	}
-	previous := byte(0)
+	// Subfields come in ascending key order, but their order is not
+	// relied on; only a second mode name is refused.
+	seenMode := false
 	for o < end {
 		n := int(r[o])
 		if n < 1 || o+1+n > end {
 			return nil, ErrBind
 		}
 		key := r[o+1]
-		if key <= previous {
-			return nil, ErrBind
-		}
-		previous = key
 		if key == 2 {
+			if seenMode {
+				return nil, ErrBind
+			}
+			seenMode = true
 			if n > 9 {
 				return nil, ErrBind
 			}
@@ -78,6 +82,10 @@ func ParseBind(data []byte) (*Bind, error) {
 			}
 		}
 		o += 1 + n
+	}
+	if end == len(r) {
+		// The URC and SLU name are optional: a BIND may end here.
+		return &Bind{PLU: plu, Mode: mode, DAF: p.TH[2], OAF: p.TH[3], Management: mode == "SNASVCMG" || mode == "CPSVCMG" || mode == "CPSVCMGR"}, nil
 	}
 	urcLen := int(r[end])
 	if urcLen > 12 {

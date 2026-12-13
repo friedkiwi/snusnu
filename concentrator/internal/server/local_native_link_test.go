@@ -9,6 +9,7 @@ import (
 	"github.com/friedkiwi/snusnu/sna/appn"
 	"github.com/friedkiwi/snusnu/sna/lu62"
 	"github.com/friedkiwi/snusnu/sna/piu"
+	"github.com/friedkiwi/snusnu/sna/xid3"
 	"github.com/gorilla/websocket"
 )
 
@@ -255,5 +256,30 @@ func TestAPPNServerEndsWithNativeLink(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("CP server outlived its native link")
 		}
+	}
+}
+
+// A guest whose XID3 takes 512-byte BTUs gets SVC's PIUs in segments of
+// that size.
+func TestPrinterCircuitSegmentsToGuestBTU(t *testing.T) {
+	c := &printerCircuit{}
+	local, err := xid3.NewLocal("SOLNET.PRTGUEST", "PRTGUEST", [4]byte{0xff, 0xf2, 0x34, 0x56}, 1, xid3.Primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, _ := xid3.NewLocal("SNUSNU.SVC", "SVC", [4]byte{0xff, 0xf1, 0x23, 0x45}, 1, xid3.Secondary)
+	if c.xid, err = xid3.NewActivation(svc); err != nil {
+		t.Fatal(err)
+	}
+	if c.maxBTU() != printerMaxBTU {
+		t.Fatalf("before XID3: %d", c.maxBTU())
+	}
+	local.Fixed[21], local.Fixed[22] = 2, 0
+	data, _ := local.Bytes()
+	if _, err := c.xid.OnPeer(data); err != nil {
+		t.Fatal(err)
+	}
+	if c.maxBTU() != 512 {
+		t.Fatalf("guest BTU 512: %d", c.maxBTU())
 	}
 }

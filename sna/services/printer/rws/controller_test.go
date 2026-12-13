@@ -825,3 +825,24 @@ func mustRead(t *testing.T, name string) []byte {
 	}
 	return data
 }
+
+// The device Attach is found by its FMH-5, not by V5R4's RH: a release
+// that sends it without the pacing indicator, or with other fixed-field
+// lengths, still attaches the printer.
+func TestDeviceAttachRUIgnoresReleaseRH(t *testing.T) {
+	fmh := []byte{14, 5, 2, 0xff, 8, 3, 0xd0, 0, 0x40, 4, 0x30, 0xf0, 0xf6, 0xf3}
+	ru := append(append([]byte(nil), fmh...), 0, 5, 0x12, 0xf5, PrinterAddress)
+	for _, rh := range [][3]byte{{0x0b, 0x91, 0x20}, {0x0b, 0x90, 0x20}, {0x0b, 0x80, 0x20}, {0x0b, 0x91, 0}} {
+		if attach, device := deviceAttachRU(Unit{RH: rh, RU: ru}); !attach || !device {
+			t.Fatalf("RH %x: attach %v device %v", rh, attach, device)
+		}
+	}
+	other := append([]byte(nil), ru...)
+	other[13] = 0xf6 // the controller TP
+	if attach, device := deviceAttachRU(Unit{RH: [3]byte{0x0b, 0x90, 0x20}, RU: other}); !attach || device {
+		t.Fatalf("other TP: attach %v device %v", attach, device)
+	}
+	if attach, _ := deviceAttachRU(Unit{RH: [3]byte{0x03, 0x90, 0x20}, RU: ru}); attach {
+		t.Fatal("FMD without the format indicator read as an Attach")
+	}
+}

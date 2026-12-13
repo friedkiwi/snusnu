@@ -124,11 +124,13 @@ func (u Unit) IsUnbindResponse() bool {
 // Negative reports a negative response.
 func (u Unit) Negative() bool { return u.RH[0]&0x80 != 0 && u.RH[1]&0x10 != 0 }
 
-// IsPacingResponse reports an isolated pacing response: the empty fixed
-// form, or the adaptive form with its three-byte RU that V4R4 sends.
+// IsPacingResponse reports an isolated pacing response or message: RH
+// 83 01 00 (a response with no response type, only the pacing
+// indicator, which no other response is) with the empty fixed-pacing RU
+// or an adaptive-pacing IPM's three bytes: its type, reset flag and next
+// window, which vary by release and buffers and are not matched.
 func (u Unit) IsPacingResponse() bool {
-	return len(u.RU) == 0 && u.RH == [3]byte{0x83, 1, 0} ||
-		len(u.RU) == 3 && u.RH == [3]byte{0x83, 1, 0} && u.RU[0]&0x7f == 0 && u.RU[1] == 0
+	return u.RH == [3]byte{0x83, 1, 0} && (len(u.RU) == 0 || len(u.RU) == 3)
 }
 
 // Clone returns a copy of u with its own RU.

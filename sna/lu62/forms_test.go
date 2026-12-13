@@ -328,3 +328,17 @@ func TestBuildBindUnqualifiedSNASVCMGPartner(t *testing.T) {
 		}
 	}
 }
+
+// A form's MaxSendRU only lowers the BIND's maximum: a partner that
+// takes 256-byte RUs is never sent larger ones.
+func TestHalfSessionFormMaxSendRUOnlyLowers(t *testing.T) {
+	hs := halfSession5494(t, HalfSessionForm{MaxSendRU: 1487})
+	bind := hs.maxSend
+	if got := hs.MaxSendRU(); got != min(1487, bind) {
+		t.Fatalf("MaxSendRU %d, BIND allows %d", got, bind)
+	}
+	hs.maxSend = 256
+	if got := hs.MaxSendRU(); got != 256 {
+		t.Fatalf("MaxSendRU %d over the BIND's 256", got)
+	}
+}

@@ -14,6 +14,7 @@ type Activation struct {
 	awaiting           []byte
 	peerName           string
 	peerID             [4]byte
+	peerMaxBTU         int
 	seenPeer           bool
 	sentProceeding     bool
 	receivedProceeding bool
@@ -48,8 +49,13 @@ func (a *Activation) OnNull() ([]byte, error) {
 // OnPeer validates one complete peer XID and prepares a locally owned reply.
 func (a *Activation) OnPeer(data []byte) ([]byte, error) {
 	peer, err := Parse(data)
-	if err != nil || peer.Fixed[19]&0x40 == 0 || (peer.State() != Prenegotiation && peer.State() != Proceeding) {
+	if err != nil || peer.Fixed[19]&0x40 == 0 || (peer.State() != Prenegotiation && peer.State() != Proceeding && peer.State() != Unsupported) {
 		return nil, ErrActivation
+	}
+	if peer.State() == Unsupported {
+		// A node without exchange-state support sends every XID3 as a
+		// proceeding one.
+		_ = peer.SetState(Proceeding)
 	}
 	expected := Primary
 	if a.local.Role() == Primary {
@@ -75,7 +81,7 @@ func (a *Activation) OnPeer(data []byte) ([]byte, error) {
 	if name != "" {
 		a.peerName = name
 	}
-	a.peerID, a.seenPeer = peer.NodeID(), true
+	a.peerID, a.seenPeer, a.peerMaxBTU = peer.NodeID(), true, peer.MaxBTU()
 	if peer.State() == Proceeding && peer.Role() == expected {
 		a.receivedProceeding = true
 	}
@@ -113,3 +119,7 @@ func clone(x XID) XID {
 	}
 	return y
 }
+
+// PeerMaxBTU is the largest BTU the peer's last XID3 says it receives
+// (bytes 21-22), zero before any.
+func (a *Activation) PeerMaxBTU() int { return a.peerMaxBTU }

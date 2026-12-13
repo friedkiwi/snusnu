@@ -1,6 +1,7 @@
 package lu62
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -118,5 +119,21 @@ func TestLLCIBMiBlankModePingBindWithoutAdaptivePacing(t *testing.T) {
 	}
 	if response[9+25] != 0 {
 		t.Fatalf("RSP(BIND) byte 25 = %#x, want the request's X'00'", response[9+25])
+	}
+}
+
+// The FQPCID is found by its key when another control vector precedes it.
+func TestRequestFQPCIDAfterAnotherVector(t *testing.T) {
+	request := readReducedBind(t, "appn_snasvcmg_ping_bind_rscv.hex")
+	want, err := RequestFQPCID(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _ := bindFields(request[9:])
+	o += 9
+	moved := append(append(append([]byte(nil), request[:o]...), 0x2c, 0x0a, 4, 8, 0x7b, 0xc3, 0xd6, 0xd5, 0xd5, 0xc5, 0xc3, 0xe3), request[o:]...)
+	got, err := RequestFQPCID(moved)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("FQPCID after X'2C': %x %v, want %x", got, err, want)
 	}
 }

@@ -41,6 +41,7 @@ func TestLU4RejectsInvalidHeader(t *testing.T) {
 		{0x3c, 0x81, 0x03, 0x80, 0},
 		{0x3c, 0xc1, 0x0b, 0x80, 0},
 		{0x3c, 0xc1, 0x03, 0x80, 0x10},
+		{0x3c, 0xc1, 0x03, 0x80, 0x08},
 	} {
 		if _, err := ParseLU4PIU(data); err == nil {
 			t.Fatalf("accepted %x", data)
@@ -110,5 +111,23 @@ func TestIsolatedPacingResponseForV5R4PrintChain(t *testing.T) {
 	}
 	if _, err := IsolatedPacingResponse(middle); err == nil {
 		t.Fatal("IPR built for request without PI")
+	}
+}
+
+// Optional trailing fields, which other releases may send, do not make
+// the ACTLU, the DACTLU or the printer BIND unsupported.
+func TestLU4AcceptsTrailingFields(t *testing.T) {
+	if response, err := ACTLUResponseRU([]byte{0x0d, 2, 1, 0x0c, 6, 3, 0, 1, 0, 0, 0}); err != nil || len(response) != 8 {
+		t.Fatalf("ACTLU with a control vector: %x %v", response, err)
+	}
+	piu := LU4PIU{Address: 1, Session: LU4PrintSession, Expedited: true, RH: [3]byte{0x73, 0x80, 0}}
+	piu.RU = []byte{0x31, 0, 7, 7, 0xf0, 0xb0, 0x10, 0x81, 0, 7, 0x85, 0x85, 0, 7, 4, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0}
+	response, err := CandidatePrinterBindResponseRU(piu, 0x86)
+	if err != nil || len(response) != 26 {
+		t.Fatalf("printer BIND with optional fields: %x %v", response, err)
+	}
+	piu.RU[26] = 1 // cryptography: not served
+	if _, err := CandidatePrinterBindResponseRU(piu, 0x86); err == nil {
+		t.Fatal("cryptography BIND accepted")
 	}
 }

@@ -18,18 +18,24 @@ type Attach struct {
 }
 
 // ParseAttach reads the TP name of an FMH-5 Attach (command X'02FF'): its
-// length byte, type 5, the command code, the PIP indicator byte, three
-// bytes of fixed fields, then the TP name with its length. The caller
-// decides which transaction programs it runs.
+// length byte, type 5, the command code, the PIP indicator byte, the
+// length of the fixed fields (3 in every release seen) and those fields,
+// then the TP name with its length. The caller decides which transaction
+// programs it runs.
 func ParseAttach(fmh []byte) (*Attach, error) {
-	if len(fmh) < 11 || int(fmh[0]) != len(fmh) || fmh[1]&0x7f != 5 || fmh[2] != 2 || fmh[3] != 0xff || fmh[5] != 3 {
+	if len(fmh) < 7 || int(fmh[0]) != len(fmh) || fmh[1]&0x7f != 5 || fmh[2] != 2 || fmh[3] != 0xff {
 		return nil, ErrAttach
 	}
-	n := int(fmh[9])
-	if n < 1 || n > 64 || 10+n > len(fmh) {
+	at := 6 + int(fmh[5])
+	if at >= len(fmh) {
 		return nil, ErrAttach
 	}
-	a := &Attach{TPN: append([]byte(nil), fmh[10:10+n]...), PIP: fmh[4]&8 != 0, Raw: append([]byte(nil), fmh...)}
+	n := int(fmh[at])
+	if n < 1 || n > 64 || at+1+n > len(fmh) {
+		return nil, ErrAttach
+	}
+	tpn := fmh[at+1 : at+1+n]
+	a := &Attach{TPN: append([]byte(nil), tpn...), PIP: fmh[4]&8 != 0, Raw: append([]byte(nil), fmh...)}
 	if name, err := decodeName(a.TPN, false); err == nil {
 		a.TPName = name
 	}

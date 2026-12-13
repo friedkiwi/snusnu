@@ -144,8 +144,13 @@ func NewHalfSession(handle Session, primary bool, bind, response Unit) (*HalfSes
 	if primary {
 		maxSend = decodeRUSize(response.RU[11])
 	}
-	if maxSend == 0 || maxSend > 4096 {
+	switch {
+	case maxSend == 0:
 		maxSend = 256
+	case maxSend > 4096:
+		// A partner that takes 32768-byte RUs takes 4096; larger buffers
+		// would gain nothing.
+		maxSend = 4096
 	}
 	fq, _ := RequestFQPCID(envelopeUnit(bind))
 	return &HalfSession{handle: handle, primary: primary, maxSend: maxSend, pacing: pacing, unpaced: unpaced, adaptive: n.Adaptive, fqpcid: fq, bracket: firstBracket}, nil
@@ -164,11 +169,12 @@ func (h *HalfSession) Primary() bool   { return h.primary }
 func (h *HalfSession) FQPCID() []byte  { return append([]byte(nil), h.fqpcid...) }
 func (h *HalfSession) Closed() bool    { return h.closed }
 
-// MaxSendRU is the largest RU this end sends: the BIND's maximum, or the
-// form's MaxSendRU.
+// MaxSendRU is the largest RU this end sends: the BIND's maximum, lowered
+// to the form's MaxSendRU (a carrier's limit) when that is smaller. The
+// partner never receives an RU larger than its BIND allows.
 func (h *HalfSession) MaxSendRU() int {
 	if h.form.MaxSendRU > 0 {
-		return h.form.MaxSendRU
+		return min(h.form.MaxSendRU, h.maxSend)
 	}
 	return h.maxSend
 }

@@ -48,3 +48,17 @@ func TestParseAttachKeepsBinaryTPN(t *testing.T) {
 		}
 	}
 }
+
+// The fixed fields are skipped by their length byte, not assumed to be
+// three bytes long.
+func TestParseAttachReadsFixedFieldLength(t *testing.T) {
+	fmh := []byte{15, 5, 2, 0xff, 8, 4, 0xd0, 0, 0x40, 0, 4, 0x30, 0xf0, 0xf6, 0xf3}
+	got, err := ParseAttach(fmh)
+	if err != nil || !got.PIP || !bytes.Equal(got.TPN, []byte{0x30, 0xf0, 0xf6, 0xf3}) {
+		t.Fatalf("four fixed bytes: %+v %v", got, err)
+	}
+	fmh[5] = 9 // the TP name length would lie past the FMH
+	if _, err := ParseAttach(fmh); !errors.Is(err, ErrAttach) {
+		t.Fatalf("overrunning fixed fields accepted: %v", err)
+	}
+}

@@ -81,7 +81,7 @@ func (x XID) Validate() error {
 	}
 	n := fixedBytes
 	for _, v := range x.Vectors {
-		if len(v.Data) > 255 || v.Key == 0x10 && len(v.Data) > 60 {
+		if len(v.Data) > 255 {
 			return ErrXID
 		}
 		n += 2 + len(v.Data)
@@ -118,6 +118,9 @@ func (x XID) CPName() (string, error) {
 	}
 	return name, nil
 }
+
+// MaxBTU is the largest BTU the node receives (bytes 21-22).
+func (x XID) MaxBTU() int { return int(x.Fixed[21])<<8 | int(x.Fixed[22]) }
 
 func (x XID) Role() Role { return Role(x.Fixed[19] & 0x30) }
 func (x *XID) SetRole(role Role) error {

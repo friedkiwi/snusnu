@@ -86,7 +86,7 @@ func (s *localSNAService) debugState(c *localSNACircuit, action string) {
 	s.hub.a.debugSNA("local circuit=%s action=%s xid=%+v management=%+v user=%+v",
 		c.id, action, c.xid, c.management, c.user)
 	for i, queued := range c.early {
-		s.hub.a.debugSNA("local circuit=%s action=%s queued_piu=%d data=%x", c.id, action, i, queued)
+		s.hub.a.debugSNA("local circuit=%s action=%s queued_piu=%d data=%x", c.id, action, i, queued.data)
 	}
 	for i, queued := range c.earlySession {
 		s.hub.a.debugSNA("local circuit=%s action=%s queued_session=%d event=%+v", c.id, action, i, queued)

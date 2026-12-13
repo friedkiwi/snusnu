@@ -16,12 +16,12 @@ const MaxRecord = 32763 + 2
 
 var versionRequestPrefix = []byte{0x12, 0xff, 0x01, 0x02, 0x2b, 0x02}
 
-// VersionResponse validates the observed APING version exchange and returns
-// the local six-byte system type. The request system type is opaque; accepting
-// it does not authenticate the source LU.
+// VersionResponse answers an APING version record (GDS X'12FF') with this
+// APINGD's version and the local six-byte system type. The partner's
+// version numbers and system type differ between APING releases and are
+// opaque; accepting them does not authenticate the source LU.
 func VersionResponse(request []byte, systemType string) ([]byte, error) {
-	if err := validateRecord(request); err != nil || (len(request) != 14 && len(request) != 15) ||
-		!bytes.Equal(request[2:8], versionRequestPrefix) || (len(request) == 15 && request[14] != 0) {
+	if err := validateRecord(request); err != nil || len(request) < 4 || !bytes.Equal(request[2:4], versionRequestPrefix[:2]) {
 		return nil, ErrRecord
 	}
 	if len(systemType) != 6 {

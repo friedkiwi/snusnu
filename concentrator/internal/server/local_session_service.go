@@ -26,8 +26,13 @@ const maxSessionCreditResponses = 64
 // the indicator, sent here as pacing_credit{normal: 1}, and each pacing
 // response in a pacing_credit refills their send window.
 
+// maxReducedUnit bounds a SessionV1 reduced unit: SNF, RH and an RU of
+// up to 4096 bytes. Routers carry whole RUs (a 1536-byte RU is a
+// 1541-byte unit), whatever BTU the partner's own link uses.
+const maxReducedUnit = 5 + 4096
+
 func virtualFID2(unit []byte, expedited bool) ([]byte, error) {
-	if len(unit) < 5 || len(unit) > 1492 {
+	if len(unit) < 5 || len(unit) > maxReducedUnit {
 		return nil, errLocalSNA
 	}
 	format := byte(0x2e)
@@ -203,7 +208,7 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 		c.user = user
 		return s.sendSession(c, &wire.SessionEvent{Event: &wire.SessionEvent_BindResult{BindResult: &wire.SessionBindResult{Accepted: true, ReducedUnit: reduced}}}, noAck)
 	case *wire.SessionEvent_Information:
-		if len(value.Information.ReducedUnit) < 5 || len(value.Information.ReducedUnit) > 1492 {
+		if len(value.Information.ReducedUnit) < 5 || len(value.Information.ReducedUnit) > maxReducedUnit {
 			return errLocalSNA
 		}
 		u, err := lu62.ParseReducedUnit(value.Information.ReducedUnit, value.Information.Expedited)
@@ -225,7 +230,7 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 		}
 		return nil
 	case *wire.SessionEvent_Unbind:
-		if len(value.Unbind) < 5 || len(value.Unbind) > 1492 {
+		if len(value.Unbind) < 5 || len(value.Unbind) > maxReducedUnit {
 			return errLocalSNA
 		}
 		u, err := lu62.ParseReducedUnit(value.Unbind, true)

@@ -379,3 +379,13 @@ func TestLocalAPINGSessionRefusesSNASVCMGFromAnotherSourceLU(t *testing.T) {
 		t.Fatal("SNASVCMG PLU differing from the circuit's source LU was accepted")
 	}
 }
+
+// A router carries whole RUs: a 1536-byte RU is a 1541-byte unit.
+func TestVirtualFID2TakesWholeRUs(t *testing.T) {
+	if _, err := virtualFID2(make([]byte, 5+1536), false); err != nil {
+		t.Fatalf("1541-byte unit: %v", err)
+	}
+	if _, err := virtualFID2(make([]byte, maxReducedUnit+1), false); err == nil {
+		t.Fatal("oversized unit accepted")
+	}
+}

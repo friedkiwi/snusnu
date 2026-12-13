@@ -40,11 +40,11 @@ func NegotiateBindPacing(requestRU, responseRU []byte, localPrimary bool) (Negot
 	return n, nil
 }
 
-// IsPacingResponse recognizes the empty form and the three-byte pacing
-// parameters observed from V4R4. Session code validates the FID2 addresses.
+// IsPacingResponse recognizes a whole FID2 PIU carrying an isolated
+// pacing response or message (Unit.IsPacingResponse). Session code
+// validates the FID2 addresses.
 func IsPacingResponse(data []byte) bool {
-	return len(data) == 9 && bytes.Equal(data[6:], []byte{0x83, 1, 0}) ||
-		len(data) == 12 && bytes.Equal(data[6:11], []byte{0x83, 1, 0, 0, 0}) && (data[11] == 3 || data[11] == 6)
+	return (len(data) == 9 || len(data) == 12) && bytes.Equal(data[6:9], []byte{0x83, 1, 0})
 }
 
 // fixedPacing is a HalfSession's one-stage session pacing. Sending, the

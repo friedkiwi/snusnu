@@ -37,14 +37,16 @@ const (
 // ParseLU4PIU validates the IBM 5494 FID3 header and copies the RU. On the
 // LU-LU session it also admits single-element DFC requests and their
 // responses (RH 4B and CB), such as the CANCEL that ends a refused chain.
-// Station addresses are six bits; the enclosing controller application must
+// RH byte 2 may carry the bracket and change-direction indicators, which
+// the device does not need. Station addresses are six bits; the enclosing
+// controller application must
 // correlate the address with an authenticated printer device.
 func ParseLU4PIU(data []byte) (LU4PIU, error) {
 	if len(data) < 5 || len(data) > MaxFID3PIUBytes || (data[0] != 0x3c && data[0] != 0x3d) ||
 		(data[1]&0xc0 != 0x40 && data[1]&0xc0 != 0xc0 && data[1] != 0) ||
 		(data[2]&0x08 != 0 && data[2] != 0x6b && data[2] != 0xeb &&
 			!(data[1] == 0 && (data[2] == 0x0b || data[2] == 0x8b)) &&
-			!(data[1]>>6 == byte(LU4PrintSession) && (data[2] == 0x4b || data[2] == 0xcb))) || data[4]&^byte(0x20) != 0 {
+			!(data[1]>>6 == byte(LU4PrintSession) && (data[2] == 0x4b || data[2] == 0xcb))) || data[4]&^byte(0xe0) != 0 {
 		return LU4PIU{}, ErrLU4
 	}
 	if data[2]&0x80 != 0 && data[2]&3 != 3 {
@@ -62,7 +64,7 @@ func (p LU4PIU) Encode() ([]byte, error) {
 		(p.RH[0]&0x08 != 0 && p.RH[0] != 0x6b && p.RH[0] != 0xeb &&
 			!(p.Session == LU4PhysicalSession && (p.RH[0] == 0x0b || p.RH[0] == 0x8b)) &&
 			!(p.Session == LU4PrintSession && (p.RH[0] == 0x4b || p.RH[0] == 0xcb))) ||
-		p.RH[2]&^byte(0x20) != 0 || (p.Response && p.RH[0]&0x83 != 0x83) || len(p.RU) > MaxFID3PIUBytes-5 {
+		p.RH[2]&^byte(0xe0) != 0 || (p.Response && p.RH[0]&0x83 != 0x83) || len(p.RU) > MaxFID3PIUBytes-5 {
 		return nil, ErrLU4
 	}
 	first := byte(0x3c)
@@ -75,7 +77,8 @@ func (p LU4PIU) Encode() ([]byte, error) {
 // ACTLUResponseRU is the IBM-defined positive response for an available
 // printer. It identifies an LU 4 device, not a display, to the host.
 func ACTLUResponseRU(request []byte) ([]byte, error) {
-	if len(request) != 3 || request[0] != 0x0d || (request[1] != 1 && request[1] != 2) || request[2] != 1 {
+	// Control vectors may follow the three fixed bytes; they are not used.
+	if len(request) < 3 || request[0] != 0x0d || (request[1] != 1 && request[1] != 2) || request[2] != 1 {
 		return nil, ErrLU4
 	}
 	return []byte{0x0d, 1, 1, 0, 0x84, 0, 0, 0}, nil
@@ -138,10 +141,13 @@ func IsolatedPacingResponse(request LU4PIU) (LU4PIU, error) {
 // BIND RU sizes use the SNA a×2^b encoding; the host may offer more than the
 // responder's supported size, which is negotiated down in the response.
 func CandidatePrinterBindResponseRU(request LU4PIU, maxRU byte) ([]byte, error) {
-	if !IsPrinterBind(request) || len(request.RU) != 26 || !validPrinterBindRUSize(maxRU) || printerBindRUSize(maxRU) > MaxFID3PIUBytes {
+	// Optional fields may follow the 26-byte fixed part; only a BIND
+	// without cryptography (byte 26 zero) is served, and the response
+	// carries the fixed part alone.
+	if !IsPrinterBind(request) || len(request.RU) > 26 && request.RU[26] != 0 || !validPrinterBindRUSize(maxRU) || printerBindRUSize(maxRU) > MaxFID3PIUBytes {
 		return nil, ErrLU4
 	}
-	r := request.RU
+	r := request.RU[:26]
 	if (r[4] != 0xf0 && r[4] != 0xb0) || r[5] != 0xb0 || r[6] != 0x10 || r[7] != 0x81 ||
 		r[8]&0x40 != 0 || r[9]&0xc0 != 0 || !validPrinterBindRUSize(r[10]) ||
 		!validPrinterBindRUSize(r[11]) || r[14] != 4 || r[15] != 0xc0 ||

@@ -7,6 +7,10 @@ func TestPacingResponseForms(t *testing.T) {
 		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0},
 		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0, 0, 3},
 		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0, 0, 6},
+		// Other next-window sizes and IPM types: their values vary.
+		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0, 0, 7},
+		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0, 0x7f, 0xff},
+		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0x80, 0, 0},
 	} {
 		if !IsPacingResponse(data) {
 			t.Fatalf("rejected observed pacing response: %x", data)
@@ -14,7 +18,8 @@ func TestPacingResponseForms(t *testing.T) {
 	}
 	for _, data := range [][]byte{
 		{0x2f, 0, 2, 1, 0, 0, 0x83, 1},
-		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0, 0, 7},
+		{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0, 0, 0},
+		{0x2f, 0, 2, 1, 0, 0, 0x83, 0x81, 0, 0, 0, 3}, // a definite response
 	} {
 		if IsPacingResponse(data) {
 			t.Fatalf("accepted malformed pacing response: %x", data)

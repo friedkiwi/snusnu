@@ -107,8 +107,15 @@ func (d *LU4Device) Prepare(input []byte) ([]byte, error) {
 	case DeviceAwaitBind, DeviceBound:
 		// DACTLU ends the printer's LU-LU readiness from either state; a
 		// bound session is implicitly unbound and the host must ACTLU again.
-		if p.Session == LU4SystemSession && p.Expedited && len(p.RU) == 1 && p.RU[0] == 0x0e {
+		if p.Session == LU4SystemSession && p.Expedited && len(p.RU) >= 1 && p.RU[0] == 0x0e {
 			ru, next = []byte{0x0e}, DeviceAwaitDACTLUAck
+			break
+		}
+		// An ACTLU again (ERP, type 2, after the host lost track) resets
+		// the LU: answered, the device awaits its BIND.
+		if p.Session == LU4SystemSession && p.Expedited && len(p.RU) >= 1 && p.RU[0] == 0x0d {
+			ru, err = ACTLUResponseRU(p.RU)
+			next = DeviceAwaitACTLUAck
 			break
 		}
 		if d.phase == DeviceAwaitBind {

@@ -11,6 +11,7 @@ import (
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/xid3"
 )
 
@@ -190,7 +191,16 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 		ru = append(ru, 0)
 	}
 	attach = append(attach, ru...)
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SnaInformation{SnaInformation: attach}}})
+	// The Attach arrives in two FID2 segments, as a partner sends an RU
+	// larger than its BTU: the first is granted back, the second
+	// completes the PIU.
+	segments, err := piu.Segment(attach, 40)
+	if err != nil || len(segments) != 2 {
+		t.Fatalf("segments %d %v", len(segments), err)
+	}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SnaInformation{SnaInformation: segments[0]}}})
+	expectTestBody(t, conn, "credit")
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SnaInformation{SnaInformation: segments[1]}}})
 	attachGrant := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
 	if !bytes.Equal(attachGrant, []byte{0x2f, 0, 2, 2, 0, 0, 0x83, 1, 0}) {
 		t.Fatalf("APINGD Attach grant: %x", attachGrant)

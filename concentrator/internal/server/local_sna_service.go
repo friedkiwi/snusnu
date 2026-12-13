@@ -35,8 +35,17 @@ type localSNACircuit struct {
 	outboundBase     uint64
 	outboundSent     uint64
 	acks             []localSNAAck
-	early            [][]byte
+	segments         *piu.Reassembler
+	early            []localSNAEarly
 	earlySession     []*wire.SessionEvent
+}
+
+// localSNAEarly is a whole PIU held until the partner's acknowledgement
+// of an earlier send, and the bytes of its final segment, granted again
+// once it is handled (earlier segments are granted as they arrive).
+type localSNAEarly struct {
+	data []byte
+	wire int
 }
 
 // localSNAService is not a concurrent local service: the registry serializes
@@ -226,7 +235,7 @@ func (s *localSNAService) open(open *wire.IncomingOpen, source LocalPeer) {
 		reject()
 		return
 	}
-	c := &localSNACircuit{id: id, peer: peer, profile: open.Profile, xid: activation, inboundAllowance: 1500, outboundBase: open.SourceReceiveAllowanceBytes}
+	c := &localSNACircuit{id: id, peer: peer, profile: open.Profile, xid: activation, segments: piu.NewReassembler(printerMaxPIU), inboundAllowance: 1500, outboundBase: open.SourceReceiveAllowanceBytes}
 	s.circuits[id] = c
 	s.debugState(c, "open")
 	if err := s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: c.inboundAllowance}); err != nil {
@@ -284,13 +293,23 @@ func (s *localSNAService) sendInformation(c *localSNACircuit, data []byte, ack f
 	if len(data) < 9 || len(data) > 1496 || ack == nil {
 		return errLocalSNA
 	}
-	if err := s.hub.event(s.hub.local, &wire.CircuitEvent{CircuitId: uuidBytes(c.id), Event: &wire.CircuitEvent_SnaInformation{SnaInformation: data}}); err != nil {
-		return err
+	// A peer whose XID3 takes smaller BTUs gets the PIU in segments.
+	segments := [][]byte{data}
+	if n := c.xid.PeerMaxBTU(); n >= 16 && len(data) > n {
+		var err error
+		if segments, err = piu.Segment(data, n); err != nil {
+			return err
+		}
+	}
+	for _, segment := range segments {
+		if err := s.hub.event(s.hub.local, &wire.CircuitEvent{CircuitId: uuidBytes(c.id), Event: &wire.CircuitEvent_SnaInformation{SnaInformation: segment}}); err != nil {
+			return err
+		}
+		c.outboundSent += uint64(len(segment))
 	}
 	if _, present := s.hub.circuits.Load(c.id); !present {
 		return errLocalSNA
 	}
-	c.outboundSent += uint64(len(data))
 	c.acks = append(c.acks, localSNAAck{end: c.outboundSent, fn: ack})
 	return nil
 }
@@ -322,43 +341,53 @@ func (s *localSNAService) credit(c *localSNACircuit, allowance uint64) error {
 }
 
 func (s *localSNAService) information(c *localSNACircuit, data []byte) error {
-	if !c.linkReady || len(data) < 9 || len(data) > 1496 {
+	if !c.linkReady || len(data) < 6 || len(data) > 1496 {
 		return errLocalSNA
 	}
-	if _, err := piu.ParseFID2(data); err != nil {
+	// The partner segments RUs up to the BIND's 1536 bytes into BTUs of
+	// at most 1496; each segment is granted again as it arrives.
+	wire := len(data)
+	whole, err := c.segments.Feed(data)
+	if err != nil {
 		return err
 	}
-	if len(c.acks) != 0 && !isLocalIPR(data) {
-		return s.queueEarly(c, data)
+	if whole == nil {
+		return s.grantInbound(c, wire)
 	}
-	if err := s.dispatch(c, data); err != nil {
+	if _, err := piu.ParseFID2(whole); err != nil {
+		return err
+	}
+	if len(c.acks) != 0 && !isLocalIPR(whole) {
+		return s.queueEarly(c, whole, wire)
+	}
+	if err := s.dispatch(c, whole); err != nil {
 		if errors.Is(err, errLocalEarly) {
-			return s.queueEarly(c, data)
+			return s.queueEarly(c, whole, wire)
 		}
 		return err
 	}
-	return s.grantInbound(c, len(data))
+	return s.grantInbound(c, wire)
 }
 
-func (s *localSNAService) queueEarly(c *localSNACircuit, data []byte) error {
+func (s *localSNAService) queueEarly(c *localSNACircuit, data []byte, wire int) error {
 	if len(c.early) >= 4 {
 		return errLocalSNA
 	}
-	c.early = append(c.early, append([]byte(nil), data...))
+	c.early = append(c.early, localSNAEarly{data: append([]byte(nil), data...), wire: wire})
 	return nil
 }
 
 func (s *localSNAService) drainEarly(c *localSNACircuit) error {
 	for len(c.acks) == 0 && len(c.early) != 0 {
-		data := c.early[0]
-		if err := s.dispatch(c, data); err != nil {
+		early := c.early[0]
+		if err := s.dispatch(c, early.data); err != nil {
 			if errors.Is(err, errLocalEarly) {
 				return nil
 			}
 			return err
 		}
 		c.early = c.early[1:]
-		if err := s.grantInbound(c, len(data)); err != nil {
+		if err := s.grantInbound(c, early.wire); err != nil {
 			return err
 		}
 	}
