@@ -810,11 +810,13 @@ fn automatic_listener_leaves_other_destinations_to_the_local_path() {
         .gateway
         .set_relay_destinations(HashSet::new());
     // A destination the concentrator does not advertise keeps the local
-    // TCP62 path (whose management responder declines this V5R4 BIND): no
-    // circuit opens and nothing is relayed.
+    // TCP62 path, whose management responder answers this V5R4 BIND itself:
+    // no circuit opens and nothing is relayed.
     let mut guest = Guest::connect(h.address);
     guest.send(&guest_connect(MGMT_BIND_RU, 0x55).encode().unwrap());
-    h.wait_eof(&mut guest);
+    let response = Connect::decode(&h.guest_record(&mut guest)).unwrap();
+    assert_eq!(response.correlator, vec![0x55; 8]);
+    assert_eq!(response.direction, Direction::PositiveResponse);
     h.settle();
     assert_eq!(h.carrier.session_count(), 0);
     assert!(h

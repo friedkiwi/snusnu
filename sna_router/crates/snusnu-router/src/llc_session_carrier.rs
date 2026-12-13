@@ -30,6 +30,7 @@ use std::{
 };
 
 use router_core::{
+    bind_profile::clamp_ru_sizes,
     fid2_bind::classify_reduced_bind,
     llc2::State,
     session::QualifiedName,
@@ -57,6 +58,11 @@ const PRINTER_XID3: &str = "3249fff123460000b08800000000000001010b400005d8000000
 const MAX_BTU: usize = 1496;
 /// A whole PIU: a 1536-byte RU plus TH and RH.
 const MAX_PIU: usize = 1536 + 9;
+/// Largest RU (X'C7', 1536 bytes) either side of a relayed session may
+/// send on this link: every BIND relayed through the carrier, in either
+/// direction, has its maximum RU sizes lowered to this, so no negotiated
+/// RU exceeds what `Reassembler` takes (`MAX_PIU`).
+const MAX_RU_SIZE: u8 = 0xc7;
 /// Live sessions on one LLC association.
 const MAX_SESSIONS: usize = 64;
 /// Sense X'0806': resource unknown (BIND for an LU the router cannot reach).
@@ -791,7 +797,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
     fn partner_bind(
         &mut self,
         key: Fid2Key,
-        bind: Vec<u8>,
+        mut bind: Vec<u8>,
         hub: Option<&mut AutoWsHub>,
         admit: &mut GuestAdmission<'_>,
     ) -> io::Result<()> {
@@ -803,6 +809,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
                 return self.refuse(key, &bind, SENSE_RESOURCE_UNKNOWN);
             }
         };
+        clamp_ru_sizes(&mut bind[5..], MAX_RU_SIZE);
         let mode = bind_mode(&identity.class);
         let (Some(source), Some(target)) =
             (self.qualify(&identity.plu), self.qualify(&identity.slu))
@@ -1009,7 +1016,14 @@ impl<L: LlcLink> LlcSessionMux<L> {
         Ok(busy)
     }
 
-    fn deliver_to_partner(&mut self, id: u64, unit: PartnerUnit) -> io::Result<()> {
+    fn deliver_to_partner(&mut self, id: u64, mut unit: PartnerUnit) -> io::Result<()> {
+        // A session-control BIND request only (RH category X'6x').
+        if classify(&unit.reduced) == UnitKind::BindRequest
+            && unit.reduced[2] & 0xe0 == 0x60
+            && unit.reduced.len() >= 5 + 27
+        {
+            clamp_ru_sizes(&mut unit.reduced[5..], MAX_RU_SIZE);
+        }
         let session = self.sessions.get_mut(&id).unwrap();
         if session.hold_until.is_some() {
             session.held.push(unit);

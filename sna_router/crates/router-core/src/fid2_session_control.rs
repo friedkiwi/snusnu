@@ -6,7 +6,13 @@
 //! session. This module correlates headers and identities. It does not derive
 //! the negotiated BIND parameters or declare a session active.
 
-use crate::fid2_bind::{classify_bind, BindClass, BindError};
+use crate::{
+    bind_profile::{
+        bind_fqpcid, bind_rh1_matches, bind_tail, control_vectors, fixed_bind_matches,
+        negotiate_ru_sizes, user_data_matches, user_data_mode,
+    },
+    fid2_bind::{classify_bind, BindClass, BindError},
+};
 use std::{error::Error, fmt};
 
 const V4R4_MANAGEMENT_REQUEST_FIXED: [u8; 27] = [
@@ -21,6 +27,9 @@ const V4R4_MANAGEMENT_RESPONSE_FIXED: [u8; 27] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, 0x00,
 ];
 const SNASVCMG: [u8; 8] = [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
+/// Largest RU an SNASVCMG session takes here (512 bytes): what V4R4 and
+/// V5R4 offer, and plenty for CNOS.
+const MANAGEMENT_MAX_RU: u8 = 0x86;
 
 /// Session-level pacing selected by the local SLU for +RSP(BIND).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,10 +142,9 @@ impl ManagementBind {
             return Err(SessionControlError::WrongSession);
         }
         // Positive response, category Session Control. V4R4 peers have
-        // returned both X'80' and X'85' in RH byte 1. X'85' includes PI;
-        // its X'04' bit is reserved for responses in GA27-3136-20 §5-4,
-        // so admit only this exact captured V4R4 variant, not arbitrary bits.
-        if piu[6] != 0xeb || !matches!(piu[7], 0x80 | 0x85) || piu[8] != 0 || piu[9] != 0x31 {
+        // returned X'80', X'84' and X'85' in RH byte 1: the pacing (X'01')
+        // and larger-window (X'04') indicators are set per hop.
+        if piu[6] != 0xeb || !bind_rh1_matches(piu[7], 0x80) || piu[8] != 0 || piu[9] != 0x31 {
             return Err(SessionControlError::WrongResponse);
         }
         let ru = &piu[9..];
@@ -155,9 +163,10 @@ impl ManagementBind {
 
     /// Construct one positive RSP(BIND) for the observed V4R4 SNASVCMG
     /// profile. This is intentionally narrower than generic LU 6.2 BIND
-    /// negotiation: other fixed parameter sets, cryptography, and unrecognized
-    /// control vectors are rejected. Structured user subfield X'13' is ignored
-    /// as required for an unrecognized subfield. The caller must implement
+    /// negotiation: other fixed parameter sets and cryptography are
+    /// rejected; the negotiable fixed fields (`bind_profile`) may vary.
+    /// Unrecognized user subfields (such as X'13', which V3R2 omits) and
+    /// control vectors are ignored and not echoed. The caller must implement
     /// the selected adaptive IPM or fixed IPR pacing, CNOS, parallel-session
     /// behavior, and CONFIRM before transmitting. Unlike the captured OS/400
     /// response, byte 23 is zero because this peer provides no conversation
@@ -171,19 +180,21 @@ impl ManagementBind {
         if ManagementBind::from_request(request_piu, &self.plu, &self.slu)? != *self {
             return Err(SessionControlError::WrongSession);
         }
-        // GA27-3136-12 RH byte 1: X'80' requests DR1; X'85' additionally
-        // sets the pacing and larger-window indicators. Both occur on the
-        // same V4R4 management BIND profile. The response does not echo PI.
+        // GA27-3136-12 RH byte 1: X'80' requests DR1; V4R4 additionally
+        // sets the pacing and larger-window indicators (X'84', X'85') on
+        // the same management BIND profile. The response does not echo PI.
         if request_piu[1] != 0
             || request_piu[4..6] != [0, 0]
             || request_piu[6] != 0x6b
-            || !matches!(request_piu[7], 0x80 | 0x85)
+            || !bind_rh1_matches(request_piu[7], 0x80)
             || request_piu[8] != 0
         {
             return Err(SessionControlError::UnsupportedRequest);
         }
         let ru = &request_piu[9..];
-        if ru.get(..27) != Some(&V4R4_MANAGEMENT_REQUEST_FIXED) {
+        if !fixed_bind_matches(ru, &V4R4_MANAGEMENT_REQUEST_FIXED)
+            || (pacing == ManagementPacing::Adaptive && ru[25] != 0x40)
+        {
             return Err(SessionControlError::UnsupportedRequest);
         }
         validate_v4r4_request_tail(ru, &self.plu, &self.fqpcid)?;
@@ -223,7 +234,9 @@ impl ManagementBind {
             fixed[9] = local_receive_window;
             fixed[12] = 0x80 | local_receive_window;
             fixed[13] = 7;
+            fixed[25] = ru[25]; // echo the adaptive pacing offer
         }
+        negotiate_ru_sizes(&mut fixed, ru, MANAGEMENT_MAX_RU);
         response.extend_from_slice(&fixed);
         response.extend_from_slice(&[0, user.len() as u8]); // No outer PLU name.
         response.extend_from_slice(&user);
@@ -239,59 +252,17 @@ fn validate_v4r4_request_tail(
     plu: &str,
     fqpcid: &[u8],
 ) -> Result<(), SessionControlError> {
-    let plu_len = ru[27] as usize;
-    let user_len_offset = 28 + plu_len;
-    let user_len = *ru
-        .get(user_len_offset)
-        .ok_or(SessionControlError::UnsupportedRequest)? as usize;
-    let user_start = user_len_offset + 1;
-    let user_end = user_start + user_len;
-    let user = ru
-        .get(user_start..user_end)
+    let tail = bind_tail(ru).ok_or(SessionControlError::UnsupportedRequest)?;
+    let plu = encode_lu_name(plu)?;
+    // Any user request correlation and SLU name length; unknown user
+    // subfields and control vectors are skipped.
+    if tail.plu != plu.as_slice() || !user_data_matches(tail.user, Some(&SNASVCMG), &plu, true) {
+        return Err(SessionControlError::UnsupportedRequest);
+    }
+    let vectors = control_vectors(&ru[tail.vectors_offset..])
         .ok_or(SessionControlError::UnsupportedRequest)?;
-    if user.first() != Some(&0)
-        || ru.get(28..user_len_offset) != Some(encode_lu_name(plu)?.as_slice())
-    {
-        return Err(SessionControlError::UnsupportedRequest);
-    }
-    let mut cursor = 1;
-    let mut found_instance = false;
-    let mut found_plu = false;
-    while cursor < user.len() {
-        let length = user[cursor] as usize;
-        let end = cursor + 1 + length;
-        let subfield = user
-            .get(cursor + 1..end)
-            .ok_or(SessionControlError::UnsupportedRequest)?;
-        match subfield.first() {
-            Some(2) if length == 9 && subfield[1..] == SNASVCMG => {}
-            Some(3) if length == 9 && subfield[1] == 1 => found_instance = true,
-            Some(4) if subfield[1..] == encode_lu_name(plu)? => found_plu = true,
-            Some(0x13) if length == 10 => {} // Unknown V4R4 extension: do not echo.
-            _ => return Err(SessionControlError::UnsupportedRequest),
-        }
-        cursor = end;
-    }
-    if !found_instance || !found_plu {
-        return Err(SessionControlError::UnsupportedRequest);
-    }
-    let urc_len = *ru
-        .get(user_end)
-        .ok_or(SessionControlError::UnsupportedRequest)? as usize;
-    if urc_len != 0 {
-        return Err(SessionControlError::UnsupportedRequest);
-    }
-    let slu_len_offset = user_end + 1;
-    let slu_len = *ru
-        .get(slu_len_offset)
-        .ok_or(SessionControlError::UnsupportedRequest)? as usize;
-    let fqpcid_offset = slu_len_offset + 1 + slu_len;
-    if ru.get(fqpcid_offset..fqpcid_offset + fqpcid.len()) != Some(fqpcid) {
+    if !vectors.iter().any(|(_, vector)| *vector == fqpcid) {
         return Err(SessionControlError::WrongSession);
-    }
-    let trailing = &ru[fqpcid_offset + fqpcid.len()..];
-    if !trailing.is_empty() && (trailing.len() != 12 || trailing[..2] != [0x2c, 0x0a]) {
-        return Err(SessionControlError::UnsupportedRequest);
     }
     Ok(())
 }
@@ -323,90 +294,28 @@ fn encode_lu_name(name: &str) -> Result<Vec<u8>, SessionControlError> {
         .collect()
 }
 
+/// The X'60' FQPCID of a BIND RU, found by key among the control vectors
+/// after the SLU name.
 pub(crate) fn request_fqpcid(ru: &[u8]) -> Result<Vec<u8>, SessionControlError> {
-    let mut offset = 27;
-    for _ in 0..4 {
-        let length = *ru
-            .get(offset)
-            .ok_or(SessionControlError::UnsupportedRequest)? as usize;
-        offset = offset
-            .checked_add(1 + length)
-            .filter(|&end| end <= ru.len())
-            .ok_or(SessionControlError::UnsupportedRequest)?;
-    }
-    parse_fqpcid(
-        ru.get(offset..)
-            .ok_or(SessionControlError::UnsupportedRequest)?,
-    )
-}
-
-pub(crate) fn parse_fqpcid(bytes: &[u8]) -> Result<Vec<u8>, SessionControlError> {
-    // GA27-3136-20 p. 9-107: X'60' uses a two-byte KL header, eight-byte
-    // PCID, one-byte CP-name length, then 3..17 CP-name bytes. The name is
-    // an opaque identity here; the BIND's PLU/SLU names are checked above.
-    let data_len = *bytes
-        .get(1)
-        .ok_or(SessionControlError::UnsupportedRequest)? as usize;
-    let vector = bytes
-        .get(..2 + data_len)
-        .ok_or(SessionControlError::UnsupportedRequest)?;
-    if vector[0] != 0x60 || !(12..=26).contains(&data_len) || vector[10] as usize + 9 != data_len {
-        return Err(SessionControlError::UnsupportedRequest);
-    }
-    Ok(vector.to_vec())
+    bind_fqpcid(ru)
+        .map(<[u8]>::to_vec)
+        .ok_or(SessionControlError::UnsupportedRequest)
 }
 
 fn response_mode_and_fqpcid(ru: &[u8]) -> Result<(bool, Vec<u8>), SessionControlError> {
-    // V4R4 negotiable response: fixed 27 bytes, PLU length/name, structured
-    // user data, URC length/data, SLU length/name, then the FQPCID vector.
-    let plu_len = *ru.get(27).ok_or(SessionControlError::TruncatedResponse)? as usize;
-    if plu_len != 0 {
+    // Negotiable response: fixed 27 bytes, PLU name, structured user data,
+    // URC, SLU name, then control vectors. V4R4 omits both names; any
+    // length is accepted and the FQPCID is found by key.
+    let tail = bind_tail(ru).ok_or(SessionControlError::TruncatedResponse)?;
+    if tail.user.first() != Some(&0) {
         return Err(SessionControlError::UnsupportedResponse);
     }
-    let user_len_offset = 28 + plu_len;
-    let user_len = *ru
-        .get(user_len_offset)
-        .ok_or(SessionControlError::TruncatedResponse)? as usize;
-    let user_start = user_len_offset + 1;
-    let user_end = user_start
-        .checked_add(user_len)
-        .filter(|&end| end < ru.len())
-        .ok_or(SessionControlError::TruncatedResponse)?;
-    let user = &ru[user_start..user_end];
-    if user.first() != Some(&0) {
-        return Err(SessionControlError::UnsupportedResponse);
-    }
-    let mut cursor = 1;
-    let mut mode = false;
-    while cursor < user.len() {
-        let length = user[cursor] as usize;
-        let end = cursor + 1 + length;
-        if length == 0 || end > user.len() {
-            return Err(SessionControlError::UnsupportedResponse);
-        }
-        if user[cursor + 1] == 2 {
-            mode = length == 9
-                && user[cursor + 2..end] == [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
-        }
-        cursor = end;
-    }
-    let urc_len = ru[user_end] as usize;
-    let slu_len_offset = user_end + 1 + urc_len;
-    let slu_len = *ru
-        .get(slu_len_offset)
-        .ok_or(SessionControlError::TruncatedResponse)? as usize;
-    if slu_len != 0 {
-        return Err(SessionControlError::UnsupportedResponse);
-    }
-    let fqpcid_offset = slu_len_offset + 1 + slu_len;
-    let vector = parse_fqpcid(
-        ru.get(fqpcid_offset..)
-            .ok_or(SessionControlError::TruncatedResponse)?,
-    )
-    .map_err(|_| SessionControlError::UnsupportedResponse)?;
-    if fqpcid_offset + vector.len() != ru.len() {
-        return Err(SessionControlError::UnsupportedResponse);
-    }
+    let mode = user_data_mode(tail.user) == Some(&SNASVCMG[..]);
+    let vector = control_vectors(&ru[tail.vectors_offset..])
+        .and_then(|vectors| vectors.into_iter().find(|(_, vector)| vector[0] == 0x60))
+        .ok_or(SessionControlError::UnsupportedResponse)?
+        .1
+        .to_vec();
     Ok((mode, vector))
 }
 
@@ -523,23 +432,80 @@ mod tests {
         );
 
         let mut unsupported = request.clone();
-        unsupported[9 + 9] &= !0x80; // No adaptive pacing in request.
+        unsupported[9 + 25] = 0; // No adaptive pacing in request.
         assert_eq!(
             bind.build_v4r4_positive_response(&unsupported, ManagementPacing::Adaptive),
             Err(SessionControlError::UnsupportedRequest)
         );
         unsupported = request.clone();
-        unsupported[7] = 0x81; // PI without the observed larger-window request.
+        unsupported[7] = 0x90; // RH bits other than PI/RLWI stay checked.
         assert_eq!(
             bind.build_v4r4_positive_response(&unsupported, ManagementPacing::Adaptive),
             Err(SessionControlError::UnsupportedRequest)
         );
-        unsupported = request.clone();
-        unsupported[7] = 0x84;
+        // V4R4 sends BIND RH X'6B8400' and PI alone; both are hop-local.
+        for rh1 in [0x84, 0x81] {
+            let mut paced = request.clone();
+            paced[7] = rh1;
+            assert!(bind
+                .build_v4r4_positive_response(&paced, ManagementPacing::Adaptive)
+                .is_ok());
+        }
+    }
+
+    #[test]
+    fn builds_response_for_v3r2_style_management_bind() {
+        // The sanitized V4R4 request rewritten as V3R2 sends it: RH X'6B84',
+        // 512-byte RUs, security byte X'80', no adaptive pacing, no X'13'
+        // user subfield, and COS #INTER.
+        let v4 = hex_bytes(concat!(
+            "2f00010200006b850031001307b0b0513307878686870706020000000000000094434000",
+            "0be2d6d3d5c5e34be2d5c1c12d000902e2d5c1e2e5c3d4c709030100000000000000",
+            "0c04e2d6d3d5c5e34be2d5c1c10a1300000000000000000000",
+            "0be2d6d3d5c5e34be2d5c1c2601411111111111111110b1111111111111111111111",
+            "2c0a00000000000000000000"
+        ));
+        let mut ru = crate::bind_profile::v3r2::without_x13(&v4[9..]);
+        ru = crate::bind_profile::v3r2::with_cos_inter(&ru);
+        crate::bind_profile::v3r2::fixed(&mut ru);
+        let mut request = v4[..9].to_vec();
+        request[7] = 0x84;
+        request.extend_from_slice(&ru);
+        let bind = ManagementBind::from_request(&request, "SOLNET.SNAA", "SOLNET.SNAB").unwrap();
+        let pacing = ManagementPacing::FixedOneStage {
+            local_receive_window: 1,
+        };
+        let response = bind.build_v4r4_positive_response(&request, pacing).unwrap();
+        assert_eq!(&response[6..9], &[0xeb, 0x80, 0]);
+        assert_eq!(response[9 + 10..9 + 12], [0x86, 0x86]);
+        assert_eq!(response[9 + 25], 0); // adaptive pacing not offered
+        assert_eq!(bind.correlate_positive_response(&response), Ok(()));
         assert_eq!(
-            bind.build_v4r4_positive_response(&unsupported, ManagementPacing::Adaptive),
+            bind.build_v4r4_positive_response(&request, ManagementPacing::Adaptive),
             Err(SessionControlError::UnsupportedRequest)
         );
+        // Smaller offered RUs are kept; the response never raises them.
+        let mut small = request.clone();
+        small[9 + 10] = 0x85;
+        let response = bind.build_v4r4_positive_response(&small, pacing).unwrap();
+        assert_eq!(response[9 + 10..9 + 12], [0x85, 0x86]);
+        // An unknown user subfield and a COS vector before the FQPCID.
+        let mut reordered = request[..9].to_vec();
+        let tail = crate::bind_profile::bind_tail(&ru).unwrap();
+        let user_len_offset = 28 + tail.plu.len();
+        reordered.extend_from_slice(&ru[..user_len_offset]);
+        reordered.push(tail.user.len() as u8 + 3);
+        reordered.extend_from_slice(tail.user);
+        reordered.extend_from_slice(&[2, 0x77, 0]);
+        reordered
+            .extend_from_slice(&ru[user_len_offset + 1 + tail.user.len()..tail.vectors_offset]);
+        reordered.extend_from_slice(&crate::bind_profile::v3r2::COS_INTER);
+        reordered.extend_from_slice(bind.fqpcid());
+        let moved = ManagementBind::from_request(&reordered, "SOLNET.SNAA", "SOLNET.SNAB").unwrap();
+        assert_eq!(moved.fqpcid(), bind.fqpcid());
+        assert!(moved
+            .build_v4r4_positive_response(&reordered, pacing)
+            .is_ok());
     }
 
     fn management_request() -> Vec<u8> {
@@ -600,14 +566,19 @@ mod tests {
             gate.correlate_positive_response(&wrong),
             Err(SessionControlError::UnsupportedResponse)
         );
-        wrong = response();
-        wrong[9 + 27] = 1; // V4R4 +RSP omits the PLU name.
-        assert_eq!(
-            gate.correlate_positive_response(&wrong),
-            Err(SessionControlError::UnsupportedResponse)
-        );
-        wrong = response();
-        wrong[9 + 68] = 1; // V4R4 +RSP omits the SLU name.
+        // V4R4 +RSP omits both names; a response naming them, with a
+        // pacing RH, still correlates by FQPCID.
+        let base = response();
+        let mut named = base[..9].to_vec();
+        named[7] = 0x85;
+        named.extend_from_slice(&base[9..9 + 27]);
+        named.extend_from_slice(&[3, 0xc1, 0xc2, 0xc3]);
+        named.extend_from_slice(&base[9 + 28..9 + 68]);
+        named.extend_from_slice(&[3, 0xc4, 0xc5, 0xc6]);
+        named.extend_from_slice(&base[9 + 69..]);
+        assert_eq!(gate.correlate_positive_response(&named), Ok(()));
+        wrong = named.clone();
+        wrong.extend_from_slice(&[0x2c, 1]); // malformed trailing vector
         assert_eq!(
             gate.correlate_positive_response(&wrong),
             Err(SessionControlError::UnsupportedResponse)

@@ -6,6 +6,7 @@
 //! It stops at management UNBIND and does not initiate a user BIND.
 
 use crate::{
+    bind_profile::{decode_ru_size, is_isolated_pacing},
     cnos::{CnosGds, Service},
     fid2_session_control::ManagementBind,
 };
@@ -14,10 +15,6 @@ use std::{error::Error, fmt};
 const MODE: [u8; 8] = [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
 const REQUEST_FIXED: [u8; 27] = [
     0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2, 0, 0, 0, 0, 0, 0,
-    0, 0x94, 0x43, 0x40, 0,
-];
-const RESPONSE_FIXED: [u8; 27] = [
-    0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 0, 0x80, 0x86, 0x86, 0x80, 0, 6, 2, 0, 0, 0, 0, 0, 0,
     0, 0x94, 0x43, 0x40, 0,
 ];
 const PRODUCT_TAIL: [u8; 12] = [
@@ -77,6 +74,25 @@ pub struct NativeManagementInitiator {
     peer_bis_ipr: bool,
     hpr_response_shape: bool,
     peer_bis_optional: bool,
+}
+
+/// Whether `fixed`, the fixed part of the peer's RSP(BIND), answers
+/// `REQUEST_FIXED`. Pacing windows (bytes 8, 9, 12, 13) and security
+/// (byte 23) are the responder's own; its RU sizes must not exceed the
+/// offer; byte 24 may lower the synchronization level (V4R4 answers X'43',
+/// V5R4 X'23'); byte 25 may clear adaptive pacing.
+fn response_fixed_matches(fixed: &[u8]) -> bool {
+    fixed.len() == 27
+        && (0..27).all(|i| match i {
+            8 | 9 | 12 | 13 | 23 => true,
+            10 | 11 => {
+                let size = decode_ru_size(fixed[i]);
+                size >= 8 && size <= decode_ru_size(REQUEST_FIXED[i])
+            }
+            24 => fixed[i] & !0x60 == REQUEST_FIXED[i] & !0x60 && fixed[i] & 0x60 != 0,
+            25 => matches!(fixed[i], 0 | 0x40),
+            _ => fixed[i] == REQUEST_FIXED[i],
+        })
 }
 
 fn name(value: &str) -> Result<Vec<u8>, InitiatorError> {
@@ -298,7 +314,7 @@ impl NativeManagementInitiator {
                 self.bind
                     .correlate_positive_response(piu)
                     .map_err(|_| InitiatorError::WrongPeerPiu)?;
-                if !self.hpr_response_shape && piu.get(9..36) != Some(&RESPONSE_FIXED) {
+                if !self.hpr_response_shape && !piu.get(9..36).is_some_and(response_fixed_matches) {
                     return Err(InitiatorError::WrongPeerPiu);
                 }
                 self.pending = self.build_cnos()?;
@@ -310,9 +326,16 @@ impl NativeManagementInitiator {
                 Ok(())
             }
             Phase::AwaitCnosReply => {
+                // The peer's sequence number and its RH pacing bits are its
+                // own. It may negotiate the session limits down. A blank mode
+                // may be coded with or without padding, so the mode field
+                // width is not compared.
                 if !self.peer_cnos_ipr
-                    || !self.inbound(piu, self.expedited_th0 & !1, 1, &[3, 0x91, 1])
-                    || piu.len() < 9 + 25
+                    || piu.len() < 9
+                    || piu[..4] != [self.expedited_th0 & !1, 0, self.oaf, self.daf]
+                    || piu[6] != 3
+                    || piu[7] & !0x05 != 0x90
+                    || piu[8] != 1
                 {
                     return Err(InitiatorError::WrongPeerPiu);
                 }
@@ -320,10 +343,9 @@ impl NativeManagementInitiator {
                 if reply.service != Service::AcceptedPending
                     || reply.modifier != 0
                     || reply.mode != self.cnos.mode
-                    || reply.mode_field_length != self.cnos.mode_field_length
-                    || reply.session_limit != self.cnos.session_limit
-                    || reply.source_winners != self.cnos.source_winners
-                    || reply.target_winners != self.cnos.target_winners
+                    || reply.session_limit > self.cnos.session_limit
+                    || reply.source_winners > self.cnos.source_winners
+                    || reply.target_winners > self.cnos.target_winners
                 {
                     return Err(InitiatorError::WrongPeerPiu);
                 }
@@ -382,26 +404,17 @@ impl NativeManagementInitiator {
             && piu[6..9] == *rh
     }
 
+    /// An isolated pacing message on the BIND's addresses; its window
+    /// value (X'7FFF' from V4R4) and RU form are the peer's.
     fn is_early_ipr(&self, piu: &[u8]) -> bool {
-        piu == [
-            self.expedited_th0 & !0x02,
-            0,
-            0,
-            self.daf,
-            0,
-            0,
-            0x83,
-            1,
-            0,
-            0,
-            0x7f,
-            0xff,
-        ]
+        piu.len() >= 9
+            && piu[..6] == [self.expedited_th0 & !0x02, 0, 0, self.daf, 0, 0]
+            && is_isolated_pacing(&piu[6..9], &piu[9..])
     }
 
     fn is_peer_ipr(&self, piu: &[u8]) -> bool {
         self.inbound(piu, self.expedited_th0, 0, &[0x83, 1, 0])
-            && piu.get(9..) == Some(&[0, 0, 1][..])
+            && is_isolated_pacing(&piu[6..9], &piu[9..])
     }
 
     fn build_cnos(&self) -> Result<Vec<u8>, InitiatorError> {
@@ -485,12 +498,15 @@ mod tests {
         ));
         assert_eq!(response.len(), 100);
         let mut unsupported_rh = response.clone();
-        unsupported_rh[7] = 0x84;
+        unsupported_rh[7] = 0x90;
         assert_eq!(
             session.observe(&unsupported_rh),
             Err(InitiatorError::WrongPeerPiu)
         );
-        session.observe(&response).unwrap();
+        // RH X'EB84': the larger-window indicator is hop-local.
+        let mut window_rh = response.clone();
+        window_rh[7] = 0x84;
+        session.observe(&window_rh).unwrap();
         assert_eq!(session.phase(), Phase::CnosPrepared);
     }
 
@@ -594,6 +610,52 @@ mod tests {
         );
         assert_eq!(returned.phase(), crate::native_management::Phase::Closed);
         assert_eq!(returned.bind().unwrap().fqpcid(), session.fqpcid());
+    }
+
+    #[test]
+    fn accepts_v3r2_style_bind_response_pacing_and_negotiated_cnos() {
+        let mut session = direct();
+        let bind = session.prepared().unwrap().to_vec();
+        session.mark_enqueued(&bind).unwrap();
+        session.acknowledge(1).unwrap();
+        // Early pacing message with another window value, then a response
+        // with the responder's own pacing windows, X'85' RUs (no larger than
+        // the X'86' offer), security X'80', CONFIRM, no adaptive pacing, and
+        // no X'13' subfield.
+        session.observe(&hex("2d0000010000830100000003")).unwrap();
+        session.observe(&hex("2d0000010000830100")).unwrap();
+        let mut response = hex(concat!(
+            "2f0002010000eb800031001307b0b0513300808686800006020000000000000094434000",
+            "001b000902e2d5c1e2e5c3d4c70203020c05e2d6d3d5c5e34be2d5c1c2",
+            "00006014cec37477b5dbed8c0be2d6d3d5c5e34be2d5c1c1"
+        ));
+        let mut oversized = response.clone();
+        oversized[9 + 10] = 0xc7; // larger than offered
+        assert_eq!(
+            session.observe(&oversized),
+            Err(InitiatorError::WrongPeerPiu)
+        );
+        response[7] = 0x85;
+        response[9 + 8..9 + 14].copy_from_slice(&[7, 1, 0x85, 0x86, 0x81, 7]);
+        response[9 + 23..9 + 26].copy_from_slice(&[0x80, 0x23, 0]);
+        session.observe(&response).unwrap();
+        let cnos = session.prepared().unwrap().to_vec();
+        session.mark_enqueued(&cnos).unwrap();
+        session.acknowledge(1).unwrap();
+        // Fixed-pacing IPR with an empty RU.
+        session.observe(&hex("2f0002010000830100")).unwrap();
+        // Reply with PI clear, another sequence number, and limits
+        // negotiated down from 8 (4/4) to 4 (2/2).
+        let reply = hex(concat!(
+            "2e0002010005039001",
+            "001912100a0000000000040002000200084040404040404040"
+        ));
+        let mut raised = reply.clone();
+        raised[9 + 12] = 5; // more source winners than requested
+        raised[9 + 10] = 10;
+        assert_eq!(session.observe(&raised), Err(InitiatorError::WrongPeerPiu));
+        session.observe(&reply).unwrap();
+        assert_eq!(session.phase(), Phase::CnosIprPrepared);
     }
 
     #[test]

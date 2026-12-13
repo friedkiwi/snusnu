@@ -5,6 +5,10 @@
 //! and AnyNet gateway state before any +RSP(BIND) can be transmitted.
 
 use crate::{
+    bind_profile::{
+        bind_rh1_matches, bind_tail, control_vectors, fixed_bind_matches, negotiate_ru_sizes,
+        user_data_matches, user_data_mode,
+    },
     fid2_bind::{classify_bind, BindClass, BindError},
     fid2_session_control::{request_fqpcid, ManagementBind, SessionControlError},
 };
@@ -52,6 +56,15 @@ const V4R4_USER_REQUEST_FIXED: [u8; 27] = [
     0x31, 0x00, 0x13, 0x07, 0xb0, 0xb0, 0x51, 0x33, 0x03, 0x83, 0xc7, 0xc7, 0x83, 0x03, 0x06, 0x02,
     0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0x40, 0,
 ];
+/// The unpaced 5494 controller BIND V5R4 sends after QRMTWSC CNOS.
+const QRMTWSC_REQUEST_FIXED: [u8; 27] = [
+    0x31, 0, 0x13, 7, 0xb0, 0xb0, 0xd0, 0xb3, 0, 0, 0x86, 0x86, 0x80, 0, 6, 2, 0, 0, 0, 0, 0, 0, 0,
+    0, 0x23, 0, 0,
+];
+/// Largest RU a native user session takes (1536 bytes).
+const USER_MAX_RU: u8 = 0xc7;
+/// Largest RU the controller session takes (1024 bytes).
+const QRMTWSC_MAX_RU: u8 = 0x87;
 
 fn ebcdic_lu(name: &str) -> Result<Vec<u8>, UserBindError> {
     name.bytes()
@@ -124,7 +137,9 @@ impl UserBindOffer {
         if piu.len() < 9
             || !matches!(piu[0], 0x2d | 0x2f)
             || piu[1] != 0
-            || !matches!(&piu[6..9], [0x6b, 0x80, 0] | [0x6b, 0x85, 0])
+            || piu[6] != 0x6b
+            || !bind_rh1_matches(piu[7], 0x80)
+            || piu[8] != 0
             || info.daf == 0
             || info.oaf == 0
             || (!management_closed && (info.daf, info.oaf) == management.request_addresses())
@@ -150,8 +165,37 @@ impl UserBindOffer {
         &self.request
     }
 
-    /// Candidate fixed one-stage response for the exact captured V4R4
-    /// default-mode user BIND profile. It is not authorization to transmit:
+    /// Check the request's names, user data and control vectors as a
+    /// receiver: any URC, unknown user subfields and vectors skipped, the
+    /// FQPCID found by key. `mode` is the X'02' subfield the request must
+    /// carry; `None` admits a blank or absent mode.
+    fn check_request_tail(
+        &self,
+        ru: &[u8],
+        plu: &[u8],
+        slu: &[u8],
+        mode: Option<&[u8]>,
+    ) -> Result<(), UserBindError> {
+        let tail = bind_tail(ru).ok_or(UserBindError::UnsupportedProfile)?;
+        let blank = mode.is_some() || user_data_mode(tail.user).is_none_or(<[u8]>::is_empty);
+        let vectors =
+            control_vectors(&ru[tail.vectors_offset..]).ok_or(UserBindError::UnsupportedProfile)?;
+        if tail.plu != plu
+            || !blank
+            || !user_data_matches(tail.user, mode, plu, false)
+            || tail.slu != slu
+            || !vectors
+                .iter()
+                .any(|(_, vector)| *vector == self.fqpcid.as_slice())
+        {
+            return Err(UserBindError::UnsupportedProfile);
+        }
+        Ok(())
+    }
+
+    /// Candidate fixed one-stage response for the captured V4R4 default-mode
+    /// user BIND profile; the negotiable fixed fields (`bind_profile`) may
+    /// vary. It is not authorization to transmit:
     /// the caller must first provide session pacing, APPC, and all AnyNet
     /// compensations. The local receive window is bounded by that runtime.
     pub fn build_fixed_response(&self, local_receive_window: u8) -> Result<Vec<u8>, UserBindError> {
@@ -162,50 +206,12 @@ impl UserBindOffer {
         if self.mode == "QRMTWSC" {
             return self.build_controller_response(ru, local_receive_window);
         }
-        if ru.len() < 27 || ru[..27] != V4R4_USER_REQUEST_FIXED {
+        if !fixed_bind_matches(ru, &V4R4_USER_REQUEST_FIXED) {
             return Err(UserBindError::UnsupportedProfile);
         }
         let plu = ebcdic_lu(&self.plu)?;
         let slu = ebcdic_lu(&self.slu)?;
-        let plu_len = *ru.get(27).ok_or(UserBindError::UnsupportedProfile)? as usize;
-        if plu_len != plu.len() || ru.get(28..28 + plu_len) != Some(plu.as_slice()) {
-            return Err(UserBindError::UnsupportedProfile);
-        }
-        let user_len_offset = 28 + plu_len;
-        let user_len = *ru
-            .get(user_len_offset)
-            .ok_or(UserBindError::UnsupportedProfile)? as usize;
-        let user_start = user_len_offset + 1;
-        let user_end = user_start + user_len;
-        let user = ru
-            .get(user_start..user_end)
-            .ok_or(UserBindError::UnsupportedProfile)?;
-        // Preserve the observed V4 default-mode subfield profile while the
-        // PLU subfield follows its own network-qualified name length.
-        if user_len != 34 + plu_len
-            || user.get(..11) != Some(&[0, 9, 2, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40])
-            || user.get(11..14) != Some(&[9, 3, 1])
-            || user.get(21..23) != Some(&[(1 + plu_len) as u8, 4])
-            || user.get(23..23 + plu_len) != Some(plu.as_slice())
-            || user.get(23 + plu_len..25 + plu_len) != Some(&[10, 0x13])
-        {
-            return Err(UserBindError::UnsupportedProfile);
-        }
-        let slu_len_offset = user_end + 1;
-        if ru.get(user_end) != Some(&0)
-            || ru.get(slu_len_offset) != Some(&(slu.len() as u8))
-            || ru.get(slu_len_offset + 1..slu_len_offset + 1 + slu.len()) != Some(slu.as_slice())
-        {
-            return Err(UserBindError::UnsupportedProfile);
-        }
-        let fqpcid_offset = slu_len_offset + 1 + slu.len();
-        let cos_offset = fqpcid_offset + self.fqpcid.len();
-        if ru.get(fqpcid_offset..cos_offset) != Some(self.fqpcid.as_slice())
-            || ru.get(cos_offset..cos_offset + 2) != Some(&[0x2c, 0x0a])
-            || cos_offset + 12 != ru.len()
-        {
-            return Err(UserBindError::UnsupportedProfile);
-        }
+        self.check_request_tail(ru, &plu, &slu, None)?;
         let mut user = vec![0, 9, 2];
         user.extend_from_slice(&[0x40; 8]); // SNA default/blank mode.
         user.extend_from_slice(&[2, 3, 2]); // FQPCID session instance.
@@ -216,14 +222,18 @@ impl UserBindOffer {
         let mut fixed = V4R4_USER_REQUEST_FIXED;
         // IBM SC31-6808 §4-25: secondary send/primary receive stay at the
         // offered three; secondary receive/primary send use the local limit.
-        // Clear adaptive pacing, security and SYNCPT claims: this candidate
-        // supports only fixed pacing and CONFIRM-level APPC.
+        // Clear security and SYNCPT claims: this candidate supports only
+        // fixed pacing and CONFIRM-level APPC. The RU sizes are the
+        // request's, lowered to the native limit; byte 25 echoes the
+        // request's adaptive pacing offer.
         fixed[8] = 3;
         fixed[9] = local_receive_window;
         fixed[12] = 0x80 | local_receive_window;
         fixed[13] = 3;
         fixed[23] = 0;
         fixed[24] = 0x23;
+        fixed[25] = ru[25];
+        negotiate_ru_sizes(&mut fixed, ru, USER_MAX_RU);
         response.extend_from_slice(&fixed);
         response.extend_from_slice(&[0, user.len() as u8]);
         response.extend_from_slice(&user);
@@ -240,48 +250,20 @@ impl UserBindOffer {
         ru: &[u8],
         local_receive_window: u8,
     ) -> Result<Vec<u8>, UserBindError> {
-        if ru.len() < 28
-            || ru[..10] != [0x31, 0, 0x13, 7, 0xb0, 0xb0, 0xd0, 0xb3, 0, 0]
-            || ru[12..27] != [0x80, 0, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0x23, 0, 0]
-            || ru[10] != ru[11]
-            || !(0x85..=0x87).contains(&ru[10])
-        {
+        if !fixed_bind_matches(ru, &QRMTWSC_REQUEST_FIXED) {
             return Err(UserBindError::UnsupportedProfile);
         }
         let plu = ebcdic_lu(&self.plu)?;
         let slu = ebcdic_lu(&self.slu)?;
-        let plu_len = ru[27] as usize;
-        if plu_len != plu.len() || ru.get(28..28 + plu_len) != Some(plu.as_slice()) {
-            return Err(UserBindError::UnsupportedProfile);
-        }
-        let user_len_offset = 28 + plu_len;
-        let user_len = *ru
-            .get(user_len_offset)
-            .ok_or(UserBindError::UnsupportedProfile)? as usize;
-        let user_start = user_len_offset + 1;
-        let user_end = user_start + user_len;
-        let user = ru
-            .get(user_start..user_end)
-            .ok_or(UserBindError::UnsupportedProfile)?;
         let mode = ebcdic_lu("QRMTWSC")?;
-        let mut expected_user = vec![0, 8, 2];
-        expected_user.extend_from_slice(&mode);
-        expected_user.extend_from_slice(&[(plu.len() + 1) as u8, 4]);
-        expected_user.extend_from_slice(&plu);
-        if user != expected_user
-            || ru.get(user_end) != Some(&0)
-            || ru.get(user_end + 1) != Some(&(slu.len() as u8))
-            || ru.get(user_end + 2..user_end + 2 + slu.len()) != Some(slu.as_slice())
-            || ru.get(user_end + 2 + slu.len()..ru.len()) != Some(self.fqpcid.as_slice())
-        {
-            return Err(UserBindError::UnsupportedProfile);
-        }
+        self.check_request_tail(ru, &plu, &slu, Some(&mode))?;
         let mut response = vec![self.request[0], 0, self.oaf, self.daf, 0, 0, 0xeb, 0x80, 0];
         let mut fixed = ru[..27].to_vec();
         fixed[6] = 0x50;
         fixed[9] = local_receive_window;
         fixed[12] = 0x80 | local_receive_window;
         fixed[23] = 0x90;
+        negotiate_ru_sizes(&mut fixed, ru, QRMTWSC_MAX_RU);
         response.extend_from_slice(&fixed);
         let mut response_user = vec![0, 8, 2];
         response_user.extend_from_slice(&mode);
@@ -525,12 +507,76 @@ mod tests {
             Err(UserBindError::WrongSession)
         );
         let mut unsupported = user();
-        unsupported[9 + 10] ^= 1; // unvalidated request fixed profile
+        unsupported[9 + 10] = 0x07; // no maximum RU size coded
         let offer = UserBindOffer::from_request(&unsupported, &mgmt, "").unwrap();
         assert_eq!(
             offer.build_fixed_response(1),
             Err(UserBindError::UnsupportedProfile)
         );
+    }
+
+    fn v3r2_user() -> Vec<u8> {
+        let piu = user();
+        let mut ru = crate::bind_profile::v3r2::without_x13(&piu[9..]);
+        ru = crate::bind_profile::v3r2::with_cos_inter(&ru);
+        crate::bind_profile::v3r2::fixed(&mut ru);
+        let mut request = piu[..9].to_vec();
+        request[7] = 0x84;
+        request.extend_from_slice(&ru);
+        request
+    }
+
+    #[test]
+    fn negotiates_v3r2_style_default_mode_user_bind() {
+        let mgmt = management();
+        let piu = v3r2_user();
+        let offer = UserBindOffer::from_request(&piu, &mgmt, "").unwrap();
+        let response = offer.build_fixed_response(1).unwrap();
+        assert_eq!(&response[..9], &[0x2d, 0, 2, 2, 0, 0, 0xeb, 0x80, 0]);
+        // The response takes the offered 512-byte RUs, never the template's
+        // 1536, and does not claim adaptive pacing the request omitted.
+        assert_eq!(response[9 + 10..9 + 12], [0x86, 0x86]);
+        assert_eq!(response[9 + 23..9 + 26], [0, 0x23, 0]);
+        assert!(response.ends_with(&offer.fqpcid));
+        // A larger offer is lowered to the native limit.
+        let mut large = piu.clone();
+        large[9 + 10] = 0x8c;
+        let offer = UserBindOffer::from_request(&large, &mgmt, "").unwrap();
+        assert_eq!(
+            offer.build_fixed_response(1).unwrap()[9 + 10..9 + 12],
+            [0xc7, 0x86]
+        );
+        // A trailing vector the router does not use is skipped.
+        let mut extra = piu;
+        extra.extend_from_slice(&[0x66, 2, 0, 0]);
+        let offer = UserBindOffer::from_request(&extra, &mgmt, "").unwrap();
+        assert!(offer.build_fixed_response(1).is_ok());
+    }
+
+    #[test]
+    fn qrmtwsc_controller_bind_tolerates_v3r2_style_fields() {
+        let mut request = hex(concat!(
+            "2f00010200006b840031001307b0b0d0b300008686800006020000000000000000230000",
+            "0ee2d5e4e2d5e44bd7d9c9d5e3c5d91a000802d8d9d4e3e6e2c30f04",
+            "e2d5e4e2d5e44bd7d9c9d5e3c5d9000fe2d6d3d5c5e34be2f1f0f5f4f5f0f4",
+            "601371a4c72be0f058930ae2d5e4e2d5e44be2e5c3"
+        ));
+        request[9 + 11] = 0xc7; // offered larger than the controller takes
+        request[9 + 23] = 0x80;
+        request.extend_from_slice(&crate::bind_profile::v3r2::COS_INTER);
+        let offer = UserBindOffer {
+            daf: 1,
+            oaf: 2,
+            plu: "SNUSNU.PRINTER".into(),
+            slu: "SOLNET.S1054504".into(),
+            mode: "QRMTWSC".into(),
+            fqpcid: request_fqpcid(&request[9..]).unwrap(),
+            request,
+        };
+        let response = offer.build_fixed_response(1).unwrap();
+        assert_eq!(response[9 + 10..9 + 12], [0x86, 0x87]);
+        assert_eq!(response[9 + 23], 0x90);
+        assert!(response.ends_with(&offer.fqpcid));
     }
 
     #[test]

@@ -691,6 +691,35 @@ fn concentrator_sessions_get_5494_lfsids_and_two_run_concurrently() {
 }
 
 #[test]
+fn relayed_binds_offer_at_most_1536_byte_rus_both_ways() {
+    // A guest BIND offering 32 KiB RUs (X'8C') one way and none coded the
+    // other reaches the concentrator lowered to X'C7'; a smaller offer
+    // (X'86') is kept. The concentrator's BIND toward the guest likewise.
+    let mut h = Harness::new();
+    let mut bind = unhex(HOST_SNASVCMG_BIND);
+    bind[9 + 10] = 0x8c;
+    bind[9 + 11] = 0x07;
+    h.guest_sends(bind.clone());
+    let Seen::Opened { circuit, .. } = h.wait_seen("open", |s| matches!(s, Seen::Opened { .. }))
+    else {
+        unreachable!()
+    };
+    let mut clamped = reduced_of(&bind);
+    clamped[5 + 10] = 0xc7;
+    clamped[5 + 11] = 0xc7;
+    assert_eq!(h.wait_event(&circuit), SessionEvent::BindRequest(clamped));
+
+    let qrmtwsc = h.concentrator_open(vec![0xb2; 16]);
+    let mut outbound = unhex("2f00010200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c316000802d8d9d4e3e6e2c30b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f46013cc45d1d17eb3a1b80ae2d5e4e2d5e44be2e5c3");
+    outbound[9 + 10] = 0x8c;
+    h.server
+        .event(&qrmtwsc, SessionEvent::BindRequest(reduced_of(&outbound)));
+    let delivered = h.wait_delivered();
+    assert_eq!(delivered[9 + 10..9 + 12], [0xc7, 0x86]);
+    assert_eq!(delivered[9 + 12..], outbound[9 + 12..]);
+}
+
+#[test]
 fn reset_mid_file_cleans_up_the_guest_session_and_frees_its_addresses() {
     let mut h = Harness::new();
     let circuit = guest_session(&mut h, 1, false);

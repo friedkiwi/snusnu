@@ -4,6 +4,7 @@
 //! includes SNF and RH before the RU. IBM SNA Formats GA27-3136, chapters
 //! 5.1 and 7, defines the LU 6.2 fixed fields and structured user data.
 
+use router_core::bind_profile::{bind_rh1_matches, bind_tail, control_vectors, decode_ru_size};
 use std::{error::Error, fmt};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,17 +30,6 @@ struct BindFields<'a> {
     slu: &'a [u8],
     user_slu: Option<Vec<u8>>,
     fqpcid: &'a [u8],
-}
-
-fn take_len<'a>(ru: &'a [u8], offset: &mut usize) -> Result<&'a [u8], BindNegotiationError> {
-    let length = *ru.get(*offset).ok_or(BindNegotiationError::Truncated)? as usize;
-    let start = *offset + 1;
-    let end = start
-        .checked_add(length)
-        .ok_or(BindNegotiationError::Truncated)?;
-    let field = ru.get(start..end).ok_or(BindNegotiationError::Truncated)?;
-    *offset = end;
-    Ok(field)
 }
 
 /// X'60' FQPCID has an eight-byte PCID followed by a variable length
@@ -94,7 +84,9 @@ fn fields(data: &[u8], response: bool) -> Result<BindFields<'_>, BindNegotiation
     if data.len() < 5 + 27 + 4 || data[5] != 0x31 {
         return Err(BindNegotiationError::Truncated);
     }
-    if (response && data[2..5] != [0xeb, 0x80, 0])
+    // RSP(BIND) RH byte 1 is compared without its hop-local pacing and
+    // larger-window bits: V4R4 answers X'EB8500'.
+    if (response && (data[2] != 0xeb || !bind_rh1_matches(data[3], 0x80) || data[4] != 0))
         || (!response && (data[2] & 0xe0 != 0x60 || data[3] & 0x01 != 0))
     {
         return Err(BindNegotiationError::Unsupported);
@@ -103,16 +95,24 @@ fn fields(data: &[u8], response: bool) -> Result<BindFields<'_>, BindNegotiation
     if ru[2..4] != [0x13, 0x07] || ru[14..16] != [0x06, 0x02] || ru[26] != 0 {
         return Err(BindNegotiationError::Unsupported);
     }
-    let mut cursor = 27;
-    let plu = take_len(ru, &mut cursor)?;
-    let user = take_len(ru, &mut cursor)?;
-    let urc = take_len(ru, &mut cursor)?;
-    let slu = take_len(ru, &mut cursor)?;
-    if (response && (!plu.is_empty() || !slu.is_empty())) || !urc.is_empty() {
-        return Err(BindNegotiationError::Unsupported);
+    for i in [10, 11] {
+        if decode_ru_size(ru[i]) < 8 {
+            return Err(BindNegotiationError::Unsupported);
+        }
     }
-    let fqpcid = fqpcid_at(ru, cursor)?;
-    let (mode, user_slu) = user_identity(user)?;
+    // Names (which V4R4 and V5R4 responses omit) and the user request
+    // correlation may be present; the FQPCID is found by key among the
+    // control vectors, which may come in any order.
+    let tail = bind_tail(ru).ok_or(BindNegotiationError::Truncated)?;
+    let vectors =
+        control_vectors(&ru[tail.vectors_offset..]).ok_or(BindNegotiationError::Unsupported)?;
+    let fqpcid = vectors
+        .iter()
+        .find(|(_, vector)| vector[0] == 0x60)
+        .map(|&(offset, _)| fqpcid_at(ru, tail.vectors_offset + offset))
+        .ok_or(BindNegotiationError::Unsupported)??;
+    let slu = tail.slu;
+    let (mode, user_slu) = user_identity(tail.user)?;
     Ok(BindFields {
         fixed: &ru[..27],
         mode,
@@ -142,30 +142,23 @@ pub fn validate_positive_response(
     if request.mode != response.mode {
         return Err(BindNegotiationError::WrongMode);
     }
-    if response.user_slu.as_deref() != Some(request.slu) {
+    // The SLU names itself in user subfield X'05'; a response without one
+    // may name it in the SLU name field instead.
+    let named_slu = response
+        .user_slu
+        .as_deref()
+        .or((!response.slu.is_empty()).then_some(response.slu));
+    if named_slu != Some(request.slu) {
         return Err(BindNegotiationError::WrongSession);
     }
-    if request.mode == [0xd8, 0xd9, 0xd4, 0xe3, 0xe6, 0xe2, 0xc3] {
-        // V5R4's 5494 controller response negotiates seven pacing slots and
-        // changes FM usage/characteristics while retaining LU6.2 identity.
-        if request.fixed[..6] != response.fixed[..6]
-            || request.fixed[6] != 0xd0
-            || response.fixed[6] != 0x50
-            || request.fixed[7] != response.fixed[7]
-            || response.fixed[8..10] != [0, 7]
-            || request.fixed[10..12] != response.fixed[10..12]
-            || response.fixed[12..14] != [0x87, 0]
-            || request.fixed[14..23] != response.fixed[14..23]
-            || response.fixed[23] != 0x90
-            || request.fixed[24..27] != response.fixed[24..27]
-        {
-            return Err(BindNegotiationError::Unsupported);
-        }
-    } else if request.fixed[..8] != response.fixed[..8]
-        || request.fixed[14..23] != response.fixed[14..23]
-        || request.fixed[26] != response.fixed[26]
-        || (request.fixed[25] != response.fixed[25]
-            && !(request.fixed[25] == 0 && response.fixed[25] == 0x40))
+    // Only the LU 6.2 identity is compared: type, FM and TS profiles
+    // (bytes 0-3) and PS profile (bytes 14-15). The FM usage, pacing, RU
+    // sizes and security fields are the responder's to negotiate (the 5494
+    // controller response changes byte 6, pacing and security); byte 25
+    // may set or clear adaptive pacing; byte 26 (cryptography) is zero.
+    if request.fixed[..4] != response.fixed[..4]
+        || request.fixed[14..16] != response.fixed[14..16]
+        || !matches!(response.fixed[25], 0 | 0x40)
     {
         return Err(BindNegotiationError::Unsupported);
     }
@@ -176,8 +169,6 @@ pub fn validate_positive_response(
         || (requested & 0x60 == 0x20 && sync != 0x20)
         || accepted & 0x03 != requested & 0x03
         || accepted & 0x9c != 0
-        || (request.mode != [0xd8, 0xd9, 0xd4, 0xe3, 0xe6, 0xe2, 0xc3]
-            && response.fixed[23] & !request.fixed[23] != 0)
     {
         return Err(BindNegotiationError::InvalidCapabilities);
     }
@@ -255,6 +246,69 @@ mod tests {
         assert_eq!(
             validate_positive_response(&hex(V4R4_REQUEST), &hex(V4R4_RESPONSE)),
             Ok(())
+        );
+    }
+
+    /// A reduced BIND or RSP(BIND) image rewritten as a V3R2 partner sends
+    /// it: RH byte 1 `rh1`, X'86' RUs, security X'80', no adaptive pacing,
+    /// no X'13' user subfield, and (requests) COS #INTER.
+    fn v3r2_image(image: &[u8], rh1: u8) -> Vec<u8> {
+        use router_core::bind_profile::v3r2;
+        let mut ru = v3r2::without_x13(&image[5..]);
+        if image[2] != 0xeb {
+            ru = v3r2::with_cos_inter(&ru);
+        }
+        v3r2::fixed(&mut ru);
+        let mut out = image[..5].to_vec();
+        out[3] = rh1;
+        out.extend_from_slice(&ru);
+        out
+    }
+
+    #[test]
+    fn accepts_v3r2_style_bind_negotiation() {
+        let request = v3r2_image(&hex(V4R4_REQUEST), 0x84);
+        let mut response = v3r2_image(&hex(V4R4_RESPONSE), 0x85);
+        response[5 + 8..5 + 14].copy_from_slice(&[3, 1, 0x86, 0x86, 0x81, 3]);
+        assert_eq!(validate_positive_response(&request, &response), Ok(()));
+        assert_eq!(request_fqpcid(&request).unwrap()[0], 0x60);
+        // A response that names both LUs and the SLU only in its name field.
+        let base = hex(V4R4_RESPONSE);
+        let mut named = base[..5 + 27].to_vec();
+        named.push(11);
+        named.extend_from_slice(&hex("e2d6d3d5c5e34be2d5c1c1")); // SOLNET.SNAA
+        let tail = router_core::bind_profile::bind_tail(&base[5..]).unwrap();
+        let user: Vec<u8> = {
+            // Drop X'05', keep the rest.
+            let mut user = vec![0];
+            let mut cursor = 1;
+            while cursor < tail.user.len() {
+                let len = tail.user[cursor] as usize;
+                if tail.user[cursor + 1] != 5 {
+                    user.extend_from_slice(&tail.user[cursor..cursor + 1 + len]);
+                }
+                cursor += 1 + len;
+            }
+            user
+        };
+        named.push(user.len() as u8);
+        named.extend_from_slice(&user);
+        named.push(0);
+        let slu = [
+            0xe2, 0xd6, 0xd3, 0xd5, 0xc5, 0xe3, 0x4b, 0xe2, 0xd5, 0xc1, 0xc2,
+        ];
+        named.push(slu.len() as u8);
+        named.extend_from_slice(&slu);
+        named.extend_from_slice(&base[5 + tail.vectors_offset..]);
+        assert_eq!(
+            validate_positive_response(&hex(V4R4_REQUEST), &named),
+            Ok(())
+        );
+        let mut wrong_rh = response.clone();
+        wrong_rh[3] = 0x90;
+        assert_eq!(
+            validate_positive_response(&request, &wrong_rh),
+            Err(BindNegotiationError::Unsupported)
         );
     }
 

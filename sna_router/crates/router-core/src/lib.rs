@@ -1,6 +1,7 @@
 //! Platform-independent circuit domain foundation.
 
 pub mod appn_control;
+pub mod bind_profile;
 pub mod bis_control;
 pub mod cnos;
 pub mod fid2_bind;

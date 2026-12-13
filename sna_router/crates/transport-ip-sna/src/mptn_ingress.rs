@@ -6,7 +6,13 @@
 
 use std::io;
 
-use router_core::fid2_bind::{classify_bind, BindClass};
+use router_core::{
+    bind_profile::{
+        bind_rh1_matches, bind_tail, control_vectors, fixed_bind_matches,
+        session_instance_copy_matches, user_data_matches,
+    },
+    fid2_bind::{classify_bind, BindClass},
+};
 
 use crate::{
     anynet::{TcpKind, TcpRecord},
@@ -20,7 +26,6 @@ const USER_FIXED: [u8; 27] = [
     0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 3, 0x83, 0x8c, 0x8c, 0x83, 3, 6, 2, 0, 0, 0, 0, 0, 0,
     0, 0x94, 0x43, 0, 0,
 ];
-const CONNECT_TAIL: [u8; 8] = [0x7b, 0xc3, 0xd6, 0xd5, 0xd5, 0xc5, 0xc3, 0xe3];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IngressKind {
@@ -151,61 +156,43 @@ fn user_fqpcid(
     destination: &[u8],
     expected_source_cp: Option<&[u8]>,
 ) -> io::Result<Vec<u8>> {
-    // The fixed V5R4 profile is preserved while PLU, SLU, user subfield and
-    // X'60' CV lengths follow their explicitly encoded network-qualified names.
-    // V5R4 HPR/IP uses X'40' in the blank-mode profile byte where the
-    // captured TCP62 variant uses X'00'. Both carry the same LU 6.2 BIND;
-    // all other profile bytes must still match the validated image.
-    let mut fixed = data
-        .get(5..32)
-        .ok_or_else(|| invalid("truncated V5R4 user BIND"))?
-        .to_vec();
-    if !matches!(fixed[25], 0 | 0x40) {
-        return Err(invalid("unsupported V5R4 user BIND profile"));
-    }
-    fixed[25] = 0;
-    if data.len() < 93 + 2 * source.len() + destination.len()
-        || data[..5] != [0, 0, 0x6b, 0x80, 0]
-        || fixed.as_slice() != USER_FIXED
+    // The V5R4 profile's LU 6.2 identity is kept; its negotiable fixed
+    // fields (pacing, RU sizes, security, adaptive pacing: V5R4 HPR/IP sets
+    // X'40' in byte 25 where TCP62 clears it) may vary. The names, user
+    // data subfields and control vectors are walked by their own lengths:
+    // any mode (the caller's policy selected it), unknown subfields and
+    // vectors skipped (V3R2 omits X'13'), COS of any name, FQPCID by key.
+    let ru = data
+        .get(5..)
+        .filter(|ru| ru.len() > 27)
+        .ok_or_else(|| invalid("truncated V5R4 user BIND"))?;
+    if data[..3] != [0, 0, 0x6b]
+        || !bind_rh1_matches(data[3], 0x80)
+        || data[4] != 0
+        || !fixed_bind_matches(ru, &USER_FIXED)
     {
         return Err(invalid("unsupported V5R4 user BIND profile"));
     }
-    let mut cursor = 32;
-    if data[cursor] as usize != source.len()
-        || data[cursor + 1..cursor + 1 + source.len()] != *source
-    {
+    let tail = bind_tail(ru).ok_or_else(|| invalid("truncated V5R4 user BIND"))?;
+    if tail.plu != source {
         return Err(invalid("user BIND PLU mismatch"));
     }
-    cursor += 1 + source.len();
-    let user_len = 34 + source.len();
-    if data[cursor] as usize != user_len {
-        return Err(invalid("unsupported V5R4 user field length"));
-    }
-    cursor += 1;
-    let user = &data[cursor..cursor + user_len];
-    if user[..3] != [0, 9, 2]
-        || user[3..11] != [0x40; 8]
-        || user[11..14] != [9, 3, 1]
-        // X'03' carries a PLU-generated type-G session instance. All byte
-        // values are valid; the X'13' copy below must match it exactly.
-        || !matches!(user[19..21], [0, 0] | [0x80, 0])
-        || user[21] as usize != source.len() + 1
-        || user[22] != 4
-        || user[23..23 + source.len()] != *source
-        || user[23 + source.len()..27 + source.len()] != [10, 0x13, 0, 0xb0]
-        || user[27 + source.len()..34 + source.len()] != user[14..21]
+    if !user_data_matches(tail.user, None, source, false)
+        || !session_instance_copy_matches(tail.user)
     {
         return Err(invalid("unsupported V5R4 user BIND subfields"));
     }
-    cursor += user_len;
-    if data[cursor] != 0
-        || data[cursor + 1] as usize != destination.len()
-        || data[cursor + 2..cursor + 2 + destination.len()] != *destination
-    {
+    if tail.slu != destination {
         return Err(invalid("user BIND SLU mismatch"));
     }
-    cursor += 2 + destination.len();
-    let fqpcid = fqpcid_at(data, cursor).map_err(|_| invalid("malformed user BIND FQPCID"))?;
+    let vectors = control_vectors(&ru[tail.vectors_offset..])
+        .ok_or_else(|| invalid("malformed user BIND control vectors"))?;
+    let offset = vectors
+        .iter()
+        .find(|(_, vector)| vector[0] == 0x60)
+        .map(|&(offset, _)| 5 + tail.vectors_offset + offset)
+        .ok_or_else(|| invalid("user BIND lacks an FQPCID"))?;
+    let fqpcid = fqpcid_at(data, offset).map_err(|_| invalid("malformed user BIND FQPCID"))?;
     let peer_cp = fqpcid_peer_cp(fqpcid)?;
     let encoded_cp = name(&peer_cp)?;
     let source_netid_end = source
@@ -219,17 +206,10 @@ fn user_fqpcid(
     if source[..source_netid_end] != encoded_cp[..cp_netid_end] {
         return Err(invalid("user BIND CP NETID mismatch"));
     }
-    let trailer = data
-        .get(cursor + fqpcid.len()..)
-        .ok_or_else(|| invalid("user BIND trailer is truncated"))?;
-    if data.len() != 93 + 2 * source.len() + destination.len() + fqpcid.len() - 11
-        || fqpcid[2..10].iter().all(|byte| *byte == 0)
+    if fqpcid[2..10].iter().all(|byte| *byte == 0)
         || expected_source_cp.is_some_and(|expected| fqpcid[11..] != *expected)
-        || trailer.len() != 12
-        || trailer[..4] != [0x2c, 10, 1, 8]
-        || trailer[4..] != CONNECT_TAIL
     {
-        return Err(invalid("user BIND FQPCID or trailer mismatch"));
+        return Err(invalid("user BIND FQPCID mismatch"));
     }
     Ok(fqpcid.to_vec())
 }
@@ -523,7 +503,7 @@ mod tests {
         data.push(source.len() as u8);
         data.extend_from_slice(&source);
         data.extend_from_slice(&[0x2c, 10, 1, 8]);
-        data.extend_from_slice(&CONNECT_TAIL);
+        data.extend_from_slice(&[0x7b, 0xc3, 0xd6, 0xd5, 0xd5, 0xc5, 0xc3, 0xe3]);
         data
     }
 
@@ -614,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn admits_captured_resumed_user_token_flag_and_rejects_other_flags() {
+    fn admits_session_instance_token_flags_with_matching_copy() {
         let source = name("SOLNET.SNAA").unwrap();
         let mut data = variable_data("SOLNET.SNAA", "OTHNET.SNAB");
         let user_start = 32 + 1 + source.len() + 1;
@@ -631,13 +611,103 @@ mod tests {
                 .kind(),
             IngressKind::User { .. }
         ));
+        // The token is the PLU's to generate: other flag values are
+        // admitted while the X'13' copy matches.
         data[first_flag] = 0x40;
         data[repeated_flag] = 0x40;
-        let invalid = connect(data);
+        let other = connect(data.clone());
         assert!(IngressSession::new(policy())
             .unwrap()
-            .receive(&invalid.encode().unwrap())
+            .receive(&other.encode().unwrap())
+            .is_ok());
+        data[repeated_flag] = 0;
+        let mismatched = connect(data);
+        assert!(IngressSession::new(policy())
+            .unwrap()
+            .receive(&mismatched.encode().unwrap())
             .is_err());
+    }
+
+    /// The direct V5R4 user BIND image rewritten as V3R2 sends it: RH
+    /// X'6B84', X'86' RUs, security X'80', no X'13', COS #INTER.
+    fn v3r2_data(data: &[u8]) -> Vec<u8> {
+        use router_core::bind_profile::v3r2;
+        let mut ru = v3r2::without_x13(&data[5..]);
+        ru = v3r2::with_cos_inter(&ru);
+        v3r2::fixed(&mut ru);
+        let mut out = data[..5].to_vec();
+        out[3] = 0x84;
+        out.extend_from_slice(&ru);
+        out
+    }
+
+    #[test]
+    fn admits_v3r2_style_user_bind() {
+        let data = v3r2_data(&request_data());
+        let request = connect(data.clone());
+        let offer = IngressSession::new(policy())
+            .unwrap()
+            .receive(&request.encode().unwrap())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            offer.kind(),
+            &IngressKind::User {
+                mode: String::new()
+            }
+        );
+        assert_eq!(offer.fqpcid()[..2], [0x60, 0x14]);
+        assert_eq!(offer.peer_cp(), "SOLNET.SNAA");
+        // V5R4 HPR/IP sets adaptive pacing (byte 25 X'40'); other values
+        // stay refused, as does an RH with bits other than PI/RLWI.
+        let mut adaptive = data.clone();
+        adaptive[5 + 25] = 0x40;
+        assert!(IngressSession::new(policy())
+            .unwrap()
+            .receive(&connect(adaptive).encode().unwrap())
+            .is_ok());
+        let mut other = data.clone();
+        other[5 + 25] = 0x60;
+        assert!(IngressSession::new(policy())
+            .unwrap()
+            .receive(&connect(other).encode().unwrap())
+            .is_err());
+        let mut rh = data;
+        rh[3] = 0x90;
+        assert!(IngressSession::new(policy())
+            .unwrap()
+            .receive(&connect(rh).encode().unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn admits_named_mode_user_bind() {
+        // The direct V5R4 image with mode #INTER instead of the blank mode:
+        // a configured named mode is admitted, not refused as non-blank.
+        let mut data = request_data();
+        let mode = data.windows(8).position(|w| w == [0x40; 8]).unwrap();
+        data[mode..mode + 8].copy_from_slice(&[0x7b, 0xc9, 0xd5, 0xe3, 0xc5, 0xd9, 0x40, 0x40]);
+        let mut named = policy();
+        named.allow_blank_user_mode = false;
+        named.user_mode = Some("#INTER".into());
+        let offer = IngressSession::new(named)
+            .unwrap()
+            .receive(&connect(data.clone()).encode().unwrap())
+            .unwrap()
+            .clone();
+        assert_eq!(
+            offer.kind(),
+            &IngressKind::User {
+                mode: "#INTER".into()
+            }
+        );
+        let mut v3 = policy();
+        v3.allow_blank_user_mode = false;
+        v3.user_mode = Some("#INTER".into());
+        assert!(IngressSession::new(v3)
+            .unwrap()
+            .receive(&connect(v3r2_data(&data)).encode().unwrap())
+            .is_ok());
     }
 
     #[test]

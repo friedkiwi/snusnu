@@ -8,7 +8,13 @@
 
 use std::io;
 
-use router_core::fid2_bind::{classify_bind, BindClass};
+use router_core::{
+    bind_profile::{
+        bind_rh1_matches, bind_tail, control_vectors, fixed_bind_matches, negotiate_ru_sizes,
+        session_instance_copy_matches, user_data_matches,
+    },
+    fid2_bind::{classify_bind, BindClass},
+};
 
 use crate::{
     mptn_bind_negotiation::{fqpcid_at, validate_positive_response},
@@ -20,6 +26,9 @@ const V5_MANAGEMENT_FIXED: [u8; 27] = [
     0x31, 0x00, 0x13, 0x07, 0xb0, 0xb0, 0x51, 0x33, 0x07, 0x87, 0x86, 0x86, 0x87, 0x07, 0x06, 0x02,
     0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0, 0,
 ];
+const SNASVCMG: [u8; 8] = [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
+/// Largest RU an SNASVCMG session takes (512 bytes).
+const MANAGEMENT_MAX_RU: u8 = 0x86;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReverseManagementConnect {
@@ -157,7 +166,13 @@ pub fn classify_reverse_management_connect_discover_cp(
         ));
     }
     let data = request.connection_data();
-    if data.len() < 100 || data[..5] != [0, 0, 0x6b, 0x80, 0] || data[5..32] != V5_MANAGEMENT_FIXED
+    // The LU 6.2 identity of the V5R4 profile is kept; its negotiable fixed
+    // fields and the RH pacing bits may vary.
+    if data.len() < 5 + 28
+        || data[..3] != [0, 0, 0x6b]
+        || !bind_rh1_matches(data[3], 0x80)
+        || data[4] != 0
+        || !fixed_bind_matches(&data[5..], &V5_MANAGEMENT_FIXED)
     {
         return Err(invalid(
             "reverse management BIND fixed profile is unsupported",
@@ -178,59 +193,40 @@ pub fn classify_reverse_management_connect_discover_cp(
     {
         return Err(invalid("reverse management BIND mode or LU pair invalid"));
     }
+    // Names, user data and control vectors are walked by their own
+    // lengths: unknown subfields (V3R2 omits X'13') and vectors skipped,
+    // any URC, COS of any name, FQPCID by key.
     let source = &request.source.node;
     let destination = &request.destination.node;
-    let mut cursor = 32;
-    if data[cursor] as usize != source.len()
-        || data[cursor + 1..cursor + 1 + source.len()] != *source
-    {
+    let ru = &data[5..];
+    let tail = bind_tail(ru).ok_or_else(|| invalid("reverse management BIND truncated"))?;
+    if tail.plu != source.as_slice() {
         return Err(invalid("reverse management PLU mismatch"));
     }
-    cursor += 1 + source.len();
-    let user_len = 34 + source.len();
-    if data[cursor] as usize != user_len {
-        return Err(invalid("reverse management user length unsupported"));
-    }
-    cursor += 1;
-    let user = &data[cursor..cursor + user_len];
-    if user[..11] != [0, 9, 2, 0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7]
-        || user[11..14] != [9, 3, 1]
-        // V5R4 emitted successive X'23' through X'26' session instances.
-        // This is a dynamic value; the matching X'13' copy below binds it.
-        // Both X'80' (earlier reverse capture) and X'00' (QABOB-initiated
-        // cross-NETID capture) occur in this dynamic token flag.
-        || !matches!(user[19], 0 | 0x80)
-        || user[20] != 0
-        || user[21] as usize != source.len() + 1
-        || user[22] != 4
-        || user[23..23 + source.len()] != *source
-        || user[23 + source.len()..27 + source.len()] != [10, 0x13, 0, 0xb0]
-        || user[27 + source.len()..34 + source.len()] != user[14..21]
+    if !user_data_matches(tail.user, Some(&SNASVCMG), source, true)
+        || !session_instance_copy_matches(tail.user)
     {
         return Err(invalid("reverse management user subfields unsupported"));
     }
-    cursor += user_len;
-    if data[cursor] != 0
-        || data[cursor + 1] as usize != destination.len()
-        || data[cursor + 2..cursor + 2 + destination.len()] != *destination
-    {
+    if tail.slu != destination.as_slice() {
         return Err(invalid("reverse management SLU mismatch"));
     }
-    cursor += 2 + destination.len();
+    let offset = control_vectors(&ru[tail.vectors_offset..])
+        .and_then(|vectors| {
+            vectors
+                .iter()
+                .find(|(_, vector)| vector[0] == 0x60)
+                .map(|&(offset, _)| 5 + tail.vectors_offset + offset)
+        })
+        .ok_or_else(|| invalid("reverse management FQPCID invalid"))?;
     let fqpcid =
-        fqpcid_at(data, cursor).map_err(|_| invalid("reverse management FQPCID invalid"))?;
+        fqpcid_at(data, offset).map_err(|_| invalid("reverse management FQPCID invalid"))?;
     let peer_cp = fqpcid_peer_cp(fqpcid)?;
     if peer_cp.split_once('.').map(|(netid, _)| netid)
         != expected_peer_lu.split_once('.').map(|(netid, _)| netid)
         || expected_peer_cp.is_some_and(|expected| expected != peer_cp)
-        || data.get(cursor + fqpcid.len()..)
-            != Some(
-                &[
-                    0x2c, 0x0a, 4, 8, 0x7b, 0xc3, 0xd6, 0xd5, 0xd5, 0xc5, 0xc3, 0xe3,
-                ][..],
-            )
     {
-        return Err(invalid("reverse management FQPCID or trailer invalid"));
+        return Err(invalid("reverse management FQPCID invalid"));
     }
     if forbidden_fqpcid.is_some_and(|known| fqpcid == known) {
         return Err(invalid("reverse management FQPCID reuses native session"));
@@ -285,6 +281,11 @@ pub fn candidate_positive_management_response(
     fixed[13] = 7; // secondary send
     fixed[23] = 0; // no conversation security or password substitution
     fixed[24] = 0x23; // CONFIRM, not SYNCPT
+    negotiate_ru_sizes(
+        &mut fixed,
+        &request.connection_data()[5..],
+        MANAGEMENT_MAX_RU,
+    );
 
     let slu = &request.destination.node;
     let mut user = vec![0, 9, 2];
@@ -665,7 +666,11 @@ mod tests {
         assert!(classify(request).is_err());
 
         let mut request = captured_shape();
-        bind_data_mut(&mut request)[30] = 0x40; // V4 limited-resource profile
+        bind_data_mut(&mut request)[30] = 0x60; // undefined byte 25 value
+        assert!(classify(request).is_err());
+
+        let mut request = captured_shape();
+        bind_data_mut(&mut request)[5 + 14] = 7; // not PS profile 6.2
         assert!(classify(request).is_err());
 
         let mut request = captured_shape();
@@ -685,6 +690,31 @@ mod tests {
             .value
             .pop();
         assert!(classify(request).is_err());
+    }
+
+    #[test]
+    fn admits_v3r2_style_management_bind() {
+        // The sixth-trace image rewritten as V3R2 sends it: RH X'6B84',
+        // X'86' RUs, security X'80', no X'13' subfield, COS #INTER.
+        use router_core::bind_profile::v3r2;
+        let mut request = captured_shape();
+        let data = bind_data_mut(&mut request);
+        let mut ru = v3r2::without_x13(&data[5..]);
+        ru = v3r2::with_cos_inter(&ru);
+        v3r2::fixed(&mut ru);
+        ru[8] = 3; // the partner's own pacing windows
+        ru[13] = 3;
+        let mut image = data[..5].to_vec();
+        image[3] = 0x84;
+        image.extend_from_slice(&ru);
+        *data = image;
+        let admitted = classify(request).unwrap();
+        assert_eq!(admitted.peer_cp(), "SOLNET.SNAB");
+        let available = required_from_connect(admitted.request()).unwrap();
+        let response = candidate_positive_management_response(&admitted, available).unwrap();
+        let fixed = &response.connection_data()[5..32];
+        assert_eq!(fixed[10..12], [0x86, 0x86]);
+        assert_eq!(fixed[23], 0);
     }
 
     #[test]

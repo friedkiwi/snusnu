@@ -17,7 +17,7 @@ var managementResponseFixed = []byte{
 	0, 0, 0, 0, 0, 0, 0, 0, 0x23, 0x40, 0,
 }
 
-// managementMaxRU is the largest RU (768 bytes) an SNASVCMG session takes
+// managementMaxRU is the largest RU (512 bytes) an SNASVCMG session takes
 // here: the size V4R4 and V5R4 offer, and plenty for CNOS.
 const managementMaxRU = 0x86
 
