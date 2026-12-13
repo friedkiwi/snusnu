@@ -184,9 +184,10 @@ CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
 ```
 
 An APPC device `SVC` (remote location `SVC`, remote network `SNUSNU`) must be
-attached to it; IBM i normally creates it automatically. If your system uses
-an APPN remote configuration list, add an entry for remote location `SVC` in
-network `SNUSNU` with control point `SVC`:
+attached to it; IBM i normally creates it automatically. An end node with
+`SNUSNU.SVC` as network node server needs no remote configuration list entry.
+Otherwise, if your system uses an APPN remote configuration list, add an entry
+for remote location `SVC` in network `SNUSNU` with control point `SVC`:
 
 ```text
 ADDCFGLE TYPE(*APPNRMT) APPNRMTE((SVC SNUSNU *NETATR SVC SNUSNU *NONE *NO))

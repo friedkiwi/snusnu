@@ -15,7 +15,7 @@
   <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
   <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
   <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
-  <p>If you use <code>SNUSNU.SVC</code> as network node server (<a href="/help/setup">setup step 6</a>):</p>
+  <p>If you use <code>SNUSNU.SVC</code> as network node server (<a href="/help/setup">setup step 4</a>):</p>
   <ol>
     <li>Run <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. It must show the mode as <em>Started</em>.</li>
     <li>If the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server, and it says nothing about it. Check that <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code> and <code>SNUSNU SVC</code> under the server list. Then vary <code>SNUSVC</code> off and on.</li>

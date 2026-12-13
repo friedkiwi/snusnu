@@ -8,7 +8,7 @@
   <pre class="bg-light border rounded p-2"><code>CRTCTLRWS CTLD(SNUPRT) TYPE(5494) MODEL(1) LINKTYPE(*NONE)
           RMTLOCNAME(SVC) RMTNETID(SNUSNU)
 VRYCFG CFGOBJ(SNUPRT) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
-  <p>If your system uses an APPN remote location list, add an entry for <code>SVC</code>:</p>
+  <p>Only without <code>SNUSNU.SVC</code> as network node server (setup step 4), and only if your system uses an APPN remote location list, add an entry for <code>SVC</code>:</p>
   <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT) APPNRMTE((SVC SNUSNU *NETATR SVC SNUSNU *NONE *NO))</code></pre>
   <h2 class="h4 mt-4">3. Start the mode</h2>
   <pre class="bg-light border rounded p-2"><code>STRMOD RMTLOCNAME(SVC) DEV(SVC) MODE(QRMTWSC) RMTNETID(SNUSNU)</code></pre>

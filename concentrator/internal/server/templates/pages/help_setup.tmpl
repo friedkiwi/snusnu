@@ -41,19 +41,21 @@ sudo systemctl restart snusnu-router</code></pre>
            RMTNETID(SNUSNU) RMTCPNAME(SVC) ADPTADR(02534EFFFFFF)
 VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
   <p>Your system then appears in the directory, and other users can reach it.</p>
-  <h2 class="h4 mt-4">5. Test the connection</h2>
-  <p>The concentrator answers APPC connection tests at <code>SNUSNU.PING</code>. Add it to the remote location list and test it:</p>
-  <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT)
-         APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))
-VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
-  <p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>. A successful test means your system can reach the network.</p>
-  <h2 class="h4 mt-4">6. Reach another system</h2>
-  <p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID.</p>
-  <p><strong>Let <code>SNUSNU.SVC</code> find it.</strong> If <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code>, make <code>SNUSNU.SVC</code> your network node server. This needs the <code>SNUSVC</code> controller from step 4 and nothing else per system:</p>
+  <p><strong>Network node server.</strong> If <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code>, make <code>SNUSNU.SVC</code> your network node server. It then finds every system for you, so you need no remote location entries:</p>
   <pre class="bg-light border rounded p-2"><code>CHGNETA NETSERVER((SNUSNU SVC) (*LCLNETID *ANY))
-DSPMODSTS DEV(SVC) MODE(CPSVCMG)
-STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
+DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code></pre>
   <p><code>DSPMODSTS</code> must show mode <code>CPSVCMG</code> as <em>Started</em> within a few seconds. If it says the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server. It gives no other message, so check <code>NETSERVER</code> in <code>DSPNETA</code> again.</p>
+  <p><strong>Upgrading from 0.2?</strong> APPN remote location entries for snusnu systems are no longer needed with <code>SNUSNU.SVC</code> as server. If <code>DSPCFGL CFGL(QAPPNRMT)</code> lists only snusnu entries, delete the list with <code>DLTCFGL CFGL(QAPPNRMT)</code>.</p>
+  <h2 class="h4 mt-4">5. Test the connection</h2>
+  <p>The concentrator answers APPC connection tests at <code>SNUSNU.PING</code>:</p>
+  <pre class="bg-light border rounded p-2"><code>VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
+  <p>A successful test means your system can reach the network. Without a network node server, add a remote location entry for it first:</p>
+  <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT)
+         APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))</code></pre>
+  <p>If <code>ADDCFGLE</code> says the list does not exist, create it first with <code>CRTCFGL TYPE(*APPNRMT)</code>.</p>
+  <h2 class="h4 mt-4">6. Reach another system</h2>
+  <p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID. With <code>SNUSNU.SVC</code> as network node server, just start passthrough:</p>
+  <pre class="bg-light border rounded p-2"><code>STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
   <p><strong>Without a network node server</strong> (a <code>*NETNODE</code> system, for example): every system has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough. The system's directory page shows these commands with the values filled in:</p>
   <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(<var>name</var>) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
            RMTNETID(<var>netid</var>) RMTCPNAME(<var>cp</var>) ADPTADR(<var>address</var>)
