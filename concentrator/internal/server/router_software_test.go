@@ -59,7 +59,7 @@ func TestOutdatedRoutersFlagsOnlyOldConnectedSnaRouters(t *testing.T) {
 	}
 	add("old", "sna_router", "0.0.1")
 	add("current", "sna_router", latestSnaRouterVersion)
-	add("other", "solstice-meridian", "0.0.1")
+	add("other", "another-router", "0.0.1")
 	got := h.outdatedRouters([]string{"old", "current", "other", "offline"})
 	if len(got) != 1 || got["old"] == nil || *got["old"] != (routerUpdate{Running: "0.0.1", Latest: latestSnaRouterVersion}) {
 		t.Fatalf("outdatedRouters = %+v", got)
