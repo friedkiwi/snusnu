@@ -46,12 +46,13 @@ Go's `node-reachability` task asks each router whether the node behind each of i
 
 | `reachability` | Meaning |
 | --- | --- |
-| `LINK_ACTIVE` | An LLC2 link to the node is connected. |
+| `LINK_ACTIVE` | An LLC2 link to the node is connected, or the node is the guest of an active EE link. |
 | `ANSWERED` | The node answered an LLC TEST command (SAP `04`, poll bit); `rtt_micros` is the round trip. |
 | `NO_ANSWER` | No link, and no TEST response within 6 seconds (three commands, 2 seconds apart). |
-| `UNSPECIFIED` | The router cannot probe this route: not an automatic LLC attachment, not its route, or a probe of that node is already running. |
+| `UNSPECIFIED` | The router cannot probe this route: not an automatic LLC or EE attachment, not its route, or a probe of that node is already running. |
 
-- Only automatic-mode LLC attachments probe. The TEST goes from the attachment's own proxy MAC, which the guest never links to, so it does not disturb a link.
+- EE attachments answer from their own link state: an EE link checks its guest with LDLC TEST every 10 seconds and withdraws the guest's routes when it stops answering, so a published EE guest is up.
+- Only automatic-mode LLC attachments send a TEST for the probe. The TEST goes from the attachment's own proxy MAC, which the guest never links to, so it does not disturb a link.
 - A router that predates `NodeProbe` ignores it. Go waits 15 seconds, then records nothing: no answer means unknown, never down.
 - Go matches results to its own outstanding probes and ignores late or unknown ones.
 

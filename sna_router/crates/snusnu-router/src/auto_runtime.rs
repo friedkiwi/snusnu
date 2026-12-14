@@ -1664,6 +1664,21 @@ impl<'a> AutoLocalSessionRunner<'a> {
         Ok(())
     }
 
+    /// Whether `cp` is the guest of an active EE link. Its records exist
+    /// only while the link is active: the link's LDLC TEST liveness (every
+    /// 10 seconds) deactivates it and withdraws them when the guest stops
+    /// answering.
+    pub(crate) fn ee_link_active(&self, cp: &wire::SnaName) -> bool {
+        let key = RouteKey::ControlPoint(QualifiedName {
+            netid: cp.netid.clone(),
+            name: cp.name.clone(),
+        });
+        self.ee_snapshots
+            .values()
+            .flatten()
+            .any(|record| record.key == key)
+    }
+
     /// Start the probe of the node behind one of this router's CP routes:
     /// answer at once when a link to it is up, otherwise send it an LLC
     /// TEST command; `poll_probes` reports the answer.
@@ -1680,6 +1695,9 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 Some(wire::route_export::Resource::ControlPoint(cp)) => Some(cp.clone()),
                 _ => None,
             });
+        if cp.as_ref().is_some_and(|cp| self.ee_link_active(cp)) {
+            return hub.send_probe_result(probe.probe_id, wire::NodeReachability::LinkActive, None);
+        }
         let attachment = cp.as_ref().and_then(|cp| self.bridge.select_cp(cp).ok());
         let Some(attachment) = attachment else {
             return hub.send_probe_result(

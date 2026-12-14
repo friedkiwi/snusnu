@@ -464,6 +464,7 @@ mod tests {
         route_registry::{LuType, RouteRecord},
         session::QualifiedName,
     };
+    use transport_ws::wire;
 
     #[test]
     fn standalone_link_binds_without_concentrator_and_waits_for_peer_xid() {
@@ -543,5 +544,34 @@ mod tests {
                 hosting_cp: "SOLNET.RTRB".parse().unwrap(),
             }));
         assert!(slot.link.is_none());
+    }
+
+    #[test]
+    fn active_ee_guest_answers_node_probes_until_withdrawn() {
+        let config: RouterConfig = toml::from_str(
+            "[[hpr_ip]]\nid = 'ee-a'\nlocal_ip = '127.89.3.1'\npeer_ip = '127.89.3.2'\nlocal_cp = 'SOLNET.RTRA'\n",
+        )
+        .unwrap();
+        let mut local = AutoLocalSessionRunner::new(&config).unwrap();
+        let guest = wire::SnaName {
+            netid: "SOLNET".into(),
+            name: "GUEST".into(),
+        };
+        assert!(!local.ee_link_active(&guest));
+        local
+            .replace_ee_records(
+                "ee-a",
+                vec![RouteRecord::from(RouteKey::ControlPoint(
+                    "SOLNET.GUEST".parse().unwrap(),
+                ))],
+            )
+            .unwrap();
+        assert!(local.ee_link_active(&guest));
+        assert!(!local.ee_link_active(&wire::SnaName {
+            netid: "SOLNET".into(),
+            name: "OTHER".into(),
+        }));
+        local.withdraw_ee_records("ee-a").unwrap();
+        assert!(!local.ee_link_active(&guest));
     }
 }

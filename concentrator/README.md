@@ -201,7 +201,7 @@ For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints 
 - Disabling `purge-expired-prints` stops automatic purging for everyone, whatever the retention settings; the **Prints** page still states the configured retention.
 - An invalid schedule, flag value or retention value stops the concentrator at startup.
 - **Node status.** The directory's status column comes from two tasks:
-  - `node-reachability` asks each router whether the system behind each CP route answers on its LAN (a connected link, or an LLC TEST response). Only automatic-mode LLC routers can answer; others leave the status unknown.
+  - `node-reachability` asks each router whether the system behind each CP route answers on its LAN (a connected link, or an LLC TEST response). Automatic-mode LLC and EE routers can answer; others leave the status unknown.
   - `node-aping` runs APING from `SNUSNU.PING` to each LU 6.2, like `VFYAPPCCNN`, and stores the system type the partner's APINGD reports (for example `OS/400`). It skips the LUs of a CP that did not answer the last reachability probe.
   - A system shows **Up** after a current answer to either, **Down** when its CP stopped answering, and **Unknown** otherwise. Results not refreshed for 30 days are deleted.
   - Not every system runs APINGD. A system that answers but refuses the session or APINGD counts as up, without a system type. A failed APING alone never makes a system down.
