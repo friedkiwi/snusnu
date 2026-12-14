@@ -297,6 +297,10 @@ pub(crate) struct DirectHprRuntime<'a> {
     )>,
     negative_route_reply: Option<(Vec<u8>, RtpIngressKind)>,
     cp_management: Option<CpManagementResponder>,
+    /// Set when a CP-CP unit was rejected: later units on the same CP-CP
+    /// RTP connections are dropped instead of ending the EE link. A new
+    /// CP-CP connection from the peer clears it.
+    cp_failed: bool,
     pending_cp_replies: VecDeque<Vec<u8>>,
     pending_cp_reply_bytes: usize,
     reciprocal_cp: Option<ReciprocalCpSession>,
@@ -332,6 +336,7 @@ impl<'a> DirectHprRuntime<'a> {
         Self {
             rtp: HprRtpPort::new(bootstrap.clone()),
             cp_management: None,
+            cp_failed: false,
             bootstrap,
             route_setup: HashMap::new(),
             route_targets: HashMap::new(),
@@ -978,6 +983,7 @@ impl<'a> DirectHprRuntime<'a> {
         }
         if old_cp_scope.is_some() && self.rtp.cp_scope() != old_cp_scope {
             self.cp_management = None;
+            self.cp_failed = false;
             self.reciprocal_cp = None;
             self.rtp.reset_cp_out();
             tracing::info!(
@@ -1052,6 +1058,11 @@ impl<'a> DirectHprRuntime<'a> {
                 }
                 RtpIngressKind::User => {
                     self.user_message(hub.as_deref_mut(), &message, shared.as_deref_mut())
+                }
+                RtpIngressKind::CpSvcMg | RtpIngressKind::CpSvcMgOut if self.cp_failed => {
+                    tracing::debug!(kind = ?message.kind,
+                        "HPR CP-CP unit dropped after an earlier rejection");
+                    Ok(())
                 }
                 RtpIngressKind::CpSvcMg => self.cp_message(&message),
                 RtpIngressKind::CpSvcMgOut => self.reciprocal_cp_message(&message),
@@ -1422,7 +1433,7 @@ impl<'a> DirectHprRuntime<'a> {
     }
 
     fn try_open_reciprocal_cp(&mut self, link: &EeLdlcEndpoint, now_us: u64) -> io::Result<()> {
-        if !self.reciprocal_cp_ready() {
+        if self.cp_failed || !self.reciprocal_cp_ready() {
             return Ok(());
         }
         if self.reciprocal_cp.is_none() {
@@ -1459,6 +1470,20 @@ impl<'a> DirectHprRuntime<'a> {
                 .is_some_and(CpManagementResponder::ready_for_reciprocal)
     }
 
+    /// A CP-CP unit the router cannot handle ends CP-CP service on this
+    /// link, not the link: the peer's LU sessions and routes stay up.
+    fn fail_cp_sessions(&mut self, reason: &str) {
+        tracing::warn!(local_cp = %self.bootstrap.local.cp,
+            peer_cp = %self.bootstrap.peer.cp,
+            generation = self.bootstrap.generation.get(),
+            reason, "HPR CP-CP session failed; EE link kept");
+        self.cp_failed = true;
+        self.pending_cp_replies.clear();
+        self.pending_cp_reply_bytes = 0;
+        self.pending_reciprocal_replies.clear();
+        self.pending_reciprocal_reply_bytes = 0;
+    }
+
     fn reciprocal_cp_message(&mut self, message: &RtpIngress) -> io::Result<()> {
         if !self.pending_reciprocal_replies.is_empty() {
             return Err(io::Error::new(
@@ -1475,9 +1500,13 @@ impl<'a> DirectHprRuntime<'a> {
             .as_ref()
             .ok_or_else(|| protocol("HPR reciprocal CP session missing"))?
             .clone();
-        let replies = candidate
-            .ingest(scope, message.observation, &message.bytes)
-            .map_err(|error| protocol(format!("HPR reciprocal CP BIU rejected: {error}")))?;
+        let replies = match candidate.ingest(scope, message.observation, &message.bytes) {
+            Ok(replies) => replies,
+            Err(error) => {
+                self.fail_cp_sessions(&format!("HPR reciprocal CP BIU rejected: {error}"));
+                return Ok(());
+            }
+        };
         let reply_bytes = replies.iter().try_fold(0usize, |used, reply| {
             used.checked_add(reply.len())
                 .ok_or_else(|| protocol("HPR reciprocal CP reply size overflow"))
@@ -1557,9 +1586,13 @@ impl<'a> DirectHprRuntime<'a> {
             }
         };
         let mut candidate = responder;
-        let replies = candidate
-            .ingest(message.observation, &message.bytes)
-            .map_err(|error| protocol(format!("HPR CP management BIU rejected: {error}")))?;
+        let replies = match candidate.ingest(message.observation, &message.bytes) {
+            Ok(replies) => replies,
+            Err(error) => {
+                self.fail_cp_sessions(&format!("HPR CP management BIU rejected: {error}"));
+                return Ok(());
+            }
+        };
         let reply_bytes = replies.iter().try_fold(0usize, |used, reply| {
             used.checked_add(reply.len())
                 .ok_or_else(|| protocol("HPR CP management reply size overflow"))
@@ -4115,6 +4148,37 @@ mod tests {
         assert_eq!(runtime.pending_cp_reply_bytes, 2);
         assert!(!runtime.reciprocal_cp_ready());
         assert!(runtime.route_setup.is_empty());
+    }
+
+    #[test]
+    fn rejected_cp_unit_fails_cp_service_without_ending_the_link() {
+        let generation = ConnectionGeneration::new(1).unwrap();
+        let bootstrap = HprControlBootstrap::new(
+            generation,
+            advertisement("SNUSNU.SVC", 1),
+            advertisement("CYBER.SWANKY", 2),
+        )
+        .unwrap();
+        let mut runtime = DirectHprRuntime::new(bootstrap.clone());
+        let scope = router_core::hpr_session_address::RtpAssociationScope {
+            generation,
+            initial_plu_tcid: 0x8000_0000_0000_0001,
+            subsequent_plu_tcid: 0x0000_0001_0000_0002,
+            slu_tcid: 0x0000_0001_0000_0003,
+        };
+        runtime.cp_management = Some(CpManagementResponder::new(bootstrap, scope));
+        // A unit the stub does not understand, such as a Locate search.
+        let unit = RtpIngress {
+            kind: RtpIngressKind::CpSvcMg,
+            observation: RtpObservation {
+                generation,
+                tcid: 0x0000_0001_0000_0002,
+            },
+            bytes: vec![0x5d, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        };
+        runtime.cp_message(&unit).unwrap();
+        assert!(runtime.cp_failed);
+        assert!(runtime.pending_cp_replies.is_empty());
     }
 
     #[test]
