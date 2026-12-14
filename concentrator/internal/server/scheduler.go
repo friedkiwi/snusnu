@@ -28,6 +28,8 @@ var defaultTaskSettings = map[string]TaskSettings{
 	"purge-expired-prints": {Schedule: "@every 1h", Enabled: true, RunAtStart: true},
 	"print-orphan-files":   {Schedule: "@every 1h", Enabled: true, RunAtStart: true},
 	"printer-stale-spools": {Schedule: "@every 1h", Enabled: true},
+	"node-reachability":    {Schedule: "@every 5m", Enabled: true, RunAtStart: true},
+	"node-aping":           {Schedule: "@every 1h", Enabled: true, RunAtStart: true},
 	// revoked-router-credentials keeps rows for SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS.
 	"revoked-router-credentials": {Schedule: "@daily", Enabled: true},
 }

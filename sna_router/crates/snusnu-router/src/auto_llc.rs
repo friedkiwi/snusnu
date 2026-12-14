@@ -32,6 +32,9 @@ pub(crate) struct LlcAutoListener {
     native_proxy_macs: HashSet<[u8; 6]>,
     native_pending: HashMap<[u8; 6], Instant>,
     active_proxy_macs: HashSet<[u8; 6]>,
+    /// LLC TEST probes in flight by source MAC: when the last command went
+    /// out, and the round trip once the guest answered.
+    tests: HashMap<[u8; 6], (Instant, Option<Duration>)>,
 }
 
 pub(crate) struct LlcIngressOffer {
@@ -58,7 +61,46 @@ impl LlcAutoListener {
             native_proxy_macs: HashSet::new(),
             native_pending: HashMap::new(),
             active_proxy_macs: HashSet::new(),
+            tests: HashMap::new(),
         })
+    }
+
+    /// Send the guest an LLC TEST command (SAP 04, poll) from `proxy_mac`.
+    /// Its response is collected by `poll_offer` for `test_answer`.
+    pub(crate) fn send_test(&mut self, proxy_mac: [u8; 6]) -> io::Result<()> {
+        validate_mac_pair(self.guest_mac, proxy_mac)?;
+        let frame = build_ethernet_frame(self.guest_mac, proxy_mac, &TEST_COMMAND)?;
+        self.port.send_frame(&frame)?;
+        let answered = self.tests.get(&proxy_mac).and_then(|(_, rtt)| *rtt);
+        self.tests.insert(proxy_mac, (Instant::now(), answered));
+        Ok(())
+    }
+
+    /// The round trip of the guest's answer to a TEST from `proxy_mac`.
+    pub(crate) fn test_answer(&self, proxy_mac: [u8; 6]) -> Option<Duration> {
+        self.tests.get(&proxy_mac).and_then(|(_, rtt)| *rtt)
+    }
+
+    /// Stop collecting answers to TESTs from `proxy_mac`.
+    pub(crate) fn end_test(&mut self, proxy_mac: [u8; 6]) {
+        self.tests.remove(&proxy_mac);
+    }
+
+    fn observe_test_response(&mut self, bytes: &[u8]) -> bool {
+        if self.tests.is_empty() {
+            return false;
+        }
+        let Some(proxy_mac) = test_response_to(bytes, self.guest_mac) else {
+            return false;
+        };
+        let Some((sent, rtt)) = self.tests.get_mut(&proxy_mac) else {
+            return false;
+        };
+        if rtt.is_none() {
+            *rtt = Some(sent.elapsed());
+            tracing::debug!(interface = %self.interface, guest_mac = %format_mac(self.guest_mac), proxy_mac = %format_mac(proxy_mac), "LLC TEST probe answered");
+        }
+        true
     }
 
     pub(crate) fn allow_proxy_mac(&mut self, mac: [u8; 6]) -> io::Result<()> {
@@ -110,6 +152,9 @@ impl LlcAutoListener {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
             Err(error) => return Err(error),
         };
+        if self.observe_test_response(&bytes[..length]) {
+            return Ok(None);
+        }
         let destination: [u8; 6] =
             match bytes[..length].get(..6).and_then(|mac| mac.try_into().ok()) {
                 Some(mac) => mac,
@@ -180,6 +225,17 @@ impl LlcAutoListener {
             }
         }
     }
+}
+
+/// An LLC TEST command to the SNA SAP with the poll bit.
+const TEST_COMMAND: [u8; 3] = [0x04, 0x04, 0xf3];
+
+/// The destination MAC of a TEST response from `guest_mac`.
+fn test_response_to(bytes: &[u8], guest_mac: [u8; 6]) -> Option<[u8; 6]> {
+    let frame = parse_8023(bytes).ok()?;
+    let test = matches!(frame.control, Control::Unnumbered { byte } if byte & !0x10 == 0xe3);
+    (frame.source == guest_mac && frame.is_sna() && frame.is_response() && test)
+        .then_some(frame.destination)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -523,6 +579,34 @@ mod tests {
         frame.extend(u16::try_from(pdu.len()).unwrap().to_be_bytes());
         frame.extend(pdu);
         frame
+    }
+
+    #[test]
+    fn test_responses_from_the_guest_are_recognised() {
+        let guest = [0x02, 0, 0, 0, 0, 1];
+        let proxy = [0x02, 0x53, 0x4e, 0, 0, 1];
+        // Response (SSAP low bit set), with and without the final bit.
+        assert_eq!(
+            test_response_to(&frame(proxy, guest, &[4, 5, 0xf3]), guest),
+            Some(proxy)
+        );
+        assert_eq!(
+            test_response_to(&frame(proxy, guest, &[4, 5, 0xe3, 1, 2]), guest),
+            Some(proxy)
+        );
+        // A TEST command, another station, or an XID response is not one.
+        assert_eq!(
+            test_response_to(&frame(proxy, guest, &[4, 4, 0xf3]), guest),
+            None
+        );
+        assert_eq!(
+            test_response_to(&frame(proxy, [0x02, 0, 0, 0, 0, 2], &[4, 5, 0xf3]), guest),
+            None
+        );
+        assert_eq!(
+            test_response_to(&frame(proxy, guest, &[4, 5, 0xbf]), guest),
+            None
+        );
     }
 
     #[test]

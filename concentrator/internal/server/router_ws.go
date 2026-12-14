@@ -127,6 +127,7 @@ type routerHub struct {
 	draining        atomic.Bool
 	lifecycleMu     sync.Mutex
 	sessionWG       sync.WaitGroup
+	probes          probeWaiters
 }
 
 func newRouterHub(a *App) *routerHub {
@@ -1113,6 +1114,8 @@ func (h *routerHub) handle(c *routerSession, e *wire.WsEnvelope) error {
 			return protocolError("empty circuit reset")
 		}
 		return h.endCircuit(c, body.CircuitReset.CircuitId, true, body.CircuitReset.Reason)
+	case *wire.WsEnvelope_NodeProbeResult:
+		return h.probeResult(c, body.NodeProbeResult)
 	case nil:
 		// A body added by a later protocol version decodes as an unknown
 		// field. Ignore it so newer routers can talk to this concentrator.

@@ -29,6 +29,24 @@
             </td>
           </tr>
         {{end}}
+        {{with nodeState .Node $.ServiceOwnerID}}
+          <tr>
+            <th scope="row">Status</th>
+            <td>{{template "node_state" .}} <span class="text-muted">{{.Detail}}</span></td>
+          </tr>
+          {{if .SystemType}}
+            <tr>
+              <th scope="row">System type</th>
+              <td>{{.SystemType}} <span class="text-muted">(reported by APINGD)</span></td>
+            </tr>
+          {{end}}
+        {{end}}
+        {{if and .Node.Status.APINGCheckedAt (not .Node.Status.APINGOK)}}
+          <tr>
+            <th scope="row">Last APING</th>
+            <td>Failed {{date .Node.Status.APINGCheckedAt}}: {{.Node.Status.APINGError}}</td>
+          </tr>
+        {{end}}
         <tr>
           <th scope="row">LLC address</th>
           <td>{{if .ADPTADR}}<code>{{.ADPTADR}}</code>, SAP <code>04</code>{{else}}None yet{{end}}</td>

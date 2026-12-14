@@ -66,6 +66,7 @@ func newLocalSNAService(h *routerHub) *localSNAService {
 // PRINTER is accepted as an alias for its management session.
 func (a *App) StartLocalSNA(ctx context.Context) error {
 	aping := newLocalSNAService(a.hub)
+	a.prober = newNodeProber(a.hub)
 	printers := newLocalPrinterService(a.hub)
 	a.printerService = printers
 	// No circuit exists yet, so every partial file is from an earlier process.
@@ -87,7 +88,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	return a.hub.registerLocalServices(ctx,
 		localService{LU: "PING", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2},
 			AcceptSource: func(route *wire.RouteExport, _ wire.CircuitProfile) bool { return sourceLUSupports62(route) },
-			Handle:       aping.handle},
+			Handle:       a.prober.handle(aping.handle)},
 		localService{LU: "PRINTER", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: printers.handle, Concurrent: true},
 		localService{LU: "SVC", Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: printerSource, Handle: svc.handle, Concurrent: true},
 		localService{LU: gatewayServiceLU, Types: []wire.LuType{wire.LuType_LU_TYPE_6_2}, AcceptSource: a.gateway.acceptSource, Handle: a.gateway.handle, Concurrent: true})

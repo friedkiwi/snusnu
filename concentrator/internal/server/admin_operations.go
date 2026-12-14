@@ -79,6 +79,12 @@ func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenan
 		{Name: "revoked-router-credentials", Title: "Revoked router credentials",
 			Description: "Delete router credentials that were revoked or expired more than the grace period (SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS) ago. Current credentials are never deleted.",
 			Run:         a.revokedRouterCredentialsTask},
+		{Name: "node-reachability", Title: "Node reachability",
+			Description: "Ask each router whether the systems behind its control point routes are on its LAN (a connected link, or an answer to an LLC TEST command), for the directory's status column. Results not refreshed for 30 days are deleted.",
+			Run:         a.nodeReachabilityTask},
+		{Name: "node-aping", Title: "Node APING",
+			Description: "Run APING from SNUSNU.PING to each LU 6.2 in the directory and record the system type its APINGD reports. LUs whose control point did not answer the last reachability probe are skipped.",
+			Run:         a.nodeAPINGTask},
 	} {
 		def.Settings = defaultTaskSettings[def.Name]
 		if configured, ok := settings[def.Name]; ok {

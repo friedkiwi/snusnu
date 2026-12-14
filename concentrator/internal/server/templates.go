@@ -9,6 +9,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 )
 
 // templateFiles holds the web UI templates:
@@ -40,6 +42,9 @@ func (a *App) templateFuncs() template.FuncMap {
 		"avatar":        avatarImg,
 		"captchaScript": a.captchaScript,
 		"buildVersion":  BuildVersion,
+		"nodeState": func(x store.Export, serviceOwner string) nodeStateView {
+			return nodeState(x, x.OwnerID == serviceOwner, time.Now())
+		},
 	}
 }
 

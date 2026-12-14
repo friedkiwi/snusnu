@@ -191,6 +191,8 @@ Each task takes three optional variables, where `<TASK>` is the task name in upp
 | `sna-circuit-history` | `@every 1h` | no |
 | `printer-stale-spools` | `@every 1h` | no |
 | `revoked-router-credentials` | `@daily` | no |
+| `node-reachability` | `@every 5m` | yes |
+| `node-aping` | `@every 1h` | yes |
 
 For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints once a day.
 
@@ -198,6 +200,10 @@ For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints 
 - With `SNUSNU_PRINT_RETENTION_DAYS=-1` and `SNUSNU_PRINT_RETENTION_MAX_DAYS=-1` the purge still runs, but deletes only the prints of users who chose a number of days.
 - Disabling `purge-expired-prints` stops automatic purging for everyone, whatever the retention settings; the **Prints** page still states the configured retention.
 - An invalid schedule, flag value or retention value stops the concentrator at startup.
+- **Node status.** The directory's status column comes from two tasks:
+  - `node-reachability` asks each router whether the system behind each CP route answers on its LAN (a connected link, or an LLC TEST response). Only automatic-mode LLC routers can answer; others leave the status unknown.
+  - `node-aping` runs APING from `SNUSNU.PING` to each LU 6.2, like `VFYAPPCCNN`, and stores the system type the partner's APINGD reports (for example `OS/400`). It skips the LUs of a CP that did not answer the last reachability probe.
+  - A system shows **Up** after a current positive answer from either, **Down** when its CP stopped answering, and **Unknown** otherwise. Results not refreshed for 30 days are deleted.
 - **Revoked router credentials** (`revoked-router-credentials`) deletes router credential rows that were revoked (for example by token rotation) or expired more than `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` days ago. Authentication already ignores those rows, and a router's current credential is never deleted. No page lists past credentials; the grace period only keeps recently replaced rows for diagnosis.
 
 ### Listening, database and runtime

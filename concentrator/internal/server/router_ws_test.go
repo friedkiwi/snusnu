@@ -76,6 +76,8 @@ func sendTestEnvelope(t *testing.T, conn *websocket.Conn, body any) {
 	switch b := body.(type) {
 	case *wire.WsEnvelope_PublishRoutes:
 		envelope.Body = b
+	case *wire.WsEnvelope_NodeProbeResult:
+		envelope.Body = b
 	case *wire.WsEnvelope_OpenRequest:
 		envelope.Body = b
 	case *wire.WsEnvelope_OpenDecision:

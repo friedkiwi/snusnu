@@ -713,7 +713,25 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     ee_llc_handoffs: Vec<ReadyLocalLlc>,
     on_demand: OnDemandGuests,
     next_expiry_check: Instant,
+    node_probes: Vec<NodeProbeState>,
 }
+
+/// One LLC TEST probe the concentrator asked for (`NodeProbe`).
+struct NodeProbeState {
+    probe_id: u64,
+    listener: usize,
+    proxy_mac: [u8; 6],
+    started: Instant,
+    last_sent: Instant,
+    sends: u32,
+}
+
+/// TEST commands are resent every `NODE_PROBE_RETRY`, at most
+/// `NODE_PROBE_SENDS` times; a guest silent for `NODE_PROBE_TIMEOUT`
+/// does not answer.
+const NODE_PROBE_RETRY: Duration = Duration::from_secs(2);
+const NODE_PROBE_SENDS: u32 = 3;
+const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LocalPoll {
@@ -860,6 +878,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
             ee_llc_handoffs: Vec::new(),
             on_demand,
             next_expiry_check: Instant::now() + ON_DEMAND_EXPIRY_CHECK,
+            node_probes: Vec::new(),
         })
     }
 
@@ -1645,7 +1664,124 @@ impl<'a> AutoLocalSessionRunner<'a> {
         Ok(())
     }
 
+    /// Start the probe of the node behind one of this router's CP routes:
+    /// answer at once when a link to it is up, otherwise send it an LLC
+    /// TEST command; `poll_probes` reports the answer.
+    pub(crate) fn start_probe(
+        &mut self,
+        hub: &mut AutoWsHub,
+        probe: wire::NodeProbe,
+    ) -> io::Result<()> {
+        let cp = probe
+            .target
+            .as_ref()
+            .and_then(|target| hub.local_route(target))
+            .and_then(|route| match &route.resource {
+                Some(wire::route_export::Resource::ControlPoint(cp)) => Some(cp.clone()),
+                _ => None,
+            });
+        let attachment = cp.as_ref().and_then(|cp| self.bridge.select_cp(cp).ok());
+        let Some(attachment) = attachment else {
+            return hub.send_probe_result(
+                probe.probe_id,
+                wire::NodeReachability::Unspecified,
+                None,
+            );
+        };
+        if self
+            .llc_muxes
+            .values()
+            .any(|upstream| upstream.attachment == attachment && upstream.mux.link_up())
+        {
+            return hub.send_probe_result(probe.probe_id, wire::NodeReachability::LinkActive, None);
+        }
+        let listener = self
+            .config
+            .llc
+            .iter()
+            .position(|peer| peer.id == attachment.0);
+        // The attachment's own proxy MAC stands for it toward other guests,
+        // so the guest never links to it: a TEST from it disturbs nothing.
+        let proxy_mac = self.proxies.get(&attachment.0);
+        let (Some(listener), Some(proxy_mac)) = (listener, proxy_mac) else {
+            return hub.send_probe_result(
+                probe.probe_id,
+                wire::NodeReachability::Unspecified,
+                None,
+            );
+        };
+        if self.node_probes.iter().any(|p| p.listener == listener) {
+            // One TEST at a time per guest: the answer cannot be told apart.
+            return hub.send_probe_result(
+                probe.probe_id,
+                wire::NodeReachability::Unspecified,
+                None,
+            );
+        }
+        if let Err(error) = self.listeners[listener].send_test(proxy_mac) {
+            tracing::warn!(attachment = %attachment.0, error = %error, "LLC TEST probe not sent");
+            return hub.send_probe_result(
+                probe.probe_id,
+                wire::NodeReachability::Unspecified,
+                None,
+            );
+        }
+        let now = Instant::now();
+        self.node_probes.push(NodeProbeState {
+            probe_id: probe.probe_id,
+            listener,
+            proxy_mac,
+            started: now,
+            last_sent: now,
+            sends: 1,
+        });
+        Ok(())
+    }
+
+    /// Report answered and timed-out probes, and resend TEST to silent
+    /// guests. Without a concentrator connection the probes are dropped.
+    pub(crate) fn poll_probes(&mut self, mut hub: Option<&mut AutoWsHub>) -> io::Result<()> {
+        let now = Instant::now();
+        let mut index = 0;
+        while index < self.node_probes.len() {
+            let probe = &mut self.node_probes[index];
+            let listener = &mut self.listeners[probe.listener];
+            let outcome = if let Some(rtt) = listener.test_answer(probe.proxy_mac) {
+                Some((wire::NodeReachability::Answered, Some(rtt)))
+            } else if now.duration_since(probe.started) >= NODE_PROBE_TIMEOUT {
+                Some((wire::NodeReachability::NoAnswer, None))
+            } else {
+                if probe.sends < NODE_PROBE_SENDS
+                    && now.duration_since(probe.last_sent) >= NODE_PROBE_RETRY
+                {
+                    probe.sends += 1;
+                    probe.last_sent = now;
+                    if let Err(error) = listener.send_test(probe.proxy_mac) {
+                        tracing::warn!(error = %error, "LLC TEST probe not resent");
+                    }
+                }
+                None
+            };
+            let Some((reachability, rtt)) = outcome else {
+                index += 1;
+                continue;
+            };
+            let probe = self.node_probes.swap_remove(index);
+            self.listeners[probe.listener].end_test(probe.proxy_mac);
+            if let Some(hub) = hub.as_deref_mut() {
+                hub.send_probe_result(probe.probe_id, reachability, rtt)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn poll_local(&mut self, mut hub: Option<&mut AutoWsHub>) -> io::Result<LocalPoll> {
+        if let Some(connected) = hub.as_deref_mut() {
+            while let Some(probe) = connected.poll_probe() {
+                self.start_probe(connected, probe)?;
+            }
+        }
+        self.poll_probes(hub.as_deref_mut())?;
         let Self {
             config,
             proxies,

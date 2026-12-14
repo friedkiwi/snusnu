@@ -14,6 +14,7 @@ The caller supplies:
 | `sna/piu` | Bounded FID2 PIU parsing |
 | `sna/lu62` | Management and user BIND, CNOS, pacing, Attach, mapped turns, CONFIRM, BIS, and UNBIND |
 | `sna/services/apingd` | APINGD version and mapped data records |
+| `sna/services/aping` | APING requester: CNOS, BIND, APINGD Attach, version exchange (partner system type) and echo |
 
 ## Concentrator adapter
 

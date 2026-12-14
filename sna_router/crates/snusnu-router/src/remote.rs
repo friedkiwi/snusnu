@@ -114,6 +114,8 @@ struct SharedWs {
     gateway_inbound: Option<GatewayInbound>,
     auto_directory: Option<Rc<RefCell<AutoDirectory>>>,
     auto_incoming: VecDeque<wire::IncomingOpen>,
+    /// Node probes of automatic local CP routes, for the runner.
+    auto_probes: VecDeque<wire::NodeProbe>,
     auto_local_route_ids: HashSet<u64>,
     auto_free_indexes: Vec<usize>,
     /// Incomplete multi-part managed binding revision.
@@ -461,6 +463,27 @@ impl SharedWs {
             Body::CircuitReset(reset) => {
                 let id = reset.circuit_id.clone();
                 self.queue_circuit(&id, body)?;
+            }
+            Body::NodeProbe(probe) => {
+                // Only the automatic LLC runner can probe a node; any other
+                // route, or a full queue, gets an immediate unspecified
+                // answer so the concentrator does not wait for it.
+                let local = self.auto_directory.is_some()
+                    && probe
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| self.auto_local_route_ids.contains(&target.route_id));
+                if local && self.auto_probes.len() < MAX_PENDING_AUTO_OPENS {
+                    self.auto_probes.push_back(probe.clone());
+                } else {
+                    self.client
+                        .send(envelope(Body::NodeProbeResult(wire::NodeProbeResult {
+                            probe_id: probe.probe_id,
+                            reachability: wire::NodeReachability::Unspecified as i32,
+                            rtt_micros: 0,
+                        })))
+                        .map_err(io_error)?;
+                }
             }
             Body::IdentityUpdate(_) => {
                 if !self.inbox.is_empty() {
@@ -1205,6 +1228,7 @@ impl ConnectPlan {
             gateway_inbound,
             auto_directory: None,
             auto_incoming: VecDeque::new(),
+            auto_probes: VecDeque::new(),
             auto_local_route_ids: HashSet::new(),
             auto_free_indexes: Vec::new(),
             managed_parts: None,
@@ -2752,6 +2776,7 @@ impl AutoWsHub {
             gateway_inbound: None,
             auto_directory: Some(directory.clone()),
             auto_incoming: VecDeque::new(),
+            auto_probes: VecDeque::new(),
             auto_local_route_ids: HashSet::new(),
             auto_free_indexes: Vec::new(),
             managed_parts: None,
@@ -2907,6 +2932,32 @@ impl AutoWsHub {
             route_id: route.id,
             route_generation: route.generation,
         })
+    }
+
+    /// The next node probe the concentrator asked for. Messages are read
+    /// by `poll_incoming`.
+    pub(crate) fn poll_probe(&mut self) -> Option<wire::NodeProbe> {
+        self.shared.borrow_mut().auto_probes.pop_front()
+    }
+
+    pub(crate) fn send_probe_result(
+        &mut self,
+        probe_id: u64,
+        reachability: wire::NodeReachability,
+        rtt: Option<Duration>,
+    ) -> io::Result<()> {
+        let rtt_micros = rtt.map_or(0, |rtt| u32::try_from(rtt.as_micros()).unwrap_or(u32::MAX));
+        self.shared
+            .borrow_mut()
+            .client
+            .send(envelope(wire::ws_envelope::Body::NodeProbeResult(
+                wire::NodeProbeResult {
+                    probe_id,
+                    reachability: reachability as i32,
+                    rtt_micros,
+                },
+            )))
+            .map_err(io_error)
     }
 
     pub(crate) fn poll_incoming(&mut self) -> io::Result<Option<wire::IncomingOpen>> {
@@ -4070,6 +4121,134 @@ mod tests {
         assert!(queued_while_blocked);
         assert!(closed);
         assert!(!port.is_open());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn automatic_hub_queues_probes_of_local_cp_routes_and_answers_others() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/router/v1/ws", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(
+                tcp,
+                |_: &tungstenite::handshake::server::Request,
+                 mut response: tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_static(transport_ws::SUBPROTOCOL_V2),
+                    );
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            let send = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>,
+                        body: wire::ws_envelope::Body| {
+                socket
+                    .send(WsMessage::Binary(envelope(body).encode_to_vec().into()))
+                    .unwrap();
+            };
+            send(
+                &mut socket,
+                wire::ws_envelope::Body::Welcome(wire::RouterWelcome {
+                    router_id: vec![7; 16],
+                    connection_epoch: vec![8; 16],
+                    max_message_bytes: 65536,
+                    max_circuits: 1,
+                    display_name: "auto router".into(),
+                    allowed_netid: "OWNED".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
+                    software_update_available: None,
+                }),
+            );
+            let mut cp_route = None;
+            while cp_route.is_none() {
+                let WsMessage::Binary(payload) = socket.read().unwrap() else {
+                    panic!("snapshot expected")
+                };
+                let Some(wire::ws_envelope::Body::PublishRoutes(snapshot)) =
+                    wire::WsEnvelope::decode(payload).unwrap().body
+                else {
+                    panic!("publish expected")
+                };
+                cp_route = snapshot.routes.iter().find_map(|route| {
+                    matches!(
+                        route.resource,
+                        Some(wire::route_export::Resource::ControlPoint(_))
+                    )
+                    .then_some((route.id, route.generation))
+                });
+            }
+            let (id, generation) = cp_route.unwrap();
+            let reference = |route_id, route_generation| wire::RouteReference {
+                router_id: vec![7; 16],
+                epoch: vec![8; 16],
+                route_id,
+                route_generation,
+            };
+            for (probe_id, target) in [(1, reference(id, generation)), (2, reference(999, 1))] {
+                send(
+                    &mut socket,
+                    wire::ws_envelope::Body::NodeProbe(wire::NodeProbe {
+                        probe_id,
+                        target: Some(target),
+                    }),
+                );
+            }
+            // Probe 2 names no local route: the hub answers it. Probe 1 is
+            // the runner's; the test answers it through the hub.
+            let mut results = Vec::new();
+            while results.len() < 2 {
+                let WsMessage::Binary(payload) = socket.read().unwrap() else {
+                    continue;
+                };
+                if let Some(wire::ws_envelope::Body::NodeProbeResult(result)) =
+                    wire::WsEnvelope::decode(payload).unwrap().body
+                {
+                    results.push(result);
+                }
+            }
+            results.sort_by_key(|result| result.probe_id);
+            assert_eq!(results[0].probe_id, 1);
+            assert_eq!(
+                results[0].reachability,
+                wire::NodeReachability::Answered as i32
+            );
+            assert_eq!(results[0].rtt_micros, 1500);
+            assert_eq!(results[1].probe_id, 2);
+            assert_eq!(
+                results[1].reachability,
+                wire::NodeReachability::Unspecified as i32
+            );
+        });
+        let mut hub = AutoWsHub::connect(&url, "", &[], &[]).unwrap();
+        hub.publish_local(&[name("OWNED", "CPA")], &[]).unwrap();
+        let mut probe = None;
+        for _ in 0..2000 {
+            hub.poll_incoming().unwrap();
+            probe = hub.poll_probe();
+            if probe.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let probe = probe.expect("local probe queued");
+        assert_eq!(probe.probe_id, 1);
+        assert!(hub.local_route(probe.target.as_ref().unwrap()).is_some());
+        hub.send_probe_result(
+            probe.probe_id,
+            wire::NodeReachability::Answered,
+            Some(Duration::from_micros(1500)),
+        )
+        .unwrap();
+        for _ in 0..5000 {
+            if server.is_finished() {
+                break;
+            }
+            let _ = hub.poll_incoming();
+            thread::sleep(Duration::from_millis(1));
+        }
         server.join().unwrap();
     }
 

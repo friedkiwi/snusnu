@@ -37,6 +37,24 @@ Managed virtual LLC addresses are a separate server-owned address book, describe
 - **Withdrawal.** An offline or withdrawn CP route removes its live candidates but keeps the binding while another router of the same owner is live, so an LLC peer can dial out and identify itself. A router opens a circuit only after a live candidate route exists. Pausing all of an owner's routers or changing authorization withdraws that owner's binding from the recipient.
 - **Concentrator CP.** `02:53:4E:FF:FF:FF` is reserved for the concentrator's own `SNUSNU.SVC` CP, which publishes `SNUSNU.PING` as a hosted LU 6.2 service.
 
+### Node probes
+
+Go's `node-reachability` task asks each router whether the node behind each of its CP routes is up. The answer feeds the directory's status column.
+
+1. Go sends `NodeProbe(probe_id, target)`, where `target` is a live CP route of that router.
+2. The router answers `NodeProbeResult(probe_id, reachability, rtt_micros)`:
+
+| `reachability` | Meaning |
+| --- | --- |
+| `LINK_ACTIVE` | An LLC2 link to the node is connected. |
+| `ANSWERED` | The node answered an LLC TEST command (SAP `04`, poll bit); `rtt_micros` is the round trip. |
+| `NO_ANSWER` | No link, and no TEST response within 6 seconds (three commands, 2 seconds apart). |
+| `UNSPECIFIED` | The router cannot probe this route: not an automatic LLC attachment, not its route, or a probe of that node is already running. |
+
+- Only automatic-mode LLC attachments probe. The TEST goes from the attachment's own proxy MAC, which the guest never links to, so it does not disturb a link.
+- A router that predates `NodeProbe` ignores it. Go waits 15 seconds, then records nothing: no answer means unknown, never down.
+- Go matches results to its own outstanding probes and ignores late or unknown ones.
+
 ### Framing
 
 - One `WsEnvelope` protobuf is one **binary WebSocket message**. There is no second length prefix, no text message and no per-event sequence number.

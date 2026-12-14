@@ -21,6 +21,58 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type NodeReachability int32
+
+const (
+	NodeReachability_NODE_REACHABILITY_UNSPECIFIED NodeReachability = 0 // The router cannot probe this route.
+	NodeReachability_NODE_REACHABILITY_LINK_ACTIVE NodeReachability = 1 // An LLC2 link to the node is connected.
+	NodeReachability_NODE_REACHABILITY_ANSWERED    NodeReachability = 2 // The node answered an LLC TEST command.
+	NodeReachability_NODE_REACHABILITY_NO_ANSWER   NodeReachability = 3 // No link and no TEST response.
+)
+
+// Enum value maps for NodeReachability.
+var (
+	NodeReachability_name = map[int32]string{
+		0: "NODE_REACHABILITY_UNSPECIFIED",
+		1: "NODE_REACHABILITY_LINK_ACTIVE",
+		2: "NODE_REACHABILITY_ANSWERED",
+		3: "NODE_REACHABILITY_NO_ANSWER",
+	}
+	NodeReachability_value = map[string]int32{
+		"NODE_REACHABILITY_UNSPECIFIED": 0,
+		"NODE_REACHABILITY_LINK_ACTIVE": 1,
+		"NODE_REACHABILITY_ANSWERED":    2,
+		"NODE_REACHABILITY_NO_ANSWER":   3,
+	}
+)
+
+func (x NodeReachability) Enum() *NodeReachability {
+	p := new(NodeReachability)
+	*p = x
+	return p
+}
+
+func (x NodeReachability) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (NodeReachability) Descriptor() protoreflect.EnumDescriptor {
+	return file_snusnu_ws_v1_proto_enumTypes[0].Descriptor()
+}
+
+func (NodeReachability) Type() protoreflect.EnumType {
+	return &file_snusnu_ws_v1_proto_enumTypes[0]
+}
+
+func (x NodeReachability) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use NodeReachability.Descriptor instead.
+func (NodeReachability) EnumDescriptor() ([]byte, []int) {
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{0}
+}
+
 // A profile describes the circuit event contract, never the local medium.
 // Native remains the default to preserve existing snusnu.v1/v2 clients.
 type CircuitProfile int32
@@ -53,11 +105,11 @@ func (x CircuitProfile) String() string {
 }
 
 func (CircuitProfile) Descriptor() protoreflect.EnumDescriptor {
-	return file_snusnu_ws_v1_proto_enumTypes[0].Descriptor()
+	return file_snusnu_ws_v1_proto_enumTypes[1].Descriptor()
 }
 
 func (CircuitProfile) Type() protoreflect.EnumType {
-	return &file_snusnu_ws_v1_proto_enumTypes[0]
+	return &file_snusnu_ws_v1_proto_enumTypes[1]
 }
 
 func (x CircuitProfile) Number() protoreflect.EnumNumber {
@@ -66,7 +118,7 @@ func (x CircuitProfile) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CircuitProfile.Descriptor instead.
 func (CircuitProfile) EnumDescriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{0}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{1}
 }
 
 type OpenFailure int32
@@ -111,11 +163,11 @@ func (x OpenFailure) String() string {
 }
 
 func (OpenFailure) Descriptor() protoreflect.EnumDescriptor {
-	return file_snusnu_ws_v1_proto_enumTypes[1].Descriptor()
+	return file_snusnu_ws_v1_proto_enumTypes[2].Descriptor()
 }
 
 func (OpenFailure) Type() protoreflect.EnumType {
-	return &file_snusnu_ws_v1_proto_enumTypes[1]
+	return &file_snusnu_ws_v1_proto_enumTypes[2]
 }
 
 func (x OpenFailure) Number() protoreflect.EnumNumber {
@@ -124,7 +176,7 @@ func (x OpenFailure) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OpenFailure.Descriptor instead.
 func (OpenFailure) EnumDescriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{1}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{2}
 }
 
 type Type1Kind int32
@@ -160,11 +212,11 @@ func (x Type1Kind) String() string {
 }
 
 func (Type1Kind) Descriptor() protoreflect.EnumDescriptor {
-	return file_snusnu_ws_v1_proto_enumTypes[2].Descriptor()
+	return file_snusnu_ws_v1_proto_enumTypes[3].Descriptor()
 }
 
 func (Type1Kind) Type() protoreflect.EnumType {
-	return &file_snusnu_ws_v1_proto_enumTypes[2]
+	return &file_snusnu_ws_v1_proto_enumTypes[3]
 }
 
 func (x Type1Kind) Number() protoreflect.EnumNumber {
@@ -173,7 +225,7 @@ func (x Type1Kind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Type1Kind.Descriptor instead.
 func (Type1Kind) EnumDescriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{2}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{3}
 }
 
 type ResetReason int32
@@ -224,11 +276,11 @@ func (x ResetReason) String() string {
 }
 
 func (ResetReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_snusnu_ws_v1_proto_enumTypes[3].Descriptor()
+	return file_snusnu_ws_v1_proto_enumTypes[4].Descriptor()
 }
 
 func (ResetReason) Type() protoreflect.EnumType {
-	return &file_snusnu_ws_v1_proto_enumTypes[3]
+	return &file_snusnu_ws_v1_proto_enumTypes[4]
 }
 
 func (x ResetReason) Number() protoreflect.EnumNumber {
@@ -237,7 +289,7 @@ func (x ResetReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResetReason.Descriptor instead.
 func (ResetReason) EnumDescriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{3}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{4}
 }
 
 // One encoded Envelope is one binary WebSocket message. No extra length prefix.
@@ -262,6 +314,8 @@ type WsEnvelope struct {
 	//	*WsEnvelope_CircuitReset
 	//	*WsEnvelope_IdentityUpdate
 	//	*WsEnvelope_ManagedCpBindings
+	//	*WsEnvelope_NodeProbe
+	//	*WsEnvelope_NodeProbeResult
 	Body          isWsEnvelope_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -439,6 +493,24 @@ func (x *WsEnvelope) GetManagedCpBindings() *ManagedCpBindingSnapshot {
 	return nil
 }
 
+func (x *WsEnvelope) GetNodeProbe() *NodeProbe {
+	if x != nil {
+		if x, ok := x.Body.(*WsEnvelope_NodeProbe); ok {
+			return x.NodeProbe
+		}
+	}
+	return nil
+}
+
+func (x *WsEnvelope) GetNodeProbeResult() *NodeProbeResult {
+	if x != nil {
+		if x, ok := x.Body.(*WsEnvelope_NodeProbeResult); ok {
+			return x.NodeProbeResult
+		}
+	}
+	return nil
+}
+
 type isWsEnvelope_Body interface {
 	isWsEnvelope_Body()
 }
@@ -500,7 +572,15 @@ type WsEnvelope_IdentityUpdate struct {
 }
 
 type WsEnvelope_ManagedCpBindings struct {
-	ManagedCpBindings *ManagedCpBindingSnapshot `protobuf:"bytes,15,opt,name=managed_cp_bindings,json=managedCpBindings,proto3,oneof"` // Go -> authorized LLC-facing Rust only.
+	ManagedCpBindings *ManagedCpBindingSnapshot `protobuf:"bytes,15,opt,name=managed_cp_bindings,json=managedCpBindings,proto3,oneof"` // Go -> authorized Rust.
+}
+
+type WsEnvelope_NodeProbe struct {
+	NodeProbe *NodeProbe `protobuf:"bytes,16,opt,name=node_probe,json=nodeProbe,proto3,oneof"` // Go -> Rust.
+}
+
+type WsEnvelope_NodeProbeResult struct {
+	NodeProbeResult *NodeProbeResult `protobuf:"bytes,17,opt,name=node_probe_result,json=nodeProbeResult,proto3,oneof"` // Rust -> Go.
 }
 
 func (*WsEnvelope_Welcome) isWsEnvelope_Body() {}
@@ -532,6 +612,10 @@ func (*WsEnvelope_CircuitReset) isWsEnvelope_Body() {}
 func (*WsEnvelope_IdentityUpdate) isWsEnvelope_Body() {}
 
 func (*WsEnvelope_ManagedCpBindings) isWsEnvelope_Body() {}
+
+func (*WsEnvelope_NodeProbe) isWsEnvelope_Body() {}
+
+func (*WsEnvelope_NodeProbeResult) isWsEnvelope_Body() {}
 
 type RouterIdentityUpdate struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -577,6 +661,122 @@ func (x *RouterIdentityUpdate) GetDisplayName() string {
 	return ""
 }
 
+// Asks the router whether the node behind one of its own CP routes is on
+// its LAN. probe_id is unique among outstanding probes on the connection.
+// A router that does not know the message ignores it; Go treats a probe
+// without a result as unknown, never as down.
+type NodeProbe struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProbeId       uint64                 `protobuf:"varint,1,opt,name=probe_id,json=probeId,proto3" json:"probe_id,omitempty"`
+	Target        *RouteReference        `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"` // A live CP route of the receiving router.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeProbe) Reset() {
+	*x = NodeProbe{}
+	mi := &file_snusnu_ws_v1_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeProbe) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeProbe) ProtoMessage() {}
+
+func (x *NodeProbe) ProtoReflect() protoreflect.Message {
+	mi := &file_snusnu_ws_v1_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeProbe.ProtoReflect.Descriptor instead.
+func (*NodeProbe) Descriptor() ([]byte, []int) {
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *NodeProbe) GetProbeId() uint64 {
+	if x != nil {
+		return x.ProbeId
+	}
+	return 0
+}
+
+func (x *NodeProbe) GetTarget() *RouteReference {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+type NodeProbeResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProbeId       uint64                 `protobuf:"varint,1,opt,name=probe_id,json=probeId,proto3" json:"probe_id,omitempty"`
+	Reachability  NodeReachability       `protobuf:"varint,2,opt,name=reachability,proto3,enum=snusnu.control.v1.NodeReachability" json:"reachability,omitempty"`
+	RttMicros     uint32                 `protobuf:"varint,3,opt,name=rtt_micros,json=rttMicros,proto3" json:"rtt_micros,omitempty"` // TEST round trip; set only for ANSWERED.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeProbeResult) Reset() {
+	*x = NodeProbeResult{}
+	mi := &file_snusnu_ws_v1_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeProbeResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeProbeResult) ProtoMessage() {}
+
+func (x *NodeProbeResult) ProtoReflect() protoreflect.Message {
+	mi := &file_snusnu_ws_v1_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeProbeResult.ProtoReflect.Descriptor instead.
+func (*NodeProbeResult) Descriptor() ([]byte, []int) {
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *NodeProbeResult) GetProbeId() uint64 {
+	if x != nil {
+		return x.ProbeId
+	}
+	return 0
+}
+
+func (x *NodeProbeResult) GetReachability() NodeReachability {
+	if x != nil {
+		return x.Reachability
+	}
+	return NodeReachability_NODE_REACHABILITY_UNSPECIFIED
+}
+
+func (x *NodeProbeResult) GetRttMicros() uint32 {
+	if x != nil {
+		return x.RttMicros
+	}
+	return 0
+}
+
 // request_id is unique among outstanding opens on the initiating connection.
 type OpenRequest struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
@@ -591,7 +791,7 @@ type OpenRequest struct {
 
 func (x *OpenRequest) Reset() {
 	*x = OpenRequest{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[2]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -603,7 +803,7 @@ func (x *OpenRequest) String() string {
 func (*OpenRequest) ProtoMessage() {}
 
 func (x *OpenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[2]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -616,7 +816,7 @@ func (x *OpenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenRequest.ProtoReflect.Descriptor instead.
 func (*OpenRequest) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{2}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *OpenRequest) GetRequestId() uint64 {
@@ -669,7 +869,7 @@ type IncomingOpen struct {
 
 func (x *IncomingOpen) Reset() {
 	*x = IncomingOpen{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[3]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -681,7 +881,7 @@ func (x *IncomingOpen) String() string {
 func (*IncomingOpen) ProtoMessage() {}
 
 func (x *IncomingOpen) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[3]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -694,7 +894,7 @@ func (x *IncomingOpen) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IncomingOpen.ProtoReflect.Descriptor instead.
 func (*IncomingOpen) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{3}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *IncomingOpen) GetCircuitId() []byte {
@@ -751,7 +951,7 @@ type OpenDecision struct {
 
 func (x *OpenDecision) Reset() {
 	*x = OpenDecision{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[4]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -763,7 +963,7 @@ func (x *OpenDecision) String() string {
 func (*OpenDecision) ProtoMessage() {}
 
 func (x *OpenDecision) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[4]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -776,7 +976,7 @@ func (x *OpenDecision) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenDecision.ProtoReflect.Descriptor instead.
 func (*OpenDecision) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{4}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *OpenDecision) GetCircuitId() []byte {
@@ -820,7 +1020,7 @@ type OpenResult struct {
 
 func (x *OpenResult) Reset() {
 	*x = OpenResult{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[5]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -832,7 +1032,7 @@ func (x *OpenResult) String() string {
 func (*OpenResult) ProtoMessage() {}
 
 func (x *OpenResult) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[5]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -845,7 +1045,7 @@ func (x *OpenResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenResult.ProtoReflect.Descriptor instead.
 func (*OpenResult) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{5}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *OpenResult) GetRequestId() uint64 {
@@ -893,7 +1093,7 @@ type OpenReady struct {
 
 func (x *OpenReady) Reset() {
 	*x = OpenReady{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[6]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -905,7 +1105,7 @@ func (x *OpenReady) String() string {
 func (*OpenReady) ProtoMessage() {}
 
 func (x *OpenReady) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[6]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -918,7 +1118,7 @@ func (x *OpenReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenReady.ProtoReflect.Descriptor instead.
 func (*OpenReady) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{6}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *OpenReady) GetCircuitId() []byte {
@@ -946,7 +1146,7 @@ type CircuitEvent struct {
 
 func (x *CircuitEvent) Reset() {
 	*x = CircuitEvent{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[7]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -958,7 +1158,7 @@ func (x *CircuitEvent) String() string {
 func (*CircuitEvent) ProtoMessage() {}
 
 func (x *CircuitEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[7]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -971,7 +1171,7 @@ func (x *CircuitEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CircuitEvent.ProtoReflect.Descriptor instead.
 func (*CircuitEvent) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{7}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CircuitEvent) GetCircuitId() []byte {
@@ -1072,7 +1272,7 @@ type SessionEvent struct {
 
 func (x *SessionEvent) Reset() {
 	*x = SessionEvent{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[8]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1084,7 +1284,7 @@ func (x *SessionEvent) String() string {
 func (*SessionEvent) ProtoMessage() {}
 
 func (x *SessionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[8]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1097,7 +1297,7 @@ func (x *SessionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionEvent.ProtoReflect.Descriptor instead.
 func (*SessionEvent) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{8}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SessionEvent) GetEvent() isSessionEvent_Event {
@@ -1196,7 +1396,7 @@ type SessionBindResult struct {
 
 func (x *SessionBindResult) Reset() {
 	*x = SessionBindResult{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[9]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1208,7 +1408,7 @@ func (x *SessionBindResult) String() string {
 func (*SessionBindResult) ProtoMessage() {}
 
 func (x *SessionBindResult) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[9]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1221,7 +1421,7 @@ func (x *SessionBindResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionBindResult.ProtoReflect.Descriptor instead.
 func (*SessionBindResult) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{9}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SessionBindResult) GetAccepted() bool {
@@ -1248,7 +1448,7 @@ type SessionInformation struct {
 
 func (x *SessionInformation) Reset() {
 	*x = SessionInformation{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[10]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1260,7 +1460,7 @@ func (x *SessionInformation) String() string {
 func (*SessionInformation) ProtoMessage() {}
 
 func (x *SessionInformation) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[10]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1273,7 +1473,7 @@ func (x *SessionInformation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionInformation.ProtoReflect.Descriptor instead.
 func (*SessionInformation) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{10}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SessionInformation) GetExpedited() bool {
@@ -1352,7 +1552,7 @@ type SessionPacingCredit struct {
 
 func (x *SessionPacingCredit) Reset() {
 	*x = SessionPacingCredit{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[11]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1364,7 +1564,7 @@ func (x *SessionPacingCredit) String() string {
 func (*SessionPacingCredit) ProtoMessage() {}
 
 func (x *SessionPacingCredit) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[11]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1377,7 +1577,7 @@ func (x *SessionPacingCredit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionPacingCredit.ProtoReflect.Descriptor instead.
 func (*SessionPacingCredit) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{11}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SessionPacingCredit) GetNormal() uint32 {
@@ -1408,7 +1608,7 @@ type DlcType1 struct {
 
 func (x *DlcType1) Reset() {
 	*x = DlcType1{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[12]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1420,7 +1620,7 @@ func (x *DlcType1) String() string {
 func (*DlcType1) ProtoMessage() {}
 
 func (x *DlcType1) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[12]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1433,7 +1633,7 @@ func (x *DlcType1) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DlcType1.ProtoReflect.Descriptor instead.
 func (*DlcType1) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{12}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DlcType1) GetKind() Type1Kind {
@@ -1486,7 +1686,7 @@ type LinkReady struct {
 
 func (x *LinkReady) Reset() {
 	*x = LinkReady{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[13]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1498,7 +1698,7 @@ func (x *LinkReady) String() string {
 func (*LinkReady) ProtoMessage() {}
 
 func (x *LinkReady) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[13]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1511,7 +1711,7 @@ func (x *LinkReady) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LinkReady.ProtoReflect.Descriptor instead.
 func (*LinkReady) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{13}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{15}
 }
 
 // Absolute total number of data bytes allowed in this direction since circuit
@@ -1528,7 +1728,7 @@ type CircuitCredit struct {
 
 func (x *CircuitCredit) Reset() {
 	*x = CircuitCredit{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[14]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1540,7 +1740,7 @@ func (x *CircuitCredit) String() string {
 func (*CircuitCredit) ProtoMessage() {}
 
 func (x *CircuitCredit) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[14]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1553,7 +1753,7 @@ func (x *CircuitCredit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CircuitCredit.ProtoReflect.Descriptor instead.
 func (*CircuitCredit) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{14}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CircuitCredit) GetCircuitId() []byte {
@@ -1584,7 +1784,7 @@ type CircuitClose struct {
 
 func (x *CircuitClose) Reset() {
 	*x = CircuitClose{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[15]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1596,7 +1796,7 @@ func (x *CircuitClose) String() string {
 func (*CircuitClose) ProtoMessage() {}
 
 func (x *CircuitClose) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[15]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1609,7 +1809,7 @@ func (x *CircuitClose) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CircuitClose.ProtoReflect.Descriptor instead.
 func (*CircuitClose) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{15}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *CircuitClose) GetCircuitId() []byte {
@@ -1630,7 +1830,7 @@ type CircuitReset struct {
 
 func (x *CircuitReset) Reset() {
 	*x = CircuitReset{}
-	mi := &file_snusnu_ws_v1_proto_msgTypes[16]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1642,7 +1842,7 @@ func (x *CircuitReset) String() string {
 func (*CircuitReset) ProtoMessage() {}
 
 func (x *CircuitReset) ProtoReflect() protoreflect.Message {
-	mi := &file_snusnu_ws_v1_proto_msgTypes[16]
+	mi := &file_snusnu_ws_v1_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1655,7 +1855,7 @@ func (x *CircuitReset) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CircuitReset.ProtoReflect.Descriptor instead.
 func (*CircuitReset) Descriptor() ([]byte, []int) {
-	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{16}
+	return file_snusnu_ws_v1_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *CircuitReset) GetCircuitId() []byte {
@@ -1676,7 +1876,7 @@ var File_snusnu_ws_v1_proto protoreflect.FileDescriptor
 
 const file_snusnu_ws_v1_proto_rawDesc = "" +
 	"\n" +
-	"\x12snusnu_ws_v1.proto\x12\x11snusnu.control.v1\x1a\x16snusnu_routes_v1.proto\"\xe6\b\n" +
+	"\x12snusnu_ws_v1.proto\x12\x11snusnu.control.v1\x1a\x16snusnu_routes_v1.proto\"\xf7\t\n" +
 	"\n" +
 	"WsEnvelope\x12<\n" +
 	"\awelcome\x18\x01 \x01(\v2 .snusnu.control.v1.RouterWelcomeH\x00R\awelcome\x12I\n" +
@@ -1696,10 +1896,21 @@ const file_snusnu_ws_v1_proto_rawDesc = "" +
 	"\rcircuit_close\x18\f \x01(\v2\x1f.snusnu.control.v1.CircuitCloseH\x00R\fcircuitClose\x12F\n" +
 	"\rcircuit_reset\x18\r \x01(\v2\x1f.snusnu.control.v1.CircuitResetH\x00R\fcircuitReset\x12R\n" +
 	"\x0fidentity_update\x18\x0e \x01(\v2'.snusnu.control.v1.RouterIdentityUpdateH\x00R\x0eidentityUpdate\x12]\n" +
-	"\x13managed_cp_bindings\x18\x0f \x01(\v2+.snusnu.control.v1.ManagedCpBindingSnapshotH\x00R\x11managedCpBindingsB\x06\n" +
+	"\x13managed_cp_bindings\x18\x0f \x01(\v2+.snusnu.control.v1.ManagedCpBindingSnapshotH\x00R\x11managedCpBindings\x12=\n" +
+	"\n" +
+	"node_probe\x18\x10 \x01(\v2\x1c.snusnu.control.v1.NodeProbeH\x00R\tnodeProbe\x12P\n" +
+	"\x11node_probe_result\x18\x11 \x01(\v2\".snusnu.control.v1.NodeProbeResultH\x00R\x0fnodeProbeResultB\x06\n" +
 	"\x04body\"9\n" +
 	"\x14RouterIdentityUpdate\x12!\n" +
-	"\fdisplay_name\x18\x01 \x01(\tR\vdisplayName\"\xa2\x02\n" +
+	"\fdisplay_name\x18\x01 \x01(\tR\vdisplayName\"a\n" +
+	"\tNodeProbe\x12\x19\n" +
+	"\bprobe_id\x18\x01 \x01(\x04R\aprobeId\x129\n" +
+	"\x06target\x18\x02 \x01(\v2!.snusnu.control.v1.RouteReferenceR\x06target\"\x94\x01\n" +
+	"\x0fNodeProbeResult\x12\x19\n" +
+	"\bprobe_id\x18\x01 \x01(\x04R\aprobeId\x12G\n" +
+	"\freachability\x18\x02 \x01(\x0e2#.snusnu.control.v1.NodeReachabilityR\freachability\x12\x1d\n" +
+	"\n" +
+	"rtt_micros\x18\x03 \x01(\rR\trttMicros\"\xa2\x02\n" +
 	"\vOpenRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\x04R\trequestId\x129\n" +
@@ -1778,7 +1989,12 @@ const file_snusnu_ws_v1_proto_rawDesc = "" +
 	"\fCircuitReset\x12\x1d\n" +
 	"\n" +
 	"circuit_id\x18\x01 \x01(\fR\tcircuitId\x126\n" +
-	"\x06reason\x18\x02 \x01(\x0e2\x1e.snusnu.control.v1.ResetReasonR\x06reason*P\n" +
+	"\x06reason\x18\x02 \x01(\x0e2\x1e.snusnu.control.v1.ResetReasonR\x06reason*\x99\x01\n" +
+	"\x10NodeReachability\x12!\n" +
+	"\x1dNODE_REACHABILITY_UNSPECIFIED\x10\x00\x12!\n" +
+	"\x1dNODE_REACHABILITY_LINK_ACTIVE\x10\x01\x12\x1e\n" +
+	"\x1aNODE_REACHABILITY_ANSWERED\x10\x02\x12\x1f\n" +
+	"\x1bNODE_REACHABILITY_NO_ANSWER\x10\x03*P\n" +
 	"\x0eCircuitProfile\x12\x1e\n" +
 	"\x1aCIRCUIT_PROFILE_NATIVE_DLC\x10\x00\x12\x1e\n" +
 	"\x1aCIRCUIT_PROFILE_SESSION_V1\x10\x01*\xb4\x01\n" +
@@ -1815,74 +2031,81 @@ func file_snusnu_ws_v1_proto_rawDescGZIP() []byte {
 	return file_snusnu_ws_v1_proto_rawDescData
 }
 
-var file_snusnu_ws_v1_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_snusnu_ws_v1_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_snusnu_ws_v1_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_snusnu_ws_v1_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_snusnu_ws_v1_proto_goTypes = []any{
-	(CircuitProfile)(0),              // 0: snusnu.control.v1.CircuitProfile
-	(OpenFailure)(0),                 // 1: snusnu.control.v1.OpenFailure
-	(Type1Kind)(0),                   // 2: snusnu.control.v1.Type1Kind
-	(ResetReason)(0),                 // 3: snusnu.control.v1.ResetReason
-	(*WsEnvelope)(nil),               // 4: snusnu.control.v1.WsEnvelope
-	(*RouterIdentityUpdate)(nil),     // 5: snusnu.control.v1.RouterIdentityUpdate
-	(*OpenRequest)(nil),              // 6: snusnu.control.v1.OpenRequest
-	(*IncomingOpen)(nil),             // 7: snusnu.control.v1.IncomingOpen
-	(*OpenDecision)(nil),             // 8: snusnu.control.v1.OpenDecision
-	(*OpenResult)(nil),               // 9: snusnu.control.v1.OpenResult
-	(*OpenReady)(nil),                // 10: snusnu.control.v1.OpenReady
-	(*CircuitEvent)(nil),             // 11: snusnu.control.v1.CircuitEvent
-	(*SessionEvent)(nil),             // 12: snusnu.control.v1.SessionEvent
-	(*SessionBindResult)(nil),        // 13: snusnu.control.v1.SessionBindResult
-	(*SessionInformation)(nil),       // 14: snusnu.control.v1.SessionInformation
-	(*SessionPacingCredit)(nil),      // 15: snusnu.control.v1.SessionPacingCredit
-	(*DlcType1)(nil),                 // 16: snusnu.control.v1.DlcType1
-	(*LinkReady)(nil),                // 17: snusnu.control.v1.LinkReady
-	(*CircuitCredit)(nil),            // 18: snusnu.control.v1.CircuitCredit
-	(*CircuitClose)(nil),             // 19: snusnu.control.v1.CircuitClose
-	(*CircuitReset)(nil),             // 20: snusnu.control.v1.CircuitReset
-	(*RouterWelcome)(nil),            // 21: snusnu.control.v1.RouterWelcome
-	(*RouteSnapshot)(nil),            // 22: snusnu.control.v1.RouteSnapshot
-	(*OriginRouteSnapshot)(nil),      // 23: snusnu.control.v1.OriginRouteSnapshot
-	(*OriginWithdraw)(nil),           // 24: snusnu.control.v1.OriginWithdraw
-	(*ManagedCpBindingSnapshot)(nil), // 25: snusnu.control.v1.ManagedCpBindingSnapshot
-	(*RouteReference)(nil),           // 26: snusnu.control.v1.RouteReference
+	(NodeReachability)(0),            // 0: snusnu.control.v1.NodeReachability
+	(CircuitProfile)(0),              // 1: snusnu.control.v1.CircuitProfile
+	(OpenFailure)(0),                 // 2: snusnu.control.v1.OpenFailure
+	(Type1Kind)(0),                   // 3: snusnu.control.v1.Type1Kind
+	(ResetReason)(0),                 // 4: snusnu.control.v1.ResetReason
+	(*WsEnvelope)(nil),               // 5: snusnu.control.v1.WsEnvelope
+	(*RouterIdentityUpdate)(nil),     // 6: snusnu.control.v1.RouterIdentityUpdate
+	(*NodeProbe)(nil),                // 7: snusnu.control.v1.NodeProbe
+	(*NodeProbeResult)(nil),          // 8: snusnu.control.v1.NodeProbeResult
+	(*OpenRequest)(nil),              // 9: snusnu.control.v1.OpenRequest
+	(*IncomingOpen)(nil),             // 10: snusnu.control.v1.IncomingOpen
+	(*OpenDecision)(nil),             // 11: snusnu.control.v1.OpenDecision
+	(*OpenResult)(nil),               // 12: snusnu.control.v1.OpenResult
+	(*OpenReady)(nil),                // 13: snusnu.control.v1.OpenReady
+	(*CircuitEvent)(nil),             // 14: snusnu.control.v1.CircuitEvent
+	(*SessionEvent)(nil),             // 15: snusnu.control.v1.SessionEvent
+	(*SessionBindResult)(nil),        // 16: snusnu.control.v1.SessionBindResult
+	(*SessionInformation)(nil),       // 17: snusnu.control.v1.SessionInformation
+	(*SessionPacingCredit)(nil),      // 18: snusnu.control.v1.SessionPacingCredit
+	(*DlcType1)(nil),                 // 19: snusnu.control.v1.DlcType1
+	(*LinkReady)(nil),                // 20: snusnu.control.v1.LinkReady
+	(*CircuitCredit)(nil),            // 21: snusnu.control.v1.CircuitCredit
+	(*CircuitClose)(nil),             // 22: snusnu.control.v1.CircuitClose
+	(*CircuitReset)(nil),             // 23: snusnu.control.v1.CircuitReset
+	(*RouterWelcome)(nil),            // 24: snusnu.control.v1.RouterWelcome
+	(*RouteSnapshot)(nil),            // 25: snusnu.control.v1.RouteSnapshot
+	(*OriginRouteSnapshot)(nil),      // 26: snusnu.control.v1.OriginRouteSnapshot
+	(*OriginWithdraw)(nil),           // 27: snusnu.control.v1.OriginWithdraw
+	(*ManagedCpBindingSnapshot)(nil), // 28: snusnu.control.v1.ManagedCpBindingSnapshot
+	(*RouteReference)(nil),           // 29: snusnu.control.v1.RouteReference
 }
 var file_snusnu_ws_v1_proto_depIdxs = []int32{
-	21, // 0: snusnu.control.v1.WsEnvelope.welcome:type_name -> snusnu.control.v1.RouterWelcome
-	22, // 1: snusnu.control.v1.WsEnvelope.publish_routes:type_name -> snusnu.control.v1.RouteSnapshot
-	23, // 2: snusnu.control.v1.WsEnvelope.origin_routes:type_name -> snusnu.control.v1.OriginRouteSnapshot
-	24, // 3: snusnu.control.v1.WsEnvelope.origin_withdraw:type_name -> snusnu.control.v1.OriginWithdraw
-	6,  // 4: snusnu.control.v1.WsEnvelope.open_request:type_name -> snusnu.control.v1.OpenRequest
-	7,  // 5: snusnu.control.v1.WsEnvelope.incoming_open:type_name -> snusnu.control.v1.IncomingOpen
-	8,  // 6: snusnu.control.v1.WsEnvelope.open_decision:type_name -> snusnu.control.v1.OpenDecision
-	9,  // 7: snusnu.control.v1.WsEnvelope.open_result:type_name -> snusnu.control.v1.OpenResult
-	10, // 8: snusnu.control.v1.WsEnvelope.open_ready:type_name -> snusnu.control.v1.OpenReady
-	11, // 9: snusnu.control.v1.WsEnvelope.circuit_event:type_name -> snusnu.control.v1.CircuitEvent
-	18, // 10: snusnu.control.v1.WsEnvelope.circuit_credit:type_name -> snusnu.control.v1.CircuitCredit
-	19, // 11: snusnu.control.v1.WsEnvelope.circuit_close:type_name -> snusnu.control.v1.CircuitClose
-	20, // 12: snusnu.control.v1.WsEnvelope.circuit_reset:type_name -> snusnu.control.v1.CircuitReset
-	5,  // 13: snusnu.control.v1.WsEnvelope.identity_update:type_name -> snusnu.control.v1.RouterIdentityUpdate
-	25, // 14: snusnu.control.v1.WsEnvelope.managed_cp_bindings:type_name -> snusnu.control.v1.ManagedCpBindingSnapshot
-	26, // 15: snusnu.control.v1.OpenRequest.target:type_name -> snusnu.control.v1.RouteReference
-	26, // 16: snusnu.control.v1.OpenRequest.source_route:type_name -> snusnu.control.v1.RouteReference
-	0,  // 17: snusnu.control.v1.OpenRequest.profile:type_name -> snusnu.control.v1.CircuitProfile
-	26, // 18: snusnu.control.v1.IncomingOpen.target:type_name -> snusnu.control.v1.RouteReference
-	26, // 19: snusnu.control.v1.IncomingOpen.source_route:type_name -> snusnu.control.v1.RouteReference
-	0,  // 20: snusnu.control.v1.IncomingOpen.profile:type_name -> snusnu.control.v1.CircuitProfile
-	1,  // 21: snusnu.control.v1.OpenDecision.reason:type_name -> snusnu.control.v1.OpenFailure
-	1,  // 22: snusnu.control.v1.OpenResult.reason:type_name -> snusnu.control.v1.OpenFailure
-	16, // 23: snusnu.control.v1.CircuitEvent.type1:type_name -> snusnu.control.v1.DlcType1
-	17, // 24: snusnu.control.v1.CircuitEvent.link_ready:type_name -> snusnu.control.v1.LinkReady
-	12, // 25: snusnu.control.v1.CircuitEvent.session_event:type_name -> snusnu.control.v1.SessionEvent
-	13, // 26: snusnu.control.v1.SessionEvent.bind_result:type_name -> snusnu.control.v1.SessionBindResult
-	14, // 27: snusnu.control.v1.SessionEvent.information:type_name -> snusnu.control.v1.SessionInformation
-	15, // 28: snusnu.control.v1.SessionEvent.pacing_credit:type_name -> snusnu.control.v1.SessionPacingCredit
-	2,  // 29: snusnu.control.v1.DlcType1.kind:type_name -> snusnu.control.v1.Type1Kind
-	3,  // 30: snusnu.control.v1.CircuitReset.reason:type_name -> snusnu.control.v1.ResetReason
-	31, // [31:31] is the sub-list for method output_type
-	31, // [31:31] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	24, // 0: snusnu.control.v1.WsEnvelope.welcome:type_name -> snusnu.control.v1.RouterWelcome
+	25, // 1: snusnu.control.v1.WsEnvelope.publish_routes:type_name -> snusnu.control.v1.RouteSnapshot
+	26, // 2: snusnu.control.v1.WsEnvelope.origin_routes:type_name -> snusnu.control.v1.OriginRouteSnapshot
+	27, // 3: snusnu.control.v1.WsEnvelope.origin_withdraw:type_name -> snusnu.control.v1.OriginWithdraw
+	9,  // 4: snusnu.control.v1.WsEnvelope.open_request:type_name -> snusnu.control.v1.OpenRequest
+	10, // 5: snusnu.control.v1.WsEnvelope.incoming_open:type_name -> snusnu.control.v1.IncomingOpen
+	11, // 6: snusnu.control.v1.WsEnvelope.open_decision:type_name -> snusnu.control.v1.OpenDecision
+	12, // 7: snusnu.control.v1.WsEnvelope.open_result:type_name -> snusnu.control.v1.OpenResult
+	13, // 8: snusnu.control.v1.WsEnvelope.open_ready:type_name -> snusnu.control.v1.OpenReady
+	14, // 9: snusnu.control.v1.WsEnvelope.circuit_event:type_name -> snusnu.control.v1.CircuitEvent
+	21, // 10: snusnu.control.v1.WsEnvelope.circuit_credit:type_name -> snusnu.control.v1.CircuitCredit
+	22, // 11: snusnu.control.v1.WsEnvelope.circuit_close:type_name -> snusnu.control.v1.CircuitClose
+	23, // 12: snusnu.control.v1.WsEnvelope.circuit_reset:type_name -> snusnu.control.v1.CircuitReset
+	6,  // 13: snusnu.control.v1.WsEnvelope.identity_update:type_name -> snusnu.control.v1.RouterIdentityUpdate
+	28, // 14: snusnu.control.v1.WsEnvelope.managed_cp_bindings:type_name -> snusnu.control.v1.ManagedCpBindingSnapshot
+	7,  // 15: snusnu.control.v1.WsEnvelope.node_probe:type_name -> snusnu.control.v1.NodeProbe
+	8,  // 16: snusnu.control.v1.WsEnvelope.node_probe_result:type_name -> snusnu.control.v1.NodeProbeResult
+	29, // 17: snusnu.control.v1.NodeProbe.target:type_name -> snusnu.control.v1.RouteReference
+	0,  // 18: snusnu.control.v1.NodeProbeResult.reachability:type_name -> snusnu.control.v1.NodeReachability
+	29, // 19: snusnu.control.v1.OpenRequest.target:type_name -> snusnu.control.v1.RouteReference
+	29, // 20: snusnu.control.v1.OpenRequest.source_route:type_name -> snusnu.control.v1.RouteReference
+	1,  // 21: snusnu.control.v1.OpenRequest.profile:type_name -> snusnu.control.v1.CircuitProfile
+	29, // 22: snusnu.control.v1.IncomingOpen.target:type_name -> snusnu.control.v1.RouteReference
+	29, // 23: snusnu.control.v1.IncomingOpen.source_route:type_name -> snusnu.control.v1.RouteReference
+	1,  // 24: snusnu.control.v1.IncomingOpen.profile:type_name -> snusnu.control.v1.CircuitProfile
+	2,  // 25: snusnu.control.v1.OpenDecision.reason:type_name -> snusnu.control.v1.OpenFailure
+	2,  // 26: snusnu.control.v1.OpenResult.reason:type_name -> snusnu.control.v1.OpenFailure
+	19, // 27: snusnu.control.v1.CircuitEvent.type1:type_name -> snusnu.control.v1.DlcType1
+	20, // 28: snusnu.control.v1.CircuitEvent.link_ready:type_name -> snusnu.control.v1.LinkReady
+	15, // 29: snusnu.control.v1.CircuitEvent.session_event:type_name -> snusnu.control.v1.SessionEvent
+	16, // 30: snusnu.control.v1.SessionEvent.bind_result:type_name -> snusnu.control.v1.SessionBindResult
+	17, // 31: snusnu.control.v1.SessionEvent.information:type_name -> snusnu.control.v1.SessionInformation
+	18, // 32: snusnu.control.v1.SessionEvent.pacing_credit:type_name -> snusnu.control.v1.SessionPacingCredit
+	3,  // 33: snusnu.control.v1.DlcType1.kind:type_name -> snusnu.control.v1.Type1Kind
+	4,  // 34: snusnu.control.v1.CircuitReset.reason:type_name -> snusnu.control.v1.ResetReason
+	35, // [35:35] is the sub-list for method output_type
+	35, // [35:35] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_snusnu_ws_v1_proto_init() }
@@ -1907,14 +2130,16 @@ func file_snusnu_ws_v1_proto_init() {
 		(*WsEnvelope_CircuitReset)(nil),
 		(*WsEnvelope_IdentityUpdate)(nil),
 		(*WsEnvelope_ManagedCpBindings)(nil),
+		(*WsEnvelope_NodeProbe)(nil),
+		(*WsEnvelope_NodeProbeResult)(nil),
 	}
-	file_snusnu_ws_v1_proto_msgTypes[7].OneofWrappers = []any{
+	file_snusnu_ws_v1_proto_msgTypes[9].OneofWrappers = []any{
 		(*CircuitEvent_Type1)(nil),
 		(*CircuitEvent_LinkReady)(nil),
 		(*CircuitEvent_SnaInformation)(nil),
 		(*CircuitEvent_SessionEvent)(nil),
 	}
-	file_snusnu_ws_v1_proto_msgTypes[8].OneofWrappers = []any{
+	file_snusnu_ws_v1_proto_msgTypes[10].OneofWrappers = []any{
 		(*SessionEvent_BindRequest)(nil),
 		(*SessionEvent_BindResult)(nil),
 		(*SessionEvent_Information)(nil),
@@ -1926,8 +2151,8 @@ func file_snusnu_ws_v1_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_snusnu_ws_v1_proto_rawDesc), len(file_snusnu_ws_v1_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   17,
+			NumEnums:      5,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

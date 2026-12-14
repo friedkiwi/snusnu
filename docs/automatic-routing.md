@@ -77,6 +77,11 @@ A session the concentrator starts toward an idle guest makes the router dial it 
 
 When the dial fails (no answer, a refused or different XID3, or no link within 30 seconds), the waiting circuits are closed before their BIND is answered, as for any circuit lost while its BIND is pending.
 
+### Liveness
+
+- **Silent links.** After 30 seconds without a frame from the guest, the router polls a connected link (an LLC RR command with the poll bit). Three unanswered polls, 4 seconds apart, drop the link as if the guest had disconnected. IBM i polls an idle link every 10 seconds by default, so a healthy guest never reaches this.
+- **Probes.** The concentrator asks the router about each guest every few minutes (`NodeProbe`, see [the protocol](websocket-protocol.md#node-probes)). A connected link answers at once. An idle guest gets an LLC TEST command from its attachment's own proxy MAC; the answer, or its absence after 6 seconds, is reported. The directory shows the result as the guest's status.
+
 ### IBM i settings for an idle guest
 
 To stay reachable while idle, an IBM i guest needs one of:

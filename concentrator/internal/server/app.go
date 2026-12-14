@@ -80,6 +80,7 @@ type App struct {
 	hub               *routerHub
 	printerProbe      *localPrinterProbe
 	printerService    *localPrinterService
+	prober            *nodeProber
 	gateway           *tn5250Gateway
 	maintenance       *maintenanceManager
 	circuitHistory    *dynamicQueue[circuitHistoryRecord]
