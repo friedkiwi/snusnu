@@ -12,6 +12,7 @@ import (
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/friedkiwi/snusnu/sna"
 	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/services/apingd"
 	"google.golang.org/protobuf/proto"
 )
@@ -22,7 +23,10 @@ import (
 type apingdRouter struct {
 	t        *testing.T
 	r        *testLURouter
-	sessions map[string]*apingdSession // by circuit ID
+	local    string                    // the partner LU, NETID.NAME
+	sessions map[string]*apingdSession // by circuit ID or link key
+	// out, when set, sends units instead of circuit events.
+	out func(id string, units []lu62.Unit, first bool)
 }
 
 type apingdSession struct {
@@ -34,6 +38,10 @@ type apingdSession struct {
 }
 
 func (p *apingdRouter) sendUnits(id string, units []lu62.Unit, first bool) {
+	if p.out != nil {
+		p.out(id, units, first)
+		return
+	}
 	for i, u := range units {
 		sendTestEnvelope(p.t, p.r.conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: uuidBytes(id),
 			Event: &wire.CircuitEvent_SessionEvent{SessionEvent: sessionEventFor(u, false, first && i == 0)}}})
@@ -54,9 +62,15 @@ func (p *apingdRouter) serve(e *wire.WsEnvelope, probe func(*wire.NodeProbe)) {
 		sendTestEnvelope(t, p.r.conn, &wire.WsEnvelope_OpenDecision{OpenDecision: &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: 1 << 20}})
 	case e.GetCircuitEvent().GetSessionEvent() != nil:
 		id, _ := uuidString(e.GetCircuitEvent().CircuitId)
-		event := e.GetCircuitEvent().GetSessionEvent()
-		u := unitFromEvent(t, event)
-		if br := event.GetBindRequest(); br != nil {
+		p.unit(id, unitFromEvent(t, e.GetCircuitEvent().GetSessionEvent()))
+	}
+}
+
+// unit answers one unit of the session id.
+func (p *apingdRouter) unit(id string, u lu62.Unit) {
+	t := p.t
+	{
+		if u.IsBindRequest() {
 			p.bind(id, u)
 			return
 		}
@@ -110,7 +124,7 @@ func (p *apingdRouter) bind(id string, u lu62.Unit) {
 		t.Fatal(err)
 	}
 	session := lu62.Session{Initiator: lu62.PartnerInitiated, Number: uint32(len(p.sessions))}
-	local := p.r.netID + "." + p.r.lu
+	local := p.local
 	if b.Mode == "SNASVCMG" {
 		cnos, rsp, err := lu62.NewTargetCNOS(session, u, lu62.TargetCNOSParams{PartnerLU: b.PLU, LocalLU: local, ReceiveWindow: 3, KeepProfile: true, Accept: lu62.CNOSLimit("", 8)})
 		if err != nil {
@@ -148,7 +162,7 @@ func TestNodeProbesRecordReachabilityAndSystemType(t *testing.T) {
 	srv := httptest.NewServer(a.Handler())
 	t.Cleanup(srv.Close)
 	r := connectTestLURouter(t, a, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", "SOLNET", "SYSA", "SYSA")
-	p := &apingdRouter{t: t, r: r, sessions: map[string]*apingdSession{}}
+	p := &apingdRouter{t: t, r: r, local: "SOLNET.SYSA", sessions: map[string]*apingdSession{}}
 
 	// Reachability: the router answers the probe of its CP route.
 	type taskResult struct {
@@ -234,5 +248,81 @@ wait:
 	msg, err := a.nodeAPINGTask(ctx)
 	if err != nil || !strings.Contains(msg, "1 skipped") {
 		t.Fatalf("APING task: %q %v", msg, err)
+	}
+}
+
+// An end node attached to SVC by a native link (the printer circuit of a
+// converter) is reached on that link: its router cannot carry a session
+// circuit to it.
+func TestNodeAPINGOnNativeLink(t *testing.T) {
+	a, _, _ := startSessionPrinter(t)
+	conn, circuit, owner := openTestPrinterCircuit(t, a, "SVC")
+	activateTestPrinterLink(t, conn, circuit)
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: circuit, AllowanceBytes: 1 << 20}})
+	l := &nativeTestLink{t: t, conn: conn, circuit: circuit, pending: map[linkKey][]lu62.Unit{}}
+	keys := map[string]linkKey{}
+	p := &apingdRouter{t: t, local: "SOLNET.S1054504", sessions: map[string]*apingdSession{},
+		out: func(id string, units []lu62.Unit, _ bool) {
+			for _, u := range units {
+				l.send(keys[id], u)
+			}
+		}}
+	envelopes := make(chan *wire.WsEnvelope, 64)
+	go func() {
+		for {
+			conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			_, payload, err := conn.ReadMessage()
+			if err != nil {
+				close(envelopes)
+				return
+			}
+			var e wire.WsEnvelope
+			if proto.Unmarshal(payload, &e) == nil {
+				envelopes <- &e
+			}
+		}
+	}()
+	type taskResult struct {
+		msg string
+		err error
+	}
+	done := make(chan taskResult, 1)
+	ctx := context.Background()
+	go func() { msg, err := a.nodeAPINGTask(ctx); done <- taskResult{msg, err} }()
+	timeout := time.After(20 * time.Second)
+	var res taskResult
+wait:
+	for {
+		select {
+		case res = <-done:
+			break wait
+		case e, ok := <-envelopes:
+			if !ok {
+				t.Fatal("connection closed")
+			}
+			data := e.GetCircuitEvent().GetSnaInformation()
+			if data == nil {
+				continue
+			}
+			piuIn, err := piu.ParseFID2(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := linkKey{odai: piuIn.TH[0]&2 != 0, daf: piuIn.TH[3], oaf: piuIn.TH[2]}
+			keys[key.String()] = key
+			p.unit(key.String(), lu62.Unit{Expedited: piuIn.TH[0]&1 != 0, SNF: uint16(piuIn.TH[4])<<8 | uint16(piuIn.TH[5]), RH: piuIn.RH, RU: piuIn.RU})
+		case <-timeout:
+			t.Fatal("APING task did not finish")
+		}
+	}
+	if res.err != nil || !strings.Contains(res.msg, "1 answered") {
+		t.Fatalf("APING task: %q %v", res.msg, res.err)
+	}
+	st, err := a.DB.NodeStatus(ctx, store.NodeName{OwnerID: owner, NetID: "SOLNET", Name: "S1054504"})
+	if err != nil || !st.APINGOK || st.SystemType != "OS/400" {
+		t.Fatalf("APING status %+v %v", st, err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("sessions on the link: %v", keys)
 	}
 }

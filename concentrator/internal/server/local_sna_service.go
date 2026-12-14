@@ -69,6 +69,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	a.prober = newNodeProber(a.hub)
 	printers := newLocalPrinterService(a.hub)
 	a.printerService = printers
+	a.prober.link = printers.linkFor
 	// No circuit exists yet, so every partial file is from an earlier process.
 	if removed, err := a.removeStalePrinterSpools(0); err != nil {
 		log.Printf("remove stale printer spools: %v", err)

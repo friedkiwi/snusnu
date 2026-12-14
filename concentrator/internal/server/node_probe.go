@@ -272,7 +272,10 @@ func (a *App) nodeAPINGTask(ctx context.Context) (string, error) {
 // service with the APINGD responder: handle takes the envelopes of its
 // own circuits and passes the rest on.
 type nodeProber struct {
-	h        *routerHub
+	h *routerHub
+	// link returns the up native link of an end node attached directly to
+	// SVC, or nil: its sessions go on that link, not on a router circuit.
+	link     func(LocalPeer) *nativeLink
 	mu       sync.Mutex
 	opens    map[uint64]*apingRun
 	circuits map[string]*apingRun
@@ -286,7 +289,22 @@ type apingRun struct {
 }
 
 func newNodeProber(h *routerHub) *nodeProber {
-	return &nodeProber{h: h, opens: make(map[uint64]*apingRun), circuits: make(map[string]*apingRun)}
+	return &nodeProber{h: h, link: func(LocalPeer) *nativeLink { return nil },
+		opens: make(map[uint64]*apingRun), circuits: make(map[string]*apingRun)}
+}
+
+// linkReceive and linkEnded take the units and the loss of a run's
+// sessions on a native link.
+func (r *apingRun) linkReceive(c *carrierCircuit, u lu62.Unit) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.k.linkUnit(c, u)
+}
+
+func (r *apingRun) linkEnded(c *carrierCircuit) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.k.linkLost(c)
 }
 
 // handle wraps the handler of the PING service.
@@ -365,6 +383,11 @@ func (p *nodeProber) aping(ctx context.Context, t nodeTarget) aping.Result {
 		p.mu.Unlock()
 	}
 	k.fail = func(why string) { log.Printf("%s: ended: %s", label, why) }
+	// An end node on a native link to SVC is reached on that link; its
+	// router cannot carry a session circuit to it.
+	peer := LocalPeer{RouterID: t.session.router.ID, OwnerID: t.name.OwnerID, NetID: t.name.NetID, CP: t.hostingCP, LU: t.name.Name}
+	k.owner = run
+	k.linkOpen = func(lu62.Output) *nativeLink { return p.link(peer) }
 	routeID := p.h.localServices.routeIDFor("PING")
 	k.openCircuit = func(lu62.Output) (uint64, error) {
 		return p.h.localServices.openAs(routeID, t.ref, t.name.OwnerID, printerSessionAllowance)
