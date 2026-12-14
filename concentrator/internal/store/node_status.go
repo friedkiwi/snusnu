@@ -17,6 +17,12 @@ var schemaV23 = []string{
 		PRIMARY KEY(owner_id,netid,name))`,
 }
 
+// schemaV24 records when an APING last reached the partner at all: a
+// system that refuses the session or has no APINGD is still up.
+var schemaV24 = []string{
+	`ALTER TABLE node_status ADD COLUMN aping_reached_at BIGINT NOT NULL DEFAULT 0`,
+}
+
 // Reachability values of a control point (NodeStatus.Reach).
 const (
 	ReachLink     = "link"     // an LLC2 link to the node was connected
@@ -34,9 +40,12 @@ type NodeStatus struct {
 	ReachRTTMicros                 int64
 	APINGCheckedAt, APINGOKAt      int64
 	APINGOK                        bool
-	SystemType                     string
-	APINGMillis                    int64
-	APINGError                     string
+	// APINGReachedAt is when an APING last got any answer from the
+	// partner, a refusal included.
+	APINGReachedAt int64
+	SystemType     string
+	APINGMillis    int64
+	APINGError     string
 }
 
 // Up reports a positive reachability result.
@@ -57,25 +66,30 @@ func (s *Store) RecordNodeReach(ctx context.Context, n NodeName, reach string, r
 	return err
 }
 
-// RecordNodeAPING stores the outcome of an APING. A failure keeps the
+// RecordNodeAPING stores the outcome of an APING: ok when APINGD
+// answered, reached when the partner answered at all. A failure keeps the
 // last system type reported.
-func (s *Store) RecordNodeAPING(ctx context.Context, n NodeName, ok bool, systemType string, millis int64, errText string) error {
+func (s *Store) RecordNodeAPING(ctx context.Context, n NodeName, ok, reached bool, systemType string, millis int64, errText string) error {
 	now := Now()
-	okAt, okFlag := int64(0), 0
+	okAt, okFlag, reachedAt := int64(0), 0, int64(0)
 	if ok {
-		okAt, okFlag, errText = now, 1, ""
+		okAt, okFlag, errText, reached = now, 1, "", true
+	}
+	if reached {
+		reachedAt = now
 	}
 	if len(errText) > 200 {
 		errText = errText[:200]
 	}
-	_, err := s.Exec(ctx, `INSERT INTO node_status(owner_id,netid,name,aping_checked_at,aping_ok_at,aping_ok,system_type,aping_ms,aping_error) VALUES(?,?,?,?,?,?,?,?,?)
+	_, err := s.Exec(ctx, `INSERT INTO node_status(owner_id,netid,name,aping_checked_at,aping_ok_at,aping_ok,system_type,aping_ms,aping_error,aping_reached_at) VALUES(?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(owner_id,netid,name) DO UPDATE SET
 		aping_checked_at=excluded.aping_checked_at,
+		aping_reached_at=CASE WHEN excluded.aping_reached_at<>0 THEN excluded.aping_reached_at ELSE node_status.aping_reached_at END,
 		aping_ok_at=CASE WHEN excluded.aping_ok=1 THEN excluded.aping_ok_at ELSE node_status.aping_ok_at END,
 		aping_ok=excluded.aping_ok,
 		system_type=CASE WHEN excluded.aping_ok=1 THEN excluded.system_type ELSE node_status.system_type END,
 		aping_ms=excluded.aping_ms,aping_error=excluded.aping_error`,
-		n.OwnerID, n.NetID, n.Name, now, okAt, okFlag, systemType, millis, errText)
+		n.OwnerID, n.NetID, n.Name, now, okAt, okFlag, systemType, millis, errText, reachedAt)
 	return err
 }
 
@@ -84,9 +98,9 @@ func (s *Store) RecordNodeAPING(ctx context.Context, n NodeName, ok bool, system
 func (s *Store) NodeStatus(ctx context.Context, n NodeName) (NodeStatus, error) {
 	var st NodeStatus
 	var ok int
-	err := s.Row(ctx, `SELECT reach,reach_checked_at,reach_changed_at,reach_rtt_us,aping_checked_at,aping_ok_at,aping_ok,system_type,aping_ms,aping_error
+	err := s.Row(ctx, `SELECT reach,reach_checked_at,reach_changed_at,reach_rtt_us,aping_checked_at,aping_ok_at,aping_ok,system_type,aping_ms,aping_error,aping_reached_at
 		FROM node_status WHERE owner_id=? AND netid=? AND name=?`, n.OwnerID, n.NetID, n.Name).
-		Scan(&st.Reach, &st.ReachCheckedAt, &st.ReachChangedAt, &st.ReachRTTMicros, &st.APINGCheckedAt, &st.APINGOKAt, &ok, &st.SystemType, &st.APINGMillis, &st.APINGError)
+		Scan(&st.Reach, &st.ReachCheckedAt, &st.ReachChangedAt, &st.ReachRTTMicros, &st.APINGCheckedAt, &st.APINGOKAt, &ok, &st.SystemType, &st.APINGMillis, &st.APINGError, &st.APINGReachedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NodeStatus{}, nil
 	}

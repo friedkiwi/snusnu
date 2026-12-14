@@ -58,6 +58,10 @@ type Result struct {
 	// Allocate is the time from Start to the version response; Echo the
 	// round trip of the echo record.
 	Allocate, Echo time.Duration
+	// Reached reports that the partner answered at all, even if only to
+	// refuse the session or the Attach: it is up, whether or not it runs
+	// APINGD.
+	Reached bool
 }
 
 type phase uint8
@@ -204,6 +208,9 @@ func (s *Source) bindUser() ([]lu62.Output, error) {
 func (s *Source) Receive(session lu62.Session, u lu62.Unit) ([]lu62.Output, error) {
 	if session.Initiator != lu62.LocalInitiated {
 		return nil, fmt.Errorf("%w: partner session %s", ErrAPING, session)
+	}
+	if !s.finished {
+		s.result.Reached = true
 	}
 	switch session.Number {
 	case sessionSNASVCMG:

@@ -229,7 +229,7 @@ func (a *App) nodeAPINGTask(ctx context.Context) (string, error) {
 		byOwner[t.name.OwnerID] = append(byOwner[t.name.OwnerID], t)
 	}
 	var mu sync.Mutex
-	var ok, failed, skipped int
+	var ok, refused, failed, skipped int
 	var firstErr error
 	count := func(n *int, err error) {
 		mu.Lock()
@@ -257,15 +257,18 @@ func (a *App) nodeAPINGTask(ctx context.Context) (string, error) {
 			if r.Err != nil {
 				errText = r.Err.Error()
 			}
-			err = a.DB.RecordNodeAPING(ctx, t.name, r.Err == nil, r.SystemType, (r.Allocate + r.Echo).Milliseconds(), errText)
-			if r.Err == nil {
+			err = a.DB.RecordNodeAPING(ctx, t.name, r.Err == nil, r.Reached, r.SystemType, (r.Allocate + r.Echo).Milliseconds(), errText)
+			switch {
+			case r.Err == nil:
 				count(&ok, err)
-			} else {
+			case r.Reached:
+				count(&refused, err)
+			default:
 				count(&failed, err)
 			}
 		}
 	})
-	return fmt.Sprintf("APING to %d LUs: %d answered, %d failed, %d skipped (control point not answering).", len(lus), ok, failed, skipped), firstErr
+	return fmt.Sprintf("APING to %d LUs: %d answered, %d without APINGD or refusing it, %d not reached, %d skipped (control point not answering).", len(lus), ok, refused, failed, skipped), firstErr
 }
 
 // nodeProber runs APINGs as SNUSNU.PING. Its circuits share PING's local

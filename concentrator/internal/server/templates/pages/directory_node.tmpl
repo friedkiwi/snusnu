@@ -41,11 +41,20 @@
             </tr>
           {{end}}
         {{end}}
-        {{if and .Node.Status.APINGCheckedAt (not .Node.Status.APINGOK)}}
-          <tr>
-            <th scope="row">Last APING</th>
-            <td>Failed {{date .Node.Status.APINGCheckedAt}}: {{.Node.Status.APINGError}}</td>
-          </tr>
+        {{with .Node.Status}}
+          {{if and .APINGCheckedAt (not .APINGOK)}}
+            <tr>
+              <th scope="row">Last APING</th>
+              <td>
+                {{if eq .APINGReachedAt .APINGCheckedAt}}
+                  Answered, but did not run APINGD ({{date .APINGCheckedAt}}). Not every system has it; this does not mean it is down.
+                {{else}}
+                  No answer ({{date .APINGCheckedAt}}). Not every system runs APINGD; the status above decides whether it is up.
+                {{end}}
+                <div class="small text-muted">{{.APINGError}}</div>
+              </td>
+            </tr>
+          {{end}}
         {{end}}
         <tr>
           <th scope="row">LLC address</th>

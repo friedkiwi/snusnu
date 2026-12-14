@@ -203,7 +203,8 @@ For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints 
 - **Node status.** The directory's status column comes from two tasks:
   - `node-reachability` asks each router whether the system behind each CP route answers on its LAN (a connected link, or an LLC TEST response). Only automatic-mode LLC routers can answer; others leave the status unknown.
   - `node-aping` runs APING from `SNUSNU.PING` to each LU 6.2, like `VFYAPPCCNN`, and stores the system type the partner's APINGD reports (for example `OS/400`). It skips the LUs of a CP that did not answer the last reachability probe.
-  - A system shows **Up** after a current positive answer from either, **Down** when its CP stopped answering, and **Unknown** otherwise. Results not refreshed for 30 days are deleted.
+  - A system shows **Up** after a current answer to either, **Down** when its CP stopped answering, and **Unknown** otherwise. Results not refreshed for 30 days are deleted.
+  - Not every system runs APINGD. A system that answers but refuses the session or APINGD counts as up, without a system type. A failed APING alone never makes a system down.
 - **Revoked router credentials** (`revoked-router-credentials`) deletes router credential rows that were revoked (for example by token rotation) or expired more than `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` days ago. Authentication already ignores those rows, and a router's current credential is never deleted. No page lists past credentials; the grace period only keeps recently replaced rows for diagnosis.
 
 ### Listening, database and runtime

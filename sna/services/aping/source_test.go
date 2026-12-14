@@ -213,7 +213,7 @@ func TestSourceLearnsSystemType(t *testing.T) {
 		}
 		run(t, s, p, outs)
 		r := s.Result()
-		if !s.Finished() || r.Err != nil || r.SystemType != "OS/400" || r.Allocate <= 0 || r.Echo <= 0 {
+		if !s.Finished() || r.Err != nil || !r.Reached || r.SystemType != "OS/400" || r.Allocate <= 0 || r.Echo <= 0 {
 			t.Fatalf("skip=%v: result %+v", skip, r)
 		}
 		if !s.Done() {
@@ -228,7 +228,7 @@ func TestSourceReportsRefusal(t *testing.T) {
 	outs, _ := s.Start()
 	run(t, s, p, outs)
 	r := s.Result()
-	if !errors.Is(r.Err, ErrAPING) || r.Sense != 0x08060000 || !s.Done() {
+	if !errors.Is(r.Err, ErrAPING) || r.Sense != 0x08060000 || !r.Reached || !s.Done() {
 		t.Fatalf("result %+v, done %v", r, s.Done())
 	}
 }
@@ -243,7 +243,7 @@ func TestSourceTimesOutAndFailsOpen(t *testing.T) {
 	if _, err := s.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if r := s.Result(); !s.Finished() || r.Err == nil {
+	if r := s.Result(); !s.Finished() || r.Err == nil || r.Reached {
 		t.Fatalf("result %+v", r)
 	}
 	clock = clock.Add(31 * time.Second)

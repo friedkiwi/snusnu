@@ -28,6 +28,12 @@ func TestNodeStateRules(t *testing.T) {
 		{"APING before no answer", store.NodeStatus{Reach: store.ReachNoAnswer, ReachCheckedAt: at(time.Minute), APINGOK: true, APINGOKAt: at(30 * time.Minute)}, false, "down"},
 		{"APING only", store.NodeStatus{APINGOK: true, APINGOKAt: at(time.Hour)}, false, "up"},
 		{"old APING only", store.NodeStatus{APINGOK: true, APINGOKAt: at(5 * time.Hour)}, false, "unknown"},
+		// Not every system runs APINGD: a refusal is an answer, and a
+		// failed APING alone never makes a system down.
+		{"refused APINGD", store.NodeStatus{APINGCheckedAt: at(time.Minute), APINGReachedAt: at(time.Minute)}, false, "up"},
+		{"APING not reached", store.NodeStatus{APINGCheckedAt: at(time.Minute)}, false, "unknown"},
+		{"APING not reached, TEST answered", store.NodeStatus{Reach: store.ReachAnswered, ReachCheckedAt: at(time.Minute), APINGCheckedAt: at(time.Minute)}, false, "up"},
+		{"refused APINGD after no answer", store.NodeStatus{Reach: store.ReachNoAnswer, ReachCheckedAt: at(5 * time.Minute), APINGReachedAt: at(time.Minute)}, false, "up"},
 	}
 	for _, c := range cases {
 		if got := nodeState(store.Export{Status: c.st}, c.service, now); got.State != c.want {
@@ -69,7 +75,7 @@ func TestDirectoryShowsNodeStatus(t *testing.T) {
 	if err := a.DB.RecordNodeReach(ctx, node, store.ReachAnswered, 700); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.DB.RecordNodeAPING(ctx, node, true, "OS/400", 120, ""); err != nil {
+	if err := a.DB.RecordNodeAPING(ctx, node, true, true, "OS/400", 120, ""); err != nil {
 		t.Fatal(err)
 	}
 	dir = joinTags(uiGet(t, a, "/directory", cookie).Body.String())
@@ -77,11 +83,11 @@ func TestDirectoryShowsNodeStatus(t *testing.T) {
 		t.Fatalf("directory without the up status and system type: %s", dir)
 	}
 	// A failed APING keeps the system type and shows why it failed.
-	if err := a.DB.RecordNodeAPING(ctx, node, false, "", 0, "APING failed: SOLNET.SNAB refused APINGD, sense 084b6031"); err != nil {
+	if err := a.DB.RecordNodeAPING(ctx, node, false, true, "", 0, "APING failed: SOLNET.SNAB refused APINGD, sense 084b6031"); err != nil {
 		t.Fatal(err)
 	}
 	page := uiGet(t, a, "/directory/LU/SOLNET/SNAB", cookie).Body.String()
-	for _, want := range []string{"System type", "OS/400", "Last APING", "sense 084b6031", "answered an LLC TEST"} {
+	for _, want := range []string{"System type", "OS/400", "Last APING", "did not run APINGD", "sense 084b6031", "answered an LLC TEST"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("node page lacks %q", want)
 		}
