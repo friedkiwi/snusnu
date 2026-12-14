@@ -62,7 +62,7 @@ but has not been verified against IBM i yet.
 
   The purge is the `purge-expired-prints` scheduled task. It runs at startup
   and hourly by default; administrators can see and run it from **Admin →
-  Operations → Scheduled tasks**. Task settings are in the [concentrator
+  Task scheduler**. Task settings are in the [concentrator
   README](../concentrator/README.md#print-retention).
 - **Email notification.** **Settings → Print notifications → Email me when a
   new print arrives** sends an email for each stored print. It is off by

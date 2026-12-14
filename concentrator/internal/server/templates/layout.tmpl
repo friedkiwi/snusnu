@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>snusnu</title>
+    {{- block "head" .}}{{end}}
     <link href="/assets/bootstrap.min.css" rel="stylesheet">
   </head>
   <body class="bg-primary-subtle">
@@ -29,6 +30,7 @@
                     <a class="dropdown-item" href="/admin/router-sessions">Router sessions</a>
                     <a class="dropdown-item" href="/admin/circuits">All SNA circuits</a>
                     <a class="dropdown-item" href="/admin/operations">Operations</a>
+                    <a class="dropdown-item" href="/admin/tasks">Task scheduler</a>
                     <a class="dropdown-item" href="/admin/llc-macs">LLC allocations</a>
                     <a class="dropdown-item" href="/admin/users">Users</a>
                     <a class="dropdown-item" href="/admin/blocks">All blocks</a>

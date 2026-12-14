@@ -360,7 +360,7 @@ func (s *Store) NewSessionWithRemember(ctx context.Context, userID, state string
 
 // migrations returns the schema versions in order; version n is element n-1.
 func migrations() [][]string {
-	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaV19, schemaV20, schemaV21, schemaV22, schemaV23, schemaV24}
+	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaV19, schemaV20, schemaV21, schemaV22, schemaV23, schemaV24, schemaV25}
 }
 
 // schemaV17 drops the manual planning directory and planned connection
@@ -557,6 +557,15 @@ var schemaV14 = []string{
 	`ALTER TABLE print_jobs ADD COLUMN metadata_source TEXT`,
 	`ALTER TABLE print_jobs ADD COLUMN separator_fields TEXT`,
 	`UPDATE print_jobs SET title='' WHERE metadata_source IS NULL`,
+}
+
+// schemaV25 lets a scheduled task's last run be recorded as cancelled. A
+// CHECK constraint cannot be altered in SQLite, so the table is rebuilt.
+var schemaV25 = []string{
+	`CREATE TABLE maintenance_runs_v25 (task_name TEXT PRIMARY KEY, started_at BIGINT NOT NULL, finished_at BIGINT NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('running','success','failed','cancelled')), trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('scheduled','manual')), triggered_by TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '', duration_ms BIGINT NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')`,
+	`INSERT INTO maintenance_runs_v25 SELECT task_name,started_at,finished_at,status,trigger_kind,triggered_by,result,duration_ms,error FROM maintenance_runs`,
+	`DROP TABLE maintenance_runs`,
+	`ALTER TABLE maintenance_runs_v25 RENAME TO maintenance_runs`,
 }
 
 var ErrNotFound = errors.New("not found")

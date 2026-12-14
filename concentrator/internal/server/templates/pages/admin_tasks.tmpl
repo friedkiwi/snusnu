@@ -1,0 +1,108 @@
+{{define "head"}}{{if .AnyRunning}}
+    <meta http-equiv="refresh" content="5">{{end}}{{end}}
+{{define "content"}}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div>
+    <h1 class="mb-1">Task scheduler</h1>
+    <p class="text-muted mb-0">Background maintenance tasks. Schedules are set in the concentrator configuration; times are UTC.</p>
+  </div>
+  <a class="btn btn-outline-primary" href="/admin/tasks">Refresh</a>
+</div>
+{{if .AnyRunning}}<p class="text-muted small">A task is running; this page refreshes every 5 seconds.</p>{{end}}
+<section class="card shadow-sm mb-4">
+  <div class="card-body">
+    <div class="table-responsive">
+      <table class="table table-striped align-middle mb-0">
+        <thead>
+          <tr>
+            <th>Task</th>
+            <th>Schedule</th>
+            <th>State</th>
+            <th>Last run</th>
+            <th>Last state</th>
+            <th>Next run</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Tasks}}
+            <tr>
+              <td>
+                <strong>{{.Title}}</strong>
+                <small><code>{{.Name}}</code></small><br><small class="text-muted">{{.Description}}</small>
+              </td>
+              <td>
+                <code>{{.Schedule}}</code>
+                {{- if .RunAtStart}}<br><small>also at startup</small>{{end}}
+              </td>
+              <td>
+                {{if .Running}}
+                  {{if .Cancelling}}
+                    <span class="badge rounded-pill text-bg-warning">Cancelling</span>
+                  {{else}}
+                    <span class="badge rounded-pill text-bg-primary">Running</span>
+                  {{end}}
+                {{else if eq .Status "running"}}
+                  <span class="badge rounded-pill text-bg-primary">Running</span><br><small class="text-muted">in another process</small>
+                {{else if .Enabled}}
+                  <span class="badge rounded-pill text-bg-light border">Idle</span>
+                {{else}}
+                  <span class="badge rounded-pill text-bg-secondary">Disabled</span>
+                {{end}}
+              </td>
+              <td>
+                {{if .StartedAt -}}
+                  {{date .StartedAt}}
+                {{- else -}}
+                  Never
+                {{- end -}}
+                {{if .Trigger -}}
+                  <br><small>{{.Trigger}}{{if .TriggeredBy}} by {{.TriggeredBy}}{{end}}</small>
+                {{- end}}
+              </td>
+              <td>
+                {{if eq .Status "success"}}
+                  <span class="badge text-bg-success">Success</span>
+                {{else if eq .Status "failed"}}
+                  <span class="badge text-bg-danger">Failed</span>
+                {{else if eq .Status "cancelled"}}
+                  <span class="badge text-bg-warning">Cancelled</span>
+                {{else if eq .Status "running"}}
+                  <span class="text-muted">In progress</span>
+                {{else}}
+                  <span class="badge text-bg-secondary">Never run</span>
+                {{end}}
+                {{if .FinishedAt}}<small class="text-muted">{{.DurationMS}} ms</small>{{end}}
+                {{if .Result}}<br><small>{{.Result}}</small>{{end}}
+                {{if .Error}}<br><small class="text-danger">{{.Error}}</small>{{end}}
+              </td>
+              <td>
+                {{if .Enabled}}
+                  {{if .NextRun}}
+                    {{date .NextRun}}
+                  {{else}}
+                    Scheduler not running
+                  {{end}}
+                {{else}}
+                  —
+                {{end}}
+              </td>
+              <td class="text-end">
+                {{if .Running}}
+                  <form method="post" action="/admin/tasks/{{.Name}}/cancel">
+                    <input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn btn-outline-danger btn-sm" {{if .Cancelling}}disabled{{end}}>Cancel</button>
+                  </form>
+                {{else}}
+                  <form method="post" action="/admin/tasks/{{.Name}}/run">
+                    <input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="btn btn-outline-primary btn-sm" {{if eq .Status "running"}}disabled{{end}}>Run now</button>
+                  </form>
+                {{end}}
+              </td>
+            </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+{{end}}

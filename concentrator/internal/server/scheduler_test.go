@@ -270,7 +270,7 @@ func TestRunNowIsAdminOnlyAndRecordsPurge(t *testing.T) {
 	_, adminCookie, adminSession := uiUser(t, a, "cron-admin@example.com", "admin", "cron-password-1234")
 	owner, userCookie, userSession := uiUser(t, a, "cron-user@example.com", "user", "cron-password-1234")
 	expired := testPrintJob(t, a, owner, "Expired", 40*24*time.Hour)
-	path := "/admin/operations/purge-expired-prints/run"
+	path := "/admin/tasks/purge-expired-prints/run"
 	if code := postForm(a, path, url.Values{"csrf": {userSession.CSRF}}, userCookie).Code; code != http.StatusForbidden {
 		t.Fatalf("user run now: %d", code)
 	}
@@ -280,13 +280,14 @@ func TestRunNowIsAdminOnlyAndRecordsPurge(t *testing.T) {
 	if row, _ := printJobStored(t, a, expired.ID); !row {
 		t.Fatal("refused run purged")
 	}
-	page := uiGet(t, a, "/admin/operations", adminCookie).Body.String()
-	if !strings.Contains(page, "Scheduled tasks") || !strings.Contains(page, "Purge expired prints") || !strings.Contains(page, "Scheduler not running") {
+	page := uiGet(t, a, "/admin/tasks", adminCookie).Body.String()
+	if !strings.Contains(page, "Task scheduler") || !strings.Contains(page, "Purge expired prints") || !strings.Contains(page, "Scheduler not running") {
 		t.Fatalf("scheduled tasks view: %s", page)
 	}
 	if w := postForm(a, path, url.Values{"csrf": {adminSession.CSRF}}, adminCookie); w.Code != http.StatusSeeOther {
 		t.Fatalf("admin run now: %d %s", w.Code, w.Body.String())
 	}
+	a.workersWG.Wait()
 	if row, file := printJobStored(t, a, expired.ID); row || file {
 		t.Fatal("run now did not purge")
 	}
@@ -298,8 +299,58 @@ func TestRunNowIsAdminOnlyAndRecordsPurge(t *testing.T) {
 	if status != "success" || result != "Deleted 1 expired print jobs." || errText != "" || trigger != "manual" || by != "cron-admin@example.com" || duration < 0 || finished == 0 {
 		t.Fatalf("recorded run: %s %q %q %s %s %d %d", status, result, errText, trigger, by, duration, finished)
 	}
-	page = uiGet(t, a, "/admin/operations", adminCookie).Body.String()
-	if !strings.Contains(page, "Deleted 1 expired print jobs.") || !strings.Contains(page, " ms</td>") {
+	page = uiGet(t, a, "/admin/tasks", adminCookie).Body.String()
+	if !strings.Contains(page, "Deleted 1 expired print jobs.") || !strings.Contains(page, " ms</small>") {
 		t.Fatalf("recorded run not shown: %s", page)
+	}
+}
+
+// A running task shows as running with a Cancel button; cancelling stops it
+// and records the run as cancelled by the admin.
+func TestCancelRunningTask(t *testing.T) {
+	a := testApp(t)
+	_, adminCookie, adminSession := uiUser(t, a, "cancel-admin@example.com", "admin", "cancel-password-1234")
+	schedule, _ := parseTaskSchedule("@hourly")
+	started := make(chan struct{})
+	a.maintenance.tasks = map[string]maintenanceDefinition{"slow": {Name: "slow", Title: "Slow", Settings: TaskSettings{Schedule: "@hourly", Enabled: true}, schedule: schedule,
+		Run: func(ctx context.Context) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "Stopped early.", ctx.Err()
+		}}}
+	csrf := url.Values{"csrf": {adminSession.CSRF}}
+	if code := postForm(a, "/admin/tasks/slow/cancel", csrf, adminCookie).Code; code != http.StatusConflict {
+		t.Fatalf("cancel idle task: %d", code)
+	}
+	if code := postForm(a, "/admin/tasks/slow/run", csrf, adminCookie).Code; code != http.StatusSeeOther {
+		t.Fatalf("run now: %d", code)
+	}
+	<-started
+	page := uiGet(t, a, "/admin/tasks", adminCookie).Body.String()
+	for _, want := range []string{">Running</span>", "/admin/tasks/slow/cancel", `http-equiv="refresh"`} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("running task page missing %q: %s", want, page)
+		}
+	}
+	if code := postForm(a, "/admin/tasks/slow/run", csrf, adminCookie).Code; code != http.StatusConflict {
+		t.Fatalf("second run now: %d", code)
+	}
+	if code := postForm(a, "/admin/tasks/slow/cancel", url.Values{}, adminCookie).Code; code != http.StatusForbidden {
+		t.Fatalf("cancel without CSRF: %d", code)
+	}
+	if code := postForm(a, "/admin/tasks/slow/cancel", csrf, adminCookie).Code; code != http.StatusSeeOther {
+		t.Fatalf("cancel: %d", code)
+	}
+	a.workersWG.Wait()
+	runs, err := a.maintenance.list(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := runs[0]; r.Running || r.Status != "cancelled" || r.Error != "Cancelled by cancel-admin@example.com." || r.Result != "Stopped early." || r.FinishedAt == 0 {
+		t.Fatalf("cancelled record: %+v", r)
+	}
+	page = uiGet(t, a, "/admin/tasks", adminCookie).Body.String()
+	if !strings.Contains(page, ">Cancelled</span>") || strings.Contains(page, `http-equiv="refresh"`) || !strings.Contains(page, "/admin/tasks/slow/run") {
+		t.Fatalf("cancelled task page: %s", page)
 	}
 }

@@ -129,10 +129,20 @@ impl<'de> Deserialize<'de> for RouterConfig {
                 }
             }
         }
+        let mut ee = raw.hpr_ip;
+        if raw.route.is_empty() && !raw.remote.is_empty() {
+            // In automatic mode the concentrator publishes its own CP to every
+            // router, so an EE attachment can present that CP to its guest.
+            for attachment in &mut ee {
+                if attachment.local_cp.is_none() {
+                    attachment.local_cp = Some(CONCENTRATOR_SERVICE_CP.to_owned());
+                }
+            }
+        }
         Ok(Self {
             web: raw.web,
             llc: raw.llc,
-            ee: raw.hpr_ip,
+            ee,
             anynet,
             mptn_gateway,
             hpr_lan: raw.hpr_lan,
@@ -313,6 +323,10 @@ pub(crate) enum RouteConverter {
     /// SessionV1 circuit, SNASVCMG relayed end to end.
     SessionV1,
 }
+
+/// The concentrator's own CP. Automatic EE attachments behind a concentrator
+/// present it to their guests unless `local_cp` names another directory CP.
+pub(crate) const CONCENTRATOR_SERVICE_CP: &str = "SNUSNU.SVC";
 
 pub(crate) const DEFAULT_CONCENTRATOR_URL: &str = "wss://snusnu.crusty.computer/router/v1/ws";
 
@@ -1645,15 +1659,15 @@ impl RouterConfig {
                 "HPR LAN attachment is experimental and cannot join automatic routing yet",
             ));
         }
-        if self
+        if let Some(attachment) = self
             .ee
             .iter()
-            .any(|attachment| attachment.local_cp.is_none())
+            .find(|attachment| attachment.local_cp.is_none())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "automatic HPR/IP requires local_cp on every attachment until stable router-owned CP identity is available",
-            ));
+            return Err(invalid(format!(
+                "[[hpr_ip]] {}: set local_cp, or add a [[concentrator]] to use {CONCENTRATOR_SERVICE_CP}",
+                attachment.id
+            )));
         }
         if !self.anynet.is_empty() {
             return Err(io::Error::new(
@@ -2840,8 +2854,8 @@ url = "ws://127.0.0.1:8081/router/v1/ws"
     fn automatic_mode_admits_single_hpr_attachment_with_concentrator() {
         let ee = parse("[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\n");
         let error = ee.validate().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("requires local_cp"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("[[hpr_ip]] ee: set local_cp"));
 
         let standalone = parse(
             "[[llc]]\nid='local_a'\ninterface='sol5'\nguest_mac='02:00:35:27:23:01'\nlocal_cp='SOLNET.SNAA'\nlus=['SOLNET.SNAA']\n[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\nlocal_cp='SOLNET.RTR'\npeer_lus=['SOLNET.SNAB']\n",
@@ -2863,21 +2877,19 @@ url = "ws://127.0.0.1:8081/router/v1/ws"
             "[[mptn]]\nprofile='gateway'\nid='tcp62'\nlocal_ip='192.0.2.3'\npeer_ip='192.0.2.4'\nlocal_cp='SOLNET.SNAB'\npeer_cp='OTHERNET.SNAA'\nsource_lu='SOLNET.SNAB'\ndestination_lu='OTHERNET.SNAA'\n[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\nlocal_cp='SNUSNU.SVC'\n[[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router/v1/ws'\n",
         );
         mixed_mptn.validate().unwrap();
-        assert!(parse(
-            "[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\n[[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router/v1/ws'\n",
-        )
-        .validate()
-        .unwrap_err()
-        .to_string()
-        .contains("requires local_cp"));
-
-        let duplicate = parse(
-            "[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\n[[hpr_ip]]\nid='other'\nlocal_ip='192.0.2.3'\npeer_ip='192.0.2.4'\n[[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router/v1/ws'\n",
+        let defaulted = parse(
+            "[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\n[[hpr_ip]]\nid='other'\nlocal_ip='192.0.2.3'\npeer_ip='192.0.2.4'\nlocal_cp='SOLNET.RTR'\n[[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router/v1/ws'\n",
         );
-        assert_eq!(
-            duplicate.validate().unwrap_err().kind(),
-            io::ErrorKind::Unsupported
+        defaulted.validate().unwrap();
+        assert_eq!(defaulted.ee[0].local_cp.as_deref(), Some("SNUSNU.SVC"));
+        assert_eq!(defaulted.ee[1].local_cp.as_deref(), Some("SOLNET.RTR"));
+        let routed = parse(
+            "[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\n[[hpr_ip]]\nid='other'\nlocal_ip='192.0.2.3'\npeer_ip='192.0.2.4'\n[[route]]\nfrom='ee'\nto='other'\n[[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router/v1/ws'\n",
         );
+        assert!(routed
+            .ee
+            .iter()
+            .all(|attachment| attachment.local_cp.is_none()));
         let two_ee = parse(
             "[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\nlocal_cp='SOLNET.RTRA'\n\
              [[hpr_ip]]\nid='other'\nlocal_ip='192.0.2.3'\npeer_ip='192.0.2.4'\nlocal_cp='SOLNET.RTRB'\n",

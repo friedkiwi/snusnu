@@ -172,7 +172,10 @@ Periodic work runs as named background tasks, like Gitea's cron tasks.
 - It never runs two instances of one task: a run still going when the task falls due again is skipped.
 - A task's error or panic is logged and recorded as a failed run; it does not stop the process or other tasks.
 - A run that a stopped process left marked as running is recorded as failed at the next startup, once the instance lease is held and before the scheduler starts.
-- **Admin → Operations → Scheduled tasks** shows each task's schedule, next run, and its last run's time, trigger, duration, result and error, and has a **Run now** button (administrators only).
+- **Admin → Task scheduler** shows each task's schedule, whether it is running, its next run, and its last run's time, trigger, duration, state (success, failed or cancelled), result and error (administrators only).
+  - **Run now** starts a task in the background; the page refreshes every 5 seconds while a task runs.
+  - **Cancel** stops a running task; the run is recorded as cancelled, with who cancelled it.
+- Every run stops after 10 minutes.
 
 Each task takes three optional variables, where `<TASK>` is the task name in upper case with `-` replaced by `_`:
 

@@ -29,21 +29,36 @@ type maintenanceRun struct {
 	NextRun                              int64
 	Status, Trigger, TriggeredBy, Result string
 	Error                                string
+	// Running is true while this process runs the task, so it can be
+	// cancelled; Cancelling once a cancel was asked for.
+	Running, Cancelling bool
+}
+
+// maxTaskRun bounds every run of a scheduled task.
+const maxTaskRun = 10 * time.Minute
+
+// activeRun is a run in progress in this process.
+type activeRun struct {
+	cancel      context.CancelFunc
+	cancelledBy string
 }
 
 type maintenanceManager struct {
 	a       *App
 	mu      sync.Mutex
-	running map[string]bool
+	running map[string]*activeRun
 	next    map[string]time.Time
 	tasks   map[string]maintenanceDefinition
+	// ctx parents manual runs; StartMaintenance sets it to the scheduler's
+	// context so shutdown cancels them too.
+	ctx context.Context
 	// now and after are the scheduler's clock; tests replace them.
 	now   func() time.Time
 	after func(time.Duration) <-chan time.Time
 }
 
 func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenanceManager, error) {
-	m := &maintenanceManager{a: a, running: make(map[string]bool), next: make(map[string]time.Time), tasks: make(map[string]maintenanceDefinition), now: time.Now, after: time.After}
+	m := &maintenanceManager{a: a, running: make(map[string]*activeRun), ctx: context.Background(), next: make(map[string]time.Time), tasks: make(map[string]maintenanceDefinition), now: time.Now, after: time.After}
 	for _, def := range []maintenanceDefinition{
 		{Name: "expired-records", Title: "Expired authentication records",
 			Description: "Remove expired sessions, verification and password-reset tokens, WebAuthn ceremonies, and rate-limit records, and delete accounts still unverified 24 hours after registration.",
@@ -116,6 +131,9 @@ func (a *App) StartMaintenance(ctx context.Context) {
 		a.workerCancel = cancel
 		schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 		a.schedulerCancel = schedulerCancel
+		a.maintenance.mu.Lock()
+		a.maintenance.ctx = schedulerCtx
+		a.maintenance.mu.Unlock()
 		a.startCircuitHistoryWriter(workerCtx)
 		a.startRouterLogWriter(workerCtx)
 		a.workersWG.Add(1)
@@ -150,25 +168,85 @@ func (a *App) ShutdownBackground(ctx context.Context) error {
 	}
 }
 
-var errMaintenanceRunning = errors.New("maintenance task is already running")
+var (
+	errMaintenanceRunning    = errors.New("maintenance task is already running")
+	errMaintenanceNotRunning = errors.New("maintenance task is not running")
+)
 
+// run runs a task to completion, refusing with errMaintenanceRunning while
+// it already runs.
 func (m *maintenanceManager) run(ctx context.Context, name, trigger, actor string) (string, error) {
-	def, ok := m.tasks[name]
-	if !ok {
-		return "", store.ErrNotFound
+	execute, err := m.begin(ctx, name, trigger, actor)
+	if err != nil {
+		return "", err
+	}
+	return execute()
+}
+
+// start begins a manual run in the background and returns once the run is
+// claimed, so the task already shows as running.
+func (m *maintenanceManager) start(name, actor string) error {
+	m.mu.Lock()
+	parent := m.ctx
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(parent, maxTaskRun)
+	execute, err := m.begin(ctx, name, "manual", actor)
+	if err != nil {
+		cancel()
+		return err
+	}
+	m.a.workersWG.Add(1)
+	go func() {
+		defer m.a.workersWG.Done()
+		defer cancel()
+		execute()
+	}()
+	return nil
+}
+
+// cancel asks a task running in this process to stop. The run is recorded
+// as cancelled once the task returns.
+func (m *maintenanceManager) cancel(name, actor string) error {
+	if _, ok := m.tasks[name]; !ok {
+		return store.ErrNotFound
 	}
 	m.mu.Lock()
-	if m.running[name] {
-		m.mu.Unlock()
-		return "", errMaintenanceRunning
+	defer m.mu.Unlock()
+	run := m.running[name]
+	if run == nil {
+		return errMaintenanceNotRunning
 	}
-	m.running[name] = true
+	if run.cancelledBy == "" {
+		run.cancelledBy = actor
+		log.Printf("task %s cancelled by %s", name, actor)
+	}
+	run.cancel()
+	return nil
+}
+
+// begin claims a run of a task, in this process and in maintenance_runs,
+// and returns the function that runs it and records the outcome.
+func (m *maintenanceManager) begin(ctx context.Context, name, trigger, actor string) (func() (string, error), error) {
+	def, ok := m.tasks[name]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	active := &activeRun{cancel: cancel}
+	m.mu.Lock()
+	if m.running[name] != nil {
+		m.mu.Unlock()
+		cancel()
+		return nil, errMaintenanceRunning
+	}
+	m.running[name] = active
 	m.mu.Unlock()
-	defer func() {
+	release := func() {
+		cancel()
 		m.mu.Lock()
 		delete(m.running, name)
 		m.mu.Unlock()
-	}()
+	}
 
 	started := store.Now()
 	claim, err := m.a.DB.Exec(ctx, `INSERT INTO maintenance_runs(task_name,started_at,finished_at,status,trigger_kind,triggered_by,result)
@@ -176,34 +254,47 @@ func (m *maintenanceManager) run(ctx context.Context, name, trigger, actor strin
 		ON CONFLICT(task_name) DO UPDATE SET started_at=excluded.started_at,finished_at=0,status='running',trigger_kind=excluded.trigger_kind,triggered_by=excluded.triggered_by,result='',duration_ms=0,error=''
 		WHERE maintenance_runs.status<>'running' OR maintenance_runs.started_at<?`, name, started, trigger, actor, started-3600)
 	if err != nil {
-		return "", err
+		release()
+		return nil, err
 	}
 	claimed, err := claim.RowsAffected()
 	if err != nil {
-		return "", err
+		release()
+		return nil, err
 	}
 	if claimed == 0 {
-		return "", errMaintenanceRunning
+		release()
+		return nil, errMaintenanceRunning
 	}
-	begun := time.Now()
-	result, runErr := runRecovered(ctx, def.Run)
-	duration := time.Since(begun)
-	status, errText := "success", ""
-	if runErr != nil {
-		status, errText = "failed", runErr.Error()
-		log.Printf("task %s failed after %s: %v", name, duration.Round(time.Millisecond), runErr)
-	} else {
-		log.Printf("task %s (%s) finished in %s: %s", name, trigger, duration.Round(time.Millisecond), result)
-	}
-	// Use a fresh bounded context so cancellation of the task does not leave a
-	// permanently displayed running state.
-	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, finishErr := m.a.DB.Exec(finishCtx, "UPDATE maintenance_runs SET finished_at=?,status=?,result=?,duration_ms=?,error=? WHERE task_name=?", store.Now(), status, result, duration.Milliseconds(), errText, name)
-	if runErr != nil {
-		return result, runErr
-	}
-	return result, finishErr
+	return func() (string, error) {
+		defer release()
+		begun := time.Now()
+		result, runErr := runRecovered(runCtx, def.Run)
+		duration := time.Since(begun)
+		m.mu.Lock()
+		cancelledBy := active.cancelledBy
+		m.mu.Unlock()
+		status, errText := "success", ""
+		switch {
+		case runErr != nil && cancelledBy != "":
+			status, errText = "cancelled", "Cancelled by "+cancelledBy+"."
+			log.Printf("task %s cancelled after %s", name, duration.Round(time.Millisecond))
+		case runErr != nil:
+			status, errText = "failed", runErr.Error()
+			log.Printf("task %s failed after %s: %v", name, duration.Round(time.Millisecond), runErr)
+		default:
+			log.Printf("task %s (%s) finished in %s: %s", name, trigger, duration.Round(time.Millisecond), result)
+		}
+		// Use a fresh bounded context so cancellation of the task does not
+		// leave a permanently displayed running state.
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer finishCancel()
+		_, finishErr := m.a.DB.Exec(finishCtx, "UPDATE maintenance_runs SET finished_at=?,status=?,result=?,duration_ms=?,error=? WHERE task_name=?", store.Now(), status, result, duration.Milliseconds(), errText, name)
+		if runErr != nil {
+			return result, runErr
+		}
+		return result, finishErr
+	}, nil
 }
 
 // runRecovered runs a task, turning a panic into an error so that one
@@ -247,6 +338,11 @@ func (m *maintenanceManager) list(ctx context.Context) ([]maintenanceRun, error)
 		if next := m.nextRun(name); !next.IsZero() {
 			run.NextRun = next.Unix()
 		}
+		m.mu.Lock()
+		if active := m.running[name]; active != nil {
+			run.Running, run.Cancelling, run.Status = true, active.cancelledBy != "", "running"
+		}
+		m.mu.Unlock()
 		result = append(result, run)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Title < result[j].Title })
@@ -288,11 +384,6 @@ func (h *routerHub) adminRouterSessions() []adminRouterSession {
 }
 
 func (a *App) adminOperations(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
-	tasks, err := a.maintenance.list(r.Context())
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		dbError(w, err)
-		return
-	}
 	policyVersion, policyRouters, policyBlocks := uint64(0), 0, 0
 	if policy := a.hub.policy.Load(); policy != nil {
 		policyVersion, policyRouters, policyBlocks = policy.version, len(policy.routers), len(policy.blocks)
@@ -301,21 +392,42 @@ func (a *App) adminOperations(w http.ResponseWriter, r *http.Request, u store.Us
 	a.historyMu.Lock()
 	pendingHistory := len(a.historyPending)
 	a.historyMu.Unlock()
-	a.render(w, "admin_operations", map[string]any{"User": u, "CSRF": s.CSRF, "Tasks": tasks, "PolicyVersion": policyVersion, "PolicyRouters": policyRouters, "PolicyBlocks": policyBlocks, "RouterLogQueue": logs, "HistoryQueue": history, "WriteFailures": a.writeFailures.Load(), "RouterLogStale": a.routerLogStale.Load(), "HistoryPending": pendingHistory, "HistoryArchived": a.historyArchived.Load(), "HistoryPersisted": a.historyPersisted.Load(), "HistoryRetries": a.historyRetries.Load(), "HistoryFailed": a.historyFailed.Load(), "HeartbeatFailures": a.heartbeatFailures.Load(), "LastHeartbeat": a.lastHeartbeat.Load(), "Draining": a.hub.draining.Load()})
+	a.render(w, "admin_operations", map[string]any{"User": u, "CSRF": s.CSRF, "PolicyVersion": policyVersion, "PolicyRouters": policyRouters, "PolicyBlocks": policyBlocks, "RouterLogQueue": logs, "HistoryQueue": history, "WriteFailures": a.writeFailures.Load(), "RouterLogStale": a.routerLogStale.Load(), "HistoryPending": pendingHistory, "HistoryArchived": a.historyArchived.Load(), "HistoryPersisted": a.historyPersisted.Load(), "HistoryRetries": a.historyRetries.Load(), "HistoryFailed": a.historyFailed.Load(), "HeartbeatFailures": a.heartbeatFailures.Load(), "LastHeartbeat": a.lastHeartbeat.Load(), "Draining": a.hub.draining.Load()})
+}
+
+// adminTasks shows the task scheduler: every task, its last run and next
+// run, with Run now and Cancel.
+func (a *App) adminTasks(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
+	tasks, err := a.maintenance.list(r.Context())
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		dbError(w, err)
+		return
+	}
+	anyRunning := false
+	for _, t := range tasks {
+		anyRunning = anyRunning || t.Status == "running"
+	}
+	a.render(w, "admin_tasks", map[string]any{"User": u, "CSRF": s.CSRF, "Tasks": tasks, "AnyRunning": anyRunning})
 }
 
 func (a *App) runMaintenanceTask(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-	defer cancel()
-	_, err := a.maintenance.run(ctx, r.PathValue("task"), "manual", u.Email)
-	if errors.Is(err, store.ErrNotFound) {
+	a.maintenanceAction(w, r, a.maintenance.start(r.PathValue("task"), u.Email))
+}
+
+func (a *App) cancelMaintenanceTask(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
+	a.maintenanceAction(w, r, a.maintenance.cancel(r.PathValue("task"), u.Email))
+}
+
+func (a *App) maintenanceAction(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		http.NotFound(w, r)
-		return
-	}
-	if errors.Is(err, errMaintenanceRunning) {
+	case errors.Is(err, errMaintenanceRunning), errors.Is(err, errMaintenanceNotRunning):
 		http.Error(w, err.Error(), http.StatusConflict)
-		return
+	case err != nil:
+		dbError(w, err)
+	default:
+		// The outcome is recorded and shown on the task scheduler page.
+		http.Redirect(w, r, "/admin/tasks", http.StatusSeeOther)
 	}
-	// Failures are persisted and displayed on the destination page.
-	http.Redirect(w, r, "/admin/operations", http.StatusSeeOther)
 }

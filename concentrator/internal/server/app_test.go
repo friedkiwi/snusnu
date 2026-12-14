@@ -193,18 +193,23 @@ func TestAdminOperationsRunsAndReportsMaintenance(t *testing.T) {
 	cookie := &http.Cookie{Name: "snusnu_session", Value: token}
 
 	page := uiGet(t, a, "/admin/operations", cookie)
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Scheduled tasks") || !strings.Contains(page.Body.String(), "Never run") || strings.Contains(page.Body.String(), "No routers are connected to this concentrator instance") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "/admin/tasks") || strings.Contains(page.Body.String(), "No routers are connected to this concentrator instance") {
 		t.Fatalf("operations page: %d %s", page.Code, page.Body.String())
 	}
 	page = uiGet(t, a, "/admin/router-sessions", cookie)
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "No connected routers match this search") || !strings.Contains(page.Body.String(), "name=\"page_size\"") {
 		t.Fatalf("router sessions page: %d %s", page.Code, page.Body.String())
 	}
-	w := postForm(a, "/admin/operations/expired-records/run", url.Values{"csrf": {session.CSRF}}, cookie)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin/operations" {
+	page = uiGet(t, a, "/admin/tasks", cookie)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Task scheduler") || !strings.Contains(page.Body.String(), "Never run") {
+		t.Fatalf("task scheduler page: %d %s", page.Code, page.Body.String())
+	}
+	w := postForm(a, "/admin/tasks/expired-records/run", url.Values{"csrf": {session.CSRF}}, cookie)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin/tasks" {
 		t.Fatalf("manual maintenance: %d %s", w.Code, w.Body.String())
 	}
-	page = uiGet(t, a, "/admin/operations", cookie)
+	a.workersWG.Wait()
+	page = uiGet(t, a, "/admin/tasks", cookie)
 	for _, want := range []string{"Success", "manual by ops@example.com", "Deleted 0 expired records and 0 unverified accounts."} {
 		if !strings.Contains(page.Body.String(), want) {
 			t.Fatalf("operations result missing %q: %s", want, page.Body.String())
@@ -226,8 +231,14 @@ func TestAdminOperationsRunsAndReportsMaintenance(t *testing.T) {
 	if got := uiGet(t, a, "/admin/router-sessions", userCookie).Code; got != http.StatusForbidden {
 		t.Fatalf("non-admin router sessions read: %d", got)
 	}
-	if got := postForm(a, "/admin/operations/router-log-retention/run", url.Values{"csrf": {userSession.CSRF}}, userCookie).Code; got != http.StatusForbidden {
+	if got := uiGet(t, a, "/admin/tasks", userCookie).Code; got != http.StatusForbidden {
+		t.Fatalf("non-admin task scheduler read: %d", got)
+	}
+	if got := postForm(a, "/admin/tasks/router-log-retention/run", url.Values{"csrf": {userSession.CSRF}}, userCookie).Code; got != http.StatusForbidden {
 		t.Fatalf("non-admin maintenance run: %d", got)
+	}
+	if got := postForm(a, "/admin/tasks/router-log-retention/cancel", url.Values{"csrf": {userSession.CSRF}}, userCookie).Code; got != http.StatusForbidden {
+		t.Fatalf("non-admin maintenance cancel: %d", got)
 	}
 }
 

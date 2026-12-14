@@ -144,13 +144,13 @@ func (m *maintenanceManager) dispatchDue(ctx context.Context, now time.Time) (ti
 		def := m.tasks[name]
 		if !m.next[name].After(now) {
 			m.next[name] = def.schedule(now)
-			if m.running[name] {
+			if m.running[name] != nil {
 				log.Printf("scheduled task %s skipped: previous run still in progress", name)
 			} else {
 				m.a.workersWG.Add(1)
 				go func() {
 					defer m.a.workersWG.Done()
-					runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+					runCtx, cancel := context.WithTimeout(ctx, maxTaskRun)
 					defer cancel()
 					if _, err := m.run(runCtx, name, "scheduled", ""); err != nil && err != errMaintenanceRunning {
 						log.Printf("scheduled task %s failed: %v", name, err)
