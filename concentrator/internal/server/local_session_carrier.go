@@ -56,8 +56,9 @@ type carrierCircuit struct {
 	unbindSent       time.Time
 	// link, when set, carries the session on a native link to SVC at the
 	// FID2 addresses key instead of on a circuit of its own.
-	link *nativeLink
-	key  linkKey
+	link   *nativeLink
+	key    linkKey
+	pacing linkPacing
 }
 
 // circuitCarrier runs one sessionMachine's sessions over SESSION_V1
@@ -481,6 +482,11 @@ func (k *circuitCarrier) tick() {
 // sendLinkUnit sends one unit of a session on a native link. A session
 // whose negative BIND response or UNBIND response goes out is over.
 func (k *circuitCarrier) sendLinkUnit(c *carrierCircuit, u lu62.Unit) error {
+	c.pacing.observeBind(u, c.session.Initiator == lu62.PartnerInitiated)
+	u, ok := c.pacing.toNode(u)
+	if !ok {
+		return nil
+	}
 	if err := c.link.send(c.key, u); err != nil {
 		return err
 	}
@@ -514,12 +520,17 @@ func (k *circuitCarrier) linkUnit(c *carrierCircuit, u lu62.Unit) {
 	}
 	partner := c.session.Initiator == lu62.PartnerInitiated
 	var err error
+	deliver, reply := c.pacing.fromNode(u)
 	switch {
+	case reply != nil:
+		err = c.link.send(c.key, *reply)
+	case !deliver:
 	case u.IsBindRequest() && (!partner || c.bindSeen):
 		err = fmt.Errorf("BIND on session %s", c.session)
 	case u.IsBindResponse() && (partner || c.bindSeen):
 		err = fmt.Errorf("BIND response on session %s", c.session)
 	default:
+		c.pacing.observeBind(u, partner)
 		err = k.deliverUnit(c, u, u.IsBindResponse() && u.Negative(), isUnbindResponse(u))
 	}
 	if err != nil && !k.ended {

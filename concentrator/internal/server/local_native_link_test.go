@@ -205,6 +205,35 @@ func TestAPPNServerOnNativeLink(t *testing.T) {
 		t.Fatalf("relayed reply %v", got)
 	}
 
+	// Issue #13: the BIND exchange selected adaptive pacing (byte 9 bit 0
+	// in both RUs), so ENC's grant for the end node's paced request
+	// reaches the node as a solicited IPM with the window, not as an IPR.
+	credit := &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 1}}}
+	cc.send(1, credit)
+	if got := l.next(userKey); !got.Expedited || got.RH != [3]byte{0x83, 1, 0} || !bytes.Equal(got.RU, []byte{0, 0, 7}) {
+		t.Fatalf("pacing grant on the native link %v", got)
+	}
+	// A grant with nothing owed is dropped.
+	cc.send(1, credit)
+	cc.send(1, sessionEventFor(data, false, false))
+	if got := l.next(userKey); !sameUnit(got, data) {
+		t.Fatalf("after an unowed grant %v", got)
+	}
+	// The node's unsolicited IPM is acknowledged on the link, not relayed.
+	l.send(userKey, lu62.Unit{Expedited: true, RH: [3]byte{0x83, 1, 0}, RU: []byte{0x40, 0, 5}})
+	if got := l.next(userKey); !got.Expedited || got.RH != [3]byte{0x83, 1, 0} || !bytes.Equal(got.RU, []byte{0x80, 0, 5}) {
+		t.Fatalf("reset acknowledgement %v", got)
+	}
+	l.send(userKey, data)
+	if got := unitFromEvent(t, cc.nextOn(1)); !sameUnit(got, data) {
+		t.Fatalf("relayed request after the reset %v", got)
+	}
+	// Its solicited IPM is a grant for ENC.
+	l.send(userKey, lu62.Unit{Expedited: true, RH: [3]byte{0x83, 1, 0}, RU: []byte{0, 0, 6}})
+	if got := unitFromEvent(t, cc.nextOn(1)); !got.IsPacingResponse() {
+		t.Fatalf("node's IPM relayed as %v", got)
+	}
+
 	// ENC binds a session to the end node's LU through SVC: SVC opens it
 	// on the native link.
 	cc.open(2, "SVC")
