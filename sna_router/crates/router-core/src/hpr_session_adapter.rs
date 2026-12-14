@@ -114,6 +114,9 @@ pub struct HprSessionAdapter {
     /// indicator the peer set (`keep_pacing_indicator`).
     keep_pacing_indicator: bool,
     pacing_reply: Option<SessionUnit>,
+    /// The session is a CP-CP session (mode CPSVCMG) relayed whole between
+    /// the adjacent CP and the concentrator (`relay_cp_session`).
+    cp_session: bool,
 }
 
 impl HprSessionAdapter {
@@ -184,6 +187,7 @@ impl HprSessionAdapter {
             relay: None,
             keep_pacing_indicator: false,
             pacing_reply: None,
+            cp_session: false,
         })
     }
 
@@ -210,6 +214,14 @@ impl HprSessionAdapter {
     pub fn keep_pacing_indicator(mut self) -> Self {
         self.keep_pacing_indicator = true;
         self
+    }
+
+    /// Relay a CP-CP session whole: the BIND must be mode CPSVCMG between
+    /// the two control points this adapter was built with, and nothing
+    /// else is admitted. Implies `relay_pacing`. Call before the BIND.
+    pub fn relay_cp_session(mut self) -> Self {
+        self.cp_session = true;
+        self.relay_pacing()
     }
 
     pub fn relays_pacing(&self) -> bool {
@@ -317,6 +329,7 @@ impl HprSessionAdapter {
                     self.peer_cp.clone(),
                     self.local_cp.clone(),
                     self.relay.is_some(),
+                    self.cp_session,
                 )?;
                 self.association.observe_bind_request(observation, fid5)?;
                 self.identity = Some(identity.clone());
@@ -505,6 +518,7 @@ impl HprSessionAdapter {
                     self.local_cp.clone(),
                     self.peer_cp.clone(),
                     self.relay.is_some(),
+                    self.cp_session,
                 )?;
                 if let Some(relay) = self.relay.as_mut() {
                     relay.observe_bind_request(unit.ru(), false);
@@ -790,11 +804,26 @@ fn user_bind_identity(
     source_cp: Option<QualifiedName>,
     target_cp: Option<QualifiedName>,
     relayed: bool,
+    cp_session: bool,
 ) -> Result<SessionIdentity, HprAdapterError> {
     let bind = fid5
         .classify_bind()
         .map_err(|_| HprAdapterError::UnqualifiedBind)?
         .ok_or(HprAdapterError::UnqualifiedBind)?;
+    if cp_session {
+        // A CP-CP session joins exactly the two adjacent control points.
+        let (Some(source_cp), Some(target_cp)) = (source_cp, target_cp) else {
+            return Err(HprAdapterError::ManagementBind);
+        };
+        let is_cp_bind = matches!(bind.class, BindClass::Management { ref mode } if mode == "CPSVCMG")
+            && QualifiedName::from_str(&bind.plu).ok().as_ref() == Some(&source_cp)
+            && QualifiedName::from_str(&bind.slu).ok().as_ref() == Some(&target_cp);
+        if !relayed || !is_cp_bind {
+            return Err(HprAdapterError::ManagementBind);
+        }
+        return Ok(SessionIdentity::new(source_cp.clone(), target_cp.clone())
+            .with_control_points(Some(source_cp), Some(target_cp))?);
+    }
     if let BindClass::Management { ref mode } = bind.class {
         // A relayed session carries SNASVCMG end to end like any LU 6.2
         // session; CP-CP sessions never enter the session fabric.
@@ -1768,6 +1797,49 @@ mod tests {
         );
         let ack = adapter.take_pacing_reply().unwrap().unwrap();
         assert_eq!(sent_reduced(ack), [0, 0, 0x83, 0x01, 0, 0x80, 0, 0]);
+    }
+
+    #[test]
+    fn relayed_cp_session_admits_only_cpsvcmg_between_the_two_cps() {
+        // V5R4-shaped CPSVCMG BIND from SOLNET.SNAB to SNUSNU.SVC.
+        let bind = crate::hpr_cp_management::tests::live_shape_bind();
+        let s = scope();
+        let peer = Some(cp("SOLNET.SNAB"));
+        let svc = Some(cp("SNUSNU.SVC"));
+        let new = |local: Option<QualifiedName>, peer: Option<QualifiedName>| {
+            HprSessionAdapter::new(HprSessionRole::PeerPlu, s, SLU_SA, local, peer).unwrap()
+        };
+        assert_eq!(
+            new(svc.clone(), peer.clone())
+                .relay_pacing()
+                .ingest_verified(observation(s.initial_plu_tcid), &bind),
+            Err(HprAdapterError::ManagementBind)
+        );
+        let mut relayed = new(svc.clone(), peer.clone()).relay_cp_session();
+        let admitted = relayed
+            .ingest_verified(observation(s.initial_plu_tcid), &bind)
+            .unwrap();
+        let identity = admitted.identity.unwrap();
+        assert_eq!(identity.source_lu, cp("SOLNET.SNAB"));
+        assert_eq!(identity.target_lu, cp("SNUSNU.SVC"));
+        assert_eq!(identity.source_cp, peer);
+        assert!(matches!(admitted.event, Some(SessionEvent::BindRequest(_))));
+        assert!(relayed.relays_pacing());
+        // Another adjacent CP than the one the link verified.
+        assert_eq!(
+            new(svc.clone(), Some(cp("SOLNET.OTHER")))
+                .relay_cp_session()
+                .ingest_verified(observation(s.initial_plu_tcid), &bind),
+            Err(HprAdapterError::ManagementBind)
+        );
+        // An LU 6.2 BIND is not admitted on a CP-CP session.
+        let user = encode_whole_biu(PLU_SA.to_be_bytes(), Flow::Expedited, &bind_unit()).unwrap();
+        assert_eq!(
+            new(Some(cp("NETB.LUB")), Some(cp("NETA.LUA")))
+                .relay_cp_session()
+                .ingest_verified(observation(s.initial_plu_tcid), &user),
+            Err(HprAdapterError::ManagementBind)
+        );
     }
 
     #[test]

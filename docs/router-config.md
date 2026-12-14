@@ -322,6 +322,11 @@ When the file cannot be read or written, the router logs a warning and keeps the
 - Each entry binds UDP ports 12000–12004 on its `local_ip`, accepts datagrams only from `peer_ip`, and preserves the EE priority port.
 - An HPR/IP link can be attached without any LLC peers.
 - `local_cp` is the CP the router presents to the peer. With a `[[concentrator]]` and no `[[route]]`, it defaults to `SNUSNU.SVC`: configure that as the remote CP name on the peer. Without a concentrator, `local_cp` is required.
+- With a `[[concentrator]]`, no `[[route]]` and relayed sessions (the default), the peer's CP-CP sessions run to `SNUSNU.SVC`, its network node server. The peer then finds concentrator LUs by Locate; it needs no remote location entries. On OS/400, with all APPC controllers varied off:
+
+  ```text
+  CHGNETA ALWHPRTWR(*YES) NETSERVER((SNUSNU SVC))
+  ```
 - Malformed datagrams, datagrams from another address, and datagrams that match no current link or RTP connection state are discarded and counted, with rate-limited warnings. They never end a link or session. A link or session ends only through its protocol's own events, such as LDLC DISC, an RTP connection or path failure, or UNBIND.
 
 To relay two links, configure two distinct local addresses and route the two IDs together:

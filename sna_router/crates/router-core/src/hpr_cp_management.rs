@@ -307,12 +307,12 @@ fn encode_name(name: &QualifiedName) -> Result<Vec<u8>, CpManagementError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::hpr_session_address::{Fid5AddressAssociation, RtpAssociationScope};
     use crate::ConnectionGeneration;
 
-    fn live_shape_bind() -> Vec<u8> {
+    pub(crate) fn live_shape_bind() -> Vec<u8> {
         // Sanitized V5R4 CP-CP BIND. Instance IDs and PCID are synthetic;
         // mode, fixed profile, subfield layout, and CVs match the guest.
         let mut ru = vec![

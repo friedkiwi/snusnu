@@ -54,13 +54,13 @@ fn switch_error(context: &str, error: SwitchError) -> io::Error {
     invalid(format!("{context}: {error:?}"))
 }
 
-struct WsSessionSource {
+pub(crate) struct WsSessionSource {
     port: SessionWsPort,
     pending: Option<SourceUpdate>,
 }
 
 impl WsSessionSource {
-    fn new(port: SessionWsPort) -> Self {
+    pub(crate) fn new(port: SessionWsPort) -> Self {
         Self {
             port,
             pending: None,
@@ -154,32 +154,6 @@ pub(crate) struct ReverseRuntime {
 }
 
 impl ReverseRuntime {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        identity: SessionIdentity,
-        ws: SessionWsPort,
-        bootstrap: HprControlBootstrap,
-        handle: u64,
-        tg_number: u8,
-        pcid: [u8; 8],
-        local_user_nce_label: Vec<u8>,
-        local_user_nce_instance: [u8; 4],
-        metrics: DirectLinkMetrics,
-    ) -> Self {
-        Self::with_source(
-            identity,
-            Box::new(WsSessionSource::new(ws)),
-            WS_ADAPTER,
-            bootstrap,
-            handle,
-            tg_number,
-            pcid,
-            local_user_nce_label,
-            local_user_nce_instance,
-            metrics,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_source(
         identity: SessionIdentity,

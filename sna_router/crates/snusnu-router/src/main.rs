@@ -23,6 +23,8 @@ mod auto_address;
 #[cfg(target_os = "linux")]
 mod auto_gateway_runtime;
 #[cfg(target_os = "linux")]
+mod auto_hpr_cp_relay;
+#[cfg(target_os = "linux")]
 mod auto_hpr_external_management;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // The EE runtime uses this once its live session loop is wired.

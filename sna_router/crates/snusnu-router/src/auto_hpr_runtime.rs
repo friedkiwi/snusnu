@@ -20,10 +20,11 @@ use std::{
 use crate::{
     authorized_ee_attachment::AuthorizedEeAttachment,
     auto_address::AutoProxyMacs,
+    auto_hpr_cp_relay::CpRelay,
     auto_hpr_external_management::{ExternalManagementRoutes, VerifiedExternalRoute},
     auto_hpr_identity::AuthorizedEeIdentity,
     auto_hpr_local_ingress::LocalToHprRuntime,
-    auto_hpr_reverse_runtime::ReverseRuntime,
+    auto_hpr_reverse_runtime::{ReverseRuntime, WsSessionSource},
     auto_runtime::{AutoLocalSessionRunner, OpenDisposition},
     backoff::Backoff,
     config::RouterConfig,
@@ -35,6 +36,7 @@ use crate::{
     hpr_local_session::HprLocalSession,
     hpr_mptn_attachments::HprMptnAttachments,
     hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind},
+    hpr_session_source::{SessionSource, SourceUpdate},
     hpr_shared_local::{HprSharedLocal, ReadyLocalHpr},
     llc_session_ws::LlcSessionWs,
     native_peer_port::NativePeerPort,
@@ -76,6 +78,8 @@ const MAX_ACTIVE_HPR_SESSIONS: usize = 64;
 /// Concurrent router-started sessions toward one EE peer (concentrator
 /// circuits and local sources together).
 const MAX_REVERSE_SESSIONS: usize = 32;
+/// How long an admitted concentrator circuit may take to send its BIND.
+const PENDING_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One router-started session toward the EE peer and the local source
 /// reservation it releases when it ends.
@@ -203,6 +207,14 @@ fn target_nce(
     Ok((label, instance))
 }
 
+/// A concentrator circuit toward the EE peer whose BIND has not arrived
+/// yet: the BIND decides whether it is SVC's CP-CP session or an LU session.
+struct PendingOpen {
+    identity: SessionIdentity,
+    source: WsSessionSource,
+    since: Instant,
+}
+
 struct ActiveHprSession {
     handle: u64,
     peer_sa: u64,
@@ -301,6 +313,10 @@ pub(crate) struct DirectHprRuntime<'a> {
     /// RTP connections are dropped instead of ending the EE link. A new
     /// CP-CP connection from the peer clears it.
     cp_failed: bool,
+    /// With a concentrator, the peer's CP-CP sessions belong to SNUSNU.SVC
+    /// and are relayed whole instead of answered by `cp_management`.
+    cp_relay: Option<CpRelay>,
+    pending_opens: Vec<PendingOpen>,
     pending_cp_replies: VecDeque<Vec<u8>>,
     pending_cp_reply_bytes: usize,
     reciprocal_cp: Option<ReciprocalCpSession>,
@@ -337,6 +353,8 @@ impl<'a> DirectHprRuntime<'a> {
             rtp: HprRtpPort::new(bootstrap.clone()),
             cp_management: None,
             cp_failed: false,
+            cp_relay: None,
+            pending_opens: Vec::new(),
             bootstrap,
             route_setup: HashMap::new(),
             route_targets: HashMap::new(),
@@ -379,6 +397,15 @@ impl<'a> DirectHprRuntime<'a> {
         self.relay_sessions = relay;
     }
 
+    /// Behind a concentrator with relayed sessions, the peer's CP-CP
+    /// sessions go to SNUSNU.SVC (`CpRelay`). Call after the attachment's
+    /// session mode is configured.
+    pub(crate) fn relay_cp_to_concentrator(&mut self) {
+        if self.relay_sessions {
+            self.cp_relay = Some(CpRelay::new(&self.bootstrap));
+        }
+    }
+
     pub(crate) fn use_shared_publication(&mut self) {
         self.shared_publication = true;
     }
@@ -396,6 +423,11 @@ impl<'a> DirectHprRuntime<'a> {
     }
 
     fn reverse_admissible(&self, relayed: bool) -> bool {
+        if self.cp_relay.is_some() {
+            // SVC's own CP-CP session is one of these circuits, so admission
+            // cannot wait for CP-CP sessions; the BIND sorts them out.
+            return self.reverses.len() + self.pending_opens.len() < MAX_REVERSE_SESSIONS;
+        }
         reverse_admissible(self.reciprocal_cp.as_ref(), &self.reverses, relayed)
     }
 
@@ -409,10 +441,31 @@ impl<'a> DirectHprRuntime<'a> {
         attachment_id: &str,
     ) -> io::Result<()> {
         let peer_cp = self.bootstrap.peer.cp.clone();
-        let Some((route_identity, mut ws)) = crate::auto_hpr_inbound::admit(hub, open, &peer_cp)?
+        let Some((route_identity, ws)) = crate::auto_hpr_inbound::admit(hub, open, &peer_cp)?
         else {
             return Ok(());
         };
+        let source = WsSessionSource::new(ws);
+        if self.cp_relay.is_some() {
+            self.pending_opens.push(PendingOpen {
+                identity: route_identity,
+                source,
+                since: Instant::now(),
+            });
+            return Ok(());
+        }
+        self.start_reverse(route_identity, source, link, attachment_id)
+    }
+
+    /// Start a concentrator LU session toward the EE peer.
+    fn start_reverse(
+        &mut self,
+        route_identity: SessionIdentity,
+        mut source: WsSessionSource,
+        link: &EeLdlcEndpoint,
+        attachment_id: &str,
+    ) -> io::Result<()> {
+        let peer_cp = self.bootstrap.peer.cp.clone();
         let handle = self.next_handle;
         self.next_handle = self
             .next_handle
@@ -431,16 +484,17 @@ impl<'a> DirectHprRuntime<'a> {
             cp: route_identity.target_cp.clone(),
         };
         if let Err(error) = self.switch.replace_routes(HPR_ADAPTER, vec![advertised]) {
-            ws.close()?;
+            source.close()?;
             return Err(protocol(format!("HPR reverse route admission: {error:?}")));
         }
         tracing::info!(attachment = attachment_id,
             source_lu = %route_identity.source_lu, target_lu = %route_identity.target_lu,
             peer_cp = %peer_cp, handle, active = self.reverses.len() + 1,
             "concentrator LU session admitted to EE peer");
-        let runtime = ReverseRuntime::new(
+        let runtime = ReverseRuntime::with_source(
             route_identity,
-            ws,
+            Box::new(source),
+            WS_ADAPTER,
             self.bootstrap.clone(),
             handle,
             tg,
@@ -985,6 +1039,9 @@ impl<'a> DirectHprRuntime<'a> {
             self.cp_management = None;
             self.cp_failed = false;
             self.reciprocal_cp = None;
+            if let Some(relay) = self.cp_relay.as_mut() {
+                relay.reset()?;
+            }
             self.rtp.reset_cp_out();
             tracing::info!(
                 attachment = self.ee_attachment_id.as_deref().unwrap_or("hpr_ip"),
@@ -1064,6 +1121,9 @@ impl<'a> DirectHprRuntime<'a> {
                         "HPR CP-CP unit dropped after an earlier rejection");
                     Ok(())
                 }
+                RtpIngressKind::CpSvcMg | RtpIngressKind::CpSvcMgOut if self.cp_relay.is_some() => {
+                    self.relay_cp_message(&message)
+                }
                 RtpIngressKind::CpSvcMg => self.cp_message(&message),
                 RtpIngressKind::CpSvcMgOut => self.reciprocal_cp_message(&message),
                 RtpIngressKind::UserOut => self.reverse_message(&message),
@@ -1081,6 +1141,17 @@ impl<'a> DirectHprRuntime<'a> {
             self.try_cp_replies(link, now_us)?;
             self.try_reciprocal_replies(link, now_us)?;
             self.try_external_management_replies(link, now_us)?;
+        }
+        self.pump_pending_opens(link)?;
+        if let Some(relay) = self.cp_relay.as_mut() {
+            if !self.cp_failed {
+                if let Err(error) = relay.pump(link, &mut self.rtp, hub.as_deref_mut(), now_us) {
+                    if error.kind() != io::ErrorKind::InvalidData {
+                        return Err(error);
+                    }
+                    self.fail_cp_sessions(&error.to_string());
+                }
+            }
         }
         self.pump_sessions(link, hub, now_us, shared.as_deref_mut())?;
         let handles = self.reverses.keys().copied().collect::<Vec<_>>();
@@ -1470,6 +1541,90 @@ impl<'a> DirectHprRuntime<'a> {
                 .is_some_and(CpManagementResponder::ready_for_reciprocal)
     }
 
+    /// A unit on either CP-CP connection, relayed to or from SNUSNU.SVC.
+    fn relay_cp_message(&mut self, message: &RtpIngress) -> io::Result<()> {
+        let relay = self.cp_relay.as_mut().unwrap();
+        let result = match message.kind {
+            RtpIngressKind::CpSvcMg => {
+                let scope = self
+                    .rtp
+                    .cp_scope()
+                    .ok_or_else(|| protocol("HPR CP-CP RTP scope missing"))?;
+                let local_sa = (1u64 << 63) | reciprocal_nonce();
+                match relay.on_peer(scope, message.observation, &message.bytes, local_sa) {
+                    // The peer CP is the source LU of its circuit to SVC.
+                    Ok(Some(identity)) => Ok(self
+                        .peer_lus
+                        .as_mut()
+                        .is_some_and(|peer_lus| peer_lus.observe(&identity))),
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            _ => relay
+                .on_svc(self.rtp.cp_out_scope(), message.observation, &message.bytes)
+                .map(|()| false),
+        };
+        match result {
+            Ok(true) => {
+                if let Some(attachment_id) = self.ee_attachment_id.clone() {
+                    self.refresh_ee_directory(&attachment_id)?;
+                }
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                self.fail_cp_sessions(&error.to_string());
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Sort admitted concentrator circuits by their BIND: SVC's CPSVCMG
+    /// session goes to the CP-CP relay, any other to an LU session.
+    fn pump_pending_opens(&mut self, link: &EeLdlcEndpoint) -> io::Result<()> {
+        let mut index = 0;
+        while index < self.pending_opens.len() {
+            let pending = &mut self.pending_opens[index];
+            let first = match pending.source.poll()? {
+                Some(SourceUpdate::Event(event)) => event,
+                Some(SourceUpdate::Closed) => {
+                    self.pending_opens.swap_remove(index);
+                    continue;
+                }
+                None if pending.since.elapsed() > PENDING_OPEN_TIMEOUT => {
+                    let mut pending = self.pending_opens.swap_remove(index);
+                    tracing::warn!(source_lu = %pending.identity.source_lu,
+                        target_lu = %pending.identity.target_lu,
+                        "concentrator circuit sent no BIND; closed");
+                    pending.source.close()?;
+                    continue;
+                }
+                None => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let pending = self.pending_opens.swap_remove(index);
+            let relay = self.cp_relay.as_mut().unwrap();
+            if relay.is_svc_bind(&first) {
+                let mut source = pending.source;
+                if self.cp_failed || relay.svc_busy() {
+                    tracing::warn!("SVC CP-CP circuit refused: CP-CP service is down or busy");
+                    source.close()?;
+                    continue;
+                }
+                let local_sa = (1u64 << 63) | reciprocal_nonce();
+                relay.start_svc(source, first, local_sa)?;
+                continue;
+            }
+            let attachment_id = self.ee_attachment_id.clone().unwrap_or_default();
+            self.start_reverse(pending.identity, pending.source, link, &attachment_id)?;
+        }
+        Ok(())
+    }
+
     /// A CP-CP unit the router cannot handle ends CP-CP service on this
     /// link, not the link: the peer's LU sessions and routes stay up.
     fn fail_cp_sessions(&mut self, reason: &str) {
@@ -1478,6 +1633,11 @@ impl<'a> DirectHprRuntime<'a> {
             generation = self.bootstrap.generation.get(),
             reason, "HPR CP-CP session failed; EE link kept");
         self.cp_failed = true;
+        if let Some(relay) = self.cp_relay.as_mut() {
+            if let Err(error) = relay.reset() {
+                tracing::warn!(error = %error, "CP-CP circuits could not be closed");
+            }
+        }
         self.pending_cp_replies.clear();
         self.pending_cp_reply_bytes = 0;
         self.pending_reciprocal_replies.clear();
@@ -3007,6 +3167,7 @@ fn run_connected(
                         .ok_or_else(|| protocol("active EE link lacks control bootstrap"))?;
                     let mut runtime = DirectHprRuntime::new(bootstrap);
                     runtime.configure_peer_lus(attachment)?;
+                    runtime.relay_cp_to_concentrator();
                     runtime.use_shared_publication();
                     shared.configure_ee(
                         local,
@@ -3258,6 +3419,7 @@ fn run_connected_multi<'a>(
                             })?;
                             let mut runtime = DirectHprRuntime::new(bootstrap);
                             runtime.configure_peer_lus(slot.attachment)?;
+                            runtime.relay_cp_to_concentrator();
                             runtime.use_shared_publication();
                             shared.configure_ee(
                                 local,
