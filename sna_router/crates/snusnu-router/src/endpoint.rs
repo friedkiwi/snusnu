@@ -17,6 +17,11 @@ use std::{
 
 const QUEUE_LIMIT: usize = 32;
 const RETRY_INTERVAL: Duration = Duration::from_secs(4);
+/// Silence after which a connected link is polled (LLC2 inactivity timer
+/// Ti). IBM i polls an idle LAN line every 10 seconds by default, so a
+/// healthy peer is rarely silent this long; an unanswered poll and its
+/// retries time the link out about 42 seconds after the peer went quiet.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MANAGED_MAC_PREFIX: [u8; 3] = [0x02, 0x53, 0x4e];
 
 /// Tracks LLC associations configured on this router. Each association has
@@ -166,6 +171,8 @@ pub(crate) struct Endpoint {
     deadline: Option<Instant>,
     connect_after: Option<Instant>,
     completed_information: usize,
+    /// When the peer last sent a frame for this association.
+    last_heard: Instant,
 }
 
 impl Endpoint {
@@ -206,6 +213,7 @@ impl Endpoint {
             deadline: None,
             connect_after: None,
             completed_information: 0,
+            last_heard: Instant::now(),
         })
     }
 
@@ -325,6 +333,7 @@ impl Endpoint {
             return Ok(Vec::new());
         }
         tracing::debug!(interface = %self.interface, source_mac = %format_mac(frame.source), destination_mac = %format_mac(frame.destination), dsap = frame.dsap, ssap = frame.ssap, control = ?frame.control, information_bytes = frame.information.len(), decoded = %decode_ethernet(bytes), hex = %hex_dump(bytes), "ethernet frame received");
+        self.last_heard = Instant::now();
         if is_type1(&frame) {
             // The declared 802.3 length excludes any Ethernet padding. The
             // LLC PDU remains unchanged across the router.
@@ -456,6 +465,18 @@ impl Endpoint {
                 tracing::debug!(interface = %self.interface, "LLC active connect blocked until APPN XID3 activation");
             }
         }
+        if idle_poll_due(
+            self.llc.state(),
+            self.deadline.is_some(),
+            self.last_heard,
+            now,
+        ) {
+            if let Some(pdu) = self.llc.poll_idle() {
+                tracing::debug!(interface = %self.interface, silent_ms = now.duration_since(self.last_heard).as_millis(), "LLC peer idle; polling");
+                self.send_llc(&pdu)?;
+                self.sync_deadline();
+            }
+        }
         if !self.deadline.is_some_and(|deadline| now >= deadline) {
             return Ok(Vec::new());
         }
@@ -505,13 +526,24 @@ impl Endpoint {
     }
 
     fn sync_deadline(&mut self) {
-        if self.llc.state() == State::Connecting || self.llc.has_pending_information() {
+        if self.llc.state() == State::Connecting
+            || self.llc.has_pending_information()
+            || self.llc.awaiting_poll_response()
+        {
             self.deadline
                 .get_or_insert_with(|| Instant::now() + RETRY_INTERVAL);
         } else {
             self.deadline = None;
         }
     }
+}
+
+/// Whether a connected link has been silent long enough to poll. A running
+/// acknowledgement timer already checks the peer.
+fn idle_poll_due(state: State, timer_running: bool, last_heard: Instant, now: Instant) -> bool {
+    state == State::Connected
+        && !timer_running
+        && now.saturating_duration_since(last_heard) >= IDLE_POLL_INTERVAL
 }
 
 pub(crate) fn build_ethernet_frame(
@@ -576,6 +608,22 @@ fn llc_error(error: LlcError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polls_only_a_connected_link_silent_for_the_idle_interval() {
+        let heard = Instant::now();
+        let later = heard + IDLE_POLL_INTERVAL;
+        assert!(idle_poll_due(State::Connected, false, heard, later));
+        assert!(!idle_poll_due(
+            State::Connected,
+            false,
+            heard,
+            later - Duration::from_secs(1)
+        ));
+        assert!(!idle_poll_due(State::Connected, true, heard, later));
+        assert!(!idle_poll_due(State::Connecting, false, heard, later));
+        assert!(!idle_poll_due(State::Disconnected, false, heard, later));
+    }
 
     #[test]
     fn rejects_early_sabme_with_dm_but_never_responds_to_ua() {

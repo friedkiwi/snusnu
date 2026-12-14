@@ -5,6 +5,12 @@
 //! caller owns MAC filtering, transmission, and the acknowledgement timer;
 //! `on_ack_timeout` is called only when that timer expires. A single pending
 //! information frame bounds retransmission storage.
+//!
+//! An idle link is checked with `poll_idle`: the caller calls it when it has
+//! heard nothing from the peer for its inactivity interval, sends the RR
+//! poll and runs the acknowledgement timer while `awaiting_poll_response`.
+//! Any frame from the peer answers the poll; after the retry limit the link
+//! times out like an unacknowledged information frame.
 
 use crate::llc::{Control, LlcFrame};
 
@@ -67,6 +73,8 @@ pub struct Llc2 {
     local_busy: bool,
     pending: Option<Pending>,
     connect_retries: u8,
+    /// Retries of an outstanding idle poll; `None` when no poll is out.
+    poll_retries: Option<u8>,
 }
 
 impl Llc2 {
@@ -81,6 +89,7 @@ impl Llc2 {
             local_busy: false,
             pending: None,
             connect_retries: 0,
+            poll_retries: None,
         }
     }
 
@@ -90,6 +99,23 @@ impl Llc2 {
 
     pub fn has_pending_information(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Whether an idle poll is waiting for the peer to answer.
+    pub fn awaiting_poll_response(&self) -> bool {
+        self.poll_retries.is_some()
+    }
+
+    /// Check an idle connected link: returns an RR (or RNR) command with the
+    /// poll bit, to send now, and starts waiting for any frame from the peer.
+    /// Returns `None` when the link is not connected, already waits for an
+    /// acknowledgement, or a poll is already out.
+    pub fn poll_idle(&mut self) -> Option<Vec<u8>> {
+        if self.state != State::Connected || self.pending.is_some() || self.poll_retries.is_some() {
+            return None;
+        }
+        self.poll_retries = Some(0);
+        Some(self.idle_poll())
     }
 
     /// Information retained for retransmission until its N(R) is acknowledged.
@@ -133,6 +159,10 @@ impl Llc2 {
     ) -> Result<Vec<Effect<'a>>, Error> {
         if frame.dsap != self.local_sap || frame.ssap & !1 != self.remote_sap {
             return Err(Error::WrongSap);
+        }
+        if self.state == State::Connected {
+            // Any frame from the peer shows it is alive.
+            self.poll_retries = None;
         }
         let response = frame.is_response();
         let effects = match frame.control {
@@ -294,7 +324,17 @@ impl Llc2 {
             return Vec::new();
         }
         let Some(pending) = &mut self.pending else {
-            return Vec::new();
+            return match self.poll_retries {
+                Some(retries) if retries >= MAX_RETRIES => {
+                    self.reset_disconnected();
+                    vec![Effect::TimedOut, Effect::Disconnected]
+                }
+                Some(retries) => {
+                    self.poll_retries = Some(retries + 1);
+                    vec![Effect::Send(self.idle_poll())]
+                }
+                None => Vec::new(),
+            };
         };
         if pending.retries >= MAX_RETRIES {
             self.reset_disconnected();
@@ -326,6 +366,7 @@ impl Llc2 {
         self.local_busy = false;
         self.pending = None;
         self.connect_retries = 0;
+        self.poll_retries = None;
     }
 
     fn reset_disconnected(&mut self) {
@@ -334,6 +375,11 @@ impl Llc2 {
         self.remote_busy = false;
         self.local_busy = false;
         self.connect_retries = 0;
+        self.poll_retries = None;
+    }
+
+    fn idle_poll(&self) -> Vec<u8> {
+        self.supervisory(if self.local_busy { RNR } else { RR }, false, true)
     }
 
     fn unnumbered(&self, byte: u8, response: bool, poll_final: bool) -> Vec<u8> {
@@ -542,6 +588,49 @@ mod tests {
             receive(&mut link, &[4, 4, 0, 0, 0xaa]),
             vec![Effect::Deliver(&[0xaa]), Effect::Send(vec![4, 5, 1, 2])]
         );
+    }
+
+    #[test]
+    fn idle_poll_is_answered_by_any_peer_frame() {
+        let mut link = Llc2::new(4, 4);
+        assert_eq!(link.poll_idle(), None);
+        receive(&mut link, &[4, 4, 0x7f]);
+        assert_eq!(link.poll_idle(), Some(vec![4, 4, 1, 1]));
+        assert!(link.awaiting_poll_response());
+        assert_eq!(link.poll_idle(), None);
+        assert_eq!(link.on_ack_timeout(), vec![Effect::Send(vec![4, 4, 1, 1])]);
+        // RR response with the final bit.
+        assert_eq!(receive(&mut link, &[4, 5, 1, 1]), vec![]);
+        assert!(!link.awaiting_poll_response());
+        assert_eq!(link.on_ack_timeout(), vec![]);
+        assert_eq!(link.state(), State::Connected);
+    }
+
+    #[test]
+    fn unanswered_idle_poll_times_out_the_link() {
+        let mut link = Llc2::new(4, 4);
+        receive(&mut link, &[4, 4, 0x7f]);
+        link.poll_idle().unwrap();
+        for _ in 0..MAX_RETRIES {
+            assert_eq!(link.on_ack_timeout(), vec![Effect::Send(vec![4, 4, 1, 1])]);
+        }
+        assert_eq!(
+            link.on_ack_timeout(),
+            vec![Effect::TimedOut, Effect::Disconnected]
+        );
+        assert_eq!(link.state(), State::Disconnected);
+        assert!(!link.awaiting_poll_response());
+    }
+
+    #[test]
+    fn idle_poll_waits_for_pending_information_and_reports_busy() {
+        let mut link = Llc2::new(4, 4);
+        receive(&mut link, &[4, 4, 0x7f]);
+        link.send_information(&[1]).unwrap();
+        assert_eq!(link.poll_idle(), None);
+        receive(&mut link, &[4, 5, 1, 2]);
+        link.set_local_busy(true).unwrap();
+        assert_eq!(link.poll_idle(), Some(vec![4, 4, 5, 1]));
     }
 
     #[test]
