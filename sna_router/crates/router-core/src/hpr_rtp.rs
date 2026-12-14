@@ -106,6 +106,13 @@ impl<'a> RtpPacket<'a> {
         })
     }
 
+    /// SRI (THDR byte 8, X'08'): the sender asks for a STATUS. A peer sets it
+    /// on its data and also sends it alone, without data, while it waits
+    /// for an acknowledgement or ARB rate reply.
+    pub fn status_requested(self) -> bool {
+        self.thdr[8] & 0x08 != 0
+    }
+
     /// Each data byte consumes one BSN; EOM consumes one more even for an
     /// empty data field. This is only the next expected position, not an ACK.
     pub fn next_byte_sequence_number(self) -> u32 {

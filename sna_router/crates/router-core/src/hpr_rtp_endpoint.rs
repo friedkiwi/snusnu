@@ -125,6 +125,16 @@ impl BaseArb {
         })
     }
 
+    /// The peer asked for a rate (ARB rate request) not yet answered.
+    pub(crate) fn rate_reply_due(&self) -> bool {
+        self.pending_rate_reply
+    }
+
+    /// A STATUS carrying the rate reply was sent.
+    pub(crate) fn rate_reply_sent(&mut self) {
+        self.pending_rate_reply = false;
+    }
+
     pub(crate) fn observe(
         &mut self,
         segment: crate::hpr_rtp::RtpOptionalSegment<'_>,
@@ -582,6 +592,7 @@ impl RtpInboundEndpoint {
             .observe(self.config.generation, packet)
             .map_err(EndpointError::Receive)?;
         let status_due = ((idle_status || switching_status) && status.is_some())
+            || packet.status_requested()
             || match &delivered {
                 ReceiveResult::Buffered => true,
                 ReceiveResult::Delivered(fragments) => fragments
@@ -1268,7 +1279,8 @@ mod tests {
         let parsed = parse_peer_status(RtpPacket::parse(&status).unwrap()).unwrap();
         assert_eq!(parsed.echo, 2);
         endpoint.confirm_status_sent(&status).unwrap();
-        assert!(!endpoint.receive(&probe).unwrap().status_due);
+        // A repeated probe still asks for STATUS (SRI): the last one was lost.
+        assert!(endpoint.receive(&probe).unwrap().status_due);
     }
 
     #[test]
@@ -1308,7 +1320,8 @@ mod tests {
         assert!(empty.messages.is_empty());
         assert!(empty.status_due);
         assert_eq!(endpoint.receive.as_ref().unwrap().status().rseq, 0x2ef);
-        assert!(!endpoint.receive(&captured_ui[3..]).unwrap().status_due);
+        // The repeat carries SRI: the peer did not see our STATUS, so answer.
+        assert!(endpoint.receive(&captured_ui[3..]).unwrap().status_due);
 
         // Filtering applies only to zero-length complete messages. A short
         // nonempty BIU still reaches the upper layer for protocol validation.

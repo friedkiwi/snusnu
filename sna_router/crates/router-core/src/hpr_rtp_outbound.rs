@@ -355,7 +355,7 @@ impl RtpOutboundEndpoint {
             status.sync,
             self.setup_next_bsn,
             &receive.status(),
-            false,
+            arb.rate_reply_due(),
         )?;
         self.peer_tcid = Some(assigned & !ASSIGNOR);
         self.receive = Some(receive);
@@ -422,6 +422,9 @@ impl RtpOutboundEndpoint {
             .record_local_sync(self.bootstrap.generation, self.next_sync)
             .map_err(EndpointError::Send)?;
         self.next_sync = self.next_sync.wrapping_add(1);
+        if let Some(arb) = self.arb.as_mut() {
+            arb.rate_reply_sent();
+        }
         self.pending_status = None;
         if self.phase == OutboundPhase::AwaitStatusSent {
             self.sent_initial_status = Some(nlp.to_vec());
@@ -507,7 +510,8 @@ impl RtpOutboundEndpoint {
                 .iter()
                 .any(|fragment| !fragment.data.is_empty() || fragment.end_of_message),
             ReceiveResult::Duplicate => false,
-        } || (status.is_some() && switching_replay);
+        } || (status.is_some() && switching_replay)
+            || packet.status_requested();
         let mut assembly = self.assembly.clone();
         let messages = match delivered {
             ReceiveResult::Delivered(fragments) => assembly
@@ -551,7 +555,7 @@ impl RtpOutboundEndpoint {
             self.last_peer_sync,
             self.send.as_ref().unwrap().next_bsn(),
             &self.receive.as_ref().unwrap().status(),
-            false,
+            self.arb.unwrap().rate_reply_due(),
         )?;
         self.pending_status = Some(nlp.clone());
         Ok(nlp)
@@ -1076,6 +1080,50 @@ mod tests {
             endpoint.reply_to_duplicate_cie(&reply),
             Some(status.as_slice())
         );
+    }
+
+    #[test]
+    fn rate_requests_and_bare_status_requests_are_answered() {
+        // V5R4 on the router-originated CP-CP connection: data with an ARB
+        // rate request, then, with no rate reply, SRI probes without data.
+        // Unanswered, it ended both CP-CP sessions after about 2.5 minutes.
+        let (mut endpoint, bind) = fixture();
+        let setup = endpoint.prepare_setup(&bind).unwrap();
+        endpoint.confirm_setup_sent(&setup, 10_000).unwrap();
+        let status = endpoint
+            .prepare_reply_status(&peer_reply(endpoint.setup_next_bsn))
+            .unwrap();
+        endpoint.confirm_status_sent(&status).unwrap();
+
+        let mut data = vec![0xc6, 8, 0xa4, 0x80, 0xff, 0];
+        data.extend_from_slice(&(ORIGIN & !ASSIGNOR).to_be_bytes());
+        data.extend_from_slice(&[0x3c, 4, 0, 8, 0, 0, 0, 2, 0, 0, 0, 0]);
+        data.extend_from_slice(&[3, 0x22, 0x80, 0, 0, 0, 0x14, 0x78, 0, 0, 0, 0]);
+        data.extend_from_slice(b"CP");
+        let received = endpoint.receive(&data).unwrap();
+        assert!(received.status_due);
+        let reply = endpoint.prepare_status().unwrap();
+        let arb = RtpPacket::parse(&reply)
+            .unwrap()
+            .optional_segments()
+            .unwrap()
+            .into_iter()
+            .find(|segment| segment.key == 0x22)
+            .map(|segment| segment.data.to_vec());
+        assert_eq!(arb.as_deref().map(|data| data[0]), Some(0x40));
+        endpoint.confirm_status_sent(&reply).unwrap();
+
+        let mut probe = vec![0xc6, 8, 0xa4, 0x80, 0xff, 0];
+        probe.extend_from_slice(&(ORIGIN & !ASSIGNOR).to_be_bytes());
+        probe.extend_from_slice(&[0x0c, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2]);
+        assert!(endpoint.receive(&probe).unwrap().status_due);
+        let reply = endpoint.prepare_status().unwrap();
+        assert!(RtpPacket::parse(&reply)
+            .unwrap()
+            .optional_segments()
+            .unwrap()
+            .iter()
+            .all(|segment| segment.key != 0x22));
     }
 
     #[test]
