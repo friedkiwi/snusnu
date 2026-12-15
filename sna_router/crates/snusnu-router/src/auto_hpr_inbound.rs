@@ -125,6 +125,7 @@ mod tests {
         wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 1,
             generation: 1,
             resource: Some(Resource::LogicalUnit(wire::LuReachability {

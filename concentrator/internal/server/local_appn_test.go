@@ -324,3 +324,97 @@ func mustName(t *testing.T, name string) []byte {
 	}
 	return b
 }
+
+// An end node whose router asks for it (cp_cp_rebind: it lost its CP-CP
+// sessions with its link up) gets SVC's CPSVCMG BIND first, with SVC's CP
+// capabilities. The end node's own session then joins the same CP server,
+// which takes its registration.
+func TestAPPNServerBindsFirstOnRebind(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enb := connectNewTestRouter(t, a, url, &testLURouter{netID: "CYBER", cp: "ENB", lu: "ENB", cpCPRebind: true})
+	ce := newSessionCarrier(t, a, enb)
+	svc := a.printerService.appn
+	if nn := svc.networkNodeGuests(); len(nn) != 0 {
+		t.Fatalf("end node listed as a network node: %+v", nn)
+	}
+	guests := svc.rebindGuests()
+	if len(guests) != 1 || guests[0].peer.NetID+"."+guests[0].peer.CP != "CYBER.ENB" {
+		t.Fatalf("rebind guests %+v", guests)
+	}
+	ce.pendingOpens = append(ce.pendingOpens, 2)
+	svc.startServer(guests[0].peer, guests[0].ref, nil)
+	svc.startServer(guests[0].peer, guests[0].ref, nil) // one server only
+
+	// SVC's CPSVCMG session and SVC's network node CP capabilities.
+	awaitOpen(ce, 2)
+	svcBind := unitFromEvent(t, ce.nextOn(2))
+	b, err := lu62.ParseBind(appnPIU(svcBind))
+	if err != nil || b.PLU != "SNUSNU.SVC" || b.SLU != "CYBER.ENB" || b.Mode != "CPSVCMG" {
+		t.Fatalf("SVC's BIND %+v %v", b, err)
+	}
+	svcRsp, err := lu62.CPSessionResponse(svcBind, "CYBER.ENB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce.send(2, &wire.SessionEvent{Event: &wire.SessionEvent_BindResult{BindResult: &wire.SessionBindResult{Accepted: true, ReducedUnit: svcRsp.Reduced()}}})
+	hsOut, err := lu62.NewHalfSession(lu62.Session{Initiator: lu62.PartnerInitiated, Number: 1}, false, svcBind, svcRsp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsOut.SetForm(localManagementForm)
+	out := &testEndNode{t: t, c: ce, session: 2, hs: hsOut, conv: lu62.NewConversation(hsOut)}
+	out.conv.SetForm(lu62.ConversationForm{Tolerant: true})
+	nnCaps := out.receive(hasEvent(lu62.EventTurn))
+	if gs, err := appn.ParseGDS(eventRecords(nnCaps)); err != nil || len(gs) != 1 {
+		t.Fatalf("SVC's CP capabilities %x %v", eventRecords(nnCaps), err)
+	} else if nn, err := appn.ParseCPCapabilities(gs[0]); err != nil || !nn {
+		t.Fatalf("SVC's CP capabilities %x: nn=%t %v", gs[0].Data, nn, err)
+	}
+	for _, r := range appnRecords(t, "a2_svc_cpcaps_reply") {
+		_ = out.conv.Send(r)
+	}
+	_ = out.conv.Flush(lu62.FlushEnd, false)
+	out.flush()
+
+	// The end node's own CPSVCMG session joins SVC's.
+	bind := appnVector(t, "a2_enb_cpsvcmg_bind")
+	ce.open(1, "SVC")
+	ce.send(1, sessionEventFor(bind, true, true))
+	rsp := unitFromEvent(t, ce.nextOn(1))
+	if !rsp.IsBindResponse() || rsp.Negative() {
+		t.Fatalf("CPSVCMG BIND response %v", rsp)
+	}
+	hsIn, err := lu62.NewHalfSession(lu62.Session{Initiator: lu62.LocalInitiated, Number: 1}, true, bind, rsp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsIn.SetForm(localManagementForm)
+	in := &testEndNode{t: t, c: ce, session: 1, hs: hsIn, conv: lu62.NewConversation(hsIn)}
+	in.conv.SetForm(lu62.ConversationForm{Tolerant: true})
+	_ = in.conv.Attach(appn.Attach(appn.TPCPCapabilities, false))
+	for _, r := range appnRecords(t, "a2_enb_cpcaps") {
+		_ = in.conv.Send(r)
+	}
+	_ = in.conv.Flush(lu62.FlushTurn, false)
+	in.flush()
+	if caps := in.receive(hasEvent(lu62.EventEnd)); len(eventRecords(caps)) == 0 {
+		t.Fatal("no CP capabilities reply")
+	}
+	in.register(appnRecords(t, "a2_enb_register"))
+	// SVC answers a search on the session it bound first.
+	_ = in.conv.AttachBracket(appn.Attach(appn.TPLocate, false))
+	for _, r := range appnRecords(t, "b2_enb_locate") {
+		_ = in.conv.Send(r)
+	}
+	_ = in.conv.Flush(lu62.FlushEnd, false)
+	in.flush()
+	if reply := out.receive(hasEvent(lu62.EventEnd)); len(eventRecords(reply)) == 0 {
+		t.Fatal("no search reply on SVC's session")
+	}
+	svc.mu.Lock()
+	servers := len(svc.servers)
+	svc.mu.Unlock()
+	if servers != 1 {
+		t.Fatalf("%d CP servers, want the one SVC started", servers)
+	}
+}

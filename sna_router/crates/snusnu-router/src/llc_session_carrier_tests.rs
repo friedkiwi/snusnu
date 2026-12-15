@@ -758,6 +758,7 @@ fn reset_mid_file_cleans_up_the_guest_session_and_frees_its_addresses() {
 #[test]
 fn lost_cp_cp_session_gets_a_recoverable_outage_unbind() {
     let mut h = Harness::new();
+    assert!(!h.carrier.mux().cp_cp_rebind());
     // The guest's CPSVCMG BIND: the SNASVCMG BIND with its mode renamed.
     let bind =
         unhex(&HOST_SNASVCMG_BIND.replace("31000902e2d5c1e2e5c3d4c7", "30000802c3d7e2e5c3d4c7"));
@@ -793,6 +794,12 @@ fn lost_cp_cp_session_gets_a_recoverable_outage_unbind() {
     );
     h.guest_sends(unhex("2d0001020000eb800032"));
     h.wait_until("session cleanup", |h| h.carrier.session_count() == 0);
+    // The guest would wait for its retry timer: SVC is asked to bind
+    // first, until the guest binds its CPSVCMG session again.
+    assert!(h.carrier.mux().cp_cp_rebind());
+    h.guest_sends(bind.clone());
+    h.wait_seen("open", |s| matches!(s, Seen::Opened { .. }));
+    assert!(!h.carrier.mux().cp_cp_rebind());
 }
 
 /// The concentrator process ends without a WebSocket close while the

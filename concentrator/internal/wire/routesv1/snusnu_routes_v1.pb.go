@@ -434,7 +434,16 @@ type RouteExport struct {
 	// Set with network_node when the node's TG to SNUSNU.SVC supports HPR
 	// with the RTP tower (an Enterprise Extender link). SNUSNU.SVC then marks
 	// that TG HPR and RTP capable in the TG vectors it sends the node.
-	Hpr           bool `protobuf:"varint,6,opt,name=hpr,proto3" json:"hpr,omitempty"`
+	Hpr bool `protobuf:"varint,6,opt,name=hpr,proto3" json:"hpr,omitempty"`
+	// Set on the control_point route of an APPN end node whose CP-CP
+	// sessions with SNUSNU.SVC ended while its link to SVC stayed up (the
+	// concentrator connection was lost, or a circuit of the pair ended). An
+	// end node then waits for its own retry timer (five minutes on OS/400)
+	// before it binds again. So SNUSNU.SVC binds its CPSVCMG session to the
+	// node first: an end node that accepts its network node server's CP-CP
+	// session activates its own at once (SC30-3422-04 2.5.4.5, Figure 5-22).
+	// Cleared once the node binds its CP-CP session again.
+	CpCpRebind    bool `protobuf:"varint,7,opt,name=cp_cp_rebind,json=cpCpRebind,proto3" json:"cp_cp_rebind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -518,6 +527,13 @@ func (x *RouteExport) GetNetworkNode() bool {
 func (x *RouteExport) GetHpr() bool {
 	if x != nil {
 		return x.Hpr
+	}
+	return false
+}
+
+func (x *RouteExport) GetCpCpRebind() bool {
+	if x != nil {
+		return x.CpCpRebind
 	}
 	return false
 }
@@ -909,7 +925,7 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\bsnapshot\x18\x02 \x01(\v2 .snusnu.control.v1.RouteSnapshotR\bsnapshot\"C\n" +
 	"\x0eOriginWithdraw\x12\x1b\n" +
 	"\trouter_id\x18\x01 \x01(\fR\brouterId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\x89\x02\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\xab\x02\n" +
 	"\vRouteExport\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x1e\n" +
 	"\n" +
@@ -918,7 +934,9 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\rcontrol_point\x18\x03 \x01(\v2\x1a.snusnu.control.v1.SnaNameH\x00R\fcontrolPoint\x12F\n" +
 	"\flogical_unit\x18\x04 \x01(\v2!.snusnu.control.v1.LuReachabilityH\x00R\vlogicalUnit\x12!\n" +
 	"\fnetwork_node\x18\x05 \x01(\bR\vnetworkNode\x12\x10\n" +
-	"\x03hpr\x18\x06 \x01(\bR\x03hprB\n" +
+	"\x03hpr\x18\x06 \x01(\bR\x03hpr\x12 \n" +
+	"\fcp_cp_rebind\x18\a \x01(\bR\n" +
+	"cpCpRebindB\n" +
 	"\n" +
 	"\bresource\"3\n" +
 	"\aSnaName\x12\x14\n" +

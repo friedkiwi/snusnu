@@ -815,6 +815,23 @@ impl HprRtpPort {
         self.cp_svc_mg_out = None;
     }
 
+    /// SVC binds a new CP-CP session after its last one ended: the BIND
+    /// rides the setup of a new outbound CP-CP connection, as the peer's
+    /// own new CP-CP BIND does, so the one the ended session used, if any,
+    /// is dropped (the peer ends it when it goes quiet). Without this,
+    /// `open_cp` found it still open and the BIND was never sent.
+    pub(crate) fn replace_cp_out(&mut self) {
+        if self.cp_svc_mg_out.take().is_some() {
+            tracing::info!(
+                generation = self.bootstrap.generation.get(),
+                "HPR outbound CP-CP RTP connection replaced for a new SVC BIND"
+            );
+        }
+        self.closing.remove(&(RtpIngressKind::CpSvcMgOut, 0));
+        self.shutdown_requests
+            .remove(&(RtpIngressKind::CpSvcMgOut, 0));
+    }
+
     pub(crate) fn route_out_started(&self) -> bool {
         self.route_setup_out.is_some()
     }

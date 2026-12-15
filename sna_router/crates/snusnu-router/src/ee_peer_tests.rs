@@ -2426,6 +2426,67 @@ fn concentrator_reconnect_keeps_the_ee_link_and_cp_cp_sessions_return() {
     assert_eq!(h.router.generation(), generation);
 }
 
+/// After the concentrator connection is lost, an end node waits for its
+/// CP-CP retry timer before it binds again (five minutes on OS/400). So
+/// the router asks SVC to bind first (`cp_cp_rebind`) until the peer binds
+/// its own: SVC's BIND reaches the peer on a new outbound CP-CP connection
+/// (the one its ended session used is replaced; before, the router took
+/// that one for the new session's and never sent the BIND), and the
+/// peer's own session then follows on a new connection of its own.
+#[test]
+fn svc_binds_first_after_a_concentrator_reconnect() {
+    let (mut h, _, _) = Harness::new_relayed(189);
+    let peer_bind = peer_cp_bind_to(SERVICE_LU);
+    assert_eq!(h.runtime().cp_cp_rebind(), None);
+
+    h.lose_concentrator();
+    h.wait_control(
+        "outage UNBIND of SVC's CP-CP session",
+        RtpIngressKind::CpSvcMg,
+    );
+    h.wait_control(
+        "outage UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMgOut, &unbind_response(h.cp_router_sa));
+    h.wait_until("relayed CP-CP sessions ended", |h| {
+        h.runtime().cp_relay.as_ref().is_some_and(CpRelay::is_idle)
+    });
+    let peer_cp: QualifiedName = PEER_CP.parse().unwrap();
+    assert_eq!(h.runtime().cp_cp_rebind(), Some(&peer_cp));
+
+    // The concentrator is back and SVC binds first, the peer having
+    // started nothing.
+    h.reconnect_concentrator();
+    h.relayed_svc_cp_bind(vec![0xce; 16]);
+    assert_eq!(h.runtime().cp_cp_rebind(), Some(&peer_cp));
+
+    // The peer accepted SVC's session and binds its own.
+    h.peer.rtp.reset_cp_out();
+    let now_us = h.peer.now_us();
+    assert!(h
+        .peer
+        .rtp
+        .open_cp(&h.peer.link, &peer_bind, now_us)
+        .unwrap());
+    let fqpcid = bind_vector(&peer_bind[15..], 0x60).unwrap();
+    h.relayed_peer_cp_bind(&fqpcid);
+    assert_eq!(h.runtime().cp_cp_rebind(), None);
+    // The peer's new CP-CP connection leaves SVC's session alone (lab:
+    // the router took it for a restart of the peer's CP-CP state, ended
+    // SVC's session, and the peer refused SVC's next BIND, 08050001).
+    settle(&mut h);
+    assert_eq!(
+        h.runtime().cp_relay.as_ref().map(CpRelay::legs),
+        Some((true, true))
+    );
+    assert!(h.peer.control.is_empty(), "a CP-CP session was ended");
+    assert!(h.runtime().serves(&h.router));
+}
+
 /// The concentrator process ends without a WebSocket close, and the EE
 /// runtime is the first to read from the dead connection. Its error is the
 /// connection's (`AutoWsHub::connection_lost`), so the attachment loop

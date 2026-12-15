@@ -189,6 +189,8 @@ type appnOwner struct {
 	label string
 	// key is the CP server's key; empty for a splice.
 	key string
+	// server is the end node's CP server, nil for a CP client or a splice.
+	server *cpServer
 }
 
 // linkReceive and linkEnded take the units and the loss of o's sessions on
@@ -398,9 +400,15 @@ func (s *appnService) newCPServer(guest LocalPeer, route *wire.RouteReference, b
 	old := s.servers[key]
 	s.mu.Unlock()
 	if old != nil {
+		old.mu.Lock()
+		if old.server != nil && old.server.awaitingEndNode() && !old.k.ended {
+			// SVC bound its session first (startServer): the end node's
+			// session completes the pair.
+			old.mu.Unlock()
+			return old, 0
+		}
 		// A new CP-CP session replaces one the end node lost track of
 		// (the link dropped and came back before the circuits ended).
-		old.mu.Lock()
 		old.k.end("replaced by a new CP-CP session")
 		s.settle(old)
 		old.mu.Unlock()
@@ -415,10 +423,61 @@ func (s *appnService) newCPServer(guest LocalPeer, route *wire.RouteReference, b
 		log.Printf("%s: %v", label, err)
 		return nil, wire.ResetReason_RESET_REASON_QUEUE
 	}
-	cp.owner = o
+	cp.owner, o.server = o, cp
 	o.k.openCircuit = cp.openCircuit
 	log.Printf("%s: CP-CP session from the end node", label)
 	return o, 0
+}
+
+// rebindRetry is how long SVC waits before it binds an end node's CP-CP
+// session first again.
+const rebindRetry = 30 * time.Second
+
+// startServer binds SVC's CPSVCMG session to the end node guest reached
+// on route (the LU route of its CP), or on link when it has a native link
+// to SVC, before the end node binds its own. Its router asks for this
+// (route export cp_cp_rebind) when the end node's CP-CP sessions ended
+// with its link up: the end node would wait for its retry timer, five
+// minutes on OS/400, but accepts its network node server's session and
+// then activates its own at once (SC30-3422-04 2.5.4.5, Figure 5-22).
+// It does nothing while the end node has a CP server, or within
+// rebindRetry of the last start.
+func (s *appnService) startServer(guest LocalPeer, route *wire.RouteReference, link *nativeLink) {
+	guestCP := guest.NetID + "." + guest.CP
+	key := guest.OwnerID + "/" + guestCP
+	s.mu.Lock()
+	if s.servers[key] != nil || time.Since(s.clientStarts["en/"+key]) < rebindRetry {
+		s.mu.Unlock()
+		return
+	}
+	s.clientStarts["en/"+key] = time.Now()
+	s.mu.Unlock()
+	cp := &cpServer{svc: s, guest: guest, guestCP: guestCP}
+	if route != nil {
+		cp.guestRoute = proto.Clone(route).(*wire.RouteReference)
+	}
+	label := fmt.Sprintf("APPN CP server owner=%s end node=%s", guest.OwnerID, guestCP)
+	o, err := s.newOwner(cp, label, key)
+	if err != nil {
+		log.Printf("%s: %v", label, err)
+		return
+	}
+	cp.owner, o.server = o, cp
+	o.k.openCircuit = cp.openCircuit
+	if link != nil {
+		o.k.linkOpen = func(lu62.Output) *nativeLink { return link }
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := cp.openOut(); err != nil {
+		log.Printf("%s: %v", label, err)
+		o.k.end(err.Error())
+		s.settle(o)
+		return
+	}
+	log.Printf("%s: end node lost its CP-CP sessions with its link up; SVC binds first", label)
+	o.k.deliver(cp.take(), nil)
+	s.settle(o)
 }
 
 // splice starts relaying an LU-LU session through SVC.
@@ -564,6 +623,12 @@ type cpServer struct {
 }
 
 var cpSessionForm = lu62.ConversationForm{BISReply: true, Tolerant: true}
+
+// awaitingEndNode: SVC bound its session first and the end node has not
+// bound its own yet.
+func (c *cpServer) awaitingEndNode() bool {
+	return !c.in.Valid() && c.out.Valid() && !c.unbound
+}
 
 func (c *cpServer) logf(format string, args ...any) {
 	log.Printf(c.owner.label+": "+format, args...)

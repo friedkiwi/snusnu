@@ -48,6 +48,11 @@ const MAX_OPEN_RETRY: Duration = Duration::from_secs(30);
 /// whether its TG to SNUSNU.SVC supports HPR with the RTP tower.
 pub(crate) type NetworkNodes = std::collections::BTreeMap<(String, String), bool>;
 
+/// The end node CPs, by (NETID, name), that lost their CP-CP sessions with
+/// SNUSNU.SVC while their links stayed up: SVC binds theirs first
+/// (`cp_cp_rebind`).
+pub(crate) type CpCpRebind = std::collections::BTreeSet<(String, String)>;
+
 #[derive(Clone)]
 pub(crate) struct Config {
     pub(crate) url: String,
@@ -2411,6 +2416,7 @@ pub(crate) fn local_route_snapshot(
     let mut routes = vec![wire::RouteExport {
         network_node: false,
         hpr: false,
+        cp_cp_rebind: false,
         id: 1,
         generation: 1,
         resource: Some(wire::route_export::Resource::ControlPoint(
@@ -2432,6 +2438,7 @@ pub(crate) fn local_route_snapshot(
         routes.push(wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -2466,6 +2473,7 @@ pub(crate) fn local_route_snapshot(
         routes.push(wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
@@ -2546,6 +2554,7 @@ pub(crate) fn automatic_route_snapshot(
         routes.push(wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -2583,6 +2592,7 @@ pub(crate) fn automatic_route_snapshot(
         routes.push(wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
@@ -2860,6 +2870,8 @@ pub(crate) struct AutoWsHub {
     /// The published CPs whose XID3 said they are APPN network nodes; the
     /// concentrator becomes their end node client.
     network_nodes: NetworkNodes,
+    /// The published end node CPs SVC is asked to bind first.
+    cp_cp_rebind: CpCpRebind,
 }
 
 impl AutoWsHub {
@@ -2932,6 +2944,7 @@ impl AutoWsHub {
             local_routes: HashMap::new(),
             revision: 0,
             network_nodes: NetworkNodes::new(),
+            cp_cp_rebind: CpCpRebind::new(),
         };
         hub.publish_local(control_points, logical_units)?;
         Ok(hub)
@@ -3027,6 +3040,10 @@ impl AutoWsHub {
                 let hpr = self.network_nodes.get(&(cp.netid.clone(), cp.name.clone()));
                 route.network_node = hpr.is_some();
                 route.hpr = hpr.copied().unwrap_or(false);
+                route.cp_cp_rebind = !route.network_node
+                    && self
+                        .cp_cp_rebind
+                        .contains(&(cp.netid.clone(), cp.name.clone()));
             }
         }
         let ids = snapshot.routes.iter().map(|route| route.id).collect();
@@ -3056,6 +3073,20 @@ impl AutoWsHub {
             return false;
         }
         self.network_nodes = nodes;
+        true
+    }
+
+    /// Replaces the set of end node CPs SVC is asked to bind first; true
+    /// when it changed, so the caller publishes again.
+    pub(crate) fn set_cp_cp_rebind(&mut self, cps: CpCpRebind) -> bool {
+        if self.cp_cp_rebind == cps {
+            return false;
+        }
+        if !cps.is_empty() {
+            tracing::info!(end_nodes = ?cps,
+                "asking SNUSNU.SVC to bind CP-CP sessions lost with the link up");
+        }
+        self.cp_cp_rebind = cps;
         true
     }
 
@@ -3750,6 +3781,7 @@ mod tests {
         let cp_export = wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 30,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -3757,6 +3789,7 @@ mod tests {
         let lu_export = wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 31,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3828,6 +3861,7 @@ mod tests {
         let route = wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 41,
             generation: 2,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3904,6 +3938,7 @@ mod tests {
                 routes: vec![wire::RouteExport {
                     network_node: false,
                     hpr: false,
+                    cp_cp_rebind: false,
                     id: 41,
                     generation: 2,
                     resource: Some(wire::route_export::Resource::ControlPoint(
@@ -4022,6 +4057,7 @@ mod tests {
                         routes: vec![wire::RouteExport {
                             network_node: false,
                             hpr: false,
+                            cp_cp_rebind: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4068,6 +4104,7 @@ mod tests {
                         routes: vec![wire::RouteExport {
                             network_node: false,
                             hpr: false,
+                            cp_cp_rebind: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4098,6 +4135,7 @@ mod tests {
                         routes: vec![wire::RouteExport {
                             network_node: false,
                             hpr: false,
+                            cp_cp_rebind: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4459,7 +4497,7 @@ mod tests {
     /// A network node CP route says whether its TG to SNUSNU.SVC is HPR (an
     /// EE link) or not (LLC); a CP that is no network node says neither.
     #[test]
-    fn automatic_hub_marks_network_nodes_and_their_hpr_tgs() {
+    fn automatic_hub_marks_network_nodes_their_hpr_tgs_and_cp_cp_rebinds() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/router/v1/ws", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -4509,9 +4547,12 @@ mod tests {
                     .routes
                     .iter()
                     .filter_map(|route| match route.resource.as_ref() {
-                        Some(wire::route_export::Resource::ControlPoint(cp)) => {
-                            Some((cp.name.clone(), route.network_node, route.hpr))
-                        }
+                        Some(wire::route_export::Resource::ControlPoint(cp)) => Some((
+                            cp.name.clone(),
+                            route.network_node,
+                            route.hpr,
+                            route.cp_cp_rebind,
+                        )),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -4523,6 +4564,15 @@ mod tests {
         assert!(hub.set_network_nodes(NetworkNodes::from([
             (("OWNED".into(), "LLCNN".into()), false),
             (("OWNED".into(), "EENN".into()), true),
+        ])));
+        // SVC binds first only to an end node.
+        assert!(hub.set_cp_cp_rebind(CpCpRebind::from([
+            ("OWNED".into(), "EN".into()),
+            ("OWNED".into(), "LLCNN".into()),
+        ])));
+        assert!(!hub.set_cp_cp_rebind(CpCpRebind::from([
+            ("OWNED".into(), "EN".into()),
+            ("OWNED".into(), "LLCNN".into()),
         ])));
         hub.publish_local(
             &[
@@ -4536,9 +4586,9 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             vec![
-                ("EENN".to_string(), true, true),
-                ("EN".to_string(), false, false),
-                ("LLCNN".to_string(), true, false),
+                ("EENN".to_string(), true, true, false),
+                ("EN".to_string(), false, false, true),
+                ("LLCNN".to_string(), true, false, false),
             ]
         );
     }
@@ -4627,6 +4677,7 @@ mod tests {
                                     wire::RouteExport {
                                         network_node: false,
                                         hpr: false,
+                                        cp_cp_rebind: false,
                                         id: 30,
                                         generation: 1,
                                         resource: Some(wire::route_export::Resource::ControlPoint(
@@ -4636,6 +4687,7 @@ mod tests {
                                     wire::RouteExport {
                                         network_node: false,
                                         hpr: false,
+                                        cp_cp_rebind: false,
                                         id: 31,
                                         generation: 1,
                                         resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5291,6 +5343,7 @@ mod tests {
                         routes: vec![wire::RouteExport {
                             network_node: false,
                             hpr: false,
+                            cp_cp_rebind: false,
                             id: 99,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5375,6 +5428,7 @@ mod tests {
                             wire::RouteExport {
                                 network_node: false,
                                 hpr: false,
+                                cp_cp_rebind: false,
                                 id: 22,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5384,6 +5438,7 @@ mod tests {
                             wire::RouteExport {
                                 network_node: false,
                                 hpr: false,
+                                cp_cp_rebind: false,
                                 id: 99,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5432,6 +5487,7 @@ mod tests {
         let cp_route = || wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 22,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5441,6 +5497,7 @@ mod tests {
         let lu_route = move |generation| wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 99,
             generation,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5633,6 +5690,7 @@ mod tests {
                         routes: vec![wire::RouteExport {
                             network_node: false,
                             hpr: false,
+                            cp_cp_rebind: false,
                             id: 99,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5777,6 +5835,7 @@ mod tests {
                             .map(|(index, lu)| wire::RouteExport {
                                 network_node: false,
                                 hpr: false,
+                                cp_cp_rebind: false,
                                 id: 90 + index as u64,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5913,6 +5972,7 @@ mod tests {
                             .map(|(index, lu)| wire::RouteExport {
                                 network_node: false,
                                 hpr: false,
+                                cp_cp_rebind: false,
                                 id: 90 + index as u64,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(

@@ -67,6 +67,16 @@ message RouteExport {
   // with the RTP tower (an Enterprise Extender link). SNUSNU.SVC then marks
   // that TG HPR and RTP capable in the TG vectors it sends the node.
   bool hpr = 6;
+
+  // Set on the control_point route of an APPN end node whose CP-CP
+  // sessions with SNUSNU.SVC ended while its link to SVC stayed up (the
+  // concentrator connection was lost, or a circuit of the pair ended). An
+  // end node then waits for its own retry timer (five minutes on OS/400)
+  // before it binds again. So SNUSNU.SVC binds its CPSVCMG session to the
+  // node first: an end node that accepts its network node server's CP-CP
+  // session activates its own at once (SC30-3422-04 2.5.4.5, Figure 5-22).
+  // Cleared once the node binds its CP-CP session again.
+  bool cp_cp_rebind = 7;
 }
 
 // Network-qualified SNA name: each component is 1-8 SNA name characters.

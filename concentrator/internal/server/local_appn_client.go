@@ -130,9 +130,12 @@ func (s *appnService) client(ownerID, cp string) *appnOwner {
 }
 
 // runClients starts the CP-CP clients of the network node guests the live
-// routers publish, until ctx ends.
+// routers publish, and binds SVC's session first to the end nodes their
+// routers ask it for (startServer), until ctx ends. Each start is rate
+// limited; the short tick only keeps an end node's CP-CP sessions from
+// waiting after its router reconnects.
 func (s *appnService) runClients(ctx context.Context) {
-	t := time.NewTicker(5 * time.Second)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
 		select {
@@ -141,16 +144,25 @@ func (s *appnService) runClients(ctx context.Context) {
 		case <-t.C:
 		}
 		for _, g := range s.networkNodeGuests() {
-			var link *nativeLink
-			if s.printers != nil {
-				link = s.printers.linkFor(g.peer)
-			}
-			s.startClient(g.peer, g.ref, g.hpr, link)
+			s.startClient(g.peer, g.ref, g.hpr, s.nativeLinkOf(g.peer))
+		}
+		for _, g := range s.rebindGuests() {
+			s.startServer(g.peer, g.ref, s.nativeLinkOf(g.peer))
 		}
 	}
 }
 
-type networkNodeGuest struct {
+// nativeLinkOf is guest's native link to SVC, or nil.
+func (s *appnService) nativeLinkOf(guest LocalPeer) *nativeLink {
+	if s.printers == nil {
+		return nil
+	}
+	return s.printers.linkFor(guest)
+}
+
+// cpGuest is a guest CP a live router publishes, with the LU route of the
+// CP.
+type cpGuest struct {
 	peer LocalPeer
 	ref  *wire.RouteReference
 	rs   *routerSession
@@ -158,10 +170,22 @@ type networkNodeGuest struct {
 }
 
 // networkNodeGuests lists the CPs the live routers publish as network
-// nodes, with the LU route of each CP. A router publishes CPs of its
+// nodes.
+func (s *appnService) networkNodeGuests() []cpGuest {
+	return s.cpGuests(func(route *wire.RouteExport) bool { return route.NetworkNode })
+}
+
+// rebindGuests lists the end nodes whose routers ask SVC to bind their
+// CP-CP sessions again (cp_cp_rebind; see startServer).
+func (s *appnService) rebindGuests() []cpGuest {
+	return s.cpGuests(func(route *wire.RouteExport) bool { return route.CpCpRebind && !route.NetworkNode })
+}
+
+// cpGuests lists the CPs the live routers publish whose CP route passes
+// want, with the LU route of each CP. A router publishes CPs of its
 // owner's NETID only.
-func (s *appnService) networkNodeGuests() []networkNodeGuest {
-	var out []networkNodeGuest
+func (s *appnService) cpGuests(want func(*wire.RouteExport) bool) []cpGuest {
+	var out []cpGuest
 	for _, rs := range s.hub.sessions() {
 		if rs.local || rs.closed.Load() || !s.hub.current(rs) {
 			continue
@@ -170,7 +194,7 @@ func (s *appnService) networkNodeGuests() []networkNodeGuest {
 		if rs.snapshot != nil {
 			nodes := make(map[string]bool) // CP: TG to SVC is HPR
 			for _, route := range rs.snapshot.Routes {
-				if cp := route.GetControlPoint(); cp != nil && route.NetworkNode && cp.Netid == rs.allowedNetID {
+				if cp := route.GetControlPoint(); cp != nil && want(route) && cp.Netid == rs.allowedNetID {
 					nodes[cp.Netid+"."+cp.Name] = route.Hpr
 				}
 			}
@@ -184,7 +208,7 @@ func (s *appnService) networkNodeGuests() []networkNodeGuest {
 				if !ok || unit.Lu.Netid+"."+unit.Lu.Name != cp {
 					continue
 				}
-				out = append(out, networkNodeGuest{peer: routePeer(rs, route), rs: rs, hpr: hpr,
+				out = append(out, cpGuest{peer: routePeer(rs, route), rs: rs, hpr: hpr,
 					ref: &wire.RouteReference{RouterId: uuidBytes(rs.router.ID), Epoch: uuidBytes(rs.epoch), RouteId: route.Id, RouteGeneration: route.Generation}})
 			}
 		}

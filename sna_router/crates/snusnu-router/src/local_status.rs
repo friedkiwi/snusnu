@@ -944,6 +944,7 @@ mod tests {
                 routes: vec![wire::RouteExport {
                     network_node: false,
                     hpr: false,
+                    cp_cp_rebind: false,
                     id: 3,
                     generation: 7,
                     resource: Some(wire::route_export::Resource::LogicalUnit(

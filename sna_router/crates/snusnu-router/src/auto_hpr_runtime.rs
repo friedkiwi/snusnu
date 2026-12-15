@@ -654,6 +654,15 @@ impl DirectHprRuntime {
         }
     }
 
+    /// The peer CP, when SVC is asked to bind its CP-CP session first
+    /// (`CpRelay::wants_rebind`).
+    pub(crate) fn cp_cp_rebind(&self) -> Option<&QualifiedName> {
+        (!self.shutting_down
+            && !self.cp_failed
+            && self.cp_relay.as_ref().is_some_and(CpRelay::wants_rebind))
+        .then_some(&self.bootstrap.peer.cp)
+    }
+
     /// Whether every LU session on this attachment has ended.
     fn lu_sessions_ended(&self) -> bool {
         self.sessions.is_empty()
@@ -1243,7 +1252,19 @@ impl DirectHprRuntime {
                 "HPR RouteSetup RTP restarted on active EE link"
             );
         }
-        if old_cp_scope.is_some() && self.rtp.cp_scope() != old_cp_scope {
+        let peer_rebinds =
+            !self.cp_failed && self.cp_relay.as_ref().is_some_and(|relay| !relay.legs().0);
+        if old_cp_scope.is_some() && self.rtp.cp_scope() != old_cp_scope && peer_rebinds {
+            // The peer's session had ended (an outage UNBIND): its new BIND
+            // comes on a new CP-CP connection, as OS/400 sets one up for
+            // each. SVC's session, which the peer may just have accepted
+            // (SVC binds first after an outage), stays on its own.
+            tracing::info!(
+                attachment = self.ee_attachment_id.as_deref().unwrap_or("hpr_ip"),
+                generation = link.generation().get(),
+                "HPR CP management RTP replaced for the peer's new CP-CP session"
+            );
+        } else if old_cp_scope.is_some() && self.rtp.cp_scope() != old_cp_scope {
             self.cp_management = None;
             self.cp_failed = false;
             self.reciprocal_cp = None;
@@ -3835,17 +3856,32 @@ fn finish_shutdown<'x>(
     );
 }
 
-fn publish_shared_routes<'a>(
+fn publish_shared_routes<'a, 's: 'a>(
     runner: &AutoLocalSessionRunner<'_>,
     hub: &mut AutoWsHub,
     last: &mut (Vec<wire::SnaName>, Vec<wire::LuReachability>),
-    ee: impl IntoIterator<Item = &'a AuthorizedEeAttachment>,
+    slots: impl IntoIterator<Item = &'a ConnectedEeSlot<'s>> + Clone,
 ) -> io::Result<()> {
     let current = runner.exports(hub.allowed_netid());
     let mut nodes = runner.network_nodes(hub.allowed_netid());
-    nodes.extend(ee_network_nodes(ee, hub.allowed_netid()));
+    nodes.extend(ee_network_nodes(
+        slots
+            .clone()
+            .into_iter()
+            .filter_map(|slot| slot.link.as_ref()),
+        hub.allowed_netid(),
+    ));
     let nodes_changed = hub.set_network_nodes(nodes);
-    if current != *last || nodes_changed {
+    let mut rebind = runner.cp_cp_rebind(hub.allowed_netid());
+    rebind.extend(
+        slots
+            .into_iter()
+            .filter_map(|slot| slot.active.as_ref()?.cp_cp_rebind())
+            .filter(|cp| cp.netid == hub.allowed_netid())
+            .map(|cp| (cp.netid.clone(), cp.name.clone())),
+    );
+    let rebind_changed = hub.set_cp_cp_rebind(rebind);
+    if current != *last || nodes_changed || rebind_changed {
         hub.publish_local(&current.0, &current.1)?;
         *last = current;
     }
@@ -3880,7 +3916,7 @@ fn run_connected(
     let attachment = slot.attachment;
     let mut published = (Vec::new(), Vec::new());
     local.sync_upstream(hub)?;
-    publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
+    publish_shared_routes(local, hub, &mut published, std::iter::once(&*slot))?;
     loop {
         if STOP.load(Ordering::Relaxed) && drain.is_none() {
             *drain = Some(Drain::start());
@@ -3913,7 +3949,7 @@ fn run_connected(
             // one, the link is served as without a concentrator.
             service_offline_slot(config, slot, local, shared)?;
             accept_upstream_only(hub, local, drain.is_some())?;
-            publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
+            publish_shared_routes(local, hub, &mut published, std::iter::once(&*slot))?;
             thread::sleep(IDLE_POLL);
             continue;
         }
@@ -3931,7 +3967,7 @@ fn run_connected(
                 &protocol("HPR EE proxy CP route withdrawn"),
             )?;
             slot.retry_at = Instant::now();
-            publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
+            publish_shared_routes(local, hub, &mut published, std::iter::once(&*slot))?;
             tracing::warn!(attachment = %attachment.id,
                 "HPR EE proxy CP route withdrawn; awaiting reauthorization on current concentrator connection");
             continue;
@@ -3941,7 +3977,7 @@ fn run_connected(
         } else {
             shared.poll(local, &HprDestinationDirectory::new(), false)?;
         }
-        publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
+        publish_shared_routes(local, hub, &mut published, std::iter::once(&*slot))?;
         if slot.link.is_none() {
             accept_upstream_only(hub, local, drain.is_some())?;
             let identity = if Instant::now() >= slot.retry_at {
@@ -3987,7 +4023,7 @@ fn run_connected(
             fail_slot(hub, slot, local, shared, error)?;
             continue;
         }
-        publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
+        publish_shared_routes(local, hub, &mut published, std::iter::once(&*slot))?;
         if let Some(open) = hub.poll_incoming()? {
             if drain.is_some() {
                 hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
@@ -4055,7 +4091,7 @@ fn run_connected(
             fail_slot(hub, slot, local, shared, error)?;
             continue;
         }
-        publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
+        publish_shared_routes(local, hub, &mut published, std::iter::once(&*slot))?;
         thread::sleep(IDLE_POLL);
     }
 }
@@ -4245,12 +4281,7 @@ fn run_connected_multi<'a>(
 ) -> io::Result<()> {
     let mut published = (Vec::new(), Vec::new());
     local.sync_upstream(hub)?;
-    publish_shared_routes(
-        local,
-        hub,
-        &mut published,
-        slots.values().filter_map(|slot| slot.link.as_ref()),
-    )?;
+    publish_shared_routes(local, hub, &mut published, slots.values())?;
     let result = (|| -> io::Result<()> {
         loop {
             if STOP.load(Ordering::Relaxed) && drain.is_none() {
@@ -4473,12 +4504,7 @@ fn run_connected_multi<'a>(
                     reject_shared_handoff(ready, local, shared)?;
                 }
             }
-            publish_shared_routes(
-                local,
-                hub,
-                &mut published,
-                slots.values().filter_map(|slot| slot.link.as_ref()),
-            )?;
+            publish_shared_routes(local, hub, &mut published, slots.values())?;
             if let Some(open) = hub.poll_incoming()? {
                 if drain.is_some() {
                     hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
@@ -4558,12 +4584,7 @@ fn run_connected_multi<'a>(
                     reject_shared_handoff(ready, local, shared)?;
                 }
             }
-            publish_shared_routes(
-                local,
-                hub,
-                &mut published,
-                slots.values().filter_map(|slot| slot.link.as_ref()),
-            )?;
+            publish_shared_routes(local, hub, &mut published, slots.values())?;
             thread::sleep(IDLE_POLL);
         }
     })();

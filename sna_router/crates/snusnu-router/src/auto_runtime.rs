@@ -662,7 +662,9 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
         let result = runner.poll_local(hub.as_mut())?;
         let network_nodes_changed = hub.as_mut().is_some_and(|connected| {
             let nodes = runner.network_nodes(connected.allowed_netid());
-            connected.set_network_nodes(nodes)
+            let rebind = runner.cp_cp_rebind(connected.allowed_netid());
+            // Both sets are replaced, whichever changed.
+            connected.set_network_nodes(nodes) | connected.set_cp_cp_rebind(rebind)
         });
         if result.hub_lost {
             runner.on_hub_lost()?;
@@ -1330,6 +1332,21 @@ impl<'a> AutoLocalSessionRunner<'a> {
             .map(|upstream| &upstream.guest_cp)
             .filter(|cp| cp.netid == netid)
             .map(|cp| ((cp.netid.clone(), cp.name.clone()), false))
+            .collect()
+    }
+
+    /// The end node guest CPs of `netid` whose CP-CP sessions were lost
+    /// with their links up (`LlcSessionMux::cp_cp_rebind`): SVC is asked to
+    /// bind theirs first.
+    pub(crate) fn cp_cp_rebind(&self, netid: &str) -> crate::remote::CpCpRebind {
+        self.llc_muxes
+            .values()
+            .filter(|upstream| {
+                upstream.mux.cp_cp_rebind() && !upstream.mux.presents_end_node_image()
+            })
+            .map(|upstream| &upstream.guest_cp)
+            .filter(|cp| cp.netid == netid)
+            .map(|cp| (cp.netid.clone(), cp.name.clone()))
             .collect()
     }
 
@@ -5398,6 +5415,7 @@ mod session_profile_tests {
         let mut route = wire::RouteExport {
             network_node: false,
             hpr: false,
+            cp_cp_rebind: false,
             id: 1,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),

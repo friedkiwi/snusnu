@@ -370,6 +370,9 @@ pub(crate) struct LlcSessionMux<L: LlcLink> {
     dial_failed: bool,
     /// The router is stopping: new sessions are refused.
     stopping: bool,
+    /// A CP-CP session's circuit was lost with the link up, and the guest
+    /// has not bound its CPSVCMG session again (`cp_cp_rebind`).
+    cp_cp_lost: bool,
 }
 
 impl<L: LlcLink> LlcSessionMux<L> {
@@ -487,6 +490,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
             dial: None,
             dial_failed: false,
             stopping: false,
+            cp_cp_lost: false,
         })
     }
 
@@ -508,6 +512,14 @@ impl<L: LlcLink> LlcSessionMux<L> {
 
     pub(crate) fn link_up(&self) -> bool {
         self.link_up && self.link.state() == State::Connected
+    }
+
+    /// The guest lost a CP-CP session in an outage with its link up and has
+    /// not bound its own again: an end node waits for its retry timer (five
+    /// minutes on OS/400), so the router asks SVC to bind first (route
+    /// export `cp_cp_rebind`; SC30-3422-04 2.5.4.5, Figure 5-22).
+    pub(crate) fn cp_cp_rebind(&self) -> bool {
+        self.cp_cp_lost && self.link_up() && !self.stopping
     }
 
     /// The association was established and has since gone down.
@@ -704,6 +716,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
                 "LLC session carrier link down; closing its circuits");
         }
         self.link_up = false;
+        self.cp_cp_lost = false;
         for session in self.sessions.values_mut() {
             session.relay.close()?;
         }
@@ -902,6 +915,9 @@ impl<L: LlcLink> LlcSessionMux<L> {
         let relay = RelayedSession::partner(port, CarrierPacing::Session, &bind)?;
         tracing::info!(attachment = %self.config.id, ?key, plu = %source, slu = %target, %mode,
             "guest session opened on a SessionV1 circuit");
+        if mode == "CPSVCMG" {
+            self.cp_cp_lost = false;
+        }
         self.insert_session(Some(key), relay, mode);
         Ok(())
     }
@@ -1159,6 +1175,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
                     "session circuit lost; guest session cleaned up");
                 session.cleanup_since = Some(Instant::now());
                 let reduced = if session.mode == "CPSVCMG" {
+                    self.cp_cp_lost = true;
                     cp_session_outage_unbind(
                         session.relay.bind_request(),
                         &self.config.presented_cp,
