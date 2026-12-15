@@ -314,6 +314,10 @@ struct Harness {
     held_us: Option<u64>,
     peer: Peer,
     backlog: VecDeque<Seen>,
+    /// The CP-CP sessions' addresses: the router's in its RSP(BIND) to
+    /// the peer's BIND, and the peer's own (the router's BIND nonce).
+    cp_router_sa: u64,
+    cp_nonce: u64,
     _trace: Option<tracing::subscriber::DefaultGuard>,
 }
 
@@ -393,6 +397,8 @@ impl Harness {
             held_us: None,
             peer,
             backlog: VecDeque::new(),
+            cp_router_sa: 0,
+            cp_nonce: 0,
             _trace: trace,
         };
         harness.cp_sessions();
@@ -404,6 +410,12 @@ impl Harness {
     /// them; this peer simply leaves them idle). The peer's control RTP
     /// connections start again, as after the XID exchange.
     fn restart_router(&mut self) {
+        self.restart_router_without_cp_sessions();
+        self.cp_sessions();
+    }
+
+    /// As `restart_router`, before the peer opens its CP-CP session.
+    fn restart_router_without_cp_sessions(&mut self) {
         self.runtime = None;
         let bootstrap = self.router.control_bootstrap().unwrap().unwrap();
         self.runtime = Some(start_runtime(bootstrap, &self.attachment, &mut self.hub));
@@ -412,7 +424,6 @@ impl Harness {
         self.peer.unclaimed.clear();
         self.peer.outbox.clear();
         self.peer.sessions.clear();
-        self.cp_sessions();
     }
 
     /// The peer binds to the concentrator LU and the partner accepts.
@@ -591,6 +602,7 @@ impl Harness {
         let fid5 = Fid5WholeBiu::parse_complete(&response.bytes).unwrap();
         assert_eq!(fid5.rh, [0xeb, 0x80, 0]);
         let router_sa = cv62(fid5.ru) & ADDRESS;
+        self.cp_router_sa = router_sa;
         let mut capabilities = vec![0x5c, 0, 0, 1];
         capabilities.extend_from_slice(&router_sa.to_be_bytes());
         capabilities.extend_from_slice(&[0x0b, 0x91, 0x20]);
@@ -615,6 +627,7 @@ impl Harness {
         let bind = self.wait_control("router CP BIND", RtpIngressKind::CpSvcMg);
         let fid5 = Fid5WholeBiu::parse_complete(&bind.bytes).unwrap();
         let nonce = u64::from_be_bytes(fid5.session_address) & !ASSIGNOR;
+        self.cp_nonce = nonce;
         let fqpcid = bind_vector(fid5.ru, 0x60).expect("router CP BIND has an FQPCID");
         let mut response = vec![0x5d, 0, 0, 0];
         response.extend_from_slice(&nonce.to_be_bytes());
@@ -1706,4 +1719,105 @@ fn shutdown_unbinds_sessions_and_ends_rtp_connections_within_the_bound() {
         let _ = h.peer.link.poll(Instant::now()).unwrap();
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Graceful shutdown of the router's own CP-CP sessions (no concentrator
+/// relays them): each gets a cleanup UNBIND (X'0F'), on its own address
+/// and connection. Once the peer answers both, the router deactivates the
+/// CP-CP connection it set up in the orderly way; the peer's own is left
+/// to the peer, or forced down. LU sessions are not involved.
+#[test]
+fn shutdown_unbinds_the_routers_own_cp_cp_sessions() {
+    use crate::shutdown::{Drain, Stage, FORCED};
+
+    let mut h = Harness::new(169);
+    assert!(h.runtime().cp_relay.is_none());
+    assert!(!h.runtime().sessions_ended());
+    let drain = Drain::start();
+    h.runtime.as_mut().unwrap().begin_shutdown().unwrap();
+
+    // The peer's CPSVCMG session (the router is its SLU) on the peer's
+    // connection, toward the peer's address in its BIND.
+    let unbind = h.wait_control(
+        "UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    let fid5 = Fid5WholeBiu::parse_complete(&unbind.bytes).unwrap();
+    assert!(fid5.expedited);
+    assert_eq!(fid5.rh, [0x6b, 0x80, 0]);
+    assert_eq!(fid5.ru, [0x32, 0x0f, 8, 1, 0, 0]);
+    let peer_bind = peer_cp_bind();
+    let peer_sa = u64::from_be_bytes(peer_bind[4..12].try_into().unwrap()) & ADDRESS;
+    assert_eq!(u64::from_be_bytes(fid5.session_address), peer_sa);
+    // The router's reciprocal session on its own connection, toward the
+    // address the peer assigned in its RSP(BIND).
+    let unbind = h.wait_control(
+        "UNBIND of the router's CP-CP session",
+        RtpIngressKind::CpSvcMg,
+    );
+    let fid5 = Fid5WholeBiu::parse_complete(&unbind.bytes).unwrap();
+    assert_eq!(fid5.rh, [0x6b, 0x80, 0]);
+    assert_eq!(fid5.ru[..2], [0x32, 0x0f]);
+    assert_eq!(u64::from_be_bytes(fid5.session_address), 7);
+
+    // Unanswered, the sessions are still there.
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(!h.runtime().sessions_ended());
+    assert!(!h.runtime.as_mut().unwrap().advance_shutdown(false));
+
+    // The peer answers both; it also stops (it accepts the deactivation
+    // of a CP-CP connection).
+    h.peer.rtp.begin_shutdown();
+    let mut response = vec![0x5d, 0, 0, 0];
+    response.extend_from_slice(&h.cp_router_sa.to_be_bytes());
+    response.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+    h.peer.send_control(RtpIngressKind::CpSvcMgOut, &response);
+    let mut response = vec![0x5d, 0, 0, 0];
+    response.extend_from_slice(&h.cp_nonce.to_be_bytes());
+    response.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+    h.peer.send_control(RtpIngressKind::CpSvcMg, &response);
+    h.wait_until("CP-CP sessions ended", |h| h.runtime().sessions_ended());
+
+    let mut left_at_orderly_end = None;
+    loop {
+        let stage = drain.stage(Instant::now());
+        assert_ne!(stage, Stage::Done, "shutdown overran its bound");
+        if stage == Stage::Forced && left_at_orderly_end.is_none() {
+            left_at_orderly_end = Some(h.runtime().rtp.open_connections());
+        }
+        if h.runtime
+            .as_mut()
+            .unwrap()
+            .advance_shutdown(stage != Stage::Orderly)
+        {
+            break;
+        }
+        h.step();
+    }
+    assert!(drain.elapsed() < FORCED);
+    assert_eq!(h.runtime().rtp.open_connections(), 0);
+    // The router's CP-CP connection ended in the orderly way; only the
+    // peer's own, which it keeps, was left for the forced stage.
+    assert_eq!(left_at_orderly_end, Some(1));
+}
+
+/// A CP-CP BIND that reaches the router while it stops is refused with a
+/// negative response; no session starts.
+#[test]
+fn shutdown_refuses_a_new_cp_cp_bind() {
+    let mut h = Harness::new(171);
+    h.restart_router_without_cp_sessions();
+    h.runtime.as_mut().unwrap().begin_shutdown().unwrap();
+    let now_us = h.peer.now_us();
+    let bind = peer_cp_bind();
+    assert!(h.peer.rtp.open_cp(&h.peer.link, &bind, now_us).unwrap());
+    let refusal = h.wait_control("CP-CP BIND refusal", RtpIngressKind::CpSvcMgOut);
+    let fid5 = Fid5WholeBiu::parse_complete(&refusal.bytes).unwrap();
+    // A negative response to BIND with sense X'08010000'.
+    assert_eq!(fid5.rh, [0xef, 0x90, 0]);
+    assert_eq!(fid5.ru, [8, 1, 0, 0, 0x31]);
+    assert!(h.runtime().cp_management.is_none());
+    assert!(h.runtime().sessions_ended());
 }

@@ -112,77 +112,48 @@ fn start_watchdog(masked: bool) -> bool {
     spawned.is_ok()
 }
 
-#[cfg(target_os = "linux")]
+/// POSIX signal handling: `sigaction` and `pthread_sigmask`, through the
+/// `libc` crate for each platform's `sigset_t` and constants.
+#[cfg(unix)]
 mod signals {
     use std::os::raw::c_int;
 
-    pub(super) const SIGHUP: c_int = 1;
-    pub(super) const SIGINT: c_int = 2;
-    pub(super) const SIGTERM: c_int = 15;
-    const SIG_BLOCK: c_int = 0;
-    const SIG_UNBLOCK: c_int = 1;
-
-    /// glibc and musl `sigset_t`: 1024 bits.
-    #[repr(C)]
-    struct SigSet([u64; 16]);
-
-    unsafe extern "C" {
-        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
-        fn sigemptyset(set: *mut SigSet) -> c_int;
-        fn sigaddset(set: *mut SigSet, sig: c_int) -> c_int;
-        fn pthread_sigmask(how: c_int, set: *const SigSet, old: *mut SigSet) -> c_int;
-    }
+    pub(super) use libc::{SIGHUP, SIGINT, SIGTERM};
 
     pub(super) unsafe fn handle(sig: c_int, handler: extern "C" fn(c_int)) {
-        // SAFETY: the caller passes an async-signal-safe handler.
-        unsafe { signal(sig, handler) };
+        // SAFETY: an all-zero `sigaction` is valid, the mask is set before
+        // use, and the caller passes an async-signal-safe handler.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
     }
 
     fn mask(how: c_int) -> bool {
-        let mut set = SigSet([0; 16]);
-        // SAFETY: `set` is a valid, writable sigset_t.
+        // SAFETY: `set` is a valid, writable sigset_t, initialised by
+        // sigemptyset before use.
         unsafe {
-            sigemptyset(&mut set);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
             for sig in [SIGHUP, SIGINT, SIGTERM] {
-                sigaddset(&mut set, sig);
+                libc::sigaddset(&mut set, sig);
             }
-            pthread_sigmask(how, &set, std::ptr::null_mut()) == 0
+            libc::pthread_sigmask(how, &set, std::ptr::null_mut()) == 0
         }
     }
 
     /// Keep the stop signals off the calling thread and the threads it
     /// starts from now on.
     pub(super) fn block() -> bool {
-        mask(SIG_BLOCK)
+        mask(libc::SIG_BLOCK)
     }
 
     pub(super) fn unblock() {
-        mask(SIG_UNBLOCK);
+        mask(libc::SIG_UNBLOCK);
     }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-mod signals {
-    use std::os::raw::c_int;
-
-    pub(super) const SIGHUP: c_int = 1;
-    pub(super) const SIGINT: c_int = 2;
-    pub(super) const SIGTERM: c_int = 15;
-
-    unsafe extern "C" {
-        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
-    }
-
-    pub(super) unsafe fn handle(sig: c_int, handler: extern "C" fn(c_int)) {
-        // SAFETY: the caller passes an async-signal-safe handler.
-        unsafe { signal(sig, handler) };
-    }
-
-    pub(super) fn block() -> bool {
-        false
-    }
-
-    pub(super) fn unblock() {}
 }
 
 #[cfg(not(unix))]

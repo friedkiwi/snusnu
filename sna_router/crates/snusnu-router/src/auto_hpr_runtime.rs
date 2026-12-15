@@ -438,6 +438,11 @@ pub(crate) struct DirectHprRuntime<'a> {
     /// The router is stopping: sessions are being ended, and new BINDs
     /// and circuits are refused.
     shutting_down: bool,
+    /// Sessions on a borrowed LLC adjacency, ending at shutdown: the guest
+    /// gets an UNBIND and the adjacency goes back to its owner once the
+    /// guest answers (by attachment ID; the lease is in
+    /// `active_shared_llc`).
+    local_drains: Vec<(String, HprToLlcSession<NativePeerPort>)>,
 }
 
 impl<'a> DirectHprRuntime<'a> {
@@ -489,6 +494,7 @@ impl<'a> DirectHprRuntime<'a> {
             llc_end_to_end: false,
             bind_refusals: VecDeque::new(),
             shutting_down: false,
+            local_drains: Vec::new(),
         }
     }
 
@@ -509,6 +515,8 @@ impl<'a> DirectHprRuntime<'a> {
         }
         if let Some(relay) = self.cp_relay.as_mut() {
             relay.begin_shutdown()?;
+        } else if !self.cp_failed {
+            self.unbind_cp_sessions();
         }
         for slot in self.reverses.values_mut() {
             slot.runtime.end_source(&mut self.switch)?;
@@ -528,8 +536,18 @@ impl<'a> DirectHprRuntime<'a> {
                 session.pending_ws = None;
                 WS_ADAPTER
             } else {
-                if let Some(local) = session.local.as_mut() {
-                    local.close()?;
+                match session.local.take() {
+                    // The guest gets an UNBIND on the borrowed adjacency,
+                    // which stays up for the next owner (or the DISC).
+                    Some(HprLocalSession::VerifiedLlc(local)) => self.local_drains.push((
+                        session.local_attachment_id.clone().unwrap_or_default(),
+                        *local,
+                    )),
+                    Some(mut local) => {
+                        local.close()?;
+                        session.local = Some(local);
+                    }
+                    None => {}
                 }
                 LOCAL_ADAPTER
             };
@@ -560,25 +578,81 @@ impl<'a> DirectHprRuntime<'a> {
         Ok(())
     }
 
-    /// Whether every session on this attachment has ended.
-    pub(crate) fn sessions_ended(&self) -> bool {
+    /// The router's own CP-CP sessions with the peer (no concentrator to
+    /// relay them to) end with an UNBIND from this side, type X'0F'
+    /// (cleanup), as LU sessions do; each ends on the peer's response.
+    fn unbind_cp_sessions(&mut self) {
+        let sense = u32::from_be_bytes(SENSE_RESOURCE_UNAVAILABLE);
+        if let Some(unbind) = self
+            .cp_management
+            .as_mut()
+            .and_then(|responder| responder.prepare_unbind(0x0f, sense))
+        {
+            self.pending_cp_reply_bytes += unbind.len();
+            self.pending_cp_replies.push_back(unbind);
+        }
+        if let Some(unbind) = self
+            .reciprocal_cp
+            .as_mut()
+            .and_then(|session| session.prepare_unbind(0x0f, sense))
+        {
+            self.pending_reciprocal_reply_bytes += unbind.len();
+            self.pending_reciprocal_replies.push_back(unbind);
+        }
+    }
+
+    /// Whether every LU session on this attachment has ended.
+    fn lu_sessions_ended(&self) -> bool {
         self.sessions.is_empty()
             && self.reverses.is_empty()
             && self.bind_refusals.is_empty()
-            && self.cp_relay.as_ref().is_none_or(CpRelay::is_idle)
+            && self.local_drains.is_empty()
     }
 
-    /// One shutdown step after `begin_shutdown`. With the sessions ended,
-    /// the connections this router set up are deactivated in the orderly
-    /// way (the peer deactivates its own); with `force`, every connection
-    /// left is forced down. True once no user or CP-CP connection is left.
+    /// Whether the CP-CP sessions with the peer have ended: relayed ones
+    /// with their SVC circuits, the router's own on the peer's answers
+    /// to their UNBINDs. After a CP-CP failure none is left to end.
+    fn cp_sessions_ended(&self) -> bool {
+        match &self.cp_relay {
+            Some(relay) => relay.is_idle(),
+            None => {
+                self.cp_failed
+                    || self.pending_cp_replies.is_empty()
+                        && self.pending_reciprocal_replies.is_empty()
+                        && self
+                            .cp_management
+                            .as_ref()
+                            .is_none_or(CpManagementResponder::session_ended)
+                        && self
+                            .reciprocal_cp
+                            .as_ref()
+                            .is_none_or(ReciprocalCpSession::session_ended)
+            }
+        }
+    }
+
+    /// Whether every session on this attachment has ended.
+    pub(crate) fn sessions_ended(&self) -> bool {
+        self.lu_sessions_ended() && self.cp_sessions_ended()
+    }
+
+    /// One shutdown step after `begin_shutdown`. With the LU sessions
+    /// ended, the user connections this router set up are deactivated in
+    /// the orderly way, and with the CP-CP sessions ended its CP-CP
+    /// connection (the peer deactivates its own); with `force`, every
+    /// connection left is forced down. True once no LU session and no user
+    /// or CP-CP connection is left; a CP-CP session forced down with its
+    /// connection is not waited for.
     pub(crate) fn advance_shutdown(&mut self, force: bool) -> bool {
         if force {
             self.rtp.force_deactivation();
-        } else if self.sessions_ended() {
-            self.rtp.deactivate_idle_outbound();
+        } else {
+            self.rtp
+                .deactivate_idle_outbound(self.lu_sessions_ended(), self.cp_sessions_ended());
         }
-        self.sessions_ended() && self.rtp.open_connections() == 0
+        self.lu_sessions_ended()
+            && (force || self.cp_sessions_ended())
+            && self.rtp.open_connections() == 0
     }
 
     /// Select relayed (default) or hop-local sessions toward the
@@ -1355,6 +1429,7 @@ impl<'a> DirectHprRuntime<'a> {
             }
         }
         self.pump_sessions(link, hub, now_us, shared.as_deref_mut())?;
+        self.pump_local_drains(shared.as_deref_mut())?;
         let handles = self.reverses.keys().copied().collect::<Vec<_>>();
         for handle in handles {
             let slot = self.reverses.get_mut(&handle).unwrap();
@@ -1383,6 +1458,45 @@ impl<'a> DirectHprRuntime<'a> {
                     } else if let Some(mptn) = self.mptn.as_mut() {
                         mptn.release(&gateway_id);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance the UNBINDs of `local_drains`: an answered session returns
+    /// its adjacency to the runner; a failed one gives it up.
+    fn pump_local_drains(
+        &mut self,
+        mut shared: Option<&mut SharedLocalAccess<'_, '_>>,
+    ) -> io::Result<()> {
+        let mut index = 0;
+        while index < self.local_drains.len() {
+            let (attachment_id, local) = &mut self.local_drains[index];
+            let done = local.drain_after_remote_close().unwrap_or_else(|error| {
+                tracing::warn!(attachment = %attachment_id, error = %error,
+                    "local LLC session could not be unbound at shutdown");
+                true
+            });
+            if !done {
+                index += 1;
+                continue;
+            }
+            let (attachment_id, local) = self.local_drains.swap_remove(index);
+            let Some(access) = shared.as_deref_mut() else {
+                continue;
+            };
+            let Some(carrier_id) = self.active_shared_llc.remove(&attachment_id) else {
+                continue;
+            };
+            match local.into_verified_port() {
+                Ok(native) => {
+                    tracing::info!(attachment = %attachment_id, carrier = carrier_id,
+                        "local LLC session unbound at shutdown");
+                    access.runner.return_verified_llc(carrier_id, native)?;
+                }
+                Err(_) => {
+                    access.runner.abandon_verified_llc(carrier_id)?;
                 }
             }
         }
@@ -1705,7 +1819,7 @@ impl<'a> DirectHprRuntime<'a> {
     }
 
     fn try_open_reciprocal_cp(&mut self, link: &EeLdlcEndpoint, now_us: u64) -> io::Result<()> {
-        if self.cp_failed || !self.reciprocal_cp_ready() {
+        if self.cp_failed || self.shutting_down || !self.reciprocal_cp_ready() {
             return Ok(());
         }
         if self.reciprocal_cp.is_none() {
@@ -1875,6 +1989,16 @@ impl<'a> DirectHprRuntime<'a> {
         if replies.len() > MAX_PENDING_CP_REPLIES || reply_bytes > MAX_PENDING_CP_REPLY_BYTES {
             return Err(protocol("HPR reciprocal CP response exceeds queue limits"));
         }
+        let (replies, reply_bytes) = if self.shutting_down && !candidate.is_unbinding() {
+            // The BIND response arrived after the stop began: the new
+            // session ends at once instead of exchanging capabilities.
+            let sense = u32::from_be_bytes(SENSE_RESOURCE_UNAVAILABLE);
+            let unbind = candidate.prepare_unbind(0x0f, sense);
+            let bytes = unbind.as_ref().map_or(0, Vec::len);
+            (unbind.into_iter().collect(), bytes)
+        } else {
+            (replies, reply_bytes)
+        };
         if candidate.phase() == CpInitiatorPhase::Active {
             tracing::info!(local_cp = %self.bootstrap.local.cp,
                 peer_cp = %self.bootstrap.peer.cp,
@@ -1889,10 +2013,9 @@ impl<'a> DirectHprRuntime<'a> {
 
     fn try_reciprocal_replies(&mut self, link: &EeLdlcEndpoint, now_us: u64) -> io::Result<()> {
         while let Some(reply) = self.pending_reciprocal_replies.front() {
-            let marks_capabilities = self
-                .reciprocal_cp
-                .as_ref()
-                .is_some_and(|session| session.phase() == CpInitiatorPhase::CapabilitiesPrepared);
+            let marks_capabilities = self.reciprocal_cp.as_ref().is_some_and(|session| {
+                session.phase() == CpInitiatorPhase::CapabilitiesPrepared && !session.is_unbinding()
+            });
             if marks_capabilities {
                 let prepared = self
                     .reciprocal_cp
@@ -1935,6 +2058,19 @@ impl<'a> DirectHprRuntime<'a> {
                 io::ErrorKind::WouldBlock,
                 "HPR CP management response pending",
             ));
+        }
+        if self.shutting_down && self.cp_management.is_none() {
+            // A CP-CP BIND while the router stops gets a negative response.
+            if let Ok(fid5) = Fid5WholeBiu::parse_complete(&message.bytes) {
+                if matches!(fid5.classify_bind(), Ok(Some(_))) {
+                    let refusal = bind_refusal(fid5, SENSE_RESOURCE_UNAVAILABLE)?;
+                    tracing::info!(peer_cp = %self.bootstrap.peer.cp,
+                        "HPR CP-CP BIND refused: the router is stopping");
+                    self.pending_cp_reply_bytes = refusal.len();
+                    self.pending_cp_replies.push_back(refusal);
+                }
+            }
+            return Ok(());
         }
         let responder = match self.cp_management.as_ref() {
             Some(responder) => responder.clone(),

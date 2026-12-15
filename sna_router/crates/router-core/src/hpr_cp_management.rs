@@ -58,6 +58,11 @@ pub struct CpManagementResponder {
     peer: QualifiedName,
     scope: RtpAssociationScope,
     bound: Option<Bound>,
+    /// This side sent UNBIND (`prepare_unbind`) and awaits its response.
+    unbinding: bool,
+    /// The bound session has ended: its UNBIND was answered, or crossed
+    /// the peer's.
+    ended: bool,
 }
 
 impl CpManagementResponder {
@@ -71,7 +76,27 @@ impl CpManagementResponder {
             peer,
             scope,
             bound: None,
+            unbinding: false,
+            ended: false,
         }
+    }
+
+    /// End the bound CP-CP session from this side, as the node stops:
+    /// the expedited UNBIND (type `kind`, `sense`) to send on the CP-CP
+    /// connection, SLU to PLU. None when no session is bound or it is
+    /// already ending.
+    pub fn prepare_unbind(&mut self, kind: u8, sense: u32) -> Option<Vec<u8>> {
+        if self.unbinding || self.ended {
+            return None;
+        }
+        let bound = self.bound.as_ref()?;
+        self.unbinding = true;
+        Some(unbind_request(bound.request_sa, kind, sense))
+    }
+
+    /// No CP-CP session is bound, or it has ended after `prepare_unbind`.
+    pub fn session_ended(&self) -> bool {
+        self.bound.is_none() || self.ended
     }
 
     /// The EN has activated its CP contention-winner session once its
@@ -105,6 +130,9 @@ impl CpManagementResponder {
                 Fid5WholeBiu::parse_complete(bytes).map_err(|_| CpManagementError::InvalidBiu)?;
             if u64::from_be_bytes(fid5.session_address) != bound.assigned_sa & !ASSIGNOR {
                 return Err(CpManagementError::WrongConnection);
+            }
+            if self.unbinding {
+                return Ok(ending_unit(fid5, bound.request_sa, &mut self.ended));
             }
             if fid5.expedited
                 && fid5.rh == [0x6b, 0x80, 0]
@@ -290,6 +318,34 @@ impl CpManagementResponder {
         reply.extend_from_slice(&LOCAL_CAPABILITIES);
         Ok(reply)
     }
+}
+
+/// An expedited UNBIND request on a CP-CP session, toward `address`.
+pub(crate) fn unbind_request(address: u64, kind: u8, sense: u32) -> Vec<u8> {
+    let mut unbind = vec![0x5d, 0, 0, 0];
+    unbind.extend_from_slice(&(address & !(ASSIGNOR | RESERVED)).to_be_bytes());
+    unbind.extend_from_slice(&[0x6b, 0x80, 0, 0x32, kind]);
+    unbind.extend_from_slice(&sense.to_be_bytes());
+    unbind
+}
+
+/// A unit on a CP-CP session this side is unbinding. The response to its
+/// UNBIND, or the peer's own UNBIND crossing it, ends the session; the
+/// crossing UNBIND gets a positive response, toward `address`. Anything
+/// else on the ending session is dropped.
+pub(crate) fn ending_unit(fid5: Fid5WholeBiu<'_>, address: u64, ended: &mut bool) -> Vec<Vec<u8>> {
+    if !fid5.expedited || fid5.ru.first() != Some(&0x32) {
+        return Vec::new();
+    }
+    *ended = true;
+    if fid5.rh[0] & 0x80 != 0 {
+        return Vec::new();
+    }
+    let mut response = vec![0x5d, 0];
+    response.extend_from_slice(&fid5.sequence_number.to_be_bytes());
+    response.extend_from_slice(&(address & !(ASSIGNOR | RESERVED)).to_be_bytes());
+    response.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+    vec![response]
 }
 
 fn encode_name(name: &QualifiedName) -> Result<Vec<u8>, CpManagementError> {
@@ -507,6 +563,109 @@ pub(crate) mod tests {
                 sense: 0x0835_0018,
             })
         );
+    }
+
+    #[test]
+    fn unbinds_its_session_at_shutdown_and_ends_on_the_response() {
+        let generation = ConnectionGeneration::new(1).unwrap();
+        let scope = RtpAssociationScope {
+            generation,
+            initial_plu_tcid: 0x80e8_992c_a900_00f0,
+            subsequent_plu_tcid: 0x0000_0001_0000_0002,
+            slu_tcid: 0x00e8_992c_a900_00f0,
+        };
+        let peer_data = RtpObservation {
+            generation,
+            tcid: scope.subsequent_plu_tcid,
+        };
+        let mut responder = CpManagementResponder::for_peers(
+            "SNUSNU.SVC".parse().unwrap(),
+            "SOLNET.SNAB".parse().unwrap(),
+            scope,
+        );
+        assert!(responder.session_ended());
+        assert_eq!(responder.prepare_unbind(0x0f, 0x0801_0000), None);
+        let bind = live_shape_bind();
+        responder
+            .ingest(
+                RtpObservation {
+                    generation,
+                    tcid: scope.initial_plu_tcid,
+                },
+                &bind,
+            )
+            .unwrap();
+        assert!(!responder.session_ended());
+        let request_sa =
+            u64::from_be_bytes(bind[4..12].try_into().unwrap()) & !(ASSIGNOR | RESERVED);
+        let unbind = responder.prepare_unbind(0x0f, 0x0801_0000).unwrap();
+        let fid5 = Fid5WholeBiu::parse_complete(&unbind).unwrap();
+        assert!(fid5.expedited);
+        assert_eq!(u64::from_be_bytes(fid5.session_address), request_sa);
+        assert_eq!(fid5.rh, [0x6b, 0x80, 0]);
+        assert_eq!(fid5.ru, [0x32, 0x0f, 8, 1, 0, 0]);
+        // Asked once only.
+        assert_eq!(responder.prepare_unbind(0x0f, 0x0801_0000), None);
+
+        // The peer's data on the ending session is dropped; its
+        // RSP(UNBIND) ends the session.
+        let our_sa = 1u64; // The generation, as assigned in RSP(BIND).
+        let mut data = vec![0x5c, 0, 0, 2];
+        data.extend_from_slice(&our_sa.to_be_bytes());
+        data.extend_from_slice(&[0x03, 0x91, 0x20, 0, 0]);
+        assert_eq!(responder.ingest(peer_data, &data), Ok(Vec::new()));
+        assert!(!responder.session_ended());
+        let mut response = vec![0x5d, 0, 0, 0];
+        response.extend_from_slice(&our_sa.to_be_bytes());
+        response.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+        assert_eq!(responder.ingest(peer_data, &response), Ok(Vec::new()));
+        assert!(responder.session_ended());
+    }
+
+    #[test]
+    fn a_crossing_peer_unbind_is_answered_and_ends_the_session() {
+        let generation = ConnectionGeneration::new(1).unwrap();
+        let scope = RtpAssociationScope {
+            generation,
+            initial_plu_tcid: 0x80e8_992c_a900_00f0,
+            subsequent_plu_tcid: 0x0000_0001_0000_0002,
+            slu_tcid: 0x00e8_992c_a900_00f0,
+        };
+        let mut responder = CpManagementResponder::for_peers(
+            "SNUSNU.SVC".parse().unwrap(),
+            "SOLNET.SNAB".parse().unwrap(),
+            scope,
+        );
+        let bind = live_shape_bind();
+        responder
+            .ingest(
+                RtpObservation {
+                    generation,
+                    tcid: scope.initial_plu_tcid,
+                },
+                &bind,
+            )
+            .unwrap();
+        responder.prepare_unbind(0x0f, 0x0801_0000).unwrap();
+        let mut unbind = vec![0x5d, 0, 0, 0];
+        unbind.extend_from_slice(&1u64.to_be_bytes());
+        unbind.extend_from_slice(&[0x6b, 0x80, 0, 0x32, 0x01]);
+        let replies = responder
+            .ingest(
+                RtpObservation {
+                    generation,
+                    tcid: scope.subsequent_plu_tcid,
+                },
+                &unbind,
+            )
+            .unwrap();
+        assert!(responder.session_ended());
+        let fid5 = Fid5WholeBiu::parse_complete(&replies[0]).unwrap();
+        assert_eq!(fid5.rh, [0xeb, 0x80, 0]);
+        assert_eq!(fid5.ru, [0x32]);
+        let request_sa =
+            u64::from_be_bytes(bind[4..12].try_into().unwrap()) & !(ASSIGNOR | RESERVED);
+        assert_eq!(u64::from_be_bytes(fid5.session_address), request_sa);
     }
 
     #[test]

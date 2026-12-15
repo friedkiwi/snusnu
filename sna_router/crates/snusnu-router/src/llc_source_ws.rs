@@ -210,6 +210,21 @@ impl LlcSourceWs {
         self.ws.close()
     }
 
+    /// The router is stopping: close the concentrator circuit, as when
+    /// it ends. A bound guest session then gets a native UNBIND and an
+    /// unanswered BIND a negative response; `pump` returns false when done.
+    pub(crate) fn end_remote(&mut self) -> io::Result<()> {
+        if self.retiring {
+            return Ok(());
+        }
+        self.retiring = true;
+        self.pending_ws = None;
+        if self.bound {
+            self.bound_close_started = Some(Instant::now());
+        }
+        self.ws.close()
+    }
+
     /// Return the carrier link after an unsuccessful user circuit. Its CP/LU
     /// proof and LLC2 reservation remain owned by the surrounding runtime.
     pub(crate) fn into_idle_source(mut self) -> io::Result<LocalLlcIngress> {

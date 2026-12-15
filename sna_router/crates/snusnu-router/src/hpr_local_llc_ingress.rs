@@ -70,6 +70,12 @@ impl LocalLlcIngress {
             && self.native.port.reverse_link_available()
     }
 
+    /// A user session (a BIND answered or awaiting its answer) holds the
+    /// association.
+    pub(crate) fn has_user_session(&self) -> bool {
+        self.codec.is_some()
+    }
+
     /// Finish a correlated user UNBIND and keep the dialout LLC2 carrier for
     /// later reverse sessions. The native transmit queue must be empty first.
     pub(crate) fn return_idle_after_user(&mut self) -> io::Result<bool> {

@@ -19,6 +19,7 @@ use crate::{
     ee_ldlc_endpoint::EeLdlcEndpoint,
     hpr_destination_directory::{Destination, HprDestinationDirectory},
     hpr_shared_local::{HprSharedLocal, ReadyLocalHpr},
+    shutdown::{Drain, Stage},
     STOP,
 };
 use router_core::{
@@ -57,9 +58,11 @@ pub(crate) fn run_standalone(config: &RouterConfig) -> io::Result<()> {
     let mut local = AutoLocalSessionRunner::new(config)?;
     let mut shared = HprSharedLocal::new(config)?;
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = run_link(config, attachment, &mut local, &mut shared) {
-            tracing::warn!(attachment = %attachment.id, error = %error,
-                "standalone EE adjacency reset");
+        match run_link(config, attachment, &mut local, &mut shared) {
+            // The link loop ran the graceful shutdown.
+            Ok(()) => return Ok(()),
+            Err(error) => tracing::warn!(attachment = %attachment.id, error = %error,
+                "standalone EE adjacency reset"),
         }
         if !STOP.load(Ordering::Relaxed) {
             local.poll_local(None)?;
@@ -67,7 +70,29 @@ pub(crate) fn run_standalone(config: &RouterConfig) -> io::Result<()> {
             thread::sleep(RESTART_BACKOFF);
         }
     }
-    Ok(())
+    crate::auto_runtime::drain_local(&mut local, None)
+}
+
+/// End a graceful shutdown without a concentrator: take the EE links down
+/// (LDLC DISC; their Route Setup RTP connections end with them, SV40-1018
+/// 1.10.2.9.1) and the local links (DISC).
+fn finish_shutdown<'x>(
+    links: impl IntoIterator<Item = &'x mut StandaloneEeLink>,
+    local: &mut AutoLocalSessionRunner<'_>,
+    drain: Drain,
+) {
+    for link in links {
+        if let Err(error) = link.link.disconnect() {
+            tracing::warn!(error = %error, "EE link could not be disconnected at shutdown");
+        }
+    }
+    if let Err(error) = local.shutdown() {
+        tracing::warn!(error = %error, "local links could not be disconnected at shutdown");
+    }
+    tracing::info!(
+        elapsed_ms = drain.elapsed().as_millis(),
+        "graceful shutdown complete"
+    );
 }
 
 struct MultiEeSlot<'a> {
@@ -96,11 +121,31 @@ fn run_multi_standalone(config: &RouterConfig) -> io::Result<()> {
         })
         .collect::<io::Result<Vec<_>>>()?;
     let clock = Instant::now();
+    let mut drain: Option<Drain> = None;
     let result = (|| -> io::Result<()> {
-        while !STOP.load(Ordering::Relaxed) {
+        loop {
+            if STOP.load(Ordering::Relaxed) && drain.is_none() {
+                drain = Some(Drain::start());
+                for runtime in slots.iter_mut().filter_map(|slot| slot.active.as_mut()) {
+                    runtime.begin_shutdown()?;
+                }
+                local.begin_shutdown();
+            }
+            if let Some(started) = drain {
+                let stage = started.stage(Instant::now());
+                let mut ee_done = true;
+                for runtime in slots.iter_mut().filter_map(|slot| slot.active.as_mut()) {
+                    ee_done &= runtime.advance_shutdown(stage != Stage::Orderly);
+                }
+                if stage == Stage::Done || ee_done && local.shutdown_quiesced() {
+                    let links = slots.iter_mut().filter_map(|slot| slot.link.as_mut());
+                    finish_shutdown(links, &mut local, started);
+                    return Ok(());
+                }
+            }
             local.poll_local(None)?;
             for slot in &mut slots {
-                if slot.link.is_none() && Instant::now() >= slot.retry_at {
+                if slot.link.is_none() && drain.is_none() && Instant::now() >= slot.retry_at {
                     match StandaloneEeLink::bind(slot.attachment) {
                         Ok(link) => slot.link = Some(link),
                         Err(error) => {
@@ -125,6 +170,11 @@ fn run_multi_standalone(config: &RouterConfig) -> io::Result<()> {
                     }
                 };
                 match event {
+                    // A link that comes up while the router stops is not
+                    // served; the drain takes it down.
+                    Some(StandaloneEvent::Activated(_)) if drain.is_some() => {
+                        retire_slot(slot, &mut local, &mut shared)?;
+                    }
                     Some(StandaloneEvent::Activated(bootstrap)) => {
                         retire_slot(slot, &mut local, &mut shared)?;
                         let peer_cp = bootstrap.peer.cp.clone();
@@ -286,7 +336,6 @@ fn run_multi_standalone(config: &RouterConfig) -> io::Result<()> {
             }
             thread::sleep(IDLE_POLL);
         }
-        Ok(())
     })();
     for slot in &mut slots {
         let _ = retire_slot(slot, &mut local, &mut shared);
@@ -330,10 +379,35 @@ fn run_link<'a>(
     let mut link = StandaloneEeLink::bind(attachment)?;
     let clock = Instant::now();
     let mut active: Option<DirectHprRuntime<'_>> = None;
+    let mut drain: Option<Drain> = None;
     let result = (|| -> io::Result<()> {
-        while !STOP.load(Ordering::Relaxed) {
+        loop {
+            if STOP.load(Ordering::Relaxed) && drain.is_none() {
+                drain = Some(Drain::start());
+                if let Some(runtime) = active.as_mut() {
+                    runtime.begin_shutdown()?;
+                }
+                local.begin_shutdown();
+            }
+            if let Some(started) = drain {
+                let stage = started.stage(Instant::now());
+                let ee_done = active
+                    .as_mut()
+                    .is_none_or(|runtime| runtime.advance_shutdown(stage != Stage::Orderly));
+                if stage == Stage::Done || ee_done && local.shutdown_quiesced() {
+                    finish_shutdown([&mut link], local, started);
+                    return Ok(());
+                }
+            }
             local.poll_local(None)?;
             match link.poll(Instant::now())? {
+                // A link that comes up while the router stops is not
+                // served; the drain takes it down.
+                Some(StandaloneEvent::Activated(_)) if drain.is_some() => {
+                    if let Some(mut previous) = active.take() {
+                        previous.release_shared_llc(local)?;
+                    }
+                }
                 Some(StandaloneEvent::Activated(bootstrap)) => {
                     if let Some(mut previous) = active.take() {
                         previous.release_shared_llc(local)?;
@@ -390,7 +464,6 @@ fn run_link<'a>(
             }
             thread::sleep(IDLE_POLL);
         }
-        Ok(())
     })();
     if let Some(mut runtime) = active.take() {
         let _ = runtime.release_shared_llc(local);

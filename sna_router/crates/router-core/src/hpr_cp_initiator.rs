@@ -65,6 +65,11 @@ pub struct ReciprocalCpSession {
     association: Option<Fid5AddressAssociation>,
     capabilities: Option<Vec<u8>>,
     pacing_grant: Option<Vec<u8>>,
+    /// This side sent UNBIND (`prepare_unbind`) and awaits its response.
+    unbinding: bool,
+    /// The bound session has ended: its UNBIND was answered, or crossed
+    /// the peer's.
+    ended: bool,
 }
 
 impl ReciprocalCpSession {
@@ -145,7 +150,40 @@ impl ReciprocalCpSession {
             association: None,
             capabilities: None,
             pacing_grant: None,
+            unbinding: false,
+            ended: false,
         })
+    }
+
+    /// End the bound CP-CP session from this side, as the node stops:
+    /// the expedited UNBIND (type `kind`, `sense`) to send on the
+    /// outbound CP-CP connection. None before the BIND response, which
+    /// gives the session its addresses, or when it is already ending.
+    pub fn prepare_unbind(&mut self, kind: u8, sense: u32) -> Option<Vec<u8>> {
+        if self.unbinding || self.ended {
+            return None;
+        }
+        let address = self
+            .association
+            .as_ref()?
+            .data_address(Direction::PluToSlu)?;
+        self.unbinding = true;
+        Some(crate::hpr_cp_management::unbind_request(
+            u64::from_be_bytes(address),
+            kind,
+            sense,
+        ))
+    }
+
+    /// `prepare_unbind` ended the session from this side.
+    pub fn is_unbinding(&self) -> bool {
+        self.unbinding
+    }
+
+    /// No CP-CP session is bound (no BIND response yet), or it has ended
+    /// after `prepare_unbind`.
+    pub fn session_ended(&self) -> bool {
+        self.association.is_none() || self.ended
     }
 
     pub fn phase(&self) -> CpInitiatorPhase {
@@ -182,6 +220,23 @@ impl ReciprocalCpSession {
         }
         let fid5 =
             Fid5WholeBiu::parse_complete(bytes).map_err(|_| CpInitiatorError::InvalidResponse)?;
+        if self.unbinding {
+            let association = self
+                .association
+                .as_ref()
+                .ok_or(CpInitiatorError::WrongPhase)?;
+            association
+                .observe_data(Direction::SluToPlu, observation, fid5)
+                .map_err(|_| CpInitiatorError::WrongScope)?;
+            let address = association
+                .data_address(Direction::PluToSlu)
+                .ok_or(CpInitiatorError::WrongPhase)?;
+            return Ok(crate::hpr_cp_management::ending_unit(
+                fid5,
+                u64::from_be_bytes(address),
+                &mut self.ended,
+            ));
+        }
         match self.phase {
             CpInitiatorPhase::AwaitBindResponse => {
                 // The peer can terminate a rejected BIND with UNBIND type
@@ -438,6 +493,69 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(session.phase(), CpInitiatorPhase::Active);
+    }
+
+    #[test]
+    fn unbinds_its_session_at_shutdown_and_ends_on_the_response() {
+        let generation = ConnectionGeneration::new(3).unwrap();
+        let nonce = 0x18ca_5a3a_bb99_b979;
+        let mut session = ReciprocalCpSession::for_peers(
+            "SNUSNU.SVC".parse().unwrap(),
+            "SOLNET.SNAB".parse().unwrap(),
+            generation,
+            nonce,
+        )
+        .unwrap();
+        // No BIND response yet: no session to end.
+        assert!(session.session_ended());
+        assert_eq!(session.prepare_unbind(0x0f, 0x0801_0000), None);
+        session.mark_bind_sent().unwrap();
+        let scope = RtpAssociationScope {
+            generation,
+            initial_plu_tcid: 0x8000_0003_0000_0001,
+            subsequent_plu_tcid: 0x0000_0004_0000_0001,
+            slu_tcid: 0x0000_0003_0000_0001,
+        };
+        let from_slu = RtpObservation {
+            generation,
+            tcid: scope.slu_tcid,
+        };
+        let mut response = vec![0x5d, 0, 0, 0];
+        response.extend_from_slice(&nonce.to_be_bytes());
+        response.extend_from_slice(&[0xeb, 0x80, 0]);
+        let mut fixed = REQUEST_FIXED;
+        fixed[23] = 0;
+        response.extend_from_slice(&fixed);
+        response.extend_from_slice(&[0, 13, 0, 8, 2]);
+        response.extend_from_slice(&CPSVCMG);
+        response.extend_from_slice(&[2, 3, 2, 0, 0]);
+        response.extend_from_slice(&session.fqpcid.clone());
+        response.extend_from_slice(&[0x62, 8]);
+        response.extend_from_slice(&0x8000_0000_0000_0007u64.to_be_bytes());
+        session.ingest(scope, from_slu, &response).unwrap();
+        assert!(!session.session_ended());
+
+        let unbind = session.prepare_unbind(0x0f, 0x0801_0000).unwrap();
+        let fid5 = Fid5WholeBiu::parse_complete(&unbind).unwrap();
+        assert!(fid5.expedited);
+        assert_eq!(fid5.session_address, 7u64.to_be_bytes());
+        assert_eq!(fid5.rh, [0x6b, 0x80, 0]);
+        assert_eq!(fid5.ru, [0x32, 0x0f, 8, 1, 0, 0]);
+        assert_eq!(session.prepare_unbind(0x0f, 0x0801_0000), None);
+
+        // A unit on another address is refused; the RSP(UNBIND) ends it.
+        let mut stray = vec![0x5d, 0, 0, 0];
+        stray.extend_from_slice(&(nonce + 1).to_be_bytes());
+        stray.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+        assert_eq!(
+            session.ingest(scope, from_slu, &stray),
+            Err(CpInitiatorError::WrongScope)
+        );
+        let mut answer = vec![0x5d, 0, 0, 0];
+        answer.extend_from_slice(&nonce.to_be_bytes());
+        answer.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+        assert_eq!(session.ingest(scope, from_slu, &answer), Ok(Vec::new()));
+        assert!(session.session_ended());
     }
 
     #[test]

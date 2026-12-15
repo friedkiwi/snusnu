@@ -318,23 +318,26 @@ impl HprRtpPort {
         self.shutting_down = true;
     }
 
-    /// Once no session uses them, request deactivation of the user and
-    /// CP-CP connections this router set up: it is the responsible
-    /// endpoint (SV40-1018 1.8.2.3.2). RouteSetup connections end with the
-    /// link (1.10.2.9.1).
-    pub(crate) fn deactivate_idle_outbound(&mut self) {
+    /// Once no session uses them, request deactivation of the user
+    /// connections (`users`) and the CP-CP connection (`cp`) this router
+    /// set up: it is the responsible endpoint (SV40-1018 1.8.2.3.2).
+    /// RouteSetup connections end with the link (1.10.2.9.1).
+    pub(crate) fn deactivate_idle_outbound(&mut self, users: bool, cp: bool) {
         let mut idle = self
             .user_out
             .iter()
             .filter(|entry| {
-                entry.sessions.is_empty() && entry.endpoint.phase() == OutboundPhase::Active
+                users
+                    && entry.sessions.is_empty()
+                    && entry.endpoint.phase() == OutboundPhase::Active
             })
             .map(|entry| (RtpIngressKind::UserOut, entry.endpoint.origin_tcid()))
             .collect::<Vec<_>>();
-        if self
-            .cp_svc_mg_out
-            .as_ref()
-            .is_some_and(|endpoint| endpoint.phase() == OutboundPhase::Active)
+        if cp
+            && self
+                .cp_svc_mg_out
+                .as_ref()
+                .is_some_and(|endpoint| endpoint.phase() == OutboundPhase::Active)
         {
             idle.push((RtpIngressKind::CpSvcMgOut, 0));
         }

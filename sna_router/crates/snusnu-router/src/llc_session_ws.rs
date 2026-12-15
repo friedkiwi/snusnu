@@ -254,7 +254,7 @@ impl LlcSessionWs {
                     return Ok(false);
                 }
             }
-            if self.reverse_session.is_none() && self.verified_native.is_some() {
+            if self.reverse_session.is_none() {
                 return Ok(false);
             }
             if closed_at.elapsed() >= REMOTE_CLOSE_TIMEOUT {
@@ -444,6 +444,24 @@ impl LlcSessionWs {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// The router is stopping: close the concentrator circuit. A session
+    /// on a live adjacency then ends with a native UNBIND, and `pump`
+    /// returns false once the guest answers; any other circuit closes at
+    /// once.
+    pub(crate) fn end_remote(&mut self) -> io::Result<()> {
+        if self.remote_closed_at.is_some() {
+            return Ok(());
+        }
+        self.pending_ws = None;
+        self.pending_since = None;
+        self.remote_closed_at = Some(Instant::now());
+        if self.uses_live_adjacency() {
+            self.ws.close()
+        } else {
+            self.close()
+        }
     }
 
     pub(crate) fn into_live_adjacency(mut self) -> io::Result<NativePeerPort> {

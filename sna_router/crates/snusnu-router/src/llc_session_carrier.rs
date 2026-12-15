@@ -368,6 +368,8 @@ pub(crate) struct LlcSessionMux<L: LlcLink> {
     /// Set when the router dials the guest as the calling station.
     dial: Option<Xid3Dialer>,
     dial_failed: bool,
+    /// The router is stopping: new sessions are refused.
+    stopping: bool,
 }
 
 impl<L: LlcLink> LlcSessionMux<L> {
@@ -484,6 +486,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
             next_session: 1,
             dial: None,
             dial_failed: false,
+            stopping: false,
         })
     }
 
@@ -529,6 +532,18 @@ impl<L: LlcLink> LlcSessionMux<L> {
             session.relay.close()?;
         }
         self.pump_sessions().map(|_| ())
+    }
+
+    /// The router is stopping: every circuit closes, so bound guest
+    /// sessions get a cleanup UNBIND, and from now on a guest BIND gets a
+    /// negative response (sense X'08010000') and a concentrator or local
+    /// session is refused. The link stays up until `shutdown`.
+    pub(crate) fn begin_shutdown(&mut self) -> io::Result<()> {
+        if self.stopping {
+            return Ok(());
+        }
+        self.stopping = true;
+        self.close_circuits()
     }
 
     /// One iteration: link input and every circuit. Guest BINDs open their
@@ -818,6 +833,11 @@ impl<L: LlcLink> LlcSessionMux<L> {
         hub: Option<&mut AutoWsHub>,
         admit: &mut GuestAdmission<'_>,
     ) -> io::Result<()> {
+        if self.stopping {
+            tracing::info!(attachment = %self.config.id, ?key,
+                "guest BIND refused: the router is stopping");
+            return self.refuse(key, &bind, SENSE_RESOURCE_UNAVAILABLE);
+        }
         let rh: [u8; 3] = bind[2..5].try_into().unwrap();
         let identity = match classify_reduced_bind(&rh, &bind[5..]) {
             Ok(Some(identity)) => identity,
@@ -931,6 +951,9 @@ impl<L: LlcLink> LlcSessionMux<L> {
         if open.profile != wire::CircuitProfile::SessionV1 as i32 {
             return hub.reject_incoming(&open, wire::OpenFailure::Unsupported);
         }
+        if self.stopping {
+            return hub.reject_incoming(&open, wire::OpenFailure::Busy);
+        }
         if !self.link_up() && !self.dialling() {
             tracing::info!(attachment = %self.config.id, "concentrator session refused: guest link down");
             return hub.reject_incoming(&open, wire::OpenFailure::RouteGone);
@@ -962,6 +985,12 @@ impl<L: LlcLink> LlcSessionMux<L> {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "LLC guest link is down",
+            ));
+        }
+        if self.stopping {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the router is stopping",
             ));
         }
         if self.sessions.len() >= MAX_SESSIONS {

@@ -755,6 +755,9 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     on_demand: OnDemandGuests,
     next_expiry_check: Instant,
     node_probes: Vec<NodeProbeState>,
+    /// The router is stopping (`begin_shutdown`): sessions are ending and
+    /// new ones are refused.
+    stopping: bool,
 }
 
 /// One LLC TEST probe the concentrator asked for (`NodeProbe`).
@@ -924,6 +927,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
             on_demand,
             next_expiry_check: Instant::now() + ON_DEMAND_EXPIRY_CHECK,
             node_probes: Vec::new(),
+            stopping: false,
         })
     }
 
@@ -2016,8 +2020,10 @@ impl<'a> AutoLocalSessionRunner<'a> {
             mptn_discovery,
             on_demand,
             next_expiry_check,
+            stopping,
             ..
         } = self;
+        let stopping = *stopping;
         let mut next_id = self.next_id;
         let mut next_mptn_ws_id = self.next_mptn_ws_id;
         let mut pending_local_mptn = Vec::new();
@@ -2146,6 +2152,15 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 )))
             );
             if matches!(update, Ok(None)) {
+                pending_llc_upstream.insert(id, pending);
+                continue;
+            }
+            if ready && stopping {
+                // A guest BIND while the router stops gets a negative
+                // response; the adjacency stays until the DISC.
+                tracing::info!(session = id, attachment = %pending.attachment.0,
+                    "LLC guest BIND refused: the router is stopping");
+                pending.reject_pending = true;
                 pending_llc_upstream.insert(id, pending);
                 continue;
             }
@@ -2755,6 +2770,14 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 connected.publish_local(&cps, &lus)?;
                 Ok(true)
             };
+            if stopping {
+                // An association that came up during the stop refuses
+                // sessions too; this is a no-op for the others.
+                if let Err(error) = upstream.mux.begin_shutdown() {
+                    tracing::warn!(session = id, error = %error,
+                        "LLC session circuits could not close at shutdown");
+                }
+            }
             let stepped = upstream.mux.step(hub.as_deref_mut(), &mut admit);
             let retire = match stepped {
                 Ok(busy) => {
@@ -3755,28 +3778,65 @@ impl<'a> AutoLocalSessionRunner<'a> {
     /// The router is stopping: every session circuit closes, so each
     /// guest with a bound session gets a cleanup UNBIND (as on concentrator
     /// loss), while the links stay up until `shutdown` sends DISC.
+    ///
+    /// Sessions bridged on a borrowed LLC adjacency end the same way: the
+    /// concentrator circuit or TCP62 connection on the other side closes,
+    /// and the guest gets a native UNBIND (or a negative response to a
+    /// BIND not yet answered). `poll_local` carries on with them until the
+    /// guest answers. Sessions between two TCP62 partners end with their
+    /// TCP connections at `shutdown`. New guest BINDs are refused.
     pub(crate) fn begin_shutdown(&mut self) {
+        self.stopping = true;
         for gateway in &mut self.gateways {
             gateway.close_relay_circuits();
         }
         for (id, upstream) in &mut self.llc_muxes {
-            if let Err(error) = upstream.mux.close_circuits() {
+            if let Err(error) = upstream.mux.begin_shutdown() {
                 tracing::warn!(session = *id, error = %error,
                     "LLC session circuits could not close at shutdown");
             }
         }
+        for (id, circuit) in &mut self.llc_ws_sessions {
+            if let Err(error) = circuit.bridge.end_remote() {
+                tracing::warn!(session = *id, error = %error,
+                    "concentrator session to an LLC guest could not end at shutdown");
+            }
+        }
+        for (id, active) in &mut self.active_llc_upstream {
+            if let Err(error) = active.bridge.end_remote() {
+                tracing::warn!(session = *id, error = %error,
+                    "LLC guest session to the concentrator could not end at shutdown");
+            }
+        }
+        for session in self.llc_local_mptn_sessions.values_mut() {
+            session.end_target();
+        }
+        for (id, session) in &mut self.mptn_local_llc_sessions {
+            if let Err(error) = session.end_source() {
+                tracing::warn!(session = *id, error = %error,
+                    "TCP62 session to an LLC guest could not end at shutdown");
+            }
+        }
         tracing::info!(
             llc_associations = self.llc_muxes.len(),
+            bridged_sessions = self.llc_ws_sessions.len()
+                + self.active_llc_upstream.len()
+                + self.llc_local_mptn_sessions.len()
+                + self.mptn_local_llc_sessions.len(),
             "shutdown: ending local guest sessions"
         );
     }
 
     /// Whether the cleanup UNBINDs of `begin_shutdown` are out on every
-    /// LLC link.
+    /// LLC link and every bridged guest session has ended.
     pub(crate) fn shutdown_quiesced(&self) -> bool {
         self.llc_muxes
             .values()
             .all(|upstream| upstream.mux.quiesced())
+            && self.llc_ws_sessions.is_empty()
+            && self.active_llc_upstream.is_empty()
+            && self.llc_local_mptn_sessions.is_empty()
+            && self.mptn_local_llc_sessions.is_empty()
     }
 
     pub(crate) fn shutdown(&mut self) -> io::Result<()> {

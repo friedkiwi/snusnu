@@ -1275,3 +1275,44 @@ fn local_session_is_refused_while_the_guest_link_is_down() {
     assert!(h.carrier.mux_mut().local_open(guest_side).is_err());
     assert_eq!(h.carrier.session_count(), 0);
 }
+
+/// Graceful shutdown: a bound guest session gets a cleanup UNBIND and its
+/// circuit closes; while the router stops, a new guest BIND gets a
+/// negative response (sense X'08010000') without a circuit, as an EE BIND
+/// does, and a concentrator session is refused.
+#[test]
+fn shutdown_unbinds_guest_sessions_and_refuses_new_binds() {
+    let mut h = Harness::new();
+    let circuit = guest_session(&mut h, 1, false);
+    h.carrier.mux_mut().begin_shutdown().unwrap();
+    assert_eq!(h.wait_delivered(), unhex("2d00020100006b8000320f"));
+    let Seen::Closed { reset, .. } = h.wait_seen(
+        "circuit close",
+        |seen| matches!(seen, Seen::Closed { circuit: c, .. } if *c == circuit),
+    ) else {
+        unreachable!()
+    };
+    assert!(!reset);
+    // Only the guest's answer is awaited: a DISC would lose nothing.
+    assert!(h.carrier.mux().quiesced());
+
+    let mut bind = unhex(HOST_SNASVCMG_BIND);
+    bind[2] = 2;
+    h.guest_sends(bind);
+    assert_eq!(h.wait_delivered(), unhex("2d0002020000ef90000801000031"));
+    h.server.send(Command::Open {
+        circuit: vec![0xba; 16],
+        target_lu: GUEST_LU.into(),
+    });
+    let Seen::Decision { accept, .. } =
+        h.wait_seen("decision", |s| matches!(s, Seen::Decision { .. }))
+    else {
+        unreachable!()
+    };
+    assert!(!accept, "no concentrator session while the router stops");
+    h.settle();
+    assert!(!h.backlog.iter().any(|s| matches!(s, Seen::Opened { .. })));
+
+    h.guest_sends(unhex("2d0001020000eb800032"));
+    h.wait_until("cleanup answered", |h| h.carrier.session_count() == 0);
+}

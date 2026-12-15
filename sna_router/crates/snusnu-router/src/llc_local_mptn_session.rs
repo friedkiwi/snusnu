@@ -23,6 +23,9 @@ pub(crate) struct LlcLocalMptnSession {
     gateway_id: String,
     carrier_id: u64,
     rejection_at: Option<Instant>,
+    /// The router is stopping: the TCP62 side is closed and the guest's
+    /// session ends with a native UNBIND.
+    stopping: bool,
 }
 
 impl LlcLocalMptnSession {
@@ -38,7 +41,16 @@ impl LlcLocalMptnSession {
             gateway_id,
             carrier_id,
             rejection_at: None,
+            stopping: false,
         }
+    }
+
+    /// The router is stopping: close the TCP62 side. A bound guest session
+    /// then ends with a native UNBIND, an unanswered BIND with a negative
+    /// response; `pump` returns false when done.
+    pub(crate) fn end_target(&mut self) {
+        self.stopping = true;
+        self.target.close();
     }
 
     pub(crate) fn gateway_id(&self) -> &str {
@@ -60,6 +72,15 @@ impl LlcLocalMptnSession {
         }
         if self.source.return_idle_after_user()? {
             return Ok(false);
+        }
+        if self.stopping && self.rejection_at.is_none() {
+            if self.source.has_user_session() {
+                return self.source.drain_bound_user().map(|done| !done);
+            }
+            if self.source.reject_user_bind()? {
+                self.rejection_at = Some(Instant::now());
+            }
+            return Ok(true);
         }
         if self.rejection_at.is_none() {
             if let Some(update) = self.source.poll()? {

@@ -129,13 +129,13 @@ The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the env
 
 ### Stopping and restarting
 
-`SIGTERM` (`systemctl stop` or `restart`) or `SIGINT` (Ctrl-C) stops the router cleanly within 5 seconds:
+`SIGTERM` (`systemctl stop` or `restart`) or `SIGINT` (Ctrl-C) stops the router cleanly within 5 seconds, with or without a concentrator:
 
-1. Every session ends. Each guest with a bound session gets a cleanup UNBIND (type X'0F'), and each concentrator circuit closes. New BINDs and circuits are refused.
+1. Every session ends. Each guest with a bound session gets a cleanup UNBIND (type X'0F'), and each concentrator circuit or local TCP62 connection on the other side closes. This includes the CP-CP sessions with an EE peer. New BINDs get a negative response (sense `08010000`), and new circuits are refused.
 2. On EE links, the RTP connections end. The router deactivates the ones it set up in the orderly way and answers the peer's requests for its own. After 3 seconds it forces down the ones left, which OS/400 keeps while idle.
 3. The links go down: LDLC DISC on EE links, which also ends their Route Setup connections, and DISC on LLC links. The concentrator connection gets a WebSocket close.
 
-A second `SIGTERM` or `SIGINT` exits at once. `SIGHUP` also stops the router cleanly. The default systemd stop timeout (90 seconds) is enough.
+A second `SIGTERM` or `SIGINT` exits at once. `SIGHUP` also stops the router cleanly and never hurries a stop, so Ctrl-C on `sudo snusnu-router ... | tee router.log` still ends the sessions. The default systemd stop timeout (90 seconds) is enough.
 
 After a clean stop, OS/400 holds no RTP connection to the old router, so new sessions start as soon as the link is back. After a crash or `kill -9`, OS/400 keeps path-switching its old connections and queues new BINDs on them for about 3.5 minutes, so they time out.
 
