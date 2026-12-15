@@ -6,7 +6,7 @@
 use std::{
     fs,
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -22,6 +22,20 @@ impl RouterProcess {
     /// Start a router with one EE attachment on 127.99.`subnet`.0/24 and
     /// wait until it listens.
     fn start(subnet: u8) -> Self {
+        let (config, log) = Self::files(subnet);
+        let log_file = fs::File::create(&log).unwrap();
+        let mut router = Self {
+            child: Self::spawn(&config, Stdio::from(log_file)),
+            config,
+            log,
+        };
+        router.wait_log("standalone EE attachment listening");
+        router
+    }
+
+    /// The configuration of a router with one EE attachment on
+    /// 127.99.`subnet`.0/24, and a path for its log.
+    fn files(subnet: u8) -> (PathBuf, PathBuf) {
         let pid = std::process::id();
         let ee_ip = Ipv4Addr::new(127, 99, subnet, (pid % 120) as u8 + 1);
         let ee_peer = Ipv4Addr::new(127, 99, subnet, (pid % 120) as u8 + 128);
@@ -31,7 +45,6 @@ impl RouterProcess {
             .as_nanos();
         let stem = std::env::temp_dir().join(format!("snusnu-shutdown-{pid}-{nonce}"));
         let config = stem.with_extension("toml");
-        let log = stem.with_extension("log");
         fs::write(
             &config,
             format!(
@@ -39,17 +52,17 @@ impl RouterProcess {
             ),
         )
         .unwrap();
-        let log_file = fs::File::create(&log).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_snusnu-router"))
+        (config, stem.with_extension("log"))
+    }
+
+    fn spawn(config: &Path, stderr: Stdio) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_snusnu-router"))
             .args(["--config", config.to_str().unwrap()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(log_file))
+            .stderr(stderr)
             .spawn()
-            .unwrap();
-        let mut router = Self { child, config, log };
-        router.wait_log("standalone EE attachment listening");
-        router
+            .unwrap()
     }
 
     fn log_text(&self) -> String {
@@ -142,4 +155,77 @@ fn sighup_alone_drains() {
     let log = router.log_text();
     assert!(status.success(), "router exited with {status}: {log}");
     assert!(log.contains("graceful shutdown complete"), "{log}");
+}
+
+/// The log's reader stops reading (a `| tee` that died, a terminal that
+/// hung up): every log write blocks, the watchdog's own included. The
+/// watchdog still ends the stop within its bound.
+#[cfg(target_os = "linux")]
+#[test]
+fn stalled_log_does_not_hold_the_stop_past_its_bound() {
+    use std::{
+        io::{ErrorKind, Read, Write},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for both pipe ends.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: pipe2 returned two new descriptors that nothing else owns.
+    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // Its own open file description: O_NONBLOCK on it leaves the router's
+    // stderr blocking.
+    let mut stuffer = fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/self/fd/{}", writer.as_raw_fd()))
+        .unwrap();
+    let (config, log) = RouterProcess::files((std::process::id() % 80) as u8 + 161);
+    let mut router = RouterProcess {
+        child: RouterProcess::spawn(&config, Stdio::from(writer)),
+        config,
+        log,
+    };
+    let set_nonblocking = |fd: i32| {
+        // SAFETY: plain flag changes on a descriptor this test owns.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0);
+        }
+    };
+    set_nonblocking(reader.as_raw_fd());
+    let mut reader = fs::File::from(reader);
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&seen).contains("standalone EE attachment listening") {
+        assert!(Instant::now() < deadline, "router never listened");
+        if let Some(status) = router.child.try_wait().unwrap() {
+            panic!(
+                "router exited with {status}: {}",
+                String::from_utf8_lossy(&seen)
+            );
+        }
+        let mut chunk = [0; 4096];
+        match reader.read(&mut chunk) {
+            Ok(count) => seen.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(error) => panic!("log pipe: {error}"),
+        }
+    }
+    // Fill the pipe; the reader end stays open and unread from here on.
+    set_nonblocking(stuffer.as_raw_fd());
+    loop {
+        match stuffer.write(&[b'.'; 4096]) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) => panic!("log pipe: {error}"),
+        }
+    }
+    let since = Instant::now();
+    router.signal("TERM");
+    let (status, elapsed) = router.wait_exit(since);
+    assert_eq!(status.code(), Some(1), "router exited with {status}");
+    assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+    drop(reader);
 }

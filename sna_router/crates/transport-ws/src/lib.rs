@@ -1029,6 +1029,57 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A stopping router closes the connection without waiting for the
+    /// concentrator's close frame: a concentrator that never answers does
+    /// not hold the stop.
+    #[test]
+    fn close_does_not_wait_for_the_server_close_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(
+                tcp,
+                |_: &tungstenite::handshake::server::Request,
+                 mut response: tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_static(SUBPROTOCOL),
+                    );
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            let welcome = wire::WsEnvelope {
+                body: Some(wire::ws_envelope::Body::Welcome(wire::RouterWelcome {
+                    router_id: vec![7; 16],
+                    connection_epoch: vec![8; 16],
+                    max_message_bytes: 1024,
+                    max_circuits: 16,
+                    display_name: "Silent concentrator".into(),
+                    allowed_netid: "SOLNET".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
+                    software_update_available: None,
+                })),
+            };
+            socket
+                .send(Message::Binary(welcome.encode_to_vec().into()))
+                .unwrap();
+            // Never read the close frame, never answer it.
+            let _ = released.recv();
+        });
+        let url = format!("ws://{address}/router/v1/ws");
+        let (mut client, _) = WsClient::connect(&url, "").unwrap();
+        let started = Instant::now();
+        client.close().unwrap();
+        drop(client);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
     #[test]
     fn v2_handshake_requires_explicit_v2_selection() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

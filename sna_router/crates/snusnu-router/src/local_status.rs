@@ -261,13 +261,22 @@ impl LocalStatus {
 
     fn persist_or_warn(&self) {
         if let Some(path) = &self.cache_path {
-            if let Err(error) = self.persist_peers(path) {
+            // Once the router stops, the cache is written without waiting
+            // for the disk. The process exits right after; the kernel still
+            // writes the file back, and a reload marks every peer stale
+            // anyway. An fsync under write-back pressure can take seconds,
+            // and the EE and LLC peers are written as their links go down:
+            // it held stopped routers well past the shutdown bound.
+            let durable = !crate::STOP.load(Ordering::Relaxed);
+            if let Err(error) = self.persist_peers(path, durable) {
                 tracing::warn!(path = %path.display(), error = %error, "local peer cache write failed");
             }
         }
     }
 
-    fn persist_peers(&self, path: &Path) -> io::Result<()> {
+    /// Replace the cache file through a temporary file and a rename;
+    /// `durable` also syncs the file and its directory.
+    fn persist_peers(&self, path: &Path, durable: bool) -> io::Result<()> {
         let _serial = self
             .persist_lock
             .lock()
@@ -297,9 +306,11 @@ impl LocalStatus {
             }
             let mut file = options.open(&temp)?;
             file.write_all(contents.as_bytes())?;
-            file.sync_all()?;
+            if durable {
+                file.sync_all()?;
+            }
             fs::rename(&temp, path)?;
-            if let Some(parent) = parent {
+            if let Some(parent) = parent.filter(|_| durable) {
                 fs::File::open(parent)?.sync_all()?;
             }
             Ok(())
@@ -562,6 +573,43 @@ mod tests {
         assert_eq!(restored.local_peers[0].last_seen_ms, 20);
         assert!(restored.local_peers[0].last_error.is_none());
         assert!(restored.upstream_routes.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    /// The write a stopping router makes, without the syncs, still replaces
+    /// the cache whole.
+    #[test]
+    fn cache_written_while_stopping_replaces_the_file_without_syncing() {
+        let path = std::env::temp_dir().join(format!(
+            "snusnu-peer-cache-{}-{}.toml",
+            std::process::id(),
+            CACHE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let status = LocalStatus::with_cache(&path).unwrap();
+        status.update(|snapshot| {
+            snapshot.local_peers.push(LocalPeerStatus {
+                key: "ee:ee1:192.0.2.2".into(),
+                transport: "hpr_ip".into(),
+                locator: "ee1 192.0.2.2".into(),
+                cp: Some("NETA.CPA".into()),
+                lus: vec![],
+                state: "disconnected".into(),
+                first_seen_ms: 10,
+                last_seen_ms: 20,
+                last_error: None,
+            })
+        });
+        status.persist_peers(&path, false).unwrap();
+        let restored = LocalStatus::with_cache(&path).unwrap().snapshot();
+        assert_eq!(restored.local_peers.len(), 1);
+        assert_eq!(restored.local_peers[0].cp.as_deref(), Some("NETA.CPA"));
+        let parent = path.parent().unwrap();
+        let prefix = format!("{}.tmp.", path.file_name().unwrap().to_string_lossy());
+        assert!(!fs::read_dir(parent).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&prefix)));
         fs::remove_file(path).unwrap();
     }
 

@@ -4,8 +4,9 @@
 //! them in the architected order before they return, within `GRACE`:
 //! UNBIND every session, deactivate the RTP connections (orderly, then
 //! forced), take the links down, and close the concentrator connection.
-//! A watchdog exits the process if that takes longer than `GRACE` plus a
-//! margin. A second SIGTERM or SIGINT exits at once.
+//! A watchdog exits the process if the whole stop, teardown included,
+//! takes longer than `GRACE` plus a margin. A second SIGTERM or SIGINT
+//! exits at once.
 //!
 //! SIGHUP also stops the router gracefully but never exits at once: under
 //! `sudo` with `use_pty`, a Ctrl-C that also ends the log pipe (`| tee`)
@@ -18,7 +19,10 @@
 //! connection would be dropped as broken instead of drained.
 
 use std::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -73,7 +77,10 @@ pub(crate) fn install() {
 }
 
 /// Watch for signals: after the first, exit when a later one arrives or
-/// when the graceful shutdown overruns.
+/// when the stop overruns its bound. The bound covers the whole stop, the
+/// teardown after "graceful shutdown complete" included, so the watchdog
+/// never waits for anything the router's other threads can hold up: its
+/// log lines go out on threads of their own, and it exits with `_exit`.
 fn start_watchdog(masked: bool) -> bool {
     let spawned = thread::Builder::new()
         .name("shutdown-watchdog".into())
@@ -85,23 +92,27 @@ fn start_watchdog(masked: bool) -> bool {
                 thread::sleep(Duration::from_millis(20));
             }
             let first = Instant::now();
-            tracing::info!(
-                grace_ms = GRACE.as_millis(),
-                "stop requested; ending sessions (a second signal exits at once)"
-            );
+            log_detached(|| {
+                tracing::info!(
+                    grace_ms = GRACE.as_millis(),
+                    "stop requested; ending sessions (a second signal exits at once)"
+                )
+            });
             thread::sleep(DEBOUNCE);
             let seen = SIGNALS.load(Ordering::Relaxed);
             loop {
                 if SIGNALS.load(Ordering::Relaxed) > seen {
-                    tracing::warn!("second stop signal; exiting without ending sessions");
-                    std::process::exit(1);
+                    exit_now(|| {
+                        tracing::warn!("second stop signal; exiting without ending sessions")
+                    });
                 }
                 if first.elapsed() >= GRACE + HARD_EXIT {
-                    tracing::warn!(
-                        grace_ms = GRACE.as_millis(),
-                        "graceful shutdown overran its bound; exiting"
-                    );
-                    std::process::exit(1);
+                    exit_now(|| {
+                        tracing::warn!(
+                            grace_ms = GRACE.as_millis(),
+                            "graceful shutdown overran its bound; exiting"
+                        )
+                    });
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -110,6 +121,40 @@ fn start_watchdog(masked: bool) -> bool {
         tracing::warn!(error = %error, "shutdown watchdog unavailable");
     }
     spawned.is_ok()
+}
+
+/// How long an exit waits for its log line.
+const LOG_WAIT: Duration = Duration::from_millis(200);
+
+/// Log on a thread of its own. A log write can block: a full pipe when the
+/// reader of the log went away, a file system under write-back pressure.
+/// The receiver reports when the line is out.
+fn log_detached(log: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
+    let (done, written) = mpsc::channel();
+    // A failed spawn drops `done`: the line is lost and nobody waits.
+    let _ = thread::Builder::new()
+        .name("shutdown-log".into())
+        .spawn(move || {
+            signals::block();
+            log();
+            let _ = done.send(());
+        });
+    written
+}
+
+/// Log `why`, waiting at most `LOG_WAIT` for it, then end the process.
+/// `_exit` neither runs exit handlers nor waits for a thread that is
+/// already in `exit` (Rust's `process::exit` waits for it), and threads
+/// stuck in a write or a socket call are ended with the process.
+fn exit_now(why: impl FnOnce() + Send + 'static) -> ! {
+    let _ = log_detached(why).recv_timeout(LOG_WAIT);
+    #[cfg(unix)]
+    // SAFETY: `_exit` takes no pointers and does not return.
+    unsafe {
+        libc::_exit(1)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(1)
 }
 
 /// POSIX signal handling: `sigaction` and `pthread_sigmask`, through the
