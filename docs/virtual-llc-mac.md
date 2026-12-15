@@ -51,9 +51,11 @@ The concentrator assigns one stable virtual LLC target MAC when a CP is first ad
 
 ## Distribution to routers
 
-Go pushes the CP-to-virtual-MAC binding to every authorized router, alongside or after the server-stamped reachability snapshot, and only for owners that currently have a live router the recipient may reach.
+Go pushes the CP-to-virtual-MAC binding to every authorized router, alongside or after the server-stamped reachability snapshot.
 
-- A binding can have no live route candidates while another router of its owner is live. This lets a dialout LLC peer start XID discovery before that CP is online; circuit OPEN still requires a live route.
+- Another owner's CP: bound while that owner has a live router the recipient may reach.
+- A binding of another owner can have no live route candidates. This lets a dialout LLC peer start XID discovery before that CP is online; circuit OPEN still requires a live route.
+- The recipient owner's own CP: bound only while another of the owner's routers advertises it and the recipient does not. Two guests of one account on different routers reach each other this way. A router never presents its own guest at a managed MAC.
 - Large binding sets are sent as a multi-part revision; see [WebSocket protocol](websocket-protocol.md).
 - The Rust publisher's `RouteSnapshot` stays MAC-free, so a client cannot claim a managed address by advertising a CP. The downstream schema carries bindings in the server-owned `ManagedCpBindingSnapshot` message.
 - Each `[[llc]]` keeps its required `guest_mac`. A concentrator-backed route normally omits `[[route]] proxy_mac` and waits for the managed binding before accepting or transmitting LLC frames.

@@ -734,3 +734,74 @@ func TestRouterLimitsFromEnv(t *testing.T) {
 		}
 	}
 }
+
+// bindingNames lists the CPs and candidate counts of a complete one-part
+// binding snapshot, or nil for anything else.
+func bindingNames(e *wire.WsEnvelope) map[string]int {
+	b := e.GetManagedCpBindings()
+	if b == nil || !b.Complete || b.Part != 0 {
+		return nil
+	}
+	names := make(map[string]int)
+	for _, binding := range b.Bindings {
+		names[binding.ControlPoint.Netid+"."+binding.ControlPoint.Name] = len(binding.Candidates)
+	}
+	return names
+}
+
+func hasExactly(names map[string]int, want map[string]int) bool {
+	if names == nil || len(names) != len(want) {
+		return false
+	}
+	for name, n := range want {
+		if got, ok := names[name]; !ok || got != n {
+			return false
+		}
+	}
+	return true
+}
+
+// An LLC router gets managed MACs for its owner's CPs that live on another of
+// the owner's routers, never for CPs it advertises itself.
+func TestBindingsIncludeSameOwnerCPsOnOtherRouters(t *testing.T) {
+	a := testApp(t)
+	ctx := context.Background()
+	ee := hardenUser(t, a, "SOLNET")
+	llcRouter, llcToken, err := a.DB.CreateRouter(ctx, ee.owner, "LLC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := hardenServer(t, a)
+	cl, wl := connectTestRouter(t, url, llcToken)
+	ce, we := connectTestRouter(t, url, ee.token)
+	// The LLC router's guest is C000001; the EE router's guest is C000000.
+	sendTestEnvelope(t, cl, &wire.WsEnvelope_PublishRoutes{PublishRoutes: cpRoutes(wl.ConnectionEpoch, 1, "SOLNET", 1, 1)})
+	eventually(t, "LLC snapshot", func() bool { return publishedRevision(a, llcRouter.ID) == 1 })
+	sendTestEnvelope(t, ce, &wire.WsEnvelope_PublishRoutes{PublishRoutes: cpRoutes(we.ConnectionEpoch, 1, "SOLNET", 0, 1)})
+	readUntil(t, cl, "binding for the EE router's CP", func(e *wire.WsEnvelope) bool {
+		names := bindingNames(e)
+		if !hasExactly(names, map[string]int{"SOLNET.C000000": 1}) {
+			return false
+		}
+		candidate := e.GetManagedCpBindings().Bindings[0].Candidates[0]
+		return string(candidate.RouterId) == string(we.RouterId)
+	})
+	readUntil(t, ce, "binding for the LLC router's CP", func(e *wire.WsEnvelope) bool {
+		return hasExactly(bindingNames(e), map[string]int{"SOLNET.C000001": 1})
+	})
+	// Once the LLC router advertises the EE CP too, it reaches it locally.
+	both := cpRoutes(wl.ConnectionEpoch, 2, "SOLNET", 0, 2)
+	sendTestEnvelope(t, cl, &wire.WsEnvelope_PublishRoutes{PublishRoutes: both})
+	readUntil(t, cl, "local CP binding withdrawn", func(e *wire.WsEnvelope) bool {
+		return hasExactly(bindingNames(e), map[string]int{})
+	})
+	sendTestEnvelope(t, cl, &wire.WsEnvelope_PublishRoutes{PublishRoutes: cpRoutes(wl.ConnectionEpoch, 3, "SOLNET", 1, 1)})
+	readUntil(t, cl, "binding restored", func(e *wire.WsEnvelope) bool {
+		return hasExactly(bindingNames(e), map[string]int{"SOLNET.C000000": 1})
+	})
+	// A same-owner CP with no live route elsewhere has no binding.
+	sendTestEnvelope(t, ce, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: we.ConnectionEpoch, Revision: 2}})
+	readUntil(t, cl, "offline same-owner binding withdrawn", func(e *wire.WsEnvelope) bool {
+		return hasExactly(bindingNames(e), map[string]int{})
+	})
+}

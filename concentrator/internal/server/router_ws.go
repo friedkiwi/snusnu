@@ -787,6 +787,8 @@ func (h *routerHub) reconcileOrigin(c *routerSession) {
 			h.refreshBindings(recipient, origins, h.policy.Load())
 		}
 	}
+	// The publisher's own CPs leave its same-owner bindings.
+	h.refreshBindings(c, origins, h.policy.Load())
 	h.invalidateCircuitsLocked(c, "")
 }
 
@@ -944,13 +946,28 @@ func (h *routerHub) refreshLocked() {
 }
 
 // refreshBindings sends an authorized recipient the managed CP bindings it
-// can use: those of other owners that currently have a live route origin the
-// recipient may reach, and the concentrator's own SNUSNU.SVC. A snapshot
-// larger than one message is split into ordered parts; the last part has
-// complete set.
+// can use, and the concentrator's own SNUSNU.SVC.
+//
+//   - Another owner's CP is bound while that owner has a live route origin
+//     the recipient may reach, even if the CP itself is offline.
+//   - The recipient owner's own CP is bound only while another router of that
+//     owner advertises it and the recipient does not. The recipient reaches
+//     its own CPs locally, and must never present its own guest at a managed
+//     MAC.
+//
+// A snapshot larger than one message is split into ordered parts; the last
+// part has complete set.
 func (h *routerHub) refreshBindings(c *routerSession, origins map[string]publishedRoutes, policy *routerPolicySnapshot) {
 	if policy == nil {
 		return
+	}
+	local := make(map[string]bool)
+	if own := origins[c.router.ID]; own.snapshot != nil {
+		for _, route := range own.snapshot.Routes {
+			if cp := route.GetControlPoint(); cp != nil {
+				local[cp.Netid+"\x00"+cp.Name] = true
+			}
+		}
 	}
 	// Index CP exports once for this recipient instead of scanning every route
 	// for every managed address.
@@ -962,12 +979,18 @@ func (h *routerHub) refreshBindings(c *routerSession, origins map[string]publish
 			originPolicy = liveRouterPolicy{ownerID: serviceOwnerID}
 			ok = true
 		}
-		if !ok || origin.snapshot == nil || originPolicy.ownerID == c.router.OwnerID || !h.allowed(c, origin.session) || h.ownersBlocked(policy, c.router.OwnerID, originPolicy.ownerID) {
+		if !ok || origin.snapshot == nil || !h.allowed(c, origin.session) || h.ownersBlocked(policy, c.router.OwnerID, originPolicy.ownerID) {
 			continue
 		}
-		liveOwners[originPolicy.ownerID] = true
+		sameOwner := originPolicy.ownerID == c.router.OwnerID
+		if !sameOwner {
+			liveOwners[originPolicy.ownerID] = true
+		}
 		for _, route := range origin.snapshot.Routes {
 			if cp := route.GetControlPoint(); cp != nil {
+				if sameOwner && local[cp.Netid+"\x00"+cp.Name] {
+					continue
+				}
 				key := originPolicy.ownerID + "\x00" + cp.Netid + "\x00" + cp.Name
 				candidates[key] = append(candidates[key], &wire.RouteReference{RouterId: uuidBytes(originID), Epoch: uuidBytes(origin.epoch), RouteId: route.Id, RouteGeneration: route.Generation})
 			}
@@ -981,10 +1004,14 @@ func (h *routerHub) refreshBindings(c *routerSession, origins map[string]publish
 	}
 	var bindings []*wire.ManagedCpBinding
 	for _, address := range addresses {
-		if !liveOwners[address.ownerID] {
+		refs := candidates[address.ownerID+"\x00"+address.netID+"\x00"+address.cpName]
+		if address.ownerID == c.router.OwnerID {
+			if len(refs) == 0 {
+				continue
+			}
+		} else if !liveOwners[address.ownerID] {
 			continue
 		}
-		refs := candidates[address.ownerID+"\x00"+address.netID+"\x00"+address.cpName]
 		sort.Slice(refs, func(i, j int) bool {
 			return string(refs[i].RouterId) < string(refs[j].RouterId) || string(refs[i].RouterId) == string(refs[j].RouterId) && refs[i].RouteId < refs[j].RouteId
 		})
