@@ -57,7 +57,7 @@ func TestParseNetworkNodeReply(t *testing.T) {
 	}
 	_, gs = conversationData(t, frame(t, "b2_enb_locate"))
 	s, _ := ParseSearch(gs)
-	neg, _ := ParseGDS(s.NotFound(SenseNotFound))
+	neg, _ := ParseGDS(s.NotFound(SenseNotFound, "SNUSNU.SVC"))
 	if r, err = ParseReply(neg); err != nil || r.Found || r.Sense != SenseNotFound {
 		t.Fatalf("negative reply %+v %v", r, err)
 	}

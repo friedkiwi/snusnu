@@ -429,7 +429,7 @@ func (c *cpClient) answer(gs []appn.GDS) error {
 		c.logf("search for %s: found at %s", s.Target.Name, map[bool]string{true: appnServerCP, false: dest.ownerCP}[dest.ownerCP == ""])
 	} else {
 		c.logf("search for %s: not found", s.Target.Name)
-		reply = s.NotFound(appn.SenseNotFound)
+		reply = s.NotFound(appn.SenseNotFound, appnServerCP)
 	}
 	return c.enqueue(reply)
 }
@@ -722,7 +722,7 @@ func (s *appnService) answerBehind(server *appnOwner, search *appn.Search, r *ap
 	var reply []byte
 	if err != nil || r == nil || !r.Found {
 		c.logf("search for %s: not found behind the network node", search.Target.Name)
-		reply = search.NotFound(appn.SenseNotFound)
+		reply = search.NotFound(appn.SenseNotFound, appnServerCP)
 	} else {
 		owner := r.OwnerCP()
 		if !strings.Contains(owner, ".") {
@@ -732,7 +732,7 @@ func (s *appnService) answerBehind(server *appnOwner, search *appn.Search, r *ap
 		a := appn.Answer{Server: appnServerCP, OwnerCP: owner, LU: search.Target.Name, Via: r.Route}
 		if reply, err = search.Found(a); err != nil {
 			c.logf("search for %s: %v", search.Target.Name, err)
-			reply = search.NotFound(appn.SenseNotFound)
+			reply = search.NotFound(appn.SenseNotFound, appnServerCP)
 		} else {
 			c.logf("search for %s: found at %s behind the network node, route %v", search.Target.Name, owner, r.Route)
 		}

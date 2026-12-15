@@ -800,7 +800,7 @@ func (c *cpServer) search(gs []appn.GDS) error {
 	switch {
 	case !found:
 		c.logf("search for %s: not found", s.Target.Name)
-		reply = s.NotFound(appn.SenseNotFound)
+		reply = s.NotFound(appn.SenseNotFound, appnServerCP)
 	default:
 		a := appn.Answer{Server: appnServerCP, OwnerCP: dest.ownerCP, LU: s.Target.Name, OwnerTG: appnOwnerTG}
 		if reply, err = s.Found(a); err != nil {

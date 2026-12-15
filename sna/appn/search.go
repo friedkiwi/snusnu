@@ -3,6 +3,7 @@ package appn
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 )
 
 // NNCapabilities is the CP Capabilities (X'12C1') a network node server
@@ -308,9 +309,27 @@ func (s *Search) Found(a Answer) ([]byte, error) {
 const SenseNotFound uint32 = 0x08400007
 
 // NotFound returns the negative reply to a search: the Locate alone, a
-// complete reply carrying Extended Sense Data (X'35') with sense.
-func (s *Search) NotFound(sense uint32) []byte {
-	ext := Vector{Key: 0x35, Data: []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0}}
+// complete reply carrying Extended Sense Data (X'35') with sense. origin is
+// the network-qualified name of the CP that ends the search, the
+// termination procedure origin.
+//
+// The vector takes its full form as on a Locate (GA27-3136-20 9.3.2.55):
+// RU information for a GDS variable, the identifier of the search's
+// variable, the origin name and an empty related resource. OS/400 V5R4
+// rejects a shorter one that stops inside the extended sense information
+// with UNBIND sense X'08953500' and ends its CP-CP sessions.
+func (s *Search) NotFound(sense uint32, origin string) []byte {
+	id := KeyLocate
+	if s.CDInit != nil {
+		id = KeyCDInitiate
+	}
+	data := []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0x90, 2, byte(id >> 8), byte(id)}
+	// Without a network-qualified origin, the longer abbreviated form ends
+	// after the identifier.
+	if name, err := EncodeName(origin); err == nil && strings.Contains(origin, ".") {
+		data = append(append(append(data, byte(len(name))), name...), 0)
+	}
+	ext := Vector{Key: 0x35, Data: data}
 	return s.locateReply(&ext)
 }
 

@@ -181,14 +181,19 @@ func TestFoundMatchesNetworkNodeForItsOwnLU(t *testing.T) {
 func TestNotFound(t *testing.T) {
 	_, gs := conversationData(t, frame(t, "b2_enb_locate"))
 	s, _ := ParseSearch(gs)
-	reply, err := ParseGDS(s.NotFound(SenseNotFound))
+	reply, err := ParseGDS(s.NotFound(SenseNotFound, "SNUSNU.SVC"))
 	if err != nil || len(reply) != 1 || reply[0].Key != KeyLocate || reply[0].Data[0] != 0x40 {
 		t.Fatalf("reply %+v %v", reply, err)
 	}
 	vs, _ := ParseVectors(reply[0].Data[5:])
 	ext, ok := find(vs, 0x35)
-	if !ok || !bytes.Equal(ext.Data[:4], []byte{0x08, 0x40, 0, 0x07}) {
-		t.Fatalf("vectors %+v", vs)
+	// Sense, RU information for a GDS variable (the search's CD-Initiate),
+	// the termination procedure origin and an empty related resource, as
+	// OS/400 sends it; V5R4 ends its CP-CP sessions on a shorter vector.
+	name, _ := EncodeName("SNUSNU.SVC")
+	want := append(append([]byte{0x08, 0x40, 0, 0x07, 0x90, 2, 0x12, 0xc5, byte(len(name))}, name...), 0)
+	if !ok || !bytes.Equal(ext.Data, want) {
+		t.Fatalf("vectors %+v, X'35' want %x", vs, want)
 	}
 	if _, ok := find(vs, 0x60); !ok {
 		t.Fatal("FQPCID not echoed")
