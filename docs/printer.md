@@ -270,11 +270,15 @@ IBM i; a file that was arriving is printed again from the start.
     toward IBM i, as a 5494 does at power on. IBM i then requests the printer
     PSID, binds the printer's device session again, and the writer
     continues.
-  - The first attempt follows as soon as one of the account's routers
-    advertises IBM i's LU again (within a couple of seconds, spread so that
-    many printers do not start at once). Without a route it retries after
-    5 s, then 10 s, 20 s and so on, doubling up to every 5 minutes. Only one
-    attempt per controller is in flight.
+  - Attempts follow a backoff: 5 s, then 10 s, 20 s and so on, doubling up
+    to every 5 minutes. Only one attempt per controller is in flight.
+  - When IBM i's LU was gone (the router disconnected, or withdrew the LU)
+    and one of the account's routers advertises it again, the next attempt
+    follows within a couple of seconds, spread so that many printers do not
+    start at once, and at least 5 s after the previous attempt.
+  - Sessions lost while IBM i's LU stays advertised (IBM i or its router
+    ended them) wait for the backoff. Router publishes do not bring the
+    attempt forward.
   - IBM i may bind the printer's device session again by itself before the
     attempt (its mode stays started). The attempt then opens the controller's
     sessions on that same controller, and the device session carries on.

@@ -171,7 +171,8 @@ func TestPrinterSessionResumesAfterSessionsLost(t *testing.T) {
 	waitControllerGone(t, a, r.owner)
 	rec, ok := recoveryFor(a, r.owner)
 	lost := time.Unix(clock.Load(), 0)
-	if !ok || rec.reachable || rec.next.Sub(lost) < printerRecoveryFirst || rec.next.Sub(lost) > printerRecoveryFirst*5/4 {
+	// The host LU stays advertised: only the backoff brings the attempt.
+	if !ok || !rec.reachable || rec.next.Sub(lost) < printerRecoveryFirst || rec.next.Sub(lost) > printerRecoveryFirst*5/4 {
 		t.Fatalf("recovery after the loss: %+v %t", rec, ok)
 	}
 	// Nothing happens before the backoff.
@@ -445,5 +446,145 @@ func TestPrinterSessionResumeRefusedBacksOff(t *testing.T) {
 	now := time.Unix(clock.Load(), 0)
 	if !ok || rec.next.Sub(now) < before.delay || rec.delay != 2*before.delay {
 		t.Fatalf("backoff after the refusal: %+v (before %+v)", rec, before)
+	}
+}
+
+// waitAttemptEnded waits until owner's controller has ended and its next
+// attempt is scheduled.
+func waitAttemptEnded(t *testing.T, a *App, owner string) {
+	t.Helper()
+	waitControllerGone(t, a, owner)
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		if rec, ok := recoveryFor(a, owner); ok && !rec.next.IsZero() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("next attempt not scheduled")
+		}
+	}
+}
+
+// IBM i's router keeps advertising the host LU while every attempt on it
+// is lost (here: each open is refused with ROUTE_GONE), and it republishes
+// its snapshot every second for unrelated changes. The publishes do not
+// start attempts: they follow the backoff, not the publish rate. Before,
+// each publish after a lost attempt started the next one within
+// printerAdvertJitter, so the controller reopened its sessions toward
+// IBM i about once a second.
+func TestPrinterSessionRepublishedRouteFollowsBackoff(t *testing.T) {
+	a, url, clock := startSessionPrinter(t)
+	script := minimalSessionScript(t, a)
+	r := connectTestLURouter(t, a, url, "SOLNET", "PRTGUEST", "S1054504")
+	carrier := established(t, a, r, script, clock)
+	for _, id := range carrier.circuits {
+		if !carrier.closed[id] {
+			resetCircuit(t, r.conn, id)
+		}
+	}
+	waitControllerGone(t, a, r.owner)
+	carrier.refuseOpens = 1 << 20
+	// The hub applies one snapshot per publishInterval (a second): each
+	// step is one publish and printerAdvertJitter of the clock.
+	attempts := 0
+	start := clock.Load()
+	const steps = 10
+	for i := range steps {
+		publishLU(t, a, r, uint64(2+i), true) // unchanged LU route
+		clock.Add(int64(printerAdvertJitter / time.Second))
+		a.printerService.tickControllers()
+		if a.printerControllerFor(r.owner) == nil {
+			continue
+		}
+		attempts++
+		// IBM i's router refuses the attempt's open; the attempt is lost.
+		carrier.handle(carrier.next(func(e *wire.WsEnvelope) bool { return e.GetIncomingOpen() != nil }))
+		waitAttemptEnded(t, a, r.owner)
+		if rec, ok := recoveryFor(a, r.owner); !ok || !rec.reachable {
+			t.Fatalf("recovery after a lost attempt on an advertised route: %+v %t", rec, ok)
+		}
+	}
+	// Backoff from the loss: about 5 s, then 10 s. Each publish used to
+	// start one.
+	if elapsed := clock.Load() - start; attempts == 0 || attempts > 2 {
+		t.Fatalf("%d attempts in %d s", attempts, elapsed)
+	}
+	if carrier.refused != attempts {
+		t.Fatalf("%d opens refused for %d attempts", carrier.refused, attempts)
+	}
+}
+
+// publishLU has r publish its CP, and its LU when withLU is set, under
+// revision, and waits until the hub has applied it.
+func publishLU(t *testing.T, a *App, r *testLURouter, revision uint64, withLU bool) {
+	t.Helper()
+	routes := []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: r.netID, Name: r.cp}}}}
+	if withLU {
+		routes = append(routes, &wire.RouteExport{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: r.netID, Name: r.lu}, HostingCp: &wire.SnaName{Netid: r.netID, Name: r.cp}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}})
+	}
+	sendTestEnvelope(t, r.conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: r.welcome.ConnectionEpoch, Revision: revision, Routes: routes}})
+	for deadline := time.Now().Add(3 * publishInterval); ; time.Sleep(2 * time.Millisecond) {
+		s := a.hub.session(uuidBytesString(r.welcome.RouterId))
+		applied := false
+		if s != nil {
+			s.mu.Lock()
+			applied = s.snapshot != nil && s.snapshot.Revision == revision
+			s.mu.Unlock()
+		}
+		if applied {
+			// The hub stores the snapshot before the printer service sees
+			// it; publishMu covers both.
+			s.publishMu.Lock()
+			s.publishMu.Unlock()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("revision %d not applied", revision)
+		}
+	}
+}
+
+// The host LU is withdrawn and advertised again on the same router
+// connection (IBM i's CP-CP sessions restarted): the advertisement brings
+// the attempt forward, but never sooner than printerRecoveryFirst after the
+// previous attempt, so a flapping registration cannot drive attempts at
+// its own rate.
+func TestPrinterSessionReadvertisedRouteBringsAttemptForward(t *testing.T) {
+	a, url, clock := startSessionPrinter(t)
+	script := minimalSessionScript(t, a)
+	r := connectTestLURouter(t, a, url, "SOLNET", "PRTGUEST", "S1054504")
+	carrier := established(t, a, r, script, clock)
+	publishLU(t, a, r, 2, false)
+	// The sessions outlive the withdrawal; IBM i ends them.
+	for _, id := range carrier.circuits {
+		if !carrier.closed[id] {
+			resetCircuit(t, r.conn, id)
+		}
+	}
+	waitControllerGone(t, a, r.owner)
+	if rec, ok := recoveryFor(a, r.owner); !ok || rec.reachable {
+		t.Fatalf("recovery after losing an unadvertised host: %+v %t", rec, ok)
+	}
+	publishLU(t, a, r, 3, true)
+	now := time.Unix(clock.Load(), 0)
+	rec, ok := recoveryFor(a, r.owner)
+	if !ok || !rec.reachable || rec.next.Sub(now) > printerAdvertJitter {
+		t.Fatalf("advertisement did not bring the attempt forward: %+v %t", rec, ok)
+	}
+	// The attempt is lost: IBM i's router refuses its open.
+	clock.Store(now.Add(printerAdvertJitter).Unix())
+	a.printerService.tickControllers()
+	if a.printerControllerFor(r.owner) == nil {
+		t.Fatal("no attempt")
+	}
+	started := time.Unix(clock.Load(), 0)
+	carrier.refuseOpens = 1 << 20
+	carrier.handle(carrier.next(func(e *wire.WsEnvelope) bool { return e.GetIncomingOpen() != nil }))
+	waitAttemptEnded(t, a, r.owner)
+	// The registration flaps at once: withdrawn and advertised again.
+	publishLU(t, a, r, 4, false)
+	publishLU(t, a, r, 5, true)
+	rec, _ = recoveryFor(a, r.owner)
+	if !rec.reachable || rec.next.Before(started.Add(printerRecoveryFirst)) {
+		t.Fatalf("attempt %s after the previous one, want at least %s: %+v", rec.next.Sub(started), printerRecoveryFirst, rec)
 	}
 }

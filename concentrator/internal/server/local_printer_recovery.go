@@ -19,9 +19,13 @@ import (
 // loses all its sessions (the router's connection or IBM i's link dropped,
 // or the concentrator restarted), the service starts a new controller that
 // opens its SNASVCMG and QRMTWSC sessions toward IBM i (rws Initiate), as
-// at power on: at once when a connected router of the owner advertises the
-// host LU again, otherwise after a backoff that doubles up to a few
-// minutes. A controller IBM i refuses is tried again the same way. Only
+// at power on: after a backoff that doubles up to a few minutes, or sooner
+// when a connected router of the owner advertises the host LU again after
+// it was seen unadvertised. A route that stayed advertised brings nothing
+// forward: a router republishes its snapshot for any change, and an
+// attempt that fails on a live route would otherwise be repeated at every
+// publish. Attempts start at least printerRecoveryFirst apart. A
+// controller IBM i refuses is tried again the same way. Only
 // IBM i's ENDMOD (a CNOS reset) is a deliberate stop: the controller is
 // forgotten. So is one not active for printerRecoveryExpiry.
 const (
@@ -53,8 +57,10 @@ type printerRecovery struct {
 	delay time.Duration
 	// next is when to try again; zero while a controller runs.
 	next time.Time
+	// started is when the last attempt that had a route started.
+	started time.Time
 	// reachable: a router was last seen advertising the host LU. An
-	// advertisement after it was not starts an attempt at once.
+	// advertisement after it was not starts an attempt soon.
 	reachable bool
 }
 
@@ -183,17 +189,30 @@ func (s *localPrinterService) touchController(ctl *printerController, now time.T
 }
 
 // controllerEnded schedules the next attempt for a remembered controller
-// that ended; lost says its sessions were lost, so the host is not
-// reachable now. It may be called with any locks.
+// that ended; lost says its sessions were lost. A lost controller's host is
+// unreachable only if no router advertises it any more: sessions lost on a
+// route that is still advertised (IBM i or its router reset them) wait for
+// the backoff, not for the router's next publish. It may be called with
+// any lock but s.mu.
 func (s *localPrinterService) controllerEnded(key printerControllerKey, lost bool) {
 	now := s.clock()
+	advertised := true
+	if lost {
+		s.mu.Lock()
+		routerID := ""
+		if r := s.recovery[key]; r != nil {
+			routerID = r.routerID
+		}
+		s.mu.Unlock()
+		_, advertised = s.hub.printerHostRoute(key, routerID, nil)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.recovery[key]
 	if r == nil {
 		return
 	}
-	if lost {
+	if !advertised {
 		r.reachable = false
 	}
 	s.backoffLocked(r, now)
@@ -210,7 +229,8 @@ func (s *localPrinterService) backoffLocked(r *printerRecovery, now time.Time) {
 }
 
 // routesPublished starts, soon, the attempts of remembered controllers
-// whose host LU router c now advertises again.
+// whose host LU router c now advertises again after it was unadvertised,
+// and notes the hosts no router advertises any more.
 func (s *localPrinterService) routesPublished(c *routerSession) {
 	if c == nil || c.local {
 		return
@@ -219,20 +239,34 @@ func (s *localPrinterService) routesPublished(c *routerSession) {
 	owner := c.routerSnapshot().OwnerID
 	var keys []printerControllerKey
 	s.mu.Lock()
-	for key, r := range s.recovery {
-		if key.owner == owner && !r.reachable && s.controllers[key] == nil {
+	for key := range s.recovery {
+		if key.owner == owner && s.controllers[key] == nil {
 			keys = append(keys, key)
 		}
 	}
 	s.mu.Unlock()
 	for _, key := range keys {
 		if _, ok := s.hub.printerHostRoute(key, "", c); !ok {
+			// Withdrawn here; another router may still advertise it.
+			if _, ok := s.hub.printerHostRoute(key, "", nil); !ok {
+				s.mu.Lock()
+				if r := s.recovery[key]; r != nil {
+					r.reachable = false
+				}
+				s.mu.Unlock()
+			}
 			continue
 		}
 		s.mu.Lock()
-		if r := s.recovery[key]; r != nil && !r.reachable {
+		if r := s.recovery[key]; r != nil && !r.reachable && s.controllers[key] == nil {
 			r.reachable = true
-			r.next = now.Add(s.jitter(printerAdvertJitter))
+			next := now.Add(s.jitter(printerAdvertJitter))
+			if floor := r.started.Add(printerRecoveryFirst); next.Before(floor) {
+				next = floor
+			}
+			if r.next.IsZero() || next.Before(r.next) {
+				r.next = next
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -286,6 +320,9 @@ func (s *localPrinterService) recoverControllers(now time.Time) {
 			s.hub.a.debugSNA("printer controller=%s/%s no route to resume on", a.key.owner, a.key.host)
 			continue
 		}
+		s.mu.Lock()
+		a.r.started = now
+		s.mu.Unlock()
 		s.resume(a.key, target)
 	}
 }
