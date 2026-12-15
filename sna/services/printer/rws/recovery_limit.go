@@ -7,16 +7,22 @@ import (
 
 // IBM i counts each failure of the 5494 controller description as a
 // second-level error (Communications Management, "Second-level error
-// recovery"): with the default system value QCMNRCYLMT (2 5), the third
-// failure within 5 minutes of the first posts the inquiry CPA58D1
-// (Controller failed, reply C G R) and refuses the controller conversation
-// (D822 status X'8909') until an operator answers it. The 5494 cannot end
-// its controller conversation in a way IBM i sees as orderly when its
-// circuit is reset or a router stops: every lost conversation counts.
-// HostRecoveryLimit keeps the controller from reaching that third
-// failure: after RecoveryLimitCount losses within RecoveryLimitInterval it
-// holds new attempts until the interval that started with the first one
-// has passed, so the next loss starts a new interval.
+// recovery"). CRTCTLRWS defaults to CMNRCYLMT(2 5): the third failure within
+// 5 minutes of the first posts the inquiry CPA58D1 (Controller failed, reply
+// C G R) and refuses the controller conversation (D822 status X'8909') until
+// an operator answers it. Reply G restarts the count; reply R allows a single
+// further attempt, so the next loss, however much later, posts CPA58D1 again.
+// CMNRCYLMT(1 0) recovers without limit and never asks.
+//
+// The 5494 cannot end its controller conversation in a way IBM i sees as
+// orderly: in the lab a controller session ended by the 5494's own UNBIND
+// X'01' (normal end) was logged as "Controller failed. Automatic recovery
+// started." like a reset circuit. Every lost conversation counts.
+// HostRecoveryLimit keeps the controller from reaching the default limit's
+// third failure: after RecoveryLimitCount losses within
+// RecoveryLimitInterval it holds new attempts until the interval that
+// started with the first one has passed, so the next loss starts a new
+// interval.
 const (
 	RecoveryLimitCount    = 2
 	RecoveryLimitInterval = 5 * time.Minute

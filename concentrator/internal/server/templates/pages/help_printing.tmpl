@@ -6,8 +6,9 @@
   <p><code>WRKSYSVAL QAUTOCFG</code> must be <code>1</code>, so that OS/400 creates the printer device itself.</p>
   <h2 class="h4 mt-4">2. Create the 5494 controller</h2>
   <pre class="bg-light border rounded p-2"><code>CRTCTLRWS CTLD(SNUPRT) TYPE(5494) MODEL(1) LINKTYPE(*NONE)
-          RMTLOCNAME(SVC) RMTNETID(SNUSNU)
+          RMTLOCNAME(SVC) RMTNETID(SNUSNU) CMNRCYLMT(1 0)
 VRYCFG CFGOBJ(SNUPRT) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
+  <p><code>CMNRCYLMT(1 0)</code> lets OS/400 recover the printer after every interruption without asking the operator. For an existing controller: <code>CHGCTLRWS CTLD(SNUPRT) CMNRCYLMT(1 0)</code>.</p>
   <p>Only without <code>SNUSNU.SVC</code> as network node server (setup step 4), and only if your system uses an APPN remote location list, add an entry for <code>SVC</code>:</p>
   <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT) APPNRMTE((SVC SNUSNU *NETATR SVC SNUSNU *NONE *NO))</code></pre>
   <h2 class="h4 mt-4">3. Start the mode</h2>
@@ -26,6 +27,7 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
     <li><strong><em>Mode QRMTWSC already started</em>:</strong> vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
     <li><strong>The writer waits with <em>Device SVCPRT01 not available</em>:</strong> it was started before the device was active. Reply <kbd>R</kbd> once <code>SVCPRT01</code> is active.</li>
     <li><strong><code>QSYSOPR</code> keeps getting <code>CPF9357</code>, or varying <code>SNUPRT</code> off takes a minute or more:</strong> try these in order until the printer returns. End any <code>QND5MAIN</code> jobs, vary <code>SNUPRT</code> off and on, vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
+    <li><strong><code>QSYSOPR</code> has <code>CPA58D1</code> (<em>Controller SNUPRT failed</em>):</strong> reply <kbd>G</kbd>, not <kbd>R</kbd> (after <kbd>R</kbd> the next interruption asks again). Then run <code>CHGCTLRWS CTLD(SNUPRT) CMNRCYLMT(1 0)</code> so it does not recur.</li>
     <li><strong>Storage full:</strong> new prints are refused, and OS/400 keeps them on the output queue. Delete old prints, then restart the writer.</li>
   </ul>
 </div>

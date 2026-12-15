@@ -1118,7 +1118,7 @@ func (c *SessionController) record(s Session, u Unit, record []byte) error {
 			if record[4] == 0x89 && record[5] == 0x09 {
 				// Seen while IBM i waited for the reply to CPA58D1 after
 				// the controller description's recovery limit was reached.
-				c.cfg.Notef("5494 controller: IBM i is likely waiting for a reply to inquiry CPA58D1 (Controller failed) in QSYSOPR; reply R to retry")
+				c.cfg.Notef("5494 controller: IBM i is likely waiting for a reply to inquiry CPA58D1 (Controller failed) in QSYSOPR; reply G (R allows one attempt only), and set CHGCTLRWS CMNRCYLMT(1 0) so it does not recur")
 			}
 			return nil
 		}

@@ -195,11 +195,19 @@ ADDCFGLE TYPE(*APPNRMT) APPNRMTE((SVC SNUSNU *NETATR SVC SNUSNU *NONE *NO))
 
 ### 3. Create the 5494 controller
 
-Its remote location is the 5494's LU, `SNUSNU.SVC`:
+Its remote location is the 5494's LU, `SNUSNU.SVC`. `CMNRCYLMT(1 0)` lets
+IBM i recover the controller after every interruption without asking the
+operator (see [IBM i's recovery limit](#recovery-after-an-interruption)):
 
 ```text
 CRTCTLRWS CTLD(SNUPRT) TYPE(5494) MODEL(1) LINKTYPE(*NONE)
-          RMTLOCNAME(SVC) RMTNETID(SNUSNU)
+          RMTLOCNAME(SVC) RMTNETID(SNUSNU) CMNRCYLMT(1 0)
+```
+
+For an existing controller:
+
+```text
+CHGCTLRWS CTLD(SNUPRT) CMNRCYLMT(1 0)
 ```
 
 ### 4. Vary both controllers on
@@ -288,18 +296,16 @@ IBM i; a file that was arriving is printed again from the start.
     blocks, paused or revoked routers and the per-account service circuit
     limit apply to them.
 - **IBM i's recovery limit.** IBM i counts every lost controller
-  conversation (a reset circuit, a router or concentrator stop) as a failure
-  of `SNUPRT`, whatever the 5494 sends. With the default system value
-  `QCMNRCYLMT` (2 5), the third within 5 minutes posts inquiry `CPA58D1`
-  (*Controller failed*, reply C G R), and IBM i refuses the controller until
-  it is answered. After two losses within 5 minutes the concentrator holds
-  its attempts until those 5 minutes have passed, and logs *lost twice
-  within 5m0s*. The count is kept in memory only. To let IBM i recover
-  without limit instead:
-
-  ```text
-  CHGCTLRWS CTLD(SNUPRT) CMNRCYLMT(1 0)
-  ```
+  conversation (a reset circuit, a router or concentrator stop) as a
+  recovery of `SNUPRT`. `CRTCTLRWS` defaults to `CMNRCYLMT(2 5)`: the third
+  within 5 minutes posts inquiry `CPA58D1` (*Controller failed*, reply
+  C G R), and IBM i refuses the controller until it is answered. Reply `G`:
+  it restarts the count. Reply `R` allows one more attempt only, so the next
+  lost conversation, however long after, posts `CPA58D1` again. After two
+  losses within 5 minutes the concentrator holds its attempts until those
+  5 minutes have passed, and logs *lost twice within 5m0s*. The count is
+  kept in memory only. With the recommended `CMNRCYLMT(1 0)` (step 3) IBM i
+  never asks.
 - **What stops it.** Only `ENDMOD ... MODE(QRMTWSC)` (a CNOS reset) means
   "stop": the controller is forgotten until IBM i starts it again with
   `STRMOD`. A controller not active for 7 days is forgotten too, and so are an
@@ -445,8 +451,13 @@ uses over LLC. The concentrator handles both.
   `STRMOD` again; IPL as a last resort.
 - **`QSYSOPR` has `CPA58D1` (*Controller SNUPRT failed*) and the concentrator
   logs `D822 status 8909`:** IBM i's recovery limit was reached (see
-  [Recovery after an interruption](#recovery-after-an-interruption)). Reply
-  `R`; the next attempt resumes the printer.
+  [Recovery after an interruption](#recovery-after-an-interruption)).
+  1. Reply `G` (not `R`: after `R` the next interruption asks again).
+  2. Stop it recurring:
+
+     ```text
+     CHGCTLRWS CTLD(SNUPRT) CMNRCYLMT(1 0)
+     ```
 - ***Mode QRMTWSC already started* after an earlier failure:** vary `SNUSVC`
   off and on, then repeat step 5.
 - **The writer waits on *Device SVCPRT01 not available (C R)*:** it was
