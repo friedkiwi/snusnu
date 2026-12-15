@@ -118,6 +118,7 @@ impl SessionSwitch {
 
     /// If the selected carrier cannot open its private circuit, notify the
     /// ingress through the same session contract. No egress handle exists yet.
+    #[allow(dead_code)] // Only the switch tests call this.
     pub(crate) fn fail_egress(&mut self, id: FabricSessionId) -> Result<(), SwitchError> {
         let details = self.fabric.details(id).ok_or(SwitchError::UnknownHandle)?;
         self.fabric
@@ -196,6 +197,7 @@ impl SessionSwitch {
 
     /// Withdraw one failed attachment and reset only its affected sessions.
     /// Surviving adapters may still drain their terminal Reset events.
+    #[allow(dead_code)] // Only the switch tests call this.
     pub(crate) fn withdraw(&mut self, adapter: AdapterId) {
         let unopened = self
             .handles
@@ -221,6 +223,7 @@ impl SessionSwitch {
         }
     }
 
+    #[allow(dead_code)] // Only the switch tests call this.
     pub(crate) fn session_count(&self) -> usize {
         self.fabric.session_count()
     }

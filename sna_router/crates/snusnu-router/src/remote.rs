@@ -566,20 +566,17 @@ pub(crate) struct WsRoutePort {
 /// One authenticated, carrier-neutral LU session on the automatic hub's
 /// existing WebSocket. The link adapter owns RTP and local pacing; this port
 /// owns only ordered session events and circuit byte credit.
-#[allow(dead_code)] // The automatic HPR runtime will own this port after endpoint activation.
 pub(crate) struct SessionWsPort {
     inner: WsRoutePort,
     opened_reported: bool,
 }
 
-#[allow(dead_code)]
 pub(crate) enum SessionWsUpdate {
     Opened,
     Event(wire::SessionEvent),
     Closed,
 }
 
-#[allow(dead_code)]
 impl SessionWsPort {
     pub(crate) fn is_open(&self) -> bool {
         self.inner.circuit.as_ref().is_some_and(|c| c.ready)
@@ -2747,7 +2744,6 @@ impl AutoDirectory {
         })
     }
 
-    #[allow(dead_code)] // The EE runtime calls this once proxy identity wiring lands.
     pub(crate) fn resolve_cp(
         &self,
         name: &wire::SnaName,
@@ -2796,8 +2792,6 @@ impl AutoDirectory {
         self.managed.keys().copied().collect()
     }
 
-    // The automatic LLC bridge calls this once its runtime branch is wired.
-    #[allow(dead_code)]
     pub(crate) fn managed_mac_for_cp(&self, cp: &wire::SnaName) -> io::Result<Option<[u8; 6]>> {
         let mut found = None;
         for (mac, (name, candidates)) in &self.managed {
@@ -2941,7 +2935,6 @@ impl AutoWsHub {
 
     /// Server-owned router UUID from the authenticated welcome. This is
     /// read-only; local configuration cannot select or change it.
-    #[allow(dead_code)]
     pub(crate) fn router_id_bytes(&self) -> io::Result<[u8; 16]> {
         self.welcome
             .router_id
@@ -3054,8 +3047,6 @@ impl AutoWsHub {
         })
     }
 
-    // Used by the automatic LLC bridge after a verified XID3 CP is published.
-    #[allow(dead_code)]
     pub(crate) fn local_reference_cp(&self, cp: &wire::SnaName) -> Option<wire::RouteReference> {
         self.local_reference(|resource| {
             matches!(resource,
@@ -3136,7 +3127,6 @@ impl AutoWsHub {
     /// Resolve a CP from the authenticated upstream directory. This permits
     /// EE proxy presentation of a concentrator-owned CP without publishing it
     /// as a locally owned route.
-    #[allow(dead_code)] // The EE runtime calls this once proxy identity wiring lands.
     pub(crate) fn resolve_cp(
         &self,
         cp: &wire::SnaName,
@@ -3164,8 +3154,6 @@ impl AutoWsHub {
         }
     }
 
-    // Used by the automatic LLC bridge when an upstream CP initiates a circuit.
-    #[allow(dead_code)]
     pub(crate) fn managed_mac_for_cp(&self, cp: &wire::SnaName) -> io::Result<Option<[u8; 6]>> {
         self.directory.borrow().managed_mac_for_cp(cp)
     }
@@ -3233,7 +3221,6 @@ impl AutoWsHub {
     /// Start one LU 6.2 session against a live target LU. A locally published
     /// source LU is required; Go revalidates its owner and route generation at
     /// OPEN. The first poll sends OPEN and retries transient RouteGone races.
-    #[allow(dead_code)]
     pub(crate) fn open_session_lu(
         &mut self,
         target_lu: &wire::SnaName,
@@ -3346,7 +3333,6 @@ impl AutoWsHub {
         self.accept_incoming_profile(open, wire::CircuitProfile::NativeDlc)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn accept_session_incoming(
         &mut self,
         open: wire::IncomingOpen,

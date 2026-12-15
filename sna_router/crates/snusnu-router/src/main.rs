@@ -27,10 +27,8 @@ mod auto_hpr_cp_relay;
 #[cfg(target_os = "linux")]
 mod auto_hpr_external_management;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // The EE runtime uses this once its live session loop is wired.
 mod auto_hpr_identity;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Inbound EE admission is activated with outbound user RTP.
 mod auto_hpr_inbound;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // Prepared for HPR gateway integration; automatic config remains gated.
@@ -42,7 +40,7 @@ mod auto_hpr_reverse;
 #[cfg(target_os = "linux")]
 mod auto_hpr_reverse_runtime;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Prepared session switch; HPR endpoint remains gated.
+#[allow(dead_code)] // Local LLC/MPTN attachment setters (configure_local_*) have no caller.
 mod auto_hpr_runtime;
 #[cfg(target_os = "linux")]
 mod auto_hpr_standalone;
@@ -61,47 +59,39 @@ mod backoff;
 #[cfg(target_os = "linux")]
 mod config;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // The EE endpoint is gated until control RTP and APPN are available.
 mod ee_ldlc_endpoint;
 #[cfg(target_os = "linux")]
 mod ee_peer_lus;
 #[cfg(target_os = "linux")]
 mod endpoint;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Shared LU directory is used by the EE local carrier switch.
 mod hpr_destination_directory;
 #[cfg(target_os = "linux")]
 mod hpr_fid2_session;
 #[cfg(target_os = "linux")]
 mod hpr_lan_port;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // LLC XID/management probes feed verified local EE routes.
+#[allow(dead_code)] // Only DirectHprRuntime::configure_local_llc, which has no caller, builds this.
 mod hpr_llc_attachments;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Native LLC user session adapter for the EE switch.
 mod hpr_local_llc;
 #[cfg(target_os = "linux")]
 mod hpr_local_llc_ingress;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Local MPTN user session adapter for the EE switch.
 mod hpr_local_mptn;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Shared local carrier session wrapper.
 mod hpr_local_session;
-#[allow(dead_code)] // Wired into reverse HPR admission in the next change.
 mod hpr_management_initiator;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Live MPTN gateway routes for the EE switch.
+#[allow(dead_code)] // Only tests build this; DirectHprRuntime::attach_local_mptn has no caller.
 mod hpr_mptn_attachments;
 #[cfg(target_os = "linux")]
 mod hpr_mptn_session_source;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // The HPR session loop attaches this adapter once wired.
 mod hpr_rtp_port;
 #[cfg(target_os = "linux")]
 mod hpr_session_source;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Used by the one-hub EE coordinator when wired.
 mod hpr_shared_local;
 #[cfg(target_os = "linux")]
 mod ip_ports;
@@ -113,7 +103,6 @@ mod llc_local_mptn_session;
 #[cfg(target_os = "linux")]
 mod llc_on_demand;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Activated when the automatic runtime adopts association-scoped proofs.
 mod llc_proof_registry;
 #[cfg(target_os = "linux")]
 mod llc_session_carrier;
@@ -142,8 +131,6 @@ mod mptn_outbound_port;
 mod mptn_relay_gateway;
 mod mptn_session_carrier;
 #[cfg(target_os = "linux")]
-#[cfg(target_os = "linux")]
-#[cfg(target_os = "linux")]
 mod mptn_ws_gateway_lab;
 #[cfg(target_os = "linux")]
 mod mptn_ws_reverse;
@@ -158,7 +145,6 @@ mod native_probe;
 #[cfg(target_os = "linux")]
 mod native_type1;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Wired into the one-hub runtime when EE joins the shared session loop.
 mod publication;
 #[cfg(target_os = "linux")]
 mod registered_lus;
@@ -171,7 +157,6 @@ mod runtime;
 mod session_circuit;
 mod session_relay;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Some switch operations are reserved for adapter withdrawal.
 mod session_switch;
 mod shutdown;
 #[cfg(test)]
