@@ -98,7 +98,7 @@ fn finish_shutdown<'x>(
 struct MultiEeSlot<'a> {
     attachment: &'a EeConfig,
     link: Option<StandaloneEeLink>,
-    active: Option<DirectHprRuntime<'a>>,
+    active: Option<DirectHprRuntime>,
     retry_at: Instant,
 }
 
@@ -303,7 +303,6 @@ fn run_multi_standalone(config: &RouterConfig) -> io::Result<()> {
                         let mut access = SharedLocalAccess {
                             shared: &mut shared,
                             runner: &mut local,
-                            config,
                         };
                         runtime.pump(link.link(), None, now_us, Some(&mut access))
                     });
@@ -378,7 +377,7 @@ fn run_link<'a>(
 ) -> io::Result<()> {
     let mut link = StandaloneEeLink::bind(attachment)?;
     let clock = Instant::now();
-    let mut active: Option<DirectHprRuntime<'_>> = None;
+    let mut active: Option<DirectHprRuntime> = None;
     let mut drain: Option<Drain> = None;
     let result = (|| -> io::Result<()> {
         loop {
@@ -454,7 +453,6 @@ fn run_link<'a>(
                 let mut access = SharedLocalAccess {
                     shared,
                     runner: local,
-                    config,
                 };
                 runtime.pump(link.link(), None, now_us, Some(&mut access))?;
                 let export = runtime.ee_owner_export();

@@ -37,7 +37,6 @@ mod auto_hpr_reverse;
 #[cfg(target_os = "linux")]
 mod auto_hpr_reverse_runtime;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Local LLC/MPTN attachment setters (configure_local_*) have no caller.
 mod auto_hpr_runtime;
 #[cfg(target_os = "linux")]
 mod auto_hpr_standalone;
@@ -68,9 +67,6 @@ mod hpr_fid2_session;
 #[cfg(target_os = "linux")]
 mod hpr_lan_port;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Only DirectHprRuntime::configure_local_llc, which has no caller, builds this.
-mod hpr_llc_attachments;
-#[cfg(target_os = "linux")]
 mod hpr_local_llc;
 #[cfg(target_os = "linux")]
 mod hpr_local_llc_ingress;
@@ -80,7 +76,6 @@ mod hpr_local_mptn;
 mod hpr_local_session;
 mod hpr_management_initiator;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Only tests build this; DirectHprRuntime::attach_local_mptn has no caller.
 mod hpr_mptn_attachments;
 #[cfg(target_os = "linux")]
 mod hpr_mptn_session_source;

@@ -59,10 +59,6 @@ impl LlcTargetIdentity {
         }
         Ok(xid)
     }
-
-    pub(crate) fn node_seed(&self) -> &[u8] {
-        &self.seed
-    }
 }
 
 #[cfg(test)]

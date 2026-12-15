@@ -303,7 +303,7 @@ struct Harness {
     server: FakeConcentrator,
     hub: AutoWsHub,
     router: EeLdlcEndpoint,
-    runtime: Option<DirectHprRuntime<'static>>,
+    runtime: Option<DirectHprRuntime>,
     attachment: EeConfig,
     started: Instant,
     /// Added to the router's RTP clock, to pass long timers (dally).
@@ -448,7 +448,7 @@ impl Harness {
         peer
     }
 
-    fn runtime(&self) -> &DirectHprRuntime<'static> {
+    fn runtime(&self) -> &DirectHprRuntime {
         self.runtime.as_ref().unwrap()
     }
 
@@ -899,7 +899,7 @@ fn start_runtime(
     bootstrap: HprControlBootstrap,
     attachment: &EeConfig,
     hub: &mut AutoWsHub,
-) -> DirectHprRuntime<'static> {
+) -> DirectHprRuntime {
     let mut runtime = DirectHprRuntime::new(bootstrap);
     runtime.configure_peer_lus(attachment).unwrap();
     // The attachment loop publishes the EE export; do it here.

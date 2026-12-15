@@ -19,11 +19,9 @@ use std::{
 
 use crate::{
     authorized_ee_attachment::AuthorizedEeAttachment,
-    auto_address::AutoProxyMacs,
     auto_hpr_cp_relay::CpRelay,
     auto_hpr_external_management::{ExternalManagementRoutes, VerifiedExternalRoute},
     auto_hpr_identity::AuthorizedEeIdentity,
-    auto_hpr_local_ingress::LocalToHprRuntime,
     auto_hpr_reverse_runtime::{ReverseRuntime, WsSessionSource},
     auto_runtime::{AutoLocalSessionRunner, OpenDisposition},
     backoff::Backoff,
@@ -31,14 +29,11 @@ use crate::{
     ee_ldlc_endpoint::EeLdlcEndpoint,
     ee_peer_lus::EePeerLus,
     hpr_destination_directory::{Destination, HprDestinationDirectory},
-    hpr_llc_attachments::HprLlcAttachments,
     hpr_local_llc::HprToLlcSession,
     hpr_local_session::HprLocalSession,
-    hpr_mptn_attachments::HprMptnAttachments,
     hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind},
     hpr_session_source::{SessionSource, SourceUpdate},
     hpr_shared_local::{HprSharedLocal, ReadyLocalHpr},
-    llc_session_ws::LlcSessionWs,
     native_peer_port::NativePeerPort,
     publication::EeOwnerExport,
     remote::{AutoWsHub, SessionWsUpdate},
@@ -319,7 +314,6 @@ struct ActiveHprSession {
 pub(crate) struct SharedLocalAccess<'a, 'b> {
     pub(crate) shared: &'a mut HprSharedLocal,
     pub(crate) runner: &'a mut AutoLocalSessionRunner<'b>,
-    pub(crate) config: &'a RouterConfig,
 }
 
 fn discovered_llc_routes<'a>(
@@ -372,7 +366,7 @@ fn unique_cold_llc_route(
     Ok(selected)
 }
 
-pub(crate) struct DirectHprRuntime<'a> {
+pub(crate) struct DirectHprRuntime {
     bootstrap: HprControlBootstrap,
     /// NCEII base of the LU NCEs (`lu_nce_instance_base`).
     lu_nce_instance: [u8; 4],
@@ -384,8 +378,6 @@ pub(crate) struct DirectHprRuntime<'a> {
     other_ee_owners: HashSet<String>,
     external_management: ExternalManagementRoutes,
     local_exports: Vec<(router_core::session::QualifiedName, Destination)>,
-    llc: Option<HprLlcAttachments>,
-    mptn: Option<HprMptnAttachments<'a>>,
     route_reply: Option<(
         router_core::session::QualifiedName,
         PreparedRouteSetupReply,
@@ -417,8 +409,6 @@ pub(crate) struct DirectHprRuntime<'a> {
     ee_attachment_id: Option<String>,
     ee_peer_ip: Option<std::net::IpAddr>,
     reverses: BTreeMap<u64, ReverseSlot>,
-    local_ingress: Option<LocalToHprRuntime>,
-    local_ws: Vec<LlcSessionWs>,
     shared_publication: bool,
     active_shared_llc: HashMap<String, u64>,
     /// Sessions to the concentrator are relayed whole: SNASVCMG crosses
@@ -445,7 +435,7 @@ pub(crate) struct DirectHprRuntime<'a> {
     local_drains: Vec<(String, HprToLlcSession<NativePeerPort>)>,
 }
 
-impl<'a> DirectHprRuntime<'a> {
+impl DirectHprRuntime {
     pub(crate) fn new(bootstrap: HprControlBootstrap) -> Self {
         let mut switch = SessionSwitch::new();
         switch.register(HPR_ADAPTER);
@@ -466,8 +456,6 @@ impl<'a> DirectHprRuntime<'a> {
             other_ee_owners: HashSet::new(),
             external_management: ExternalManagementRoutes::default(),
             local_exports: Vec::new(),
-            llc: None,
-            mptn: None,
             route_reply: None,
             negative_route_reply: None,
             pending_cp_replies: VecDeque::new(),
@@ -486,8 +474,6 @@ impl<'a> DirectHprRuntime<'a> {
             ee_attachment_id: None,
             ee_peer_ip: None,
             reverses: BTreeMap::new(),
-            local_ingress: None,
-            local_ws: Vec::new(),
             shared_publication: false,
             active_shared_llc: HashMap::new(),
             relay_sessions: true,
@@ -633,6 +619,7 @@ impl<'a> DirectHprRuntime<'a> {
     }
 
     /// Whether every session on this attachment has ended.
+    #[cfg(test)]
     pub(crate) fn sessions_ended(&self) -> bool {
         self.lu_sessions_ended() && self.cp_sessions_ended()
     }
@@ -658,6 +645,7 @@ impl<'a> DirectHprRuntime<'a> {
 
     /// Select relayed (default) or hop-local sessions toward the
     /// concentrator; see `[[hpr_ip]] sessions`.
+    #[cfg(test)]
     pub(crate) fn set_relay_sessions(&mut self, relay: bool) {
         self.relay_sessions = relay;
     }
@@ -891,34 +879,6 @@ impl<'a> DirectHprRuntime<'a> {
         self.refresh_ee_directory(&attachment.id)
     }
 
-    pub(crate) fn configure_local_llc(&mut self, config: &RouterConfig) -> io::Result<()> {
-        if !config.llc.is_empty() {
-            self.llc = Some(HprLlcAttachments::new(config, &self.bootstrap.peer.cp)?);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn configure_local_ingress(
-        &mut self,
-        config: &RouterConfig,
-        attachment: &crate::config::EeConfig,
-    ) -> io::Result<()> {
-        if !config.llc.is_empty() {
-            let proxy_mac = AutoProxyMacs::from_ids([attachment.id.as_str()])?
-                .get(&attachment.id)
-                .ok_or_else(|| protocol("EE local proxy MAC allocation missing"))?;
-            self.local_ingress = Some(LocalToHprRuntime::new(
-                &config.llc,
-                &attachment.id,
-                self.bootstrap.peer.cp.clone(),
-                proxy_mac,
-            )?);
-            tracing::info!(attachment = %attachment.id, proxy_mac = %crate::endpoint::format_mac(proxy_mac),
-                "LLC ingress for local EE destinations listening");
-        }
-        Ok(())
-    }
-
     fn refresh_ee_directory(&mut self, attachment_id: &str) -> io::Result<()> {
         let routes = self
             .peer_lus
@@ -936,33 +896,6 @@ impl<'a> DirectHprRuntime<'a> {
             })
             .collect::<Vec<_>>();
         self.local_directory.replace_owner("ee", routes)
-    }
-
-    pub(crate) fn attach_local_mptn(&mut self, mptn: Option<HprMptnAttachments<'a>>) {
-        self.mptn = mptn;
-    }
-
-    pub(crate) fn detach_local_mptn(&mut self) -> Option<HprMptnAttachments<'a>> {
-        let mut mptn = self.mptn.take()?;
-        mptn.release_all_users();
-        Some(mptn)
-    }
-
-    fn pump_local_llc(&mut self) -> io::Result<()> {
-        if let Some(llc) = self.llc.as_mut() {
-            let started = Instant::now();
-            llc.pump();
-            let elapsed = started.elapsed();
-            if elapsed > Duration::from_millis(500) {
-                tracing::warn!(
-                    elapsed_ms = elapsed.as_millis(),
-                    "local LLC probe delayed HPR router loop"
-                );
-            }
-            self.local_directory
-                .replace_owner("llc", llc.verified_routes())?;
-        }
-        Ok(())
     }
 
     pub(crate) fn refresh_shared_llc_routes(
@@ -1040,92 +973,6 @@ impl<'a> DirectHprRuntime<'a> {
         Ok(())
     }
 
-    fn pump_local_mptn(&mut self, link: &EeLdlcEndpoint) -> io::Result<()> {
-        let Some(mptn) = self.mptn.as_mut() else {
-            return Ok(());
-        };
-        let offers = mptn.poll_once()?;
-        for offer in offers {
-            if !reverse_admissible(self.reciprocal_cp.as_ref(), &self.reverses, false) {
-                mptn.reject_offer(
-                    &offer.gateway_id,
-                    offer.association,
-                    "EE reverse route busy",
-                )?;
-                continue;
-            }
-            let Some(tg) = link.tg_number() else {
-                mptn.reject_offer(&offer.gateway_id, offer.association, "EE TG unavailable")?;
-                continue;
-            };
-            let (label, instance) = target_nce(
-                &self.bootstrap.local.tower.route_setup_nce_label,
-                self.lu_nce_instance,
-                125,
-            )?;
-            let ready = match mptn.take_source(offer, &self.local_directory) {
-                Ok(ready) => ready,
-                Err(error) => {
-                    tracing::warn!(error = %error, "local MPTN-to-EE user association rejected");
-                    continue;
-                }
-            };
-            let mut source = ready.source;
-            if self.ee_attachment_id.as_deref() != Some(&ready.target_ee_id) {
-                source.close()?;
-                mptn.release(&ready.gateway_id);
-                tracing::warn!(gateway = %ready.gateway_id, target = %ready.target_ee_id,
-                    "local MPTN-to-EE target is not this EE attachment");
-                continue;
-            }
-            let reachability = Reachability {
-                lu: Some(ready.identity.target_lu.clone()),
-                cp: ready.identity.target_cp.clone(),
-            };
-            if let Err(error) = self.switch.replace_routes(HPR_ADAPTER, vec![reachability]) {
-                let _ = source.close();
-                mptn.release(&ready.gateway_id);
-                tracing::warn!(gateway = %ready.gateway_id, error = ?error,
-                    "local MPTN-to-EE fabric route rejected");
-                continue;
-            }
-            let handle = self.next_handle;
-            self.next_handle = self
-                .next_handle
-                .checked_add(1)
-                .ok_or_else(|| protocol("HPR session handles exhausted"))?;
-            tracing::info!(gateway = %ready.gateway_id, target = %ready.target_ee_id,
-                source_lu = %ready.identity.source_lu, target_lu = %ready.identity.target_lu,
-                handle, "local MPTN session admitted to EE peer");
-            self.reverses.insert(
-                handle,
-                ReverseSlot {
-                    llc: None,
-                    mptn: Some(ready.gateway_id),
-                    runtime: ReverseRuntime::with_source(
-                        ready.identity,
-                        source,
-                        LOCAL_ADAPTER,
-                        self.bootstrap.clone(),
-                        handle,
-                        tg,
-                        reciprocal_nonce().to_be_bytes(),
-                        label,
-                        instance,
-                        router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                            transmission_time_us: 1000,
-                            capacity_kbps: 100_000,
-                            liveness_seconds: 10,
-                        },
-                    ),
-                },
-            );
-        }
-        self.local_directory
-            .replace_owner("mptn", mptn.trusted_routes())?;
-        Ok(())
-    }
-
     fn refresh_local_exports(&mut self, hub: &mut AutoWsHub) -> io::Result<()> {
         let routes = self
             .local_directory
@@ -1189,17 +1036,6 @@ impl<'a> DirectHprRuntime<'a> {
             (None, Some(_)) => Err(protocol(format!(
                 "HPR upstream target {target} lacks a verified hosting CP"
             ))),
-            (None, None)
-                if self
-                    .llc
-                    .as_ref()
-                    .is_some_and(|attachments| attachments.has_candidate(target)) =>
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "HPR target awaits live LLC XID/management proof",
-                ))
-            }
             (None, None) => Err(protocol(format!(
                 "HPR RouteSetup target {target} unavailable"
             ))),
@@ -1340,9 +1176,6 @@ impl<'a> DirectHprRuntime<'a> {
         now_us: u64,
         mut shared: Option<&mut SharedLocalAccess<'_, '_>>,
     ) -> io::Result<()> {
-        self.pump_local_llc()?;
-        self.pump_local_mptn(link)?;
-        self.pump_local_ws();
         let live_scopes = self.rtp.active_user_scopes();
         let verified_management_targets = self
             .route_targets
@@ -1376,7 +1209,6 @@ impl<'a> DirectHprRuntime<'a> {
         if let Some(hub) = hub.as_deref_mut() {
             self.refresh_local_exports(hub)?;
         }
-        self.try_local_reverse(link)?;
         self.try_open_reciprocal_cp(link, now_us)?;
         self.try_route_reply(link, now_us)?;
         self.try_cp_replies(link, now_us)?;
@@ -1449,15 +1281,11 @@ impl<'a> DirectHprRuntime<'a> {
                         access
                             .shared
                             .release_llc(access.runner, &ingress_id, proxy_mac)?;
-                    } else if let Some(local_ingress) = self.local_ingress.as_mut() {
-                        local_ingress.release(&ingress_id, proxy_mac)?;
                     }
                 }
                 if let Some(gateway_id) = slot.mptn {
                     if let Some(access) = shared.as_deref_mut() {
                         access.shared.release_mptn(access.runner, &gateway_id)?;
-                    } else if let Some(mptn) = self.mptn.as_mut() {
-                        mptn.release(&gateway_id);
                     }
                 }
             }
@@ -1504,106 +1332,6 @@ impl<'a> DirectHprRuntime<'a> {
         Ok(())
     }
 
-    fn pump_local_ws(&mut self) {
-        let mut index = 0;
-        while index < self.local_ws.len() {
-            let attachment_id = self.local_ws[index].attachment_id().to_owned();
-            let result = self.local_ws[index].pump();
-            if let Some(cp) = self.local_ws[index].verified_target_cp() {
-                if let Some(llc) = self.llc.as_mut() {
-                    if let Err(error) = llc.mark_external_verified(&attachment_id, cp) {
-                        tracing::warn!(attachment = %attachment_id, error = %error,
-                            "SessionV1 local LLC proof rejected");
-                        let _ = self.local_ws[index].close();
-                        llc.release(&attachment_id);
-                        self.local_ws.remove(index);
-                        continue;
-                    }
-                }
-            }
-            match result {
-                Ok(true) => index += 1,
-                Ok(false) => {
-                    if let Some(llc) = self.llc.as_mut() {
-                        llc.release(&attachment_id);
-                    }
-                    self.local_ws.remove(index);
-                }
-                Err(error) => {
-                    tracing::warn!(attachment = %attachment_id, error = %error,
-                        "SessionV1 local LLC circuit closed after carrier error");
-                    let _ = self.local_ws[index].close();
-                    if let Some(llc) = self.llc.as_mut() {
-                        llc.release(&attachment_id);
-                    }
-                    self.local_ws.remove(index);
-                }
-            }
-        }
-    }
-
-    fn accept_local_llc(
-        &mut self,
-        hub: &mut AutoWsHub,
-        open: wire::IncomingOpen,
-        target_lu: router_core::session::QualifiedName,
-        target_cp: router_core::session::QualifiedName,
-        attachment_id: String,
-    ) -> io::Result<()> {
-        let Some((identity, mut ws)) =
-            crate::llc_session_ws::admit(hub, open, &target_lu, &target_cp)?
-        else {
-            return Ok(());
-        };
-        let Some(llc) = self.llc.as_mut() else {
-            ws.close()?;
-            return Ok(());
-        };
-        let reservation = match llc.reserve_external(&attachment_id, &target_lu) {
-            Ok(Some(reservation)) => reservation,
-            Ok(None) => {
-                ws.close()?;
-                tracing::warn!(attachment = %attachment_id, target_lu = %target_lu,
-                    "SessionV1 local LLC target is busy or proof was withdrawn");
-                return Ok(());
-            }
-            Err(error) => {
-                ws.close()?;
-                tracing::warn!(attachment = %attachment_id, target_lu = %target_lu, error = %error,
-                    "SessionV1 local LLC reservation rejected");
-                return Ok(());
-            }
-        };
-        let adjacent_cp = identity
-            .source_cp
-            .as_ref()
-            .ok_or_else(|| protocol("SessionV1 source CP missing"))?
-            .clone();
-        let node_seed =
-            crate::llc_target_identity::LlcTargetIdentity::new(Some(&adjacent_cp), &attachment_id)?;
-        let bridge = match LlcSessionWs::new(
-            identity.clone(),
-            ws,
-            reservation.attachment_id.clone(),
-            reservation.peer(),
-            &adjacent_cp,
-            node_seed.node_seed(),
-        ) {
-            Ok(bridge) => bridge,
-            Err(error) => {
-                llc.release(&attachment_id);
-                return Err(error);
-            }
-        };
-        tracing::info!(attachment = %attachment_id,
-            source_lu = %identity.source_lu, target_lu = %identity.target_lu,
-            source_cp = ?identity.source_cp,
-            target_cp = %target_cp,
-            "concentrator SessionV1 admitted to local LLC peer");
-        self.local_ws.push(bridge);
-        Ok(())
-    }
-
     fn try_external_management_replies(
         &mut self,
         link: &EeLdlcEndpoint,
@@ -1623,75 +1351,6 @@ impl<'a> DirectHprRuntime<'a> {
                 "external CP management BIND answered on EE user RTP"
             );
         }
-        Ok(())
-    }
-
-    fn try_local_reverse(&mut self, link: &EeLdlcEndpoint) -> io::Result<()> {
-        if !self.can_accept_local() {
-            return Ok(());
-        }
-        let Some(local_ingress) = self.local_ingress.as_mut() else {
-            return Ok(());
-        };
-        let Some(mut ready) = local_ingress.poll_ready(&self.local_directory)? else {
-            return Ok(());
-        };
-        let result = (|| {
-            let tg = link
-                .tg_number()
-                .ok_or_else(|| protocol("active EE link has no TG"))?;
-            let (label, instance) = target_nce(
-                &self.bootstrap.local.tower.route_setup_nce_label,
-                self.lu_nce_instance,
-                126,
-            )?;
-            self.switch
-                .replace_routes(
-                    HPR_ADAPTER,
-                    vec![Reachability {
-                        lu: Some(ready.identity.target_lu.clone()),
-                        cp: ready.identity.target_cp.clone(),
-                    }],
-                )
-                .map_err(|error| protocol(format!("local EE route admission: {error:?}")))?;
-            let handle = self.next_handle;
-            self.next_handle = self
-                .next_handle
-                .checked_add(1)
-                .ok_or_else(|| protocol("HPR session handles exhausted"))?;
-            Ok((tg, label, instance, handle))
-        })();
-        let (tg, label, instance, handle) = match result {
-            Ok(value) => value,
-            Err(error) => {
-                ready.source.close()?;
-                local_ingress.release(&ready.ingress_id, ready.proxy_mac)?;
-                return Err(error);
-            }
-        };
-        tracing::info!(ingress = %ready.ingress_id, target = %ready.target_ee_id,
-            source_lu = %ready.identity.source_lu, target_lu = %ready.identity.target_lu,
-            handle, "local LLC session admitted to EE peer");
-        self.insert_reverse(
-            Some((ready.ingress_id, ready.proxy_mac)),
-            None,
-            ReverseRuntime::with_source(
-                ready.identity,
-                ready.source,
-                LOCAL_ADAPTER,
-                self.bootstrap.clone(),
-                handle,
-                tg,
-                reciprocal_nonce().to_be_bytes(),
-                label,
-                instance,
-                router_core::hpr_route_setup_initiator::DirectLinkMetrics {
-                    transmission_time_us: 1000,
-                    capacity_kbps: 100_000,
-                    liveness_seconds: 10,
-                },
-            ),
-        );
         Ok(())
     }
 
@@ -3109,24 +2768,13 @@ impl<'a> DirectHprRuntime<'a> {
                 (Some(Box::new(ours) as Box<dyn SessionCircuit>), None, None)
             }
             Destination::Llc { attachment_id, .. } => {
-                let session = if let Some(access) = shared.as_deref_mut() {
-                    self.take_shared_llc_session(access, attachment_id, &identity, &bind_request)
+                let session = match shared.as_deref_mut() {
+                    Some(access) => self
+                        .take_shared_llc_session(access, attachment_id, &identity, &bind_request)
                         .map(|session| {
                             session.map(|session| HprLocalSession::VerifiedLlc(Box::new(session)))
-                        })
-                } else {
-                    self.llc
-                        .as_mut()
-                        .ok_or_else(|| protocol("HPR local LLC attachments unavailable"))?
-                        .take_session(
-                            attachment_id,
-                            &identity.source_lu,
-                            &identity.target_lu,
-                            &bind_request,
-                        )
-                        .map(|session| {
-                            session.map(|session| HprLocalSession::Llc(Box::new(session)))
-                        })
+                        }),
+                    None => Err(protocol("HPR local LLC attachments unavailable")),
                 };
                 let session =
                     match session {
@@ -3152,8 +2800,6 @@ impl<'a> DirectHprRuntime<'a> {
                         if let Some(carrier_id) = self.active_shared_llc.remove(attachment_id) {
                             access.runner.abandon_verified_llc(carrier_id)?;
                         }
-                    } else {
-                        self.llc.as_mut().unwrap().release(attachment_id);
                     }
                     self.switch
                         .discard_unopened(HPR_ADAPTER, handle)
@@ -3165,8 +2811,8 @@ impl<'a> DirectHprRuntime<'a> {
                 (None, Some(session), Some(attachment_id.clone()))
             }
             Destination::Mptn { attachment_id, .. } => {
-                let session = if let Some(access) = shared.as_deref_mut() {
-                    access.shared.take_mptn_session(
+                let session = match shared.as_deref_mut() {
+                    Some(access) => access.shared.take_mptn_session(
                         access.runner,
                         self.ee_attachment_id
                             .as_deref()
@@ -3175,17 +2821,8 @@ impl<'a> DirectHprRuntime<'a> {
                         &identity,
                         &bind_request,
                         Duration::from_secs(10),
-                    )
-                } else {
-                    self.mptn
-                        .as_mut()
-                        .ok_or_else(|| protocol("HPR local MPTN attachments unavailable"))?
-                        .take_session(
-                            attachment_id,
-                            &identity,
-                            &bind_request,
-                            Duration::from_secs(10),
-                        )
+                    ),
+                    None => Err(protocol("HPR local MPTN attachments unavailable")),
                 };
                 let session =
                     match session {
@@ -3209,8 +2846,6 @@ impl<'a> DirectHprRuntime<'a> {
                 if let Err(error) = self.switch.bind_egress(fabric_id, LOCAL_ADAPTER, handle) {
                     if let Some(access) = shared {
                         access.shared.release_mptn(access.runner, attachment_id)?;
-                    } else {
-                        self.mptn.as_mut().unwrap().release(attachment_id);
                     }
                     self.switch
                         .discard_unopened(HPR_ADAPTER, handle)
@@ -3324,19 +2959,11 @@ impl<'a> DirectHprRuntime<'a> {
                                 }
                             }
                         }
-                        (mut local, access, attachment_id) => {
+                        (mut local, access, _) => {
                             let mptn_gateway = local.mptn_gateway_id().map(str::to_owned);
                             let close_result = local.close();
-                            if let Some(gateway_id) = mptn_gateway {
-                                if let Some(access) = access {
-                                    access.shared.release_mptn(access.runner, &gateway_id)?;
-                                } else if let Some(mptn) = self.mptn.as_mut() {
-                                    mptn.release(&gateway_id);
-                                }
-                            } else if let Some(attachment_id) = attachment_id {
-                                if let Some(llc) = self.llc.as_mut() {
-                                    llc.release(attachment_id);
-                                }
+                            if let (Some(gateway_id), Some(access)) = (mptn_gateway, access) {
+                                access.shared.release_mptn(access.runner, &gateway_id)?;
                             }
                             close_result?;
                         }
@@ -3791,34 +3418,6 @@ fn ee_network_nodes<'a>(
         .collect()
 }
 
-fn local_llc_target(
-    runtime: &DirectHprRuntime<'_>,
-    hub: &AutoWsHub,
-    open: &wire::IncomingOpen,
-) -> Option<(
-    router_core::session::QualifiedName,
-    router_core::session::QualifiedName,
-    String,
-)> {
-    let route = open
-        .target
-        .as_ref()
-        .and_then(|reference| hub.local_route(reference))?;
-    let wire::route_export::Resource::LogicalUnit(lu) = route.resource.as_ref()? else {
-        return None;
-    };
-    let name = lu.lu.as_ref()?;
-    let target_lu = router_core::session::QualifiedName::new(&name.netid, &name.name).ok()?;
-    let Destination::Llc {
-        hosting_cp,
-        attachment_id,
-    } = runtime.local_directory.resolve_lu(&target_lu)?
-    else {
-        return None;
-    };
-    Some((target_lu, hosting_cp, attachment_id))
-}
-
 fn run_connected(
     config: &RouterConfig,
     attachment: &crate::config::EeConfig,
@@ -3915,7 +3514,6 @@ fn run_connected(
                 {
                     if let Some(mut previous) = active.take() {
                         previous.release_shared_llc(local)?;
-                        let _ = previous.detach_local_mptn();
                         shared.withdraw_ee(local, &attachment.id)?;
                         local.withdraw_ee_records(&attachment.id)?;
                     }
@@ -3944,7 +3542,6 @@ fn run_connected(
                 if let Some(peer_lus) = runtime.peer_lus.as_mut() {
                     peer_lus.deactivate();
                 }
-                let _ = runtime.detach_local_mptn();
                 runtime.release_shared_llc(local)?;
                 shared.withdraw_ee(local, &attachment.id)?;
                 local.withdraw_ee_records(&attachment.id)?;
@@ -3976,7 +3573,6 @@ fn run_connected(
                 let mut access = SharedLocalAccess {
                     shared,
                     runner: local,
-                    config,
                 };
                 runtime.pump(
                     ee.link(),
@@ -3999,7 +3595,6 @@ fn run_connected(
     })();
     if let Some(mut runtime) = active.take() {
         let _ = runtime.release_shared_llc(local);
-        let _ = runtime.detach_local_mptn();
     }
     let _ = shared.withdraw_ee(local, &attachment.id);
     let _ = local.withdraw_ee_records(&attachment.id);
@@ -4009,7 +3604,7 @@ fn run_connected(
 struct ConnectedEeSlot<'a> {
     attachment: &'a crate::config::EeConfig,
     link: Option<AuthorizedEeAttachment>,
-    active: Option<DirectHprRuntime<'a>>,
+    active: Option<DirectHprRuntime>,
     retry_at: Instant,
 }
 
@@ -4378,7 +3973,6 @@ fn run_connected_multi<'a>(
                     let mut access = SharedLocalAccess {
                         shared,
                         runner: local,
-                        config,
                     };
                     runtime.pump(link.link(), Some(hub), now_us, Some(&mut access))?;
                     let export = runtime.ee_owner_export();
@@ -4741,12 +4335,6 @@ mod tests {
             &ee
         ));
         assert!(!established_session_to([], &target, &ws));
-    }
-
-    fn identity() -> SessionIdentity {
-        SessionIdentity::new(q("PEERNET.PINGER"), q("SNUSNU.PING"))
-            .with_control_points(Some(q("PEERNET.HOST")), Some(q("SNUSNU.SVC")))
-            .unwrap()
     }
 
     fn unit(opcode: u8) -> SessionUnit {

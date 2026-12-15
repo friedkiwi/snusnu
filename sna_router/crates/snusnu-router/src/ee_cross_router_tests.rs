@@ -122,7 +122,7 @@ struct Side {
     lu: &'static str,
     hub: AutoWsHub,
     router: EeLdlcEndpoint,
-    runtime: DirectHprRuntime<'static>,
+    runtime: DirectHprRuntime,
     started: Instant,
     peer: Peer,
     /// The session addresses the end node sends with on its own CP-CP

@@ -10,11 +10,10 @@ use std::{
 };
 
 use crate::{
-    auto_gateway_runtime::virtual_xid,
     mptn_bidirectional_gateway::{fresh_management, pump_virtual},
     native_peer_port::NativePeerPort,
     routing::RoutePort,
-    runtime::{LlcPeer, LlcPort},
+    runtime::LlcPort,
     virtual_ws_port::VirtualWsPort,
 };
 use router_core::{
@@ -30,7 +29,6 @@ use transport_ip_sna::{
     mptn_session::connect_template_for_route,
     mptn_session_unit::{normal_record_to_unit, unit_to_normal_record},
 };
-use transport_ws::wire;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -148,95 +146,6 @@ pub(crate) struct HprToLlcSession<P: RoutePort = LlcPort> {
     native_abort_snf: Option<[u8; 2]>,
     abort_sequence: u16,
     expedited_ack_pending: bool,
-}
-
-/// A private LLC association kept open while HPR RouteSetup waits for live
-/// XID and management proof. It becomes the user session's native port after
-/// the selected BIND arrives; no second packet socket is opened.
-pub(crate) struct HprToLlcProbe {
-    port: VirtualWsPort<LlcPort>,
-    source_cp: QualifiedName,
-    target_cp: QualifiedName,
-    last_progress: Option<(bool, Option<ManagementPhase>, Option<ResponderPhase>)>,
-}
-
-impl HprToLlcProbe {
-    pub(crate) fn new(
-        peer: LlcPeer<'_>,
-        source_cp: &QualifiedName,
-        target_cp: &QualifiedName,
-        seed: &[u8],
-    ) -> io::Result<Self> {
-        Self::new_with_management(peer, source_cp, target_cp, source_cp, seed)
-    }
-
-    /// XID names the router's adjacent CP; management negotiates the routed
-    /// source CP's session limits with the destination CP. They differ when
-    /// the source LU belongs to another NETID.
-    pub(crate) fn new_with_management(
-        peer: LlcPeer<'_>,
-        adjacent_cp: &QualifiedName,
-        target_cp: &QualifiedName,
-        management_source_cp: &QualifiedName,
-        seed: &[u8],
-    ) -> io::Result<Self> {
-        let cp = wire::SnaName {
-            netid: adjacent_cp.netid.clone(),
-            name: adjacent_cp.name.clone(),
-        };
-        let xid = virtual_xid(&cp, seed, None, None, 1)?;
-        let mut port = VirtualWsPort::new(
-            LlcPort::open(peer)?,
-            xid,
-            &adjacent_cp.to_string(),
-            &target_cp.to_string(),
-        )?;
-        port.attach_management(fresh_management(
-            &management_source_cp.to_string(),
-            &target_cp.to_string(),
-        )?)?;
-        Ok(Self {
-            port,
-            source_cp: management_source_cp.clone(),
-            target_cp: target_cp.clone(),
-            last_progress: None,
-        })
-    }
-
-    pub(crate) fn pump(&mut self) -> io::Result<bool> {
-        pump_virtual(&mut self.port)?;
-        let ready = self.port.ready();
-        let phases = self.port.management_phases();
-        let progress = (ready, phases.0, phases.1);
-        if self.last_progress != Some(progress) {
-            tracing::debug!(source_cp = %self.source_cp, target_cp = %self.target_cp,
-                link_ready = ready, management = ?phases.0, reciprocal = ?phases.1,
-                "LLC probe state changed");
-            self.last_progress = Some(progress);
-        }
-        Ok(ready && self.port.management_complete())
-    }
-
-    pub(crate) fn verified_target_cp(&self) -> Option<&QualifiedName> {
-        (self.port.ready() && self.port.management_complete()).then_some(&self.target_cp)
-    }
-
-    pub(crate) fn into_session(
-        self,
-        source_lu: &QualifiedName,
-        target_lu: &QualifiedName,
-        bind: &SessionUnit,
-    ) -> io::Result<HprToLlcSession> {
-        if self.verified_target_cp().is_none() {
-            return Err(invalid("local LLC route is not verified for this LU pair"));
-        }
-        validate_lu_cp_pair(&self.source_cp, &self.target_cp, source_lu, target_lu)?;
-        HprToLlcSession::with_port(self.port, source_lu, target_lu, bind)
-    }
-
-    pub(crate) fn close(&mut self) -> io::Result<()> {
-        self.port.disconnect()
-    }
 }
 
 impl<P: RoutePort> HprToLlcSession<P> {

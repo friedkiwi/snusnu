@@ -1,4 +1,5 @@
-//! Live TCP62 attachments for EE's local session switch.
+//! EE proof and session lease state for the TCP62 gateways of the shared
+//! local runner.
 //!
 //! Completed TCP62 SNASVCMG management discloses the peer LU and its asserted
 //! CP in X'60' FQPCID. Optional configured names guard the learned identity.
@@ -15,20 +16,13 @@ use router_core::session::{QualifiedName, SessionIdentity, SessionUnit};
 use transport_ip_sna::mptn_ingress::IngressOffer;
 
 use crate::{
-    auto_gateway_runtime::{confirmed_mptn_transport_failure, AutoMptnGateway},
-    config::{MptnGatewayConfig, RouterConfig},
-    hpr_destination_directory::{
-        configured_candidates, CandidateCarrier, ConfiguredCandidate, Destination,
-    },
+    auto_gateway_runtime::AutoMptnGateway,
+    config::MptnGatewayConfig,
+    hpr_destination_directory::{ConfiguredCandidate, Destination},
     hpr_local_mptn::HprToMptnSession,
     hpr_mptn_session_source::MptnToHprSession,
     hpr_session_source::SessionSource,
 };
-
-struct Attachment<'a> {
-    gateway: AutoMptnGateway<'a>,
-    state: HprMptnPeerState,
-}
 
 /// EE-specific proof and session lease state for one TCP62 gateway. The
 /// physical gateway may be owned and polled by a shared local runner.
@@ -40,7 +34,6 @@ pub(crate) struct HprMptnPeerState {
     probe_result: Option<Receiver<io::Result<()>>>,
     probe_worker: Option<JoinHandle<()>>,
     retry_at: Instant,
-    poll_retry_at: Instant,
     observed_peer_lus: HashMap<QualifiedName, QualifiedName>,
     active_user: bool,
 }
@@ -56,148 +49,6 @@ pub(crate) struct ReadyMptnSource {
     pub(crate) target_ee_id: String,
     pub(crate) identity: SessionIdentity,
     pub(crate) source: Box<dyn SessionSource>,
-}
-
-pub(crate) struct HprMptnAttachments<'a> {
-    attachments: Vec<Attachment<'a>>,
-    candidates: Vec<ConfiguredCandidate>,
-}
-
-impl<'a> HprMptnAttachments<'a> {
-    pub(crate) fn new(config: &'a RouterConfig) -> io::Result<Self> {
-        let attachments = config
-            .mptn_gateway
-            .iter()
-            .map(|entry| {
-                Ok(Attachment {
-                    gateway: AutoMptnGateway::bind(entry)?,
-                    state: HprMptnPeerState::new(entry)?,
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        let candidates = configured_candidates(config)?
-            .into_iter()
-            .filter(|candidate| candidate.carrier == CandidateCarrier::Mptn)
-            .collect();
-        Ok(Self {
-            attachments,
-            candidates,
-        })
-    }
-
-    /// Poll all TCP62 listeners even while an EE user session owns a gateway's
-    /// UDP lease. The underlying gateway then polls TCP only and never steals
-    /// the user session's OOB packets.
-    pub(crate) fn poll_once(&mut self) -> io::Result<Vec<MptnIngressOffer>> {
-        let mut offered = Vec::new();
-        for attachment in &mut self.attachments {
-            if let Some(offer) = attachment.state.poll_gateway(&mut attachment.gateway)? {
-                offered.push(offer);
-            }
-        }
-        Ok(offered)
-    }
-
-    /// Keep the TCP62 listener and its peer evidence alive while no EE link
-    /// can carry a user session. An incoming user offer is rejected on this
-    /// attachment, without tearing down the other management associations.
-    pub(crate) fn poll_without_ee(&mut self) -> io::Result<()> {
-        for offered in self.poll_once()? {
-            self.reject_offer(
-                &offered.gateway_id,
-                offered.association,
-                "EE destination unavailable",
-            )?;
-        }
-        Ok(())
-    }
-
-    /// A disappearing EE generation drops its user sessions, but the MPTN
-    /// listener and independently observed management peers survive.
-    pub(crate) fn release_all_users(&mut self) {
-        for attachment in &mut self.attachments {
-            if attachment.state.active_user {
-                attachment.state.active_user = false;
-                attachment.gateway.release_udp();
-            }
-        }
-    }
-
-    /// Only fresh, completed management LU/CP evidence creates a destination.
-    pub(crate) fn trusted_routes(&self) -> Vec<(QualifiedName, Destination)> {
-        self.attachments
-            .iter()
-            .flat_map(|attachment| {
-                attachment
-                    .state
-                    .trusted_routes(&attachment.gateway, &self.candidates)
-            })
-            .collect()
-    }
-
-    pub(crate) fn take_session(
-        &mut self,
-        gateway_id: &str,
-        identity: &SessionIdentity,
-        bind: &SessionUnit,
-        timeout: Duration,
-    ) -> io::Result<Option<HprToMptnSession>> {
-        let candidates = &self.candidates;
-        let attachment = self
-            .attachments
-            .iter_mut()
-            .find(|entry| entry.gateway.id() == gateway_id)
-            .ok_or_else(|| invalid("unknown MPTN attachment"))?;
-        attachment
-            .state
-            .take_session(&mut attachment.gateway, candidates, identity, bind, timeout)
-    }
-
-    pub(crate) fn take_ingress_session(
-        &mut self,
-        offered: MptnIngressOffer,
-    ) -> io::Result<MptnToHprSession> {
-        let attachment = self.attachment_mut(&offered.gateway_id)?;
-        attachment
-            .state
-            .take_ingress_session(&mut attachment.gateway, offered)
-    }
-
-    pub(crate) fn take_source(
-        &mut self,
-        offered: MptnIngressOffer,
-        directory: &crate::hpr_destination_directory::HprDestinationDirectory,
-    ) -> io::Result<ReadyMptnSource> {
-        let attachment = self.attachment_mut(&offered.gateway_id)?;
-        attachment
-            .state
-            .take_source(&mut attachment.gateway, offered, directory)
-    }
-
-    pub(crate) fn release(&mut self, gateway_id: &str) {
-        if let Ok(attachment) = self.attachment_mut(gateway_id) {
-            attachment.state.release(&mut attachment.gateway);
-        }
-    }
-
-    pub(crate) fn reject_offer(
-        &mut self,
-        gateway_id: &str,
-        association: u64,
-        reason: &str,
-    ) -> io::Result<()> {
-        let attachment = self.attachment_mut(gateway_id)?;
-        attachment
-            .state
-            .reject_offer(&mut attachment.gateway, association, reason)
-    }
-
-    fn attachment_mut(&mut self, gateway_id: &str) -> io::Result<&mut Attachment<'a>> {
-        self.attachments
-            .iter_mut()
-            .find(|entry| entry.gateway.id() == gateway_id)
-            .ok_or_else(|| invalid("unknown MPTN attachment"))
-    }
 }
 
 fn trusted_source_identity(
@@ -252,48 +103,9 @@ impl HprMptnPeerState {
             probe_result: None,
             probe_worker: None,
             retry_at: Instant::now(),
-            poll_retry_at: Instant::now(),
             observed_peer_lus: HashMap::new(),
             active_user: false,
         })
-    }
-
-    /// Compatibility wrapper while the shared runner takes over gateway
-    /// polling. The state methods below can consume observations supplied by
-    /// a different socket owner without opening another TCP62 listener.
-    pub(crate) fn poll_gateway(
-        &mut self,
-        gateway: &mut AutoMptnGateway<'_>,
-    ) -> io::Result<Option<MptnIngressOffer>> {
-        self.check_gateway(gateway)?;
-        let bind = if Instant::now() < self.poll_retry_at {
-            None
-        } else {
-            match gateway.poll_once() {
-                Ok(bind) => bind,
-                Err(error) => {
-                    if confirmed_mptn_transport_failure(&error) {
-                        gateway.withdraw_discovery()?;
-                        self.observed_peer_lus.clear();
-                    }
-                    self.poll_retry_at = Instant::now() + Duration::from_secs(1);
-                    tracing::warn!(gateway = %self.gateway_id, error = %error,
-                        confirmed_failure = confirmed_mptn_transport_failure(&error),
-                        "MPTN gateway poll failed");
-                    None
-                }
-            }
-        };
-        self.observe_management(gateway.take_management_lus())?;
-        self.poll_probes(gateway)?;
-        if let Some(snapshot) = gateway.take_discovery_snapshot() {
-            self.observe_discovery(snapshot);
-        }
-        Ok(bind.map(|(association, offer)| MptnIngressOffer {
-            gateway_id: self.gateway_id.clone(),
-            association,
-            offer,
-        }))
     }
 
     pub(crate) fn observe_management(
@@ -627,19 +439,6 @@ fn trusted_observed_routes(
         .collect()
 }
 
-#[cfg(test)]
-fn route_for_candidate(
-    candidate: &ConfiguredCandidate,
-    trusted_cp: Option<&QualifiedName>,
-    observed_lus: &HashMap<QualifiedName, QualifiedName>,
-) -> Option<(QualifiedName, Destination)> {
-    let cp = trusted_cp?;
-    if candidate.carrier != CandidateCarrier::Mptn || observed_lus.get(&candidate.lu) != Some(cp) {
-        return None;
-    }
-    candidate.verify_cp(cp)
-}
-
 fn parse_name(value: &str) -> io::Result<QualifiedName> {
     value
         .parse()
@@ -653,6 +452,21 @@ fn invalid(reason: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hpr_destination_directory::CandidateCarrier;
+
+    fn route_for_candidate(
+        candidate: &ConfiguredCandidate,
+        trusted_cp: Option<&QualifiedName>,
+        observed_lus: &HashMap<QualifiedName, QualifiedName>,
+    ) -> Option<(QualifiedName, Destination)> {
+        let cp = trusted_cp?;
+        if candidate.carrier != CandidateCarrier::Mptn
+            || observed_lus.get(&candidate.lu) != Some(cp)
+        {
+            return None;
+        }
+        candidate.verify_cp(cp)
+    }
 
     #[test]
     fn one_probe_target_does_not_hide_other_discovered_gateway_lus() {

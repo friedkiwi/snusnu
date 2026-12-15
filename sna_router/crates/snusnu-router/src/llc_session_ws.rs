@@ -1,8 +1,8 @@
 //! One authenticated SessionV1 circuit terminating at a local LLC peer.
 //!
-//! The owner must lease the attachment exclusively before constructing this
-//! bridge. A fresh XID and management exchange uses the source CP published
-//! for this circuit; no previous EE adjacency proof is borrowed.
+//! The owner leases a verified LLC adjacency exclusively and hands its
+//! native port to this bridge; the circuit's BIND then starts the user
+//! session on that adjacency.
 
 use std::{
     io,
@@ -17,11 +17,10 @@ use router_core::{
 
 use crate::{
     auto_hpr_runtime::{from_session_wire, to_session_wire},
-    hpr_local_llc::{HprToLlcProbe, HprToLlcSession},
+    hpr_local_llc::HprToLlcSession,
     native_peer_port::NativePeerPort,
     remote::{AutoWsHub, SessionWsPort, SessionWsUpdate},
     routing::RoutePort,
-    runtime::LlcPeer,
 };
 use transport_ws::wire::{self, route_export::Resource};
 
@@ -36,21 +35,6 @@ const REMOTE_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 fn expired(now: Instant, opened_at: Instant, bound: bool, pending_since: Option<Instant>) -> bool {
     (!bound && now.duration_since(opened_at) >= SETUP_TIMEOUT)
         || pending_since.is_some_and(|since| now.duration_since(since) >= PENDING_EVENT_TIMEOUT)
-}
-
-fn control_points(identity: &SessionIdentity) -> io::Result<(&QualifiedName, &QualifiedName)> {
-    let source = identity
-        .source_cp
-        .as_ref()
-        .ok_or_else(|| invalid("SessionV1 source CP is unavailable"))?;
-    let target = identity
-        .target_cp
-        .as_ref()
-        .ok_or_else(|| invalid("SessionV1 target CP is unavailable"))?;
-    if source.netid != identity.source_lu.netid || target.netid != identity.target_lu.netid {
-        return Err(invalid("SessionV1 LU and hosting CP NETIDs disagree"));
-    }
-    Ok((source, target))
 }
 
 /// Admit only a current LU 6.2 route whose published hosting CP is the CP
@@ -148,15 +132,12 @@ pub(crate) struct LlcSessionWs {
     identity: SessionIdentity,
     attachment_id: String,
     ws: SessionWsPort,
-    probe: Option<HprToLlcProbe>,
-    session: Option<HprToLlcSession>,
     verified_native: Option<NativePeerPort>,
     reverse_session: Option<HprToLlcSession<NativePeerPort>>,
     pending_ws: Option<(SessionEvent, bool)>,
     pending_since: Option<Instant>,
     opened_at: Instant,
     bound: bool,
-    verified: bool,
     log_session: Option<u64>,
     log_carrier: Option<u64>,
     last_management: Option<(Option<ManagementPhase>, Option<ResponderPhase>)>,
@@ -164,37 +145,6 @@ pub(crate) struct LlcSessionWs {
 }
 
 impl LlcSessionWs {
-    pub(crate) fn new(
-        identity: SessionIdentity,
-        ws: SessionWsPort,
-        attachment_id: String,
-        peer: LlcPeer<'_>,
-        adjacent_cp: &QualifiedName,
-        seed: &[u8],
-    ) -> io::Result<Self> {
-        let (source_cp, target_cp) = control_points(&identity)?;
-        let probe =
-            HprToLlcProbe::new_with_management(peer, adjacent_cp, target_cp, source_cp, seed)?;
-        Ok(Self {
-            identity,
-            attachment_id,
-            ws,
-            probe: Some(probe),
-            session: None,
-            verified_native: None,
-            reverse_session: None,
-            pending_ws: None,
-            pending_since: None,
-            opened_at: Instant::now(),
-            bound: false,
-            verified: false,
-            log_session: None,
-            log_carrier: None,
-            last_management: None,
-            remote_closed_at: None,
-        })
-    }
-
     pub(crate) fn new_from_verified(
         identity: SessionIdentity,
         ws: SessionWsPort,
@@ -205,15 +155,12 @@ impl LlcSessionWs {
             identity,
             attachment_id,
             ws,
-            probe: None,
-            session: None,
             verified_native: Some(native),
             reverse_session: None,
             pending_ws: None,
             pending_since: None,
             opened_at: Instant::now(),
             bound: false,
-            verified: true,
             log_session: None,
             log_carrier: None,
             last_management: None,
@@ -232,9 +179,7 @@ impl LlcSessionWs {
     }
 
     pub(crate) fn verified_target_cp(&self) -> Option<&QualifiedName> {
-        self.verified
-            .then_some(self.identity.target_cp.as_ref())
-            .flatten()
+        self.identity.target_cp.as_ref()
     }
 
     pub(crate) fn uses_live_adjacency(&self) -> bool {
@@ -325,11 +270,7 @@ impl LlcSessionWs {
             return Ok(false);
         }
 
-        if let Some(probe) = self.probe.as_mut() {
-            probe.pump()?;
-            self.verified = probe.verified_target_cp().is_some();
-        }
-        if self.session.is_none() && self.reverse_session.is_none() {
+        if self.reverse_session.is_none() {
             if let Some((SessionEvent::BindRequest(bind), _)) = self.pending_ws.as_ref() {
                 if let Some(native) = self.verified_native.take() {
                     self.reverse_session = Some(HprToLlcSession::from_verified_port(
@@ -349,18 +290,6 @@ impl LlcSessionWs {
                     tracing::info!(attachment = %self.attachment_id,
                         session = ?self.log_session, carrier = ?self.log_carrier,
                         "reverse LLC session attached to verified adjacency");
-                } else if self
-                    .probe
-                    .as_ref()
-                    .and_then(HprToLlcProbe::verified_target_cp)
-                    .is_some()
-                {
-                    let session = self.probe.take().unwrap().into_session(
-                        &self.identity.source_lu,
-                        &self.identity.target_lu,
-                        bind,
-                    )?;
-                    self.session = Some(session);
                 }
             } else if self.pending_ws.is_some() {
                 return Err(invalid("SessionV1 LLC circuit did not start with BIND"));
@@ -369,8 +298,6 @@ impl LlcSessionWs {
 
         if let Some((event, charged)) = self.pending_ws.as_ref() {
             let accepted = if let Some(session) = self.reverse_session.as_mut() {
-                session.send(event)?
-            } else if let Some(session) = self.session.as_mut() {
                 session.send(event)?
             } else {
                 false
@@ -389,21 +316,15 @@ impl LlcSessionWs {
             }
         }
 
-        if self.session.is_some() || self.reverse_session.is_some() {
-            let event = if let Some(session) = self.reverse_session.as_mut() {
-                session.poll()?
-            } else {
-                self.session.as_mut().unwrap().poll()?
-            };
-            if let Some(session) = self.reverse_session.as_ref() {
-                let phases = session.management_phases();
-                if self.last_management != Some(phases) {
-                    tracing::info!(attachment = %self.attachment_id,
-                        session = ?self.log_session, carrier = ?self.log_carrier,
-                        initiator = ?phases.0, reciprocal = ?phases.1,
-                        "reverse LLC management state changed");
-                    self.last_management = Some(phases);
-                }
+        if let Some(session) = self.reverse_session.as_mut() {
+            let event = session.poll()?;
+            let phases = session.management_phases();
+            if self.last_management != Some(phases) {
+                tracing::info!(attachment = %self.attachment_id,
+                    session = ?self.log_session, carrier = ?self.log_carrier,
+                    initiator = ?phases.0, reciprocal = ?phases.1,
+                    "reverse LLC management state changed");
+                self.last_management = Some(phases);
             }
             if let Some(event) = event {
                 let Some(wire) = to_session_wire(&event) else {
@@ -415,8 +336,6 @@ impl LlcSessionWs {
                 if self.ws.send(wire)? {
                     if let Some(session) = self.reverse_session.as_mut() {
                         session.confirm_polled()?;
-                    } else {
-                        self.session.as_mut().unwrap().confirm_polled()?;
                     }
                     if let SessionEvent::BindResult { accepted, .. } = event {
                         tracing::info!(attachment = %self.attachment_id,
@@ -478,17 +397,11 @@ impl LlcSessionWs {
     }
 
     pub(crate) fn close(&mut self) -> io::Result<()> {
-        if let Some(session) = self.session.as_mut() {
-            session.close()?;
-        }
         if let Some(session) = self.reverse_session.as_mut() {
             session.close()?;
         }
         if let Some(native) = self.verified_native.as_mut() {
             native.disconnect()?;
-        }
-        if let Some(probe) = self.probe.as_mut() {
-            probe.close()?;
         }
         self.ws.close()
     }
@@ -501,17 +414,6 @@ mod tests {
 
     fn q(name: &str) -> QualifiedName {
         name.parse().unwrap()
-    }
-
-    #[test]
-    fn requires_authenticated_hosting_cp_for_each_lu() {
-        let mut identity = SessionIdentity::new(q("BOBNET.BOB"), q("SOLNET.SNAA"));
-        assert!(control_points(&identity).is_err());
-        identity.source_cp = Some(q("BOBNET.CP"));
-        identity.target_cp = Some(q("SOLNET.SNAA"));
-        assert!(control_points(&identity).is_ok());
-        identity.source_cp = Some(q("OTHER.CP"));
-        assert!(control_points(&identity).is_err());
     }
 
     fn name(value: &str) -> wire::SnaName {
@@ -564,7 +466,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(identity.source_lu, q("BOBNET.BOB"));
-        assert_eq!(control_points(&identity).unwrap().0, &q("BOBNET.CP"));
+        assert_eq!(identity.source_cp, Some(q("BOBNET.CP")));
         assert_eq!(identity.target_cp, Some(q("SOLNET.SNAA")));
         assert!(matches!(
             validate_open(

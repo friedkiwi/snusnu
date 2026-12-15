@@ -12,7 +12,6 @@ use router_core::session::SessionEvent;
 use std::io;
 
 pub(crate) enum HprLocalSession {
-    Llc(Box<HprToLlcSession>),
     VerifiedLlc(Box<HprToLlcSession<NativePeerPort>>),
     Ee(EeBridgeIngress),
     Mptn {
@@ -24,14 +23,13 @@ pub(crate) enum HprLocalSession {
 impl HprLocalSession {
     pub(crate) fn mptn_gateway_id(&self) -> Option<&str> {
         match self {
-            Self::Llc(_) | Self::VerifiedLlc(_) | Self::Ee(_) => None,
+            Self::VerifiedLlc(_) | Self::Ee(_) => None,
             Self::Mptn { gateway_id, .. } => Some(gateway_id),
         }
     }
 
     pub(crate) fn send(&mut self, event: &SessionEvent) -> io::Result<bool> {
         match self {
-            Self::Llc(session) => session.send(event),
             Self::VerifiedLlc(session) => session.send(event),
             Self::Ee(session) => session.send(event),
             Self::Mptn { session, .. } => session.send(event),
@@ -40,7 +38,6 @@ impl HprLocalSession {
 
     pub(crate) fn poll(&mut self) -> io::Result<Option<SessionEvent>> {
         match self {
-            Self::Llc(session) => session.poll(),
             Self::VerifiedLlc(session) => session.poll(),
             Self::Ee(session) => session.poll(),
             Self::Mptn { session, .. } => session.poll(),
@@ -49,7 +46,6 @@ impl HprLocalSession {
 
     pub(crate) fn confirm_polled(&mut self) -> io::Result<()> {
         match self {
-            Self::Llc(session) => session.confirm_polled(),
             Self::VerifiedLlc(session) => session.confirm_polled(),
             Self::Ee(session) => session.confirm_polled(),
             Self::Mptn { session, .. } => session.confirm_polled(),
@@ -67,7 +63,6 @@ impl HprLocalSession {
 
     pub(crate) fn close(&mut self) -> io::Result<()> {
         match self {
-            Self::Llc(session) => session.close(),
             Self::VerifiedLlc(session) => session.close(),
             Self::Ee(session) => session.close(),
             Self::Mptn { session, .. } => {
