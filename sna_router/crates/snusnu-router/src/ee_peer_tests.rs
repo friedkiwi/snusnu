@@ -305,8 +305,13 @@ struct Harness {
     started: Instant,
     /// Added to the router's RTP clock, to pass long timers (dally).
     skew_us: u64,
+    /// The router's RTP clock in the last step, and a value it is held at
+    /// (`hold_clock`).
+    last_us: u64,
+    held_us: Option<u64>,
     peer: Peer,
     backlog: VecDeque<Seen>,
+    _trace: Option<tracing::subscriber::DefaultGuard>,
 }
 
 impl Harness {
@@ -314,6 +319,14 @@ impl Harness {
     /// `ip_octet` and the next one are this test's loopback /16s (other
     /// tests in the crate use 127.73-98).
     fn new(ip_octet: u8) -> Self {
+        let trace = std::env::var("EE_PEER_TRACE").ok().map(|filter| {
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_test_writer()
+                    .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                    .finish(),
+            )
+        });
         let pid = std::process::id();
         let local_ip = IpAddr::from([127, ip_octet, (pid >> 8) as u8, pid as u8]);
         let peer_ip = IpAddr::from([127, ip_octet.wrapping_add(1), (pid >> 8) as u8, pid as u8]);
@@ -375,8 +388,11 @@ impl Harness {
             runtime: Some(runtime),
             started: Instant::now(),
             skew_us: 0,
+            last_us: 0,
+            held_us: None,
             peer,
             backlog: VecDeque::new(),
+            _trace: trace,
         };
         harness.cp_sessions();
         harness
@@ -388,7 +404,10 @@ impl Harness {
 
     fn step(&mut self) {
         let now = Instant::now();
-        let now_us = self.started.elapsed().as_micros() as u64 + self.skew_us;
+        let now_us = self
+            .held_us
+            .unwrap_or(self.started.elapsed().as_micros() as u64 + self.skew_us);
+        self.last_us = now_us;
         self.router.tick(now).unwrap();
         if let Some(runtime) = self.runtime.as_mut() {
             for _ in 0..64 {
@@ -422,6 +441,17 @@ impl Harness {
             self.backlog.push_back(seen);
         }
         thread::sleep(Duration::from_micros(200));
+    }
+
+    /// Stop the router's RTP clock at the last step's time. Whatever the
+    /// router sent in that step leaves the RTP send rate closed (the next
+    /// NLP is due one ARB interval later) until `release_clock`.
+    fn hold_clock(&mut self) {
+        self.held_us = Some(self.last_us);
+    }
+
+    fn release_clock(&mut self) {
+        self.held_us = None;
     }
 
     fn wait_until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
@@ -1123,6 +1153,67 @@ fn reset_mid_file_cleans_up_one_session_only() {
     assert_eq!(h.user_out_count(), 1);
 
     // The other session and the shared connection carry on.
+    let after = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
+    h.server.event(&first, wire_info(&after, false));
+    assert_eq!(peer_information(h.peer_event(peer_first)), after);
+}
+
+/// The same reset while the RTP send rate holds the cleanup UNBIND: the
+/// session must stay until the UNBIND is out, although the fabric has
+/// already forgotten it. Holding the router's RTP clock right after the
+/// last record makes the deferral certain instead of timing-dependent.
+#[test]
+fn reset_cleanup_unbind_waits_for_the_rtp_send_rate() {
+    let mut h = Harness::new(151);
+    let first = h.concentrator_open(vec![0xe7; 16]);
+    h.server.event(
+        &first,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "SNASVCMG", FIXED_OFFER)),
+    );
+    h.answer_route_setup();
+    let (peer_first, _) = h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&first));
+    let file = h.concentrator_open(vec![0xe8; 16]);
+    h.server.event(
+        &file,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "QRMTWSC", FIXED_OFFER)),
+    );
+    let (peer_file, _) = h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&file));
+    assert_eq!(h.runtime().switch.session_count(), 2);
+
+    let record = data(1, false, &[0x40; 1000]);
+    h.server.event(&file, wire_info(&record, false));
+    // The record left the router in the step that delivered it (loopback
+    // UDP); at that step's time the router may send nothing more.
+    assert_eq!(peer_information(h.peer_event(peer_file)), record);
+    h.hold_clock();
+    h.server.send(Command::Reset(file.clone()));
+    // The HPR side has taken the Reset: the fabric forgets the session.
+    h.wait_until("reset taken by the HPR side", |h| {
+        h.runtime().switch.session_count() == 1
+    });
+    for _ in 0..20 {
+        h.step();
+    }
+    assert_eq!(
+        h.reverse_count(),
+        2,
+        "the reset session ended before its cleanup UNBIND was sent"
+    );
+    assert!(h.peer.sessions[peer_file].events.is_empty());
+
+    h.release_clock();
+    let SessionEvent::Unbind(cleanup) = h.peer_event(peer_file) else {
+        panic!("peer expected a cleanup UNBIND");
+    };
+    assert_eq!(cleanup.ru()[0], 0x32);
+    h.peer.send_session(
+        peer_file,
+        SessionEvent::Unbind(unit(&[0, 0, 0xeb, 0x80, 0, 0x32])),
+    );
+    h.wait_until("reset session end", |h| h.reverse_count() == 1);
+    assert_eq!(h.user_out_count(), 1);
     let after = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
     h.server.event(&first, wire_info(&after, false));
     assert_eq!(peer_information(h.peer_event(peer_first)), after);

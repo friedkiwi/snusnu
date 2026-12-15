@@ -793,7 +793,7 @@ impl ReverseRuntime {
         let event = match switch.next_delivery(self.source_adapter, self.handle) {
             Ok(event) => event,
             Err(SwitchError::UnknownHandle) => {
-                self.phase = Phase::Done;
+                self.end_unless_hpr_owes_reset(switch);
                 return Ok(());
             }
             Err(error) => return Err(switch_error("reverse HPR source delivery", error)),
@@ -805,7 +805,7 @@ impl ReverseRuntime {
             switch
                 .mark_sent(self.source_adapter, self.handle)
                 .map_err(|error| switch_error("reverse HPR closed source completion", error))?;
-            self.phase = Phase::Done;
+            self.end_unless_hpr_owes_reset(switch);
             return Ok(());
         }
         if self.source.send(&event)? {
@@ -819,5 +819,17 @@ impl ReverseRuntime {
             }
         }
         Ok(())
+    }
+
+    /// The source side is finished. A source reset leaves the session's
+    /// Reset leased to the HPR side until its cleanup UNBIND is sent, which
+    /// the RTP send rate or window can defer; the fabric has already
+    /// forgotten the session by then. Stay until that UNBIND is out (`pump`
+    /// ends the session once both handles are gone), or the peer would keep
+    /// a half-open session on the shared RTP connection.
+    fn end_unless_hpr_owes_reset(&mut self, switch: &SessionSwitch) {
+        if self.phase != Phase::Active || !switch.has_handle(HPR_ADAPTER, self.handle) {
+            self.phase = Phase::Done;
+        }
     }
 }
