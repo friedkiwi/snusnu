@@ -2836,13 +2836,17 @@ impl<'a> DirectHprRuntime<'a> {
 
     /// Where a BIND on this user RTP connection may go. The connection's
     /// RouteSetup named either this LU, or a CP past us (no LU named): then
-    /// any LU that CP owns, by the current directory, is admitted.
+    /// any LU that CP owns, by the current directory, is admitted. When
+    /// this router presents SNUSNU.SVC, an LU of that CP's NETID that no
+    /// route publishes is admitted too, as `behind`: it may sit behind a
+    /// network node guest, which SVC found it at for the peer. Its circuit
+    /// goes to SVC, which routes it on only to a network node it serves.
     fn authorized_bind_destination(
         &self,
         hub: Option<&AutoWsHub>,
         observation: &router_core::hpr_session_address::RtpObservation,
         lu: &router_core::session::QualifiedName,
-    ) -> io::Result<Option<Destination>> {
+    ) -> io::Result<Option<(Destination, bool)>> {
         let Some(target) = self.rtp.user_target_for(observation) else {
             return Ok(None);
         };
@@ -2850,7 +2854,7 @@ impl<'a> DirectHprRuntime<'a> {
             return Ok(None);
         }
         if target == lu {
-            return Ok(self.route_targets.get(lu).cloned());
+            return Ok(self.route_targets.get(lu).cloned().map(|d| (d, false)));
         }
         let Some(route) = self.route_targets.get(target) else {
             return Ok(None);
@@ -2858,10 +2862,20 @@ impl<'a> DirectHprRuntime<'a> {
         if route.hosting_cp() != target {
             return Ok(None);
         }
-        Ok(self
-            .resolve_target(hub, lu)
-            .ok()
-            .filter(|destination| destination.hosting_cp() == target))
+        if let Ok(destination) = self.resolve_target(hub, lu) {
+            return Ok((destination.hosting_cp() == target).then_some((destination, false)));
+        }
+        let unpublished = self.current_local_destination(lu)?.is_none()
+            && match hub {
+                Some(hub) => hub.resolve_lu(&as_wire_name(lu))?.is_none(),
+                None => false,
+            };
+        let behind = unpublished
+            && lu.netid == target.netid
+            && matches!(route, Destination::Ws { .. })
+            && self.bootstrap.local.cp.to_string()
+                == crate::llc_session_carrier::NETWORK_NODE_SERVER;
+        Ok(behind.then(|| (route.clone(), true)))
     }
 
     fn start_user_session(
@@ -2886,10 +2900,13 @@ impl<'a> DirectHprRuntime<'a> {
             .slu
             .parse()
             .map_err(|_| protocol("HPR BIND target LU is not qualified"))?;
-        let destination = self
+        let (destination, behind) = self
             .authorized_bind_destination(hub.as_deref(), &message.observation, &selected_lu)?
             .ok_or_else(|| protocol("HPR BIND target has no authorized RouteSetup"))?;
-        if matches!(destination, Destination::Ws { .. })
+        if behind {
+            tracing::info!(target_lu = %selected_lu, route_cp = %destination.hosting_cp(),
+                "HPR BIND for an unpublished LU sent to SVC, past the route's CP");
+        } else if matches!(destination, Destination::Ws { .. })
             && hub
                 .as_deref()
                 .ok_or_else(|| protocol("HPR upstream LU directory unavailable"))?
