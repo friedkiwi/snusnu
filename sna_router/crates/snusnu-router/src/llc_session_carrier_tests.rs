@@ -795,6 +795,64 @@ fn lost_cp_cp_session_gets_a_recoverable_outage_unbind() {
     h.wait_until("session cleanup", |h| h.carrier.session_count() == 0);
 }
 
+/// The concentrator process ends without a WebSocket close while the
+/// guest's CP-CP session rides it. The session's circuit is lost with the
+/// connection: the guest gets the recoverable outage UNBIND, and the
+/// association survives (closing a circuit of a lost connection is local),
+/// so the LLC link stays up for the next connection.
+#[test]
+fn concentrator_reset_ends_the_cp_cp_session_and_keeps_the_link() {
+    let mut h = Harness::new();
+    let bind =
+        unhex(&HOST_SNASVCMG_BIND.replace("31000902e2d5c1e2e5c3d4c7", "30000802c3d7e2e5c3d4c7"));
+    h.guest_sends(bind.clone());
+    let Seen::Opened { circuit, .. } = h.wait_seen("open", |s| matches!(s, Seen::Opened { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::BindRequest(reduced_of(&bind))
+    );
+    h.server.event(
+        &circuit,
+        SessionEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: reduced_of(&unhex(CONTROLLER_RESPONSE)),
+        }),
+    );
+    h.wait_delivered();
+
+    h.server.send(Command::Drop);
+    let deadline = Instant::now() + WAIT;
+    let unbind = loop {
+        assert!(
+            Instant::now() < deadline,
+            "no UNBIND after the connection reset"
+        );
+        // The mux alone: the carrier's own poll of the hub fails as the
+        // attachment loop's does, which then handles the connection loss.
+        h.carrier
+            .step_mux()
+            .expect("the association survives the reset");
+        let btus: Vec<Vec<u8>> = h.carrier.link_mut().btus_out.drain(..).collect();
+        if let Some(whole) = btus.iter().find_map(|btu| h.reassembly.feed(btu).unwrap()) {
+            break whole;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(
+        unbind,
+        unhex(concat!(
+            "2d00020100006b800032fe80020000",
+            "6018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3",
+            "3512800200000c000ae2d5e4e2d5e44be2e5c300"
+        ))
+    );
+    assert!(h.carrier.hub.connection_lost());
+    assert!(h.carrier.link_mut().connected);
+}
+
 #[test]
 fn unbind_exchange_from_either_side_ends_the_session_without_cleanup() {
     let mut h = Harness::new();

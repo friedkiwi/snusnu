@@ -2709,6 +2709,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 listeners[circuit.listener].release(circuit.proxy_mac);
             }
         }
+        let mut hub_lost = false;
         let mut active = match fabric.poll_once() {
             Ok(active) => active,
             Err(error) if hub.is_some() => {
@@ -2796,6 +2797,15 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     } else {
                         false
                     }
+                }
+                // The concentrator connection failed under the association:
+                // the guest keeps its link, and the connection's loss is
+                // handled as such (`on_hub_lost`).
+                Err(error) if hub.as_deref().is_some_and(AutoWsHub::connection_lost) => {
+                    tracing::info!(session = id, attachment = %upstream.attachment.0,
+                        error = %error, "concentrator connection lost under the LLC association; link kept");
+                    hub_lost = true;
+                    false
                 }
                 Err(error) => {
                     tracing::warn!(session = id, attachment = %upstream.attachment.0,
@@ -3758,7 +3768,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
         Ok(LocalPoll {
             active,
             exports_changed,
-            hub_lost: false,
+            hub_lost,
         })
     }
 

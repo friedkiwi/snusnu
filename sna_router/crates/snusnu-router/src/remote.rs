@@ -2242,9 +2242,14 @@ impl RoutePort for WsRoutePort {
             if let Some(status) = crate::status() {
                 status.remove_circuit(&format_uuid(&circuit.id));
             }
-            self.send_body(wire::ws_envelope::Body::CircuitClose(wire::CircuitClose {
-                circuit_id: circuit.id,
-            }))?;
+            // On a lost connection the circuit is already gone with it:
+            // closing it is local only, so callers end their sessions as
+            // on any circuit loss instead of failing.
+            if self.shared.borrow().client.is_usable() {
+                self.send_body(wire::ws_envelope::Body::CircuitClose(wire::CircuitClose {
+                    circuit_id: circuit.id,
+                }))?;
+            }
         }
         self.clear_circuit();
         Ok(())
@@ -2940,6 +2945,12 @@ impl AutoWsHub {
     /// router stops: the concentrator sees a clean close, not a lost peer.
     pub(crate) fn close(&mut self) -> io::Result<()> {
         self.shared.borrow_mut().client.close().map_err(io_error)
+    }
+
+    /// The connection failed or closed: an error seen while using it
+    /// belongs to the connection, not to the attachment that saw it first.
+    pub(crate) fn connection_lost(&self) -> bool {
+        !self.shared.borrow().client.is_usable()
     }
 
     /// Server-owned router UUID from the authenticated welcome. This is

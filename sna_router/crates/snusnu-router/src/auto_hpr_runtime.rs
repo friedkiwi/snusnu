@@ -3980,7 +3980,7 @@ fn run_connected(
             Ok(())
         })();
         if let Err(error) = link_step {
-            reset_slot(slot, local, shared, &error)?;
+            fail_slot(hub, slot, local, shared, error)?;
             continue;
         }
         publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
@@ -3997,7 +3997,7 @@ fn run_connected(
                 } else if let Some(runtime) = slot.active.as_mut() {
                     let link = slot.link.as_ref().unwrap().link();
                     if let Err(error) = runtime.admit_remote_open(hub, open, link, &attachment.id) {
-                        reset_slot(slot, local, shared, &error)?;
+                        fail_slot(hub, slot, local, shared, error)?;
                         continue;
                     }
                 }
@@ -4048,7 +4048,7 @@ fn run_connected(
             Ok(())
         })();
         if let Err(error) = session_step {
-            reset_slot(slot, local, shared, &error)?;
+            fail_slot(hub, slot, local, shared, error)?;
             continue;
         }
         publish_shared_routes(local, hub, &mut published, slot.link.iter())?;
@@ -4090,6 +4090,23 @@ fn retire_ee_runtime(
     shared.withdraw_ee(local, &attachment.id)?;
     local.withdraw_ee_records(&attachment.id)?;
     Ok(())
+}
+
+/// An EE step failed. If the concentrator connection failed under it, the
+/// error is the connection's: it returns to the attachment loop, which
+/// keeps the link (`keep_ee_across_hub_loss`). Otherwise the attachment
+/// alone ends (`reset_slot`).
+fn fail_slot(
+    hub: &AutoWsHub,
+    slot: &mut ConnectedEeSlot<'_>,
+    local: &mut AutoLocalSessionRunner<'_>,
+    shared: &mut HprSharedLocal,
+    error: io::Error,
+) -> io::Result<()> {
+    if hub.connection_lost() {
+        return Err(error);
+    }
+    reset_slot(slot, local, shared, &error)
 }
 
 /// An EE link or session failed: end that attachment alone. Its sessions
@@ -4465,6 +4482,9 @@ fn run_connected_multi<'a>(
                     if let Some(target) = connected_ee_target(hub, local, &open, slots) {
                         if let Some(slot) = slots.get_mut(&target) {
                             if let Err(error) = admit_connected_ee_open(slot, hub, open) {
+                                if hub.connection_lost() {
+                                    return Err(error);
+                                }
                                 tracing::warn!(attachment = %target, error = %error,
                                     "concentrator circuit could not enter EE attachment");
                                 let _ = reset_slot(slot, local, shared, &error);
@@ -4507,6 +4527,9 @@ fn run_connected_multi<'a>(
                     Ok(())
                 })();
                 if let Err(error) = update {
+                    if hub.connection_lost() {
+                        return Err(error);
+                    }
                     tracing::warn!(attachment = %slot.attachment.id, error = %error,
                         "HPR EE session reset");
                     let _ = reset_slot(slot, local, shared, &error);

@@ -2426,6 +2426,52 @@ fn concentrator_reconnect_keeps_the_ee_link_and_cp_cp_sessions_return() {
     assert_eq!(h.router.generation(), generation);
 }
 
+/// The concentrator process ends without a WebSocket close, and the EE
+/// runtime is the first to read from the dead connection. Its error is the
+/// connection's (`AutoWsHub::connection_lost`), so the attachment loop
+/// keeps the link (`fail_slot`) instead of taking it down by DISC: the
+/// relayed CP-CP sessions get the recoverable outage UNBIND on the same
+/// link generation.
+#[test]
+fn concentrator_reset_seen_by_the_ee_runtime_is_the_connections_loss() {
+    let (mut h, _, _) = Harness::new_relayed(193);
+    let generation = h.router.generation();
+    assert!(!h.hub.connection_lost());
+    h.server.send(Command::Drop);
+    let deadline = Instant::now() + WAIT;
+    let error = loop {
+        assert!(
+            Instant::now() < deadline,
+            "the dead connection was not noticed"
+        );
+        let now_us = h.started.elapsed().as_micros() as u64 + h.skew_us;
+        let runtime = h.runtime.as_mut().unwrap();
+        let polled = runtime
+            .pump(&h.router, Some(&mut h.hub), now_us, None)
+            .and_then(|()| h.hub.poll_incoming().map(|_| ()));
+        if let Err(error) = polled {
+            break error;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(h.hub.connection_lost(), "{error}");
+
+    h.lose_concentrator();
+    let unbind = h.wait_control(
+        "outage UNBIND of SVC's CP-CP session",
+        RtpIngressKind::CpSvcMg,
+    );
+    assert_eq!(
+        cp_unbind(&unbind),
+        (
+            cp_failure_unbind(0x8002_0000, &cp_bind_ru(SERVICE_LU, PEER_CP)),
+            7
+        )
+    );
+    assert!(h.runtime().serves(&h.router));
+    assert_eq!(h.router.generation(), generation);
+}
+
 /// The concentrator connection drops while the peer holds an LU session
 /// relayed to it: the session ends at the peer with a cleanup UNBIND, as
 /// when its circuit closes, and the EE link stays up. A new BIND toward

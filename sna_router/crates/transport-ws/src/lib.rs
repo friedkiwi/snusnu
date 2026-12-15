@@ -53,7 +53,7 @@ const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const TRANSPORT_CLOSED: &str = "server closed connection";
-const TRANSPORT_UNUSABLE: &str = "connection is no longer usable after a failed write";
+const TRANSPORT_UNUSABLE: &str = "connection is no longer usable after a transport failure";
 const SOFTWARE_NAME_HEADER: HeaderName = HeaderName::from_static("x-snusnu-software-name");
 const SOFTWARE_VERSION_HEADER: HeaderName = HeaderName::from_static("x-snusnu-software-version");
 
@@ -446,7 +446,9 @@ pub struct WsClient {
     timeouts: Timeouts,
     last_received: Instant,
     last_ping: Instant,
-    /// A write timed out or failed part way; the stream framing is unknown.
+    /// A write timed out or failed part way, so the stream framing is
+    /// unknown, or the connection itself failed or closed: it is not used
+    /// again.
     broken: bool,
 }
 
@@ -633,6 +635,13 @@ impl WsClient {
         Ok((client, welcome))
     }
 
+    /// False once the connection failed or closed (`broken`): every later
+    /// send or receive fails, and a caller can tell a lost connection from
+    /// its own error.
+    pub fn is_usable(&self) -> bool {
+        !self.broken
+    }
+
     fn check_usable(&self) -> Result<(), Error> {
         if self.broken {
             Err(Error::Protocol(TRANSPORT_UNUSABLE))
@@ -684,7 +693,16 @@ impl WsClient {
     pub fn recv(&mut self) -> Result<wire::WsEnvelope, Error> {
         self.check_usable()?;
         loop {
-            let message = self.socket.read()?;
+            let message = match self.socket.read() {
+                Ok(message) => message,
+                // A read timeout leaves the stream as it was
+                // (`recv_timeout`); any other failure ends the connection.
+                Err(tungstenite::Error::Io(error)) if is_timeout(&error) => return Err(io(error)),
+                Err(error) => {
+                    self.broken = true;
+                    return Err(error.into());
+                }
+            };
             self.last_received = Instant::now();
             match message {
                 Message::Binary(payload) => {
@@ -700,12 +718,16 @@ impl WsClient {
                         .map_err(|error| self.write_failed(error))?;
                 }
                 Message::Close(Some(frame)) => {
+                    self.broken = true;
                     return Err(Error::Closed {
                         code: frame.code.into(),
                         reason: frame.reason.as_str().chars().take(123).collect(),
-                    })
+                    });
                 }
-                Message::Close(None) => return Err(Error::Protocol(TRANSPORT_CLOSED)),
+                Message::Close(None) => {
+                    self.broken = true;
+                    return Err(Error::Protocol(TRANSPORT_CLOSED));
+                }
                 Message::Text(_) => return Err(Error::Protocol("text message is not allowed")),
                 Message::Frame(_) => return Err(Error::Protocol("unexpected raw WebSocket frame")),
             }
@@ -1344,6 +1366,70 @@ mod tests {
         // The partially written frame makes the stream unusable.
         assert!(client.send(envelope).is_err());
         assert!(client.recv_timeout(Duration::from_millis(1)).is_err());
+        release.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connection_reset_by_the_server_retires_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_v1(&listener);
+            send_welcome(&mut socket, MAX_V1_MESSAGE_BYTES as u32);
+            // The server process ends: no close handshake.
+            drop(socket);
+        });
+        let (mut client, _) = WsClient::connect_with_options(
+            &format!("ws://{address}/ws"),
+            "",
+            &ConnectOptions::v1(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert!(client.is_usable());
+        let error = loop {
+            match client.recv_timeout(Duration::from_millis(50)) {
+                Ok(None) => continue,
+                Ok(Some(envelope)) => panic!("unexpected {envelope:?}"),
+                Err(error) => break error,
+            }
+        };
+        assert!(error.is_retryable(), "{error:?}");
+        // Callers can tell the lost connection from their own failures.
+        assert!(!client.is_usable());
+        let envelope = wire::WsEnvelope {
+            body: Some(wire::ws_envelope::Body::PublishRoutes(
+                wire::RouteSnapshot::default(),
+            )),
+        };
+        assert!(matches!(
+            client.send(envelope),
+            Err(Error::Protocol(TRANSPORT_UNUSABLE))
+        ));
+    }
+
+    #[test]
+    fn read_timeout_keeps_the_connection_usable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_v1(&listener);
+            send_welcome(&mut socket, MAX_V1_MESSAGE_BYTES as u32);
+            let _ = released.recv_timeout(Duration::from_secs(30));
+        });
+        let (mut client, _) = WsClient::connect_with_options(
+            &format!("ws://{address}/ws"),
+            "",
+            &ConnectOptions::v1(),
+        )
+        .unwrap();
+        assert!(client
+            .recv_timeout(Duration::from_millis(5))
+            .unwrap()
+            .is_none());
+        assert!(client.is_usable());
         release.send(()).unwrap();
         server.join().unwrap();
     }

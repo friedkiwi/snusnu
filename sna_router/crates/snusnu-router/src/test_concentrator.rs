@@ -86,6 +86,9 @@ pub(crate) enum Command {
         target_lu: String,
     },
     RefuseOpens(bool),
+    /// The concentrator process ends: the connection drops without a
+    /// WebSocket close handshake.
+    Drop,
     /// Answered once every earlier command has been applied.
     Sync(mpsc::Sender<()>),
 }
@@ -284,6 +287,7 @@ fn serve(
                     );
                 }
                 Ok(Command::RefuseOpens(value)) => refuse = value,
+                Ok(Command::Drop) => return,
                 Ok(Command::Sync(ack)) => {
                     let _ = ack.send(());
                 }
