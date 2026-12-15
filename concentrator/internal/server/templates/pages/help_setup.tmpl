@@ -46,6 +46,18 @@ VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
   <pre class="bg-light border rounded p-2"><code>CHGNETA NETSERVER((SNUSNU SVC) (*LCLNETID *ANY))
 DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code></pre>
   <p><code>DSPMODSTS</code> must show mode <code>CPSVCMG</code> as <em>Started</em> within a few seconds. If it says the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server. It gives no other message, so check <code>NETSERVER</code> in <code>DSPNETA</code> again.</p>
+  <p><strong>Network node.</strong> If <code>DSPNETA</code> shows <code>*NETNODE</code>, <code>SNUSNU.SVC</code> becomes your end node instead. Your network node then finds every system through it. This is a test feature in 0.3.9:</p>
+  <ol>
+    <li>Add this to the router configuration and restart the router:
+      <pre class="bg-light border rounded p-2"><code>[appn]
+network_node_guests = true</code></pre></li>
+    <li>Keep the one <code>SNUSVC</code> controller. You need no controller and no remote location entry per partner.</li>
+    <li>Vary <code>SNUSVC</code> off and on, then check the CP-CP sessions:
+      <pre class="bg-light border rounded p-2"><code>VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*OFF)
+VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)
+DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code></pre></li>
+  </ol>
+  <p>Systems in your NETID behind your network node become reachable too. A LEN node behind it still needs its location entries on your network node, as before.</p>
   <p><strong>Upgrading from 0.2?</strong> APPN remote location entries for snusnu systems are no longer needed with <code>SNUSNU.SVC</code> as server. If <code>DSPCFGL CFGL(QAPPNRMT)</code> lists only snusnu entries, delete the list with <code>DLTCFGL CFGL(QAPPNRMT)</code>.</p>
   <h2 class="h4 mt-4">5. Test the connection</h2>
   <p>The concentrator answers APPC connection tests at <code>SNUSNU.PING</code>:</p>
@@ -57,7 +69,8 @@ DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code></pre>
   <h2 class="h4 mt-4">6. Reach another system</h2>
   <p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID. With <code>SNUSNU.SVC</code> as network node server, just start passthrough:</p>
   <pre class="bg-light border rounded p-2"><code>STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
-  <p><strong>Without a network node server</strong> (a <code>*NETNODE</code> system, for example): every system has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough. The system's directory page shows these commands with the values filled in:</p>
+  <p>On a <code>*NETNODE</code> system set up as in step 4, do the same.</p>
+  <p><strong>Without a network node server</strong> (a LEN node, or a <code>*NETNODE</code> system without <code>network_node_guests</code>): every system has its own LLC address. Create a controller for that address and a remote location entry, then start passthrough. The system's directory page shows these commands with the values filled in:</p>
   <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(<var>name</var>) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
            RMTNETID(<var>netid</var>) RMTCPNAME(<var>cp</var>) ADPTADR(<var>address</var>)
 ADDCFGLE TYPE(*APPNRMT)
