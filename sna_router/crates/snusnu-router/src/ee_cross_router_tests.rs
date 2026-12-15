@@ -180,6 +180,7 @@ impl Side {
             unclaimed: VecDeque::new(),
             outbox: VecDeque::new(),
             alive: true,
+            last_route_nce: None,
         };
         Self {
             cp,

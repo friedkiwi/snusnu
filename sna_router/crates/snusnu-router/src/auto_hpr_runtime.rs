@@ -97,6 +97,7 @@ struct ReverseSlot {
 }
 static NEXT_CP_NONCE: AtomicU64 = AtomicU64::new(1);
 static CP_NONCE_SEED: OnceLock<u64> = OnceLock::new();
+static NEXT_LU_NCE_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 fn protocol(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -200,17 +201,71 @@ fn reverse_admissible(
         && (relayed || !reverses.values().any(|slot| !slot.runtime.is_relayed()))
 }
 
-fn reciprocal_nonce() -> u64 {
-    let seed = *CP_NONCE_SEED.get_or_init(|| {
+/// Differs for every router process: its start time and process ID.
+pub(crate) fn process_seed() -> u64 {
+    *CP_NONCE_SEED.get_or_init(|| {
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
         time ^ u64::from(std::process::id()).rotate_left(32)
-    });
+    })
+}
+
+fn reciprocal_nonce() -> u64 {
+    let seed = process_seed();
     let serial = NEXT_CP_NONCE.fetch_add(1, Ordering::Relaxed);
     let span = (1u64 << 62) - 1;
     ((u128::from(seed) + u128::from(serial)) % u128::from(span)) as u64 + 1
+}
+
+/// The NCE instance identifier (NCEII) base for one runtime's LU NCEs.
+///
+/// The LU NCE labels are the same after a restart, so the NCEII must not
+/// be (SV40-1018-00 9.8): a partner reuses an RTP connection whose
+/// destination NCE *and* NCEII match its Route Setup reply (Figure 9-9).
+/// With a fixed NCEII an IBM i that still path-switches its connections
+/// from before a restart queues the next BIND on one of them, and the BIND
+/// waits until that path switch gives up. Each runtime (an EE link
+/// generation in a router process) is one NCE instance; the top bit stays
+/// clear so `target_nce` cannot overflow.
+fn lu_nce_instance_base() -> [u8; 4] {
+    let serial = NEXT_LU_NCE_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in process_seed()
+        .to_be_bytes()
+        .into_iter()
+        .chain(serial.to_be_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let folded = (hash ^ (hash >> 32)) as u32 & 0x7fff_ffff;
+    folded.max(1).to_be_bytes()
+}
+
+/// The NCE ordinal of a RouteSetup target LU, from its name: the LU keeps
+/// its NCE label across RouteSetup resets and router restarts. A partner
+/// remembers the NCE of an LU (SV40-1018-00 9.6.2: it cannot change while
+/// the LU is active) and puts a new session for it on any RTP connection
+/// to that NCE without a RouteSetup (Figure 9-7); when labels were handed
+/// out in arrival order, an IBM i put a BIND for one LU on the connection
+/// another LU had been given after a restart, and the BIND was refused.
+/// `free` says whether an ordinal is still unused in this runtime.
+fn target_ordinal(
+    target: &router_core::session::QualifiedName,
+    free: impl Fn(usize) -> bool,
+) -> io::Result<usize> {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in target.to_string().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let start = (hash % MAX_ACTIVE_HPR_SESSIONS as u64) as usize;
+    (0..MAX_ACTIVE_HPR_SESSIONS)
+        .map(|step| (start + step) % MAX_ACTIVE_HPR_SESSIONS)
+        .find(|&ordinal| free(ordinal))
+        .ok_or_else(|| protocol("HPR target NCE allocation exhausted"))
 }
 
 fn target_nce(
@@ -318,6 +373,8 @@ fn unique_cold_llc_route(
 
 pub(crate) struct DirectHprRuntime<'a> {
     bootstrap: HprControlBootstrap,
+    /// NCEII base of the LU NCEs (`lu_nce_instance_base`).
+    lu_nce_instance: [u8; 4],
     rtp: HprRtpPort,
     route_setup: HashMap<router_core::session::QualifiedName, DirectRouteSetupService>,
     route_targets: HashMap<router_core::session::QualifiedName, Destination>,
@@ -391,6 +448,7 @@ impl<'a> DirectHprRuntime<'a> {
             cp_failed: false,
             cp_relay: None,
             pending_opens: Vec::new(),
+            lu_nce_instance: lu_nce_instance_base(),
             bootstrap,
             route_setup: HashMap::new(),
             route_targets: HashMap::new(),
@@ -520,7 +578,7 @@ impl<'a> DirectHprRuntime<'a> {
             .ok_or_else(|| protocol("active EE link has no TG"))?;
         let (label, instance) = target_nce(
             &self.bootstrap.local.tower.route_setup_nce_label,
-            self.bootstrap.local.tower.route_setup_nce_instance,
+            self.lu_nce_instance,
             127,
         )?;
         let advertised = Reachability {
@@ -830,7 +888,7 @@ impl<'a> DirectHprRuntime<'a> {
             };
             let (label, instance) = target_nce(
                 &self.bootstrap.local.tower.route_setup_nce_label,
-                self.bootstrap.local.tower.route_setup_nce_instance,
+                self.lu_nce_instance,
                 125,
             )?;
             let ready = match mptn.take_source(offer, &self.local_directory) {
@@ -1372,7 +1430,7 @@ impl<'a> DirectHprRuntime<'a> {
                 .ok_or_else(|| protocol("active EE link has no TG"))?;
             let (label, instance) = target_nce(
                 &self.bootstrap.local.tower.route_setup_nce_label,
-                self.bootstrap.local.tower.route_setup_nce_instance,
+                self.lu_nce_instance,
                 126,
             )?;
             self.switch
@@ -1475,7 +1533,7 @@ impl<'a> DirectHprRuntime<'a> {
                 .ok_or_else(|| protocol("active EE link has no TG"))?;
             let (label, instance) = target_nce(
                 &self.bootstrap.local.tower.route_setup_nce_label,
-                self.bootstrap.local.tower.route_setup_nce_instance,
+                self.lu_nce_instance,
                 ordinal,
             )?;
             self.switch
@@ -1964,11 +2022,17 @@ impl<'a> DirectHprRuntime<'a> {
             if self.route_setup.len() >= MAX_ACTIVE_HPR_SESSIONS {
                 return Err(protocol("HPR target route limit reached"));
             }
-            let (user_label, instance) = target_nce(
-                &self.bootstrap.local.tower.route_setup_nce_label,
-                self.bootstrap.local.tower.route_setup_nce_instance,
-                self.route_setup.len(),
-            )?;
+            let control = &self.bootstrap.local.tower.route_setup_nce_label;
+            let used = self
+                .route_setup
+                .values()
+                .map(|service| service.lu_nce_label().to_vec())
+                .collect::<HashSet<_>>();
+            let ordinal = target_ordinal(&target, |ordinal| {
+                target_nce(control, self.lu_nce_instance, ordinal)
+                    .is_ok_and(|(label, _)| !used.contains(&label))
+            })?;
+            let (user_label, instance) = target_nce(control, self.lu_nce_instance, ordinal)?;
             let metrics = ReverseLinkMetrics {
                 transmission_time_us: 1000,
                 capacity_kbps: 100_000,
@@ -4424,6 +4488,50 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn each_runtime_is_a_new_lu_nce_instance_with_the_same_labels() {
+        let bootstrap = HprControlBootstrap::new(
+            ConnectionGeneration::new(1).unwrap(),
+            advertisement("SNUSNU.SVC", 1),
+            advertisement("QABOB.SNAB", 2),
+        )
+        .unwrap();
+        let before = DirectHprRuntime::new(bootstrap.clone());
+        let after = DirectHprRuntime::new(bootstrap.clone());
+        assert_ne!(before.lu_nce_instance, after.lu_nce_instance);
+        let control = &bootstrap.local.tower.route_setup_nce_label;
+        for ordinal in [0, 126, 127] {
+            let (label_before, instance_before) =
+                target_nce(control, before.lu_nce_instance, ordinal).unwrap();
+            let (label_after, instance_after) =
+                target_nce(control, after.lu_nce_instance, ordinal).unwrap();
+            assert_eq!(label_before, label_after);
+            assert_ne!(instance_before, instance_after);
+        }
+        // The highest ordinal cannot overflow whatever the base.
+        assert!(target_nce(control, [0x7f, 0xff, 0xff, 0xff], 127).is_ok());
+        assert!(u32::from_be_bytes(lu_nce_instance_base()) < 0x8000_0000);
+    }
+
+    #[test]
+    fn target_lu_keeps_its_nce_ordinal_whatever_the_arrival_order() {
+        let alice = q("SOLNET.ALICE");
+        let bob = q("SOLNET.BOB");
+        let first = target_ordinal(&alice, |_| true).unwrap();
+        assert_eq!(target_ordinal(&alice, |_| true).unwrap(), first);
+        assert!(first < MAX_ACTIVE_HPR_SESSIONS);
+        // Another LU arriving first does not move ALICE unless it takes
+        // ALICE's ordinal; then ALICE takes the next free one.
+        let taken = target_ordinal(&bob, |_| true).unwrap();
+        let after = target_ordinal(&alice, |ordinal| ordinal != taken).unwrap();
+        if taken == first {
+            assert_eq!(after, (first + 1) % MAX_ACTIVE_HPR_SESSIONS);
+        } else {
+            assert_eq!(after, first);
+        }
+        assert!(target_ordinal(&alice, |_| false).is_err());
     }
 
     #[test]

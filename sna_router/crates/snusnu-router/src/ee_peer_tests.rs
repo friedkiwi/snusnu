@@ -178,6 +178,8 @@ struct Peer {
     /// Messages waiting for RTP send capacity, in order.
     outbox: VecDeque<(Target, Vec<u8>)>,
     alive: bool,
+    /// The router's NCE and NCE instance in its last RouteSetup reply.
+    last_route_nce: Option<(Vec<u8>, [u8; 4])>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -302,6 +304,7 @@ struct Harness {
     hub: AutoWsHub,
     router: EeLdlcEndpoint,
     runtime: Option<DirectHprRuntime<'static>>,
+    attachment: EeConfig,
     started: Instant,
     /// Added to the router's RTP clock, to pass long timers (dally).
     skew_us: u64,
@@ -354,19 +357,15 @@ impl Harness {
             assert!(Instant::now() < deadline, "service routes not received");
             thread::sleep(Duration::from_millis(1));
         }
-        let mut runtime = DirectHprRuntime::new(bootstrap);
-        runtime
-            .configure_peer_lus(&EeConfig {
-                id: "ibmi".into(),
-                local_ip,
-                peer_ip,
-                local_cp: Some(ROUTER_CP.into()),
-                peer_lus: vec![PEER_LU.into()],
-                sessions: EeSessionMode::Relayed,
-            })
-            .unwrap();
-        // The attachment loop publishes the EE export; do it here.
-        runtime.publish_reachability(&mut hub, None).unwrap();
+        let attachment = EeConfig {
+            id: "ibmi".into(),
+            local_ip,
+            peer_ip,
+            local_cp: Some(ROUTER_CP.into()),
+            peer_lus: vec![PEER_LU.into()],
+            sessions: EeSessionMode::Relayed,
+        };
+        let runtime = start_runtime(bootstrap, &attachment, &mut hub);
         let peer = Peer {
             link: peer_link,
             rtp: HprRtpPort::new(peer_bootstrap.clone()),
@@ -380,12 +379,14 @@ impl Harness {
             unclaimed: VecDeque::new(),
             outbox: VecDeque::new(),
             alive: true,
+            last_route_nce: None,
         };
         let mut harness = Self {
             server,
             hub,
             router,
             runtime: Some(runtime),
+            attachment,
             started: Instant::now(),
             skew_us: 0,
             last_us: 0,
@@ -396,6 +397,44 @@ impl Harness {
         };
         harness.cp_sessions();
         harness
+    }
+
+    /// The router process restarts and the EE link comes back with it,
+    /// while the peer keeps its user RTP connections (it path-switches
+    /// them; this peer simply leaves them idle). The peer's control RTP
+    /// connections start again, as after the XID exchange.
+    fn restart_router(&mut self) {
+        self.runtime = None;
+        let bootstrap = self.router.control_bootstrap().unwrap().unwrap();
+        self.runtime = Some(start_runtime(bootstrap, &self.attachment, &mut self.hub));
+        self.peer.rtp = HprRtpPort::new(self.peer.bootstrap.clone());
+        self.peer.control.clear();
+        self.peer.unclaimed.clear();
+        self.peer.outbox.clear();
+        self.peer.sessions.clear();
+        self.cp_sessions();
+    }
+
+    /// The peer binds to the concentrator LU and the partner accepts.
+    fn open_peer_session(&mut self) -> usize {
+        let peer = self.peer_bind(bind(PEER_LU, PEER_NET_LU, "QRMTWSC", FIXED_OFFER));
+        let circuit = self.opened_circuit();
+        assert!(matches!(
+            self.wait_event(&circuit),
+            WireEvent::BindRequest(_)
+        ));
+        self.server.event(
+            &circuit,
+            WireEvent::BindResult(wire::SessionBindResult {
+                accepted: true,
+                reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+            }),
+        );
+        assert!(matches!(
+            self.peer_event(peer),
+            SessionEvent::BindResult { accepted: true, .. }
+        ));
+        peer
     }
 
     fn runtime(&self) -> &DirectHprRuntime<'static> {
@@ -741,6 +780,10 @@ impl Harness {
                 let route = initiator
                     .observe_reply(self.peer.bootstrap.generation, &reply.bytes)
                     .unwrap();
+                self.peer.last_route_nce = Some((
+                    route.peer_user_nce_label.clone(),
+                    route.peer_user_nce_instance,
+                ));
                 let config = UserSetupConfig {
                     local_nce_label: route.local_user_nce_label,
                     local_nce_instance: route.local_user_nce_instance,
@@ -842,6 +885,18 @@ impl Harness {
     fn reverse_count(&self) -> usize {
         self.runtime().reverses.len()
     }
+}
+
+fn start_runtime(
+    bootstrap: HprControlBootstrap,
+    attachment: &EeConfig,
+    hub: &mut AutoWsHub,
+) -> DirectHprRuntime<'static> {
+    let mut runtime = DirectHprRuntime::new(bootstrap);
+    runtime.configure_peer_lus(attachment).unwrap();
+    // The attachment loop publishes the EE export; do it here.
+    runtime.publish_reachability(hub, None).unwrap();
+    runtime
 }
 
 /// The peer's CPSVCMG BIND (sanitized V5R4 shape, as in the CP management
@@ -1470,4 +1525,21 @@ fn partner_unbind_ends_a_peer_session_and_the_link_stays() {
         h.peer_event(again),
         SessionEvent::BindResult { accepted: true, .. }
     ));
+}
+
+#[test]
+fn restarted_router_answers_route_setup_as_a_new_nce_instance() {
+    let mut h = Harness::new(165);
+    h.open_peer_session();
+    let before = h.peer.last_route_nce.take().unwrap();
+
+    // A partner that still has its connection to (NCE, NCEII) from before
+    // the restart puts the next BIND on it (SV40-1018-00 Figure 9-9). The
+    // restarted router answers with the same NCE but a new instance, so
+    // the partner sets up a new RTP connection for the BIND.
+    h.restart_router();
+    h.open_peer_session();
+    let after = h.peer.last_route_nce.clone().unwrap();
+    assert_eq!(after.0, before.0);
+    assert_ne!(after.1, before.1);
 }

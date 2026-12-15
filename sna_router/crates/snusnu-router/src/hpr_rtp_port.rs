@@ -1617,12 +1617,19 @@ fn send_deferred(error: &EndpointError) -> bool {
     )
 }
 
+/// A TCID this process assigns. The serial keeps TCIDs unique within the
+/// process; the high half also differs per process, so a restarted router
+/// never reuses a TCID that a partner may still use for a connection of
+/// the previous process (SV40-1018-00 D.1.11): an IBM i path-switches
+/// those connections for minutes, and their packets must not land on a
+/// new connection that happens to have the same TCID.
 fn allocate_tcid(generation: u64) -> io::Result<u64> {
     let serial = NEXT_TCID.fetch_add(1, Ordering::Relaxed);
     if serial > u64::from(u32::MAX) {
         return Err(invalid("HPR RTP identifier space exhausted"));
     }
-    let id = ASSIGNOR | ((generation & 0x3fff_ffff) << 32) | (serial & 0xffff_ffff);
+    let instance = (crate::auto_hpr_runtime::process_seed() >> 32) ^ generation;
+    let id = ASSIGNOR | ((instance & 0x3fff_ffff) << 32) | (serial & 0xffff_ffff);
     if id & RESERVED != 0 {
         return Err(invalid("invalid allocated RTP identifier"));
     }
@@ -1717,6 +1724,8 @@ mod tests {
         assert_eq!(first.peer.nce_id, Some(vec![0xa4, 2]));
         assert_ne!(first.assigned_tcid, second.assigned_tcid);
         assert_eq!(first.assigned_tcid & (ASSIGNOR | RESERVED), ASSIGNOR);
+        // One process and link generation share the high half.
+        assert_eq!(first.assigned_tcid >> 32, second.assigned_tcid >> 32);
         assert_eq!(first.path.priority, 3);
     }
 
