@@ -74,4 +74,14 @@ Relay and circuits:
 - The concentrator's relay treats SNA PIUs as opaque. Its own APING endpoint is a separate local route that parses SNA through the Go `sna` module.
 - Circuit forwarding uses `RouteReference` and checks the referenced router and generation again at the destination. `snusnu.v2` also requires a validated source LU route on `OPEN`.
 
+### LU route withdrawal
+
+An LU route can go while its hosting CP stays, for example after an end node's Delete or the end of its CP-CP sessions. In APPN that removes a directory entry, not a session.
+
+- **Active circuits stay.** A circuit both ends accepted keeps an end whose LU route was withdrawn or retargeted, while the same router connection (same epoch) still publishes that LU's hosting CP route. This holds for both ends, for direct circuits and for sessions `SNUSNU.SVC` splices.
+- **New opens are refused.** An open needs the LU route as referenced; a search through `SNUSNU.SVC` no longer finds the LU. An open still pending when the route goes fails with `ROUTE_GONE`.
+- **Resets still apply.** Go resets the circuit when the hosting CP route goes, the router reconnects (new epoch), the connection is replaced, or a block, pause or revocation denies the pair. All authorization checks run as before.
+- **CP routes.** A circuit to a CP route has no host to fall back on: its withdrawal ends the circuit.
+- **Router side.** A router keeps an established circuit to a remote LU whose route went while its hosting CP stays in that origin's snapshot, and follows a new route for the LU for later opens. Its own local LUs leaving the directory gate only new opens and BINDs; an EE RTP path switch for an established session to such an LU is still answered.
+
 Go and Rust tests cover snapshots, identities, stale epochs, route references and circuit opens. The [APING vectors](test-vectors/aping-v4r4.md) document captured application records; the relevant WebSocket and routing tests live alongside each implementation.

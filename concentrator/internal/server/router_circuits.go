@@ -23,6 +23,13 @@ type wsCircuit struct {
 	sourceRef      *wire.RouteReference
 	sourcePeer     LocalPeer
 	targetPeer     LocalPeer
+	// sourceHost and targetHost are the NETID.CP hosting each end's LU
+	// route at open, empty for a CP route. An active circuit outlives its
+	// LU route while its router still publishes that CP (routeValid).
+	sourceHost, targetHost string
+	// active is set once both ends accepted the open. It is atomic since
+	// routeValid also runs without mu, on queued messages.
+	active         atomic.Bool
 	profile        wire.CircuitProfile
 	pending        bool
 	allowance      [2]uint64 // data bytes each side may send
@@ -189,11 +196,53 @@ func releaseCircuitValue(c *wsCircuit) {
 		c.pairs.release(c.pairKey)
 	}
 }
+
+// routeValid reports whether both ends of c are still reachable. A pending
+// circuit needs both its routes as referenced. An active one also keeps an
+// end whose LU route was withdrawn while the router, on the same
+// connection, still publishes the LU's hosting CP: in APPN a Register
+// Delete, or the end of an end node's CP-CP sessions, removes directory
+// entries only (SC30-3422 2.8.5.10), and the LU-LU sessions already bound
+// continue. New opens to the LU are refused, since they need its route.
 func (h *routerHub) routeValid(c *wsCircuit) bool {
-	if h.routeForRef(c.target, c.targetRef) == nil {
+	active := c.active.Load()
+	if !h.endValid(c.target, c.targetRef, c.targetHost, active) {
 		return false
 	}
-	return c.sourceRef == nil || h.routeForRef(c.source, c.sourceRef) != nil
+	return c.sourceRef == nil || h.endValid(c.source, c.sourceRef, c.sourceHost, active)
+}
+
+// endValid reports whether one circuit end is reachable: its route, or for
+// an active circuit to an LU, the LU's hosting CP route on the same
+// connection of the same router.
+func (h *routerHub) endValid(owner *routerSession, ref *wire.RouteReference, host string, active bool) bool {
+	if h.routeForRef(owner, ref) != nil {
+		return true
+	}
+	if !active || host == "" || owner == nil || owner.closed.Load() || !h.isCurrent(owner) ||
+		string(ref.GetRouterId()) != string(uuidBytes(owner.router.ID)) || string(ref.GetEpoch()) != string(uuidBytes(owner.epoch)) {
+		return false
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.snapshot == nil {
+		return false
+	}
+	for _, route := range owner.snapshot.Routes {
+		if cp := route.GetControlPoint(); cp != nil && cp.Netid+"."+cp.Name == host {
+			return true
+		}
+	}
+	return false
+}
+
+// routeHost is the NETID.CP hosting an LU route, or empty for a CP route.
+func routeHost(route *wire.RouteExport) string {
+	cp := route.GetLogicalUnit().GetHostingCp()
+	if cp == nil || cp.Netid == "" || cp.Name == "" {
+		return ""
+	}
+	return cp.Netid + "." + cp.Name
 }
 
 func (h *routerHub) routeForRef(owner *routerSession, ref *wire.RouteReference) *wire.RouteExport {
@@ -333,9 +382,11 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			candidate := &wsCircuit{source: source, target: target, targetRef: proto.Clone(ref).(*wire.RouteReference), profile: req.Profile, openedAt: time.Now(), lastActivityAt: time.Now(), actor: actor}
 			if req.SourceRoute != nil {
 				candidate.sourceRef = proto.Clone(req.SourceRoute).(*wire.RouteReference)
-				candidate.sourcePeer = routePeer(source, h.routeForRef(source, req.SourceRoute))
+				sourceRoute := h.routeForRef(source, req.SourceRoute)
+				candidate.sourcePeer, candidate.sourceHost = routePeer(source, sourceRoute), routeHost(sourceRoute)
 			}
-			candidate.targetPeer = routePeer(target, h.routeForRef(target, ref))
+			targetRoute := h.routeForRef(target, ref)
+			candidate.targetPeer, candidate.targetHost = routePeer(target, targetRoute), routeHost(targetRoute)
 			if h.routeValid(candidate) {
 				if !h.pairs.reserve(pairKey, pairLimit) {
 					reason = wire.OpenFailure_OPEN_FAILURE_BUSY
@@ -431,6 +482,7 @@ func (h *routerHub) decision(target *routerSession, decision *wire.OpenDecision)
 	releaseCircuitRequest(c)
 	c.activatedAt = time.Now()
 	c.lastActivityAt = c.activatedAt
+	c.active.Store(true)
 	c.allowance[0] = decision.ReceiveAllowanceBytes
 	h.debugCircuitState(id, "open_accepted", c)
 	// The target must receive OpenReady before the source can send data.

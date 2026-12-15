@@ -297,8 +297,8 @@ func TestPrinterSessionNotResumedAfterEndMode(t *testing.T) {
 // IBM i's router publishes the host LU under a new route reference while
 // the controller is retrying its controller session: the next open goes
 // toward the current route, not the one the host's own sessions came on.
-// (Withdrawing the old route also resets the device session on it, so a
-// resumed controller makes that open.)
+// (The device session on the old route outlives it, since the host LU's CP
+// stays published; once it ends too, a resumed controller makes that open.)
 func TestPrinterSessionRetryOpensCurrentRoute(t *testing.T) {
 	a, url, clock := startSessionPrinter(t)
 	script := minimalSessionScript(t, a)
@@ -343,7 +343,18 @@ func TestPrinterSessionRetryOpensCurrentRoute(t *testing.T) {
 		}
 	}
 	r.route = current
-	// The withdrawn route took the device session's circuit with it.
+	// The device session's circuit outlived the old route; IBM i ends it.
+	a.hub.refresh()
+	live := 0
+	for _, id := range carrier.circuits {
+		if _, ok := a.hub.circuits.Load(id); ok && !carrier.closed[id] {
+			live++
+			resetCircuit(t, r.conn, id)
+		}
+	}
+	if live == 0 {
+		t.Fatal("the device session ended with its LU route while the CP stayed")
+	}
 	waitControllerGone(t, a, r.owner)
 	clock.Add(int64(time.Minute / time.Second))
 	a.printerService.tickControllers()

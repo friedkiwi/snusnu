@@ -1475,6 +1475,26 @@ impl WsRoutePort {
                 {
                     return Ok(Vec::new());
                 }
+                if self.keeps_established_lu_circuit(&origin.router_id, &snapshot) {
+                    // A later route for the LU (registered again) serves new
+                    // opens; this circuit stays either way.
+                    if let Some(route) = snapshot
+                        .routes
+                        .iter()
+                        .find(|route| self.matches_target_route(route))
+                    {
+                        self.target = Some(wire::RouteReference {
+                            router_id: origin.router_id,
+                            epoch: snapshot.epoch,
+                            route_id: route.id,
+                            route_generation: route.generation,
+                        });
+                        self.sync_gateway_target();
+                    }
+                    debug!(target_cp = %format_cp(&self.target_cp),
+                        "target LU route changed while its hosting CP stays; established circuit kept");
+                    return Ok(Vec::new());
+                }
                 if let Some(route) = snapshot
                     .routes
                     .into_iter()
@@ -1742,6 +1762,31 @@ impl WsRoutePort {
             _ => debug_limited!("ignoring concentrator message not addressed to a circuit port"),
         }
         Ok(Vec::new())
+    }
+
+    /// An established circuit to a target LU outlives the LU's route while
+    /// the same connection of its router still publishes the hosting CP: in
+    /// APPN, a Delete or the end of an end node's CP-CP sessions removes
+    /// directory entries, not sessions. Only a new open needs the LU route.
+    fn keeps_established_lu_circuit(
+        &self,
+        router_id: &[u8],
+        snapshot: &wire::RouteSnapshot,
+    ) -> bool {
+        let Some(target) = self.target.as_ref() else {
+            return false;
+        };
+        self.circuit.is_some()
+            && self.target_lu.is_some()
+            && target.router_id == router_id
+            && target.epoch == snapshot.epoch
+            && !snapshot.routes.iter().any(|route| {
+                route.id == target.route_id && route.generation == target.route_generation
+            })
+            && snapshot.routes.iter().any(|route| {
+                matches!(&route.resource,
+                    Some(wire::route_export::Resource::ControlPoint(cp)) if *cp == self.target_cp)
+            })
     }
 
     fn matches_target_route(&self, route: &wire::RouteExport) -> bool {
@@ -5280,6 +5325,152 @@ mod tests {
             port.poll(true).unwrap();
         }
         assert!(port.opening);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn established_lu_circuit_outlives_the_lu_route_while_its_cp_stays() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/router/v1/ws", listener.local_addr().unwrap());
+        let (step_tx, step_rx) = std::sync::mpsc::channel::<()>();
+        let cp_route = || wire::RouteExport {
+            network_node: false,
+            id: 22,
+            generation: 1,
+            resource: Some(wire::route_export::Resource::ControlPoint(name(
+                "DSTNET", "SNAB",
+            ))),
+        };
+        let lu_route = move |generation| wire::RouteExport {
+            network_node: false,
+            id: 99,
+            generation,
+            resource: Some(wire::route_export::Resource::LogicalUnit(
+                wire::LuReachability {
+                    lu: Some(name("DSTNET", "PAYROLL")),
+                    hosting_cp: Some(name("DSTNET", "SNAB")),
+                    supported_types: vec![wire::LuType::LuType62 as i32],
+                },
+            )),
+        };
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(
+                tcp,
+                |_: &tungstenite::handshake::server::Request,
+                 mut response: tungstenite::handshake::server::Response| {
+                    response.headers_mut().insert(
+                        SEC_WEBSOCKET_PROTOCOL,
+                        HeaderValue::from_static(transport_ws::SUBPROTOCOL),
+                    );
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            let send = |socket: &mut tungstenite::WebSocket<std::net::TcpStream>, body| {
+                socket
+                    .send(WsMessage::Binary(envelope(body).encode_to_vec().into()))
+                    .unwrap();
+            };
+            let routes = |revision, routes| {
+                wire::ws_envelope::Body::OriginRoutes(wire::OriginRouteSnapshot {
+                    router_id: vec![9; 16],
+                    snapshot: Some(wire::RouteSnapshot {
+                        epoch: vec![10; 16],
+                        revision,
+                        routes,
+                    }),
+                })
+            };
+            send(
+                &mut socket,
+                wire::ws_envelope::Body::Welcome(wire::RouterWelcome {
+                    router_id: vec![7; 16],
+                    connection_epoch: vec![8; 16],
+                    max_message_bytes: 65536,
+                    max_circuits: 4,
+                    display_name: "source router".into(),
+                    allowed_netid: "SRCNET".into(),
+                    max_information_bytes: 16384,
+                    max_circuit_window_bytes: 262144,
+                    software_update_available: None,
+                }),
+            );
+            let _snapshot = socket.read().unwrap();
+            send(&mut socket, routes(1, vec![cp_route(), lu_route(1)]));
+            let WsMessage::Binary(payload) = socket.read().unwrap() else {
+                panic!("expected open request");
+            };
+            let Some(wire::ws_envelope::Body::OpenRequest(request)) =
+                wire::WsEnvelope::decode(payload).unwrap().body
+            else {
+                panic!("expected open request");
+            };
+            send(
+                &mut socket,
+                wire::ws_envelope::Body::OpenResult(wire::OpenResult {
+                    request_id: request.request_id,
+                    circuit_id: vec![5; 16],
+                    accepted: true,
+                    peer_receive_allowance_bytes: 4096,
+                    reason: wire::OpenFailure::Unspecified as i32,
+                }),
+            );
+            step_rx.recv().unwrap();
+            // The LU leaves the directory, then is registered again.
+            send(&mut socket, routes(2, vec![cp_route()]));
+            send(&mut socket, routes(3, vec![cp_route(), lu_route(2)]));
+            step_rx.recv().unwrap();
+            // The LU and its hosting CP go.
+            send(&mut socket, routes(4, vec![]));
+            step_rx.recv().unwrap();
+        });
+        let mut port = WsRoutePort::connect(Config {
+            url,
+            bearer: "test-token".into(),
+            local_cp: name("SRCNET", "SNAA"),
+            target_cp: name("DSTNET", "SNAB"),
+            target_lu: Some(name("DSTNET", "PAYROLL")),
+        })
+        .unwrap();
+        port.send(RoutedUnit::DlcType1(vec![4, 4, 0xaf])).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while port.circuit.is_none() && Instant::now() < deadline {
+            port.poll(true).unwrap();
+        }
+        assert!(port.circuit.is_some(), "circuit not established");
+
+        step_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut closed = false;
+        while port.target.as_ref().map(|target| target.route_generation) != Some(2)
+            && Instant::now() < deadline
+        {
+            if let Some(events) = port.poll(true).unwrap() {
+                closed |= events
+                    .iter()
+                    .any(|event| matches!(event, RouterEvent::Closed));
+            }
+        }
+        assert!(!closed, "the circuit closed with its LU route");
+        assert!(
+            port.circuit.is_some(),
+            "the circuit ended with its LU route"
+        );
+        assert_eq!(port.target.as_ref().unwrap().route_generation, 2);
+
+        step_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed && Instant::now() < deadline {
+            if let Some(events) = port.poll(true).unwrap() {
+                closed |= events
+                    .iter()
+                    .any(|event| matches!(event, RouterEvent::Closed));
+            }
+        }
+        assert!(closed, "the circuit outlived its hosting CP");
+        assert!(port.circuit.is_none());
+        step_tx.send(()).unwrap();
         server.join().unwrap();
     }
 

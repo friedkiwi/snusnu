@@ -66,6 +66,7 @@ An APPN end node registers its LUs with `SNUSNU.SVC` on its CP-CP session. Go pa
 4. The router accepts an open for such a route like one for an LU it learned from a BIND.
 
 - A router drops its registered LUs when the connection ends; the CP-CP sessions ended with it.
+- A withdrawal removes directory entries only, as in APPN (SC30-3422 2.8.5.10): LU-LU sessions already bound to the LU continue. New searches and opens for it fail. See [LU route withdrawal](route-advertisements.md#lu-route-withdrawal).
 - The router treats an invalid snapshot (bad name, LU outside its CP's NETID, over 4096 LUs) as empty: it withdraws all its registered LUs.
 - A router that predates `RegisteredLuSnapshot` ignores it. Its end nodes' registered LUs then stay out of the directory, so no search finds an LU its router would refuse. The exception is an end node on a native circuit to `SNUSNU.SVC`: Go binds its registered LUs on that circuit, with no route.
 

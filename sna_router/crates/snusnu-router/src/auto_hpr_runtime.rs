@@ -2118,10 +2118,29 @@ impl<'a> DirectHprRuntime<'a> {
                 self.resolve_route_setup_target(hub, &target).ok().as_ref() == Some(destination)
             }
         };
-        if !live {
+        // An LU that left the directory (a Delete, or the end of its end
+        // node's CP-CP sessions) keeps its established sessions, as in APPN:
+        // their RTP connection may still path-switch to them.
+        let established = established_session_to(
+            self.sessions.values().map(|session| EstablishedLeg {
+                target_lu: &session.identity.target_lu,
+                ws: session.ws.is_some() && !session.ws_closed,
+                local_attachment: session
+                    .local
+                    .as_ref()
+                    .and(session.local_attachment_id.as_deref()),
+            }),
+            &target,
+            destination,
+        );
+        if !live && !established {
             tracing::warn!(target_lu = %target, pcid = ?request.pcid,
                 "HPR path-switch target lost live route proof");
             return Ok(false);
+        }
+        if !live {
+            tracing::info!(target_lu = %target, pcid = ?request.pcid,
+                "HPR path-switch for an established session to an LU no longer in the directory");
         }
         let Some(service) = self.route_setup.get_mut(&target) else {
             return Ok(false);
@@ -4098,6 +4117,31 @@ pub(crate) fn from_session_wire(value: wire::SessionEvent) -> io::Result<Session
     }
 }
 
+/// One established HPR session's carrier leg, for `established_session_to`.
+struct EstablishedLeg<'a> {
+    target_lu: &'a router_core::session::QualifiedName,
+    /// Its concentrator circuit is open.
+    ws: bool,
+    /// The attachment of its open local leg.
+    local_attachment: Option<&'a str>,
+}
+
+/// Whether a session to `target` is still established on `destination`'s
+/// carrier: its concentrator circuit, or a local leg on the same attachment.
+fn established_session_to<'a>(
+    legs: impl IntoIterator<Item = EstablishedLeg<'a>>,
+    target: &router_core::session::QualifiedName,
+    destination: &Destination,
+) -> bool {
+    legs.into_iter().any(|leg| {
+        leg.target_lu == target
+            && match destination {
+                Destination::Ws { .. } => leg.ws,
+                _ => leg.local_attachment == Some(destination.attachment_id()),
+            }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4257,6 +4301,56 @@ mod tests {
 
     fn q(value: &str) -> QualifiedName {
         value.parse().unwrap()
+    }
+
+    #[test]
+    fn established_session_survives_its_lu_leaving_the_directory() {
+        let target = q("SNAWORLD.AP1");
+        let other = q("SNAWORLD.AP2");
+        let ws = Destination::Ws {
+            hosting_cp: q("SNAWORLD.ENC"),
+            attachment_id: "concentrator".into(),
+        };
+        let ee = Destination::Ee {
+            hosting_cp: q("SNAWORLD.ENC"),
+            attachment_id: "ee0".into(),
+        };
+        let leg = |lu, ws, local| EstablishedLeg {
+            target_lu: lu,
+            ws,
+            local_attachment: local,
+        };
+        assert!(established_session_to(
+            [leg(&target, true, None)],
+            &target,
+            &ws
+        ));
+        assert!(!established_session_to(
+            [leg(&target, false, None)],
+            &target,
+            &ws
+        ));
+        assert!(!established_session_to(
+            [leg(&other, true, None)],
+            &target,
+            &ws
+        ));
+        assert!(established_session_to(
+            [leg(&target, false, Some("ee0"))],
+            &target,
+            &ee
+        ));
+        assert!(!established_session_to(
+            [leg(&target, false, Some("ee1"))],
+            &target,
+            &ee
+        ));
+        assert!(!established_session_to(
+            [leg(&target, true, None)],
+            &target,
+            &ee
+        ));
+        assert!(!established_session_to([], &target, &ws));
     }
 
     fn identity() -> SessionIdentity {

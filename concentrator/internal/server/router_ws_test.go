@@ -508,12 +508,25 @@ func TestRouterWebSocketV2SourceLUBinding(t *testing.T) {
 	if !expectTestBody(t, ca, "result").GetOpenResult().Accepted {
 		t.Fatal("valid v2 LU circuit rejected")
 	}
-	// Withdrawal of the exact source LU invalidates the established circuit.
+	// Withdrawal of the source LU alone leaves the established circuit: its
+	// hosting CP is still published on the same connection.
 	sendTestEnvelope(t, ca, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{
 		Epoch: wa.ConnectionEpoch, Revision: 2,
 		Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("NETA", "SNAA")}}},
 	}})
-	for i := 0; i < 3; i++ {
+	for message := readTestEnvelope(t, cb); message.GetOriginRoutes() == nil; message = readTestEnvelope(t, cb) {
+		if message.GetManagedCpBindings() == nil {
+			t.Fatalf("unexpected message after the source LU withdrawal: %T", message.Body)
+		}
+	}
+	a.hub.refresh()
+	circuitID, _ := uuidString(incoming.CircuitId)
+	if _, live := a.hub.circuits.Load(circuitID); !live {
+		t.Fatal("source LU withdrawal reset the circuit while its CP stayed")
+	}
+	// Withdrawal of its hosting CP as well invalidates the circuit.
+	sendTestEnvelope(t, ca, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: wa.ConnectionEpoch, Revision: 3}})
+	for i := 0; i < 6; i++ {
 		message := readTestEnvelope(t, cb)
 		if message.GetCircuitReset() != nil {
 			if message.GetCircuitReset().Reason != wire.ResetReason_RESET_REASON_ROUTE_GONE {
@@ -521,9 +534,9 @@ func TestRouterWebSocketV2SourceLUBinding(t *testing.T) {
 			}
 			return
 		}
-		if message.GetOriginRoutes() == nil {
+		if message.GetOriginRoutes() == nil && message.GetManagedCpBindings() == nil {
 			t.Fatalf("unexpected source withdrawal message: %T", message.Body)
 		}
 	}
-	t.Fatal("source LU withdrawal did not reset v2 circuit")
+	t.Fatal("source CP withdrawal did not reset v2 circuit")
 }
