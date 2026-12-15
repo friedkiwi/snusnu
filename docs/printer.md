@@ -287,6 +287,19 @@ IBM i; a file that was arriving is printed again from the start.
   - The opens are ordinary circuits from the concentrator: account policy,
     blocks, paused or revoked routers and the per-account service circuit
     limit apply to them.
+- **IBM i's recovery limit.** IBM i counts every lost controller
+  conversation (a reset circuit, a router or concentrator stop) as a failure
+  of `SNUPRT`, whatever the 5494 sends. With the default system value
+  `QCMNRCYLMT` (2 5), the third within 5 minutes posts inquiry `CPA58D1`
+  (*Controller failed*, reply C G R), and IBM i refuses the controller until
+  it is answered. After two losses within 5 minutes the concentrator holds
+  its attempts until those 5 minutes have passed, and logs *lost twice
+  within 5m0s*. The count is kept in memory only. To let IBM i recover
+  without limit instead:
+
+  ```text
+  CHGCTLRWS CTLD(SNUPRT) CMNRCYLMT(1 0)
+  ```
 - **What stops it.** Only `ENDMOD ... MODE(QRMTWSC)` (a CNOS reset) means
   "stop": the controller is forgotten until IBM i starts it again with
   `STRMOD`. A controller not active for 7 days is forgotten too, and so are an
@@ -430,6 +443,10 @@ uses over LLC. The concentrator handles both.
   returns: answer outstanding inquiries; end any `QND5MAIN` jobs
   (`WRKACTJOB`); vary `SNUPRT` off and on; vary `SNUSVC` off and on; run
   `STRMOD` again; IPL as a last resort.
+- **`QSYSOPR` has `CPA58D1` (*Controller SNUPRT failed*) and the concentrator
+  logs `D822 status 8909`:** IBM i's recovery limit was reached (see
+  [Recovery after an interruption](#recovery-after-an-interruption)). Reply
+  `R`; the next attempt resumes the printer.
 - ***Mode QRMTWSC already started* after an earlier failure:** vary `SNUSVC`
   off and on, then repeat step 5.
 - **The writer waits on *Device SVCPRT01 not available (C R)*:** it was
