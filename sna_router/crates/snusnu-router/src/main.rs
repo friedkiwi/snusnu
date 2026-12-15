@@ -258,9 +258,13 @@ fn run() -> io::Result<()> {
             )
         })?;
         if let Some(web) = &config.web {
-            let _web_thread = local_web::start(web, status)?;
+            let _web_thread = local_web::start(web, status.clone())?;
         }
-        return runtime::run_config(&config);
+        let result = runtime::run_config(&config);
+        if !status.finish_cache(local_status::CACHE_FINAL_WAIT) {
+            tracing::warn!(path = %cache_path.display(), "local peer cache write unfinished at exit");
+        }
+        return result;
     }
     #[cfg(target_os = "linux")]
     if first.as_deref() == Some("--native-probe") {

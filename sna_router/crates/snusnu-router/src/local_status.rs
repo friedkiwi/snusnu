@@ -2,22 +2,29 @@
 //!
 //! The status store records what local transports and the upstream have
 //! reported. It does not decide whether a peer is enabled or publish routes.
+//!
+//! The local peers are also kept in a cache file. A thread of its own
+//! writes it: a peer change only asks for a write, so a disk that is slow
+//! to sync never holds up the thread that reported the change.
 
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, RwLock,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use transport_ws::wire;
 
 const PEER_CACHE_VERSION: u32 = 1;
 static CACHE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// How long a stopping router waits for its last peer cache write.
+pub(crate) const CACHE_FINAL_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct StatusSnapshot {
@@ -112,8 +119,55 @@ pub(crate) struct ConcentratorStatus {
 #[derive(Clone, Debug)]
 pub(crate) struct LocalStatus {
     inner: Arc<RwLock<StatusSnapshot>>,
-    cache_path: Option<Arc<PathBuf>>,
-    persist_lock: Arc<Mutex<()>>,
+    cache: Option<Arc<CacheWriter>>,
+}
+
+/// Called where the cache file is synced, with whether it is: tests use it
+/// to stand in for a slow disk.
+type SyncHook = Arc<dyn Fn(bool) + Send + Sync>;
+
+/// The cache writer thread's handle. Dropping the last one ends the thread
+/// once it has written the last snapshot asked for.
+#[derive(Debug)]
+struct CacheWriter {
+    shared: Arc<CacheShared>,
+}
+
+struct CacheShared {
+    path: PathBuf,
+    snapshot: Arc<RwLock<StatusSnapshot>>,
+    state: Mutex<WriterState>,
+    changed: Condvar,
+    /// The newest generation renamed into place. Held across the rename,
+    /// so an older snapshot never replaces a newer one.
+    renamed: Mutex<u64>,
+    sync_hook: Option<SyncHook>,
+}
+
+impl std::fmt::Debug for CacheShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheShared")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Writes are counted by generation: a request bumps `requested`, and a
+/// write started at generation `g` holds every change made before it.
+#[derive(Default)]
+struct WriterState {
+    requested: u64,
+    /// The newest generation the writer thread has started.
+    taken: u64,
+    /// The newest generation written (or failed).
+    written: u64,
+    /// The writer thread is writing; `busy_durable`: with syncs.
+    busy: bool,
+    busy_durable: bool,
+    /// The router is stopping: write without syncs from now on.
+    stopping: bool,
+    /// Every handle is gone: write what is asked for, then end.
+    closed: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -135,13 +189,15 @@ impl LocalStatus {
                 circuits: Vec::new(),
                 concentrator: None,
             })),
-            cache_path: None,
-            persist_lock: Arc::new(Mutex::new(())),
+            cache: None,
         }
     }
 
     pub(crate) fn with_cache(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let path = path.into();
+        Self::open_cache(path.into(), None)
+    }
+
+    fn open_cache(path: PathBuf, sync_hook: Option<SyncHook>) -> io::Result<Self> {
         let mut status = Self::new();
         match fs::read_to_string(&path) {
             Ok(content) => {
@@ -164,8 +220,28 @@ impl LocalStatus {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        status.cache_path = Some(Arc::new(path));
+        let shared = Arc::new(CacheShared {
+            path,
+            snapshot: Arc::clone(&status.inner),
+            state: Mutex::new(WriterState::default()),
+            changed: Condvar::new(),
+            renamed: Mutex::new(0),
+            sync_hook,
+        });
+        let writer = Arc::clone(&shared);
+        thread::Builder::new()
+            .name("peer-cache".into())
+            .spawn(move || writer.run())?;
+        status.cache = Some(Arc::new(CacheWriter { shared }));
         Ok(status)
+    }
+
+    /// Write the last peer snapshot for a router that is stopping, without
+    /// syncs, waiting at most `wait`. Returns whether it is written.
+    pub(crate) fn finish_cache(&self, wait: Duration) -> bool {
+        self.cache
+            .as_ref()
+            .is_none_or(|cache| cache.shared.finish(wait))
     }
 
     pub(crate) fn snapshot(&self) -> StatusSnapshot {
@@ -256,69 +332,9 @@ impl LocalStatus {
                 snapshot.local_peers.sort_by(|a, b| a.key.cmp(&b.key));
             }
         });
-        self.persist_or_warn();
-    }
-
-    fn persist_or_warn(&self) {
-        if let Some(path) = &self.cache_path {
-            // Once the router stops, the cache is written without waiting
-            // for the disk. The process exits right after; the kernel still
-            // writes the file back, and a reload marks every peer stale
-            // anyway. An fsync under write-back pressure can take seconds,
-            // and the EE and LLC peers are written as their links go down:
-            // it held stopped routers well past the shutdown bound.
-            let durable = !crate::STOP.load(Ordering::Relaxed);
-            if let Err(error) = self.persist_peers(path, durable) {
-                tracing::warn!(path = %path.display(), error = %error, "local peer cache write failed");
-            }
+        if let Some(cache) = &self.cache {
+            cache.shared.request();
         }
-    }
-
-    /// Replace the cache file through a temporary file and a rename;
-    /// `durable` also syncs the file and its directory.
-    fn persist_peers(&self, path: &Path, durable: bool) -> io::Result<()> {
-        let _serial = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cache = PeerCache {
-            schema_version: PEER_CACHE_VERSION,
-            local_peers: self.snapshot().local_peers,
-        };
-        let contents = toml::to_string(&cache).map_err(io::Error::other)?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-        if let Some(parent) = parent {
-            fs::create_dir_all(parent)?;
-        }
-        let sequence = CACHE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let mut temp_name = path.as_os_str().to_os_string();
-        temp_name.push(format!(".tmp.{}.{}", std::process::id(), sequence));
-        let temp = PathBuf::from(temp_name);
-        let write = (|| -> io::Result<()> {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temp)?;
-            file.write_all(contents.as_bytes())?;
-            if durable {
-                file.sync_all()?;
-            }
-            fs::rename(&temp, path)?;
-            if let Some(parent) = parent.filter(|_| durable) {
-                fs::File::open(parent)?.sync_all()?;
-            }
-            Ok(())
-        })();
-        if write.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        write
     }
 
     /// One origin sends complete snapshots independently of other origins.
@@ -415,6 +431,166 @@ impl LocalStatus {
 
     pub(crate) fn remove_circuit(&self, id: &str) {
         self.update(|snapshot| snapshot.circuits.retain(|circuit| circuit.id != id));
+    }
+}
+
+impl Drop for CacheWriter {
+    fn drop(&mut self) {
+        self.shared.lock_state().closed = true;
+        self.shared.changed.notify_all();
+    }
+}
+
+impl CacheShared {
+    fn lock_state(&self) -> MutexGuard<'_, WriterState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Ask for the current peers to be written. Never waits for the disk:
+    /// requests made while a write is under way coalesce into one.
+    fn request(&self) {
+        self.lock_state().requested += 1;
+        self.changed.notify_all();
+    }
+
+    fn run(&self) {
+        let mut state = self.lock_state();
+        loop {
+            while state.taken >= state.requested {
+                if state.closed {
+                    return;
+                }
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            let generation = state.requested;
+            state.taken = generation;
+            // Once the router stops, the cache is written without waiting
+            // for the disk. The process exits right after; the kernel still
+            // writes the file back, and a reload marks every peer stale
+            // anyway.
+            let durable = !state.stopping && !crate::STOP.load(Ordering::Relaxed);
+            state.busy = true;
+            state.busy_durable = durable;
+            drop(state);
+            self.write_and_record(generation, durable);
+            state = self.lock_state();
+            state.busy = false;
+        }
+    }
+
+    fn write_and_record(&self, generation: u64, durable: bool) {
+        if let Err(error) = self.write(generation, durable) {
+            tracing::warn!(path = %self.path.display(), error = %error, "local peer cache write failed");
+        }
+        let mut state = self.lock_state();
+        state.written = state.written.max(generation);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Mark the router stopping and wait, at most `wait`, until the last
+    /// snapshot asked for is written. A write that is syncing a snapshot
+    /// from before the stop may take seconds under write-back pressure:
+    /// the last snapshot is then written next to it, on a thread of its
+    /// own, and the older one is not renamed over it.
+    fn finish(self: &Arc<Self>, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock_state();
+        state.stopping = true;
+        let target = state.requested;
+        let mut beside = false;
+        loop {
+            if state.written >= target {
+                return true;
+            }
+            if !beside && state.busy && state.busy_durable {
+                beside = true;
+                let generation = state.requested;
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("peer-cache-final".into())
+                    .spawn(move || shared.write_and_record(generation, false));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+    }
+
+    /// Replace the cache file with the current peers through a temporary
+    /// file and a rename; `durable` also syncs the file and its directory.
+    fn write(&self, generation: u64, durable: bool) -> io::Result<()> {
+        let local_peers = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .local_peers
+            .clone();
+        let cache = PeerCache {
+            schema_version: PEER_CACHE_VERSION,
+            local_peers,
+        };
+        let contents = toml::to_string(&cache).map_err(io::Error::other)?;
+        let path = &self.path;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent)?;
+        }
+        let sequence = CACHE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut temp_name = path.as_os_str().to_os_string();
+        temp_name.push(format!(".tmp.{}.{}", std::process::id(), sequence));
+        let temp = PathBuf::from(temp_name);
+        let write = (|| -> io::Result<()> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            file.write_all(contents.as_bytes())?;
+            if let Some(hook) = &self.sync_hook {
+                hook(durable);
+            }
+            if durable {
+                file.sync_all()?;
+            }
+            let mut renamed = self
+                .renamed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if generation <= *renamed {
+                // A newer snapshot is already in place.
+                drop(renamed);
+                fs::remove_file(&temp)?;
+                return Ok(());
+            }
+            fs::rename(&temp, path)?;
+            *renamed = generation;
+            drop(renamed);
+            if let Some(parent) = parent.filter(|_| durable) {
+                fs::File::open(parent)?.sync_all()?;
+            }
+            Ok(())
+        })();
+        if write.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        write
     }
 }
 
@@ -538,11 +714,7 @@ mod tests {
 
     #[test]
     fn cache_restores_only_local_peer_observations_as_stale() {
-        let path = std::env::temp_dir().join(format!(
-            "snusnu-peer-cache-{}-{}.toml",
-            std::process::id(),
-            CACHE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = cache_path();
         let status = LocalStatus::with_cache(&path).unwrap();
         status.upsert_peer(LocalPeerStatus {
             key: "tap0/02:00:00:00:00:01".into(),
@@ -566,6 +738,7 @@ mod tests {
                 last_seen_ms: 30,
             }],
         );
+        wait_idle(&status);
         let restored = LocalStatus::with_cache(&path).unwrap().snapshot();
         assert_eq!(restored.local_peers.len(), 1);
         assert_eq!(restored.local_peers[0].cp.as_deref(), Some("NETA.CPA"));
@@ -576,41 +749,179 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    fn cache_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "snusnu-peer-cache-{}-{}.toml",
+            std::process::id(),
+            CACHE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn ee_peer(last_seen_ms: u64) -> LocalPeerStatus {
+        LocalPeerStatus {
+            key: "ee:ee1:192.0.2.2".into(),
+            transport: "hpr_ip".into(),
+            locator: "ee1 192.0.2.2".into(),
+            cp: Some("NETA.CPA".into()),
+            lus: vec![],
+            state: "disconnected".into(),
+            first_seen_ms: 10,
+            last_seen_ms,
+            last_error: None,
+        }
+    }
+
+    fn no_temp_files_left(path: &std::path::Path) -> bool {
+        let prefix = format!("{}.tmp.", path.file_name().unwrap().to_string_lossy());
+        !fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+    }
+
+    /// A disk the test opens and closes: a sync waits while it is closed.
+    /// `syncs` records each sync's `durable` flag as it starts.
+    #[derive(Clone, Default)]
+    struct Disk {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        syncs: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Disk {
+        /// Hold the syncs `stall` picks until the disk opens.
+        fn hook(&self, stall: fn(bool) -> bool) -> SyncHook {
+            let disk = self.clone();
+            Arc::new(move |durable| {
+                disk.syncs.lock().unwrap().push(durable);
+                if stall(durable) {
+                    let (open, changed) = &*disk.open;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = changed.wait(open).unwrap();
+                    }
+                }
+            })
+        }
+
+        fn open(&self) {
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
+        }
+
+        fn wait_for_syncs(&self, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.syncs.lock().unwrap().len() < count {
+                assert!(Instant::now() < deadline, "no sync started");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Wait until the writer thread has nothing left to do.
+    fn wait_idle(status: &LocalStatus) {
+        let shared = &status.cache.as_ref().unwrap().shared;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let state = shared.lock_state();
+                if !state.busy && state.taken >= state.requested && state.written >= state.requested
+                {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "cache writer still busy");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A peer change never waits for the disk, and the changes made while a
+    /// write is held up are written once, newest last.
+    #[test]
+    fn slow_disk_never_holds_up_peer_changes_and_the_last_snapshot_wins() {
+        let path = cache_path();
+        let disk = Disk::default();
+        let status = LocalStatus::open_cache(path.clone(), Some(disk.hook(|_| true))).unwrap();
+        status.upsert_peer(ee_peer(1));
+        disk.wait_for_syncs(1);
+        let started = Instant::now();
+        for last_seen_ms in 2..=50 {
+            status.upsert_peer(ee_peer(last_seen_ms));
+        }
+        // The disk is still closed: the changes above returned without it.
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(disk.syncs.lock().unwrap().len(), 1);
+        disk.open();
+        wait_idle(&status);
+        assert_eq!(disk.syncs.lock().unwrap().len(), 2);
+        let restored = LocalStatus::with_cache(&path).unwrap().snapshot();
+        assert_eq!(restored.local_peers.len(), 1);
+        assert_eq!(restored.local_peers[0].last_seen_ms, 50);
+        assert!(no_temp_files_left(&path));
+        fs::remove_file(path).unwrap();
+    }
+
     /// The write a stopping router makes, without the syncs, still replaces
     /// the cache whole.
     #[test]
     fn cache_written_while_stopping_replaces_the_file_without_syncing() {
-        let path = std::env::temp_dir().join(format!(
-            "snusnu-peer-cache-{}-{}.toml",
-            std::process::id(),
-            CACHE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let status = LocalStatus::with_cache(&path).unwrap();
-        status.update(|snapshot| {
-            snapshot.local_peers.push(LocalPeerStatus {
-                key: "ee:ee1:192.0.2.2".into(),
-                transport: "hpr_ip".into(),
-                locator: "ee1 192.0.2.2".into(),
-                cp: Some("NETA.CPA".into()),
-                lus: vec![],
-                state: "disconnected".into(),
-                first_seen_ms: 10,
-                last_seen_ms: 20,
-                last_error: None,
-            })
-        });
-        status.persist_peers(&path, false).unwrap();
+        let path = cache_path();
+        let disk = Disk::default();
+        let status = LocalStatus::open_cache(path.clone(), Some(disk.hook(|_| false))).unwrap();
+        assert!(status.finish_cache(Duration::from_secs(5)));
+        status.upsert_peer(ee_peer(20));
+        assert!(status.finish_cache(Duration::from_secs(5)));
+        assert_eq!(*disk.syncs.lock().unwrap(), vec![false]);
         let restored = LocalStatus::with_cache(&path).unwrap().snapshot();
         assert_eq!(restored.local_peers.len(), 1);
         assert_eq!(restored.local_peers[0].cp.as_deref(), Some("NETA.CPA"));
-        let parent = path.parent().unwrap();
-        let prefix = format!("{}.tmp.", path.file_name().unwrap().to_string_lossy());
-        assert!(!fs::read_dir(parent).unwrap().any(|entry| entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(&prefix)));
+        assert!(no_temp_files_left(&path));
         fs::remove_file(path).unwrap();
+    }
+
+    /// On stop, the last snapshot is written promptly even while a sync from
+    /// before the stop is stuck, and that older write, once it ends, does
+    /// not replace it.
+    #[test]
+    fn stop_writes_the_last_snapshot_past_a_stuck_sync() {
+        let path = cache_path();
+        let disk = Disk::default();
+        let status =
+            LocalStatus::open_cache(path.clone(), Some(disk.hook(|durable| durable))).unwrap();
+        status.upsert_peer(ee_peer(1));
+        disk.wait_for_syncs(1);
+        status.upsert_peer(ee_peer(2));
+        let started = Instant::now();
+        assert!(status.finish_cache(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let restored = LocalStatus::with_cache(&path).unwrap().snapshot();
+        assert_eq!(restored.local_peers[0].last_seen_ms, 2);
+        disk.open();
+        wait_idle(&status);
+        let restored = LocalStatus::with_cache(&path).unwrap().snapshot();
+        assert_eq!(restored.local_peers[0].last_seen_ms, 2);
+        assert!(no_temp_files_left(&path));
+        fs::remove_file(path).unwrap();
+    }
+
+    /// The stop waits no longer than its bound for a disk that never
+    /// returns.
+    #[test]
+    fn stop_does_not_wait_past_its_bound() {
+        let path = cache_path();
+        let disk = Disk::default();
+        let status = LocalStatus::open_cache(path.clone(), Some(disk.hook(|_| true))).unwrap();
+        status.upsert_peer(ee_peer(1));
+        disk.wait_for_syncs(1);
+        status.upsert_peer(ee_peer(2));
+        let started = Instant::now();
+        assert!(!status.finish_cache(Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        disk.open();
+        wait_idle(&status);
+        let _ = fs::remove_file(path);
     }
 
     #[test]
