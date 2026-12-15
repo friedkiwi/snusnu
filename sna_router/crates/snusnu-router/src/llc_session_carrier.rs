@@ -1158,11 +1158,16 @@ impl<L: LlcLink> LlcSessionMux<L> {
                 tracing::info!(attachment = %self.config.id, ?key, mode = %session.mode,
                     "session circuit lost; guest session cleaned up");
                 session.cleanup_since = Some(Instant::now());
+                let reduced = if session.mode == "CPSVCMG" {
+                    cp_session_outage_unbind()
+                } else {
+                    cleanup_unbind()
+                };
                 return self.send_unit(
                     key,
                     &PartnerUnit {
                         expedited: true,
-                        reduced: cleanup_unbind(),
+                        reduced,
                     },
                 );
             }
@@ -1341,6 +1346,16 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
     pub(crate) fn shutdown(&mut self) -> io::Result<()> {
         self.mux.shutdown()
     }
+}
+
+/// UNBIND X'FE' with sense X'80020000' (link failure) for a CP-CP
+/// session whose circuit was lost while the guest's link stays up. APPN
+/// treats only this outage sense (and X'08120010') as recoverable, so the
+/// guest's control point reactivates its CP-CP sessions on the same link;
+/// after a cleanup UNBIND X'0F', which carries no sense, OS/400 V4R4 left
+/// them down until its controller was varied off and on.
+fn cp_session_outage_unbind() -> Vec<u8> {
+    vec![0, 0, 0x6b, 0x80, 0x00, 0x32, 0xfe, 0x80, 0x02, 0x00, 0x00]
 }
 
 fn bind_mode(class: &router_core::fid2_bind::BindClass) -> String {

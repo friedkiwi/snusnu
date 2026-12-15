@@ -756,6 +756,37 @@ fn reset_mid_file_cleans_up_the_guest_session_and_frees_its_addresses() {
 }
 
 #[test]
+fn lost_cp_cp_session_gets_a_recoverable_outage_unbind() {
+    let mut h = Harness::new();
+    // The guest's CPSVCMG BIND: the SNASVCMG BIND with its mode renamed.
+    let bind =
+        unhex(&HOST_SNASVCMG_BIND.replace("31000902e2d5c1e2e5c3d4c7", "30000802c3d7e2e5c3d4c7"));
+    h.guest_sends(bind.clone());
+    let Seen::Opened { circuit, .. } = h.wait_seen("open", |s| matches!(s, Seen::Opened { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::BindRequest(reduced_of(&bind))
+    );
+    h.server.event(
+        &circuit,
+        SessionEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: reduced_of(&unhex(CONTROLLER_RESPONSE)),
+        }),
+    );
+    h.wait_delivered();
+    // The circuit is lost with the link up: UNBIND X'FE', sense X'80020000'
+    // (link failure), which the guest CP treats as recoverable.
+    h.server.send(Command::Reset(circuit));
+    assert_eq!(h.wait_delivered(), unhex("2d00020100006b800032fe80020000"));
+    h.guest_sends(unhex("2d0001020000eb800032"));
+    h.wait_until("session cleanup", |h| h.carrier.session_count() == 0);
+}
+
+#[test]
 fn unbind_exchange_from_either_side_ends_the_session_without_cleanup() {
     let mut h = Harness::new();
     let circuit = guest_session(&mut h, 1, false);
