@@ -42,10 +42,6 @@ struct EeLlcState {
 }
 
 impl HprSharedLocal {
-    pub(crate) fn ee_proxy_mac(&self, attachment_id: &str) -> Option<[u8; 6]> {
-        self.ee_llc.get(attachment_id).map(|state| state.proxy_mac)
-    }
-
     pub(crate) fn new(config: &RouterConfig) -> io::Result<Self> {
         let mptn = config
             .mptn_gateway

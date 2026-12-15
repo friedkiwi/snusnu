@@ -469,11 +469,6 @@ impl HprRtpPort {
         Ok(())
     }
 
-    pub(crate) fn user_scope(&self) -> Option<RtpAssociationScope> {
-        let user = self.user.as_ref()?;
-        self.scope_for(user)
-    }
-
     /// A user BIU may arrive on any of several RTP connections that the peer
     /// keeps open concurrently. Match the observed directional TCID instead
     /// of assigning every BIND to the most recently opened user connection.
@@ -811,19 +806,10 @@ impl HprRtpPort {
         })
     }
 
-    pub(crate) fn cp_out_ready(&self) -> bool {
-        self.cp_out_scope().is_some()
-    }
-
     /// A replacement of the peer's CP management RTP invalidates the old
     /// reciprocal CP connection. The caller first retires its CP session.
     pub(crate) fn reset_cp_out(&mut self) {
         self.cp_svc_mg_out = None;
-    }
-
-    pub(crate) fn reset_route_out(&mut self) {
-        self.route_setup_out = None;
-        self.user_out.clear();
     }
 
     pub(crate) fn route_out_started(&self) -> bool {
