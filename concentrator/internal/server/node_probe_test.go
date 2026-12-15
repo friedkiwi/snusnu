@@ -258,6 +258,9 @@ func TestNodeAPINGOnNativeLink(t *testing.T) {
 	a, _, _ := startSessionPrinter(t)
 	conn, circuit, owner := openTestPrinterCircuit(t, a, "SVC")
 	activateTestPrinterLink(t, conn, circuit)
+	// Until the link is up the prober opens a router circuit instead,
+	// which this router never answers (OPEN_FAILURE_BUSY).
+	waitTestPrinterLinkUp(t, a, circuit)
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: circuit, AllowanceBytes: 1 << 20}})
 	l := &nativeTestLink{t: t, conn: conn, circuit: circuit, pending: map[linkKey][]lu62.Unit{}}
 	keys := map[string]linkKey{}

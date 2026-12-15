@@ -148,6 +148,21 @@ func activateTestPrinterLink(t *testing.T, conn *websocket.Conn, circuit []byte)
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: circuit, Event: &wire.CircuitEvent_LinkReady{LinkReady: &wire.LinkReady{}}}})
 }
 
+// waitTestPrinterLinkUp waits until the service has taken the LinkReady
+// of circuit. activateTestPrinterLink returns once it is sent; units on
+// the circuit queue behind it, but a task that looks the link up from
+// elsewhere (linkFor) races its handling.
+func waitTestPrinterLinkUp(t *testing.T, a *App, circuit []byte) {
+	t.Helper()
+	id, _ := uuidString(circuit)
+	eventually(t, "printer link "+id+" up", func() bool {
+		a.printerService.mu.Lock()
+		c := a.printerService.circuits[id]
+		a.printerService.mu.Unlock()
+		return c != nil && c.link.up.Load()
+	})
+}
+
 // readTestPIU returns the next SNA information event, skipping the
 // service's inbound credits.
 func readTestPIU(t *testing.T, conn *websocket.Conn) []byte {
