@@ -1517,6 +1517,82 @@ impl<'a> AutoLocalSessionRunner<'a> {
         Ok(OpenDisposition::Handled)
     }
 
+    /// Carry a session that this router's EE peer starts toward an LLC guest
+    /// on `attachment_id`, end to end, as a concentrator session would be:
+    /// its BIND, SNASVCMG and CNOS included, goes to the guest unchanged on
+    /// one of the guest's associations.
+    ///
+    /// The association is the guest's live link with the EE peer's CP
+    /// (`source_cp`), else with its network node server `SNUSNU.SVC`, which
+    /// the guest's Locate already names as the route to the EE peer's LUs.
+    /// Without either, the router dials the guest from `SNUSNU.SVC`'s
+    /// managed MAC. An error means the session cannot be carried; the
+    /// caller refuses its BIND.
+    pub(crate) fn open_local_llc_session(
+        &mut self,
+        connected: &AutoWsHub,
+        attachment_id: &str,
+        guest_cp: &QualifiedName,
+        source_cp: &QualifiedName,
+        circuit: crate::session_circuit::LoopCircuit,
+    ) -> io::Result<()> {
+        let attachment = PortId::new(attachment_id);
+        let server = QualifiedName::new("SNUSNU", "SVC").map_err(io::Error::other)?;
+        for presented in [source_cp, &server] {
+            for live in [true, false] {
+                let found = self.llc_muxes.iter_mut().find(|(_, upstream)| {
+                    upstream.attachment == attachment
+                        && &upstream.guest_cp == guest_cp
+                        && &upstream.target_cp == presented
+                        && if live {
+                            upstream.mux.link_up()
+                        } else {
+                            upstream.mux.dialling()
+                        }
+                });
+                if let Some((id, upstream)) = found {
+                    tracing::info!(session = *id, attachment = attachment_id,
+                        presented_cp = %presented, "local EE session joins the LLC guest's association");
+                    return upstream.mux.local_open(circuit);
+                }
+            }
+        }
+        let peer = self
+            .config
+            .llc
+            .iter()
+            .find(|peer| peer.id == attachment_id)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "selected LLC attachment is absent")
+            })?;
+        let proxy_mac = connected
+            .managed_mac_for_cp(&wire_name(&server))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the network node server has no managed MAC to dial the guest from",
+                )
+            })?;
+        let selection = crate::auto_llc_ws::IncomingLlcSelection {
+            attachment: attachment.clone(),
+            interface: peer.interface.clone(),
+            guest_mac: crate::config::parse_mac(&peer.guest_mac)?,
+            proxy_mac,
+        };
+        if self.bridge.observed_cp(&attachment) != Some(&wire_name(guest_cp)) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "LLC guest CP is not the verified destination CP",
+            ));
+        }
+        let id = self.dial_guest(connected, &selection)?;
+        let upstream = self
+            .llc_muxes
+            .get_mut(&id)
+            .expect("the association just dialled");
+        upstream.mux.local_open(circuit)
+    }
+
     /// Dial the guest of `selection` from its proxy (the source CP's managed
     /// MAC), presenting that CP. Its XID3 must show the verified guest CP.
     fn dial_guest(

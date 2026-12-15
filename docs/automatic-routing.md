@@ -62,7 +62,9 @@ An end node with `NETSERVER((SNUSNU SVC) ...)` takes `SNUSNU.SVC` as its network
 
 Without a server in `NETSERVER`, OS/400 brings the link up but starts no CP-CP sessions and reports nothing.
 - A session the concentrator starts toward a guest LU joins the guest's live association with the session's source CP. Without one, the router dials the guest (see below).
-- While a guest is linked to a concentrator CP, a local EE or MPTN session cannot borrow that association.
+- While a guest is linked to a concentrator CP, a local MPTN session cannot borrow that association.
+- A session that an EE peer on the same router starts toward a guest LU joins the guest's live association with the EE peer's CP, else with `SNUSNU.SVC`. Without either, the router dials the guest from `SNUSNU.SVC`'s managed MAC. The session runs end to end like a concentrator session: the guest answers SNASVCMG and CNOS itself, for whatever LU the EE peer binds from. The router counts itself as one hop on the BIND's route.
+- A session that a guest starts toward an EE peer LU goes through `SNUSNU.SVC` and back to the EE peer, also end to end.
 
 ### Idle guests: on-demand state and dialling
 

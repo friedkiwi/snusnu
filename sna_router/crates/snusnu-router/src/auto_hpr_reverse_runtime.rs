@@ -24,7 +24,7 @@ use router_core::{
     hpr_rtp_outbound_setup::UserSetupConfig,
     hpr_session_adapter::{negotiated_fixed_windows, HprSessionRole},
     hpr_session_address::RtpObservation,
-    session::{SessionEvent, SessionIdentity, SessionUnit},
+    session::{QualifiedName, SessionEvent, SessionIdentity, SessionUnit},
     session_fabric::AdapterId,
 };
 
@@ -567,6 +567,72 @@ impl ReverseRuntime {
         Ok(())
     }
 
+    /// The network node server (SNUSNU.SVC) relays sessions from LUs it
+    /// serves, such as LLC guests, as an intermediate node: the circuit's
+    /// source route is the server, the BIND's PLU is the session's origin.
+    fn adopt_server_relayed_plu(&mut self, bind: &SessionUnit) {
+        let server = QualifiedName::new("SNUSNU", "SVC").ok();
+        if !self.relayed
+            || self.identity.source_cp.is_none()
+            || self.identity.source_cp != server
+            || Some(&self.identity.source_lu) != server.as_ref()
+        {
+            return;
+        }
+        let Ok(rh) = <[u8; 3]>::try_from(bind.rh()) else {
+            return;
+        };
+        let Ok(Some(parsed)) = classify_reduced_bind(&rh, bind.ru()) else {
+            return;
+        };
+        let Some((netid, name)) = parsed.plu.split_once('.') else {
+            return;
+        };
+        let Ok(plu) = QualifiedName::new(netid, name) else {
+            return;
+        };
+        if plu == self.identity.source_lu {
+            return;
+        }
+        // The node that started the session, from the BIND's FQPCID; else
+        // the PLU names its own node.
+        let origin = crate::session_relay::bind_origin_cp(bind.ru())
+            .filter(|cp| cp.netid == plu.netid)
+            .unwrap_or_else(|| plu.clone());
+        tracing::info!(handle = self.handle, plu = %plu, origin_cp = %origin,
+            target_lu = %self.identity.target_lu,
+            "reverse HPR BIND relayed by the network node server");
+        self.identity.source_lu = plu;
+        self.identity.source_cp = Some(origin);
+    }
+
+    /// Refuse the circuit's BIND with a negative response (sense X'0801');
+    /// the EE link and the peer's other sessions are unaffected.
+    fn refuse_bind(
+        &mut self,
+        bind: &SessionUnit,
+        charge: bool,
+        error: &io::Error,
+    ) -> io::Result<()> {
+        tracing::warn!(handle = self.handle, source_lu = %self.identity.source_lu,
+            target_lu = %self.identity.target_lu, error = %error,
+            "reverse HPR BIND refused without dropping EE adjacency");
+        self.source.complete_received(charge)?;
+        let refusal = SessionUnit::from_reduced(&crate::session_relay::negative_response(
+            bind.as_reduced(),
+            [0x08, 0x01, 0, 0],
+        ))
+        .map_err(|error| invalid(format!("reverse HPR BIND refusal: {error:?}")))?;
+        let _ = self.source.send(&SessionEvent::BindResult {
+            accepted: false,
+            unit: refusal,
+        })?;
+        self.source.close()?;
+        self.source_closed = true;
+        self.phase = Phase::Done;
+        Ok(())
+    }
+
     fn poll_source(&mut self, switch: &mut SessionSwitch) -> io::Result<()> {
         if self.source_closed {
             return Ok(());
@@ -602,7 +668,8 @@ impl ReverseRuntime {
                 return Err(invalid("reverse HPR circuit must start with BIND"));
             };
             let local_sa = (1u64 << 63) | self.handle;
-            let reverse = ReverseHprUser::with_mode(
+            self.adopt_server_relayed_plu(&bind);
+            let reverse = match ReverseHprUser::with_mode(
                 self.bootstrap.clone(),
                 self.identity.clone(),
                 bind.clone(),
@@ -613,8 +680,13 @@ impl ReverseRuntime {
                 local_sa,
                 self.metrics,
                 self.relayed,
-            )?
-            .sourced_by_circuit(self.source_adapter == WS_ADAPTER);
+            ) {
+                Ok(reverse) => reverse.sourced_by_circuit(self.source_adapter == WS_ADAPTER),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return self.refuse_bind(&bind, charge, &error);
+                }
+                Err(error) => return Err(error),
+            };
             // Sessions toward this peer run concurrently: pin this one's
             // target right before its BIND opens, so another admission
             // cannot have replaced the HPR route in between.

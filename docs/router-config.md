@@ -369,9 +369,11 @@ peer_lus = ["SOLNET.SNAB", "SOLNET.APP1"]
 
 - Without a concentrator: omit `[[concentrator]]`, use a router-owned `local_cp`, and add an LLC or MPTN attachment with destination LU names. The EE peer's LU names can be learned from its BINDs; `peer_lus` supplies answer-only LUs before their first session. Local routes become active only after the adjacent carrier has supplied its required live identity evidence.
 - In automatic mode, multiple `[[hpr_ip]]` attachments can share a router with LLC and MPTN attachments and one concentrator. A two-EE guest session through the new shared event bridge still needs a live test.
-- **EE to LLC:** an EE-originated LU session can reach an LLC guest when the LLC attachment declares its own CP (`local_cp`) and reachable LUs (`lus`). These names are candidate routes until the router verifies that CP through XID3 and completes native management on the same LLC association.
+- **EE to LLC:** an EE-originated LU session can reach an LLC guest on the same router.
+  - With a concentrator, the session joins the guest's association and runs end to end, SNASVCMG and CNOS included, as in [automatic routing](automatic-routing.md#llc-guests-and-concentrator-cps).
+  - Without one, the LLC attachment declares its own CP (`local_cp`) and reachable LUs (`lus`). These names are candidate routes until the router verifies that CP through XID3 and completes native management on the same LLC association. The router answers the EE peer's SNASVCMG to the guest CP itself; the BIND's PLU must be the EE peer's CP.
 - The local proxy MAC for each LLC attachment is generated from its ID. When the LLC guest also dials out, configure it as the EE peer's remote adapter address on that guest. The local web UI shows the generated MAC.
-- **LLC to EE:** an LLC-originated session can reach a verified EE LU through the same router; the router checks the incoming CP through XID3 before opening the EE route.
+- **LLC to EE:** an LLC-originated session can reach a verified EE LU through the same router; the router checks the incoming CP through XID3 before opening the EE route. With a concentrator, the guest's BIND crosses `SNUSNU.SVC` and returns to the EE peer whole; a BIND the router cannot carry gets a negative response, and the EE link stays up.
 - Verified local LLC and MPTN LUs are published to the concentrator only when their NETID matches its assigned NETID; with another NETID they stay usable for local routes. Losing the live peer proof withdraws the upstream route.
 - **Automatic LLC hints:** `local_cp` and `lus` can provide answer-only LU destinations. A guest with `NETSERVER((SNUSNU SVC))` needs no `lus`: the LUs it registers with `SNUSNU.SVC` are published under its verified CP. They enter the upstream directory only after that LLC attachment's live XID3 identifies the exact configured CP; a different CP withdraws them. Each hinted LU must share the CP's NETID.
 - The automatic SessionV1 adapter treats a hinted LU with no `lu_types` declaration as LU 6.2. An explicit declaration overrides that, so `lu_4` is not offered as LU 6.2. LUs learned from generic session observations stay untyped.
@@ -404,7 +406,9 @@ peer_ip = "192.0.2.11"
 sessions = "hop_local"
 ```
 
-Sessions between an EE peer and a local LLC or MPTN attachment keep hop-local pacing either way.
+Sessions between an EE peer and a local LLC guest, with a concentrator, run end to end on the guest's association (see [automatic routing](automatic-routing.md#llc-guests-and-concentrator-cps)): SNASVCMG and CNOS cross to the guest, and pacing is not terminated on this hop. Without a concentrator, and for MPTN, sessions keep hop-local pacing either way.
+
+A BIND the router cannot carry gets a negative response (sense X'0801') on its RTP connection. The EE link and its other sessions stay up.
 
 Concurrent sessions:
 

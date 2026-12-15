@@ -1179,3 +1179,50 @@ fn dial_refused_by_the_guest_xid3_fails() {
     h.wait_seen("close", |s| matches!(s, Seen::Closed { .. }));
     assert!(h.carrier.mux().dial_failed());
 }
+
+#[test]
+fn local_ee_session_runs_end_to_end_on_the_guests_association() {
+    use crate::{
+        remote::SessionWsUpdate,
+        session_circuit::{loop_pair, SessionCircuit},
+    };
+    let mut h = Harness::new();
+    // An EE peer's SNASVCMG session from this router: the guest gets the
+    // BIND itself and answers its CNOS; the router answers nothing.
+    let (mut ee, guest_side) = loop_pair();
+    h.carrier.mux_mut().local_open(guest_side).unwrap();
+    let bind = unhex("2f00000200006b800031001307b0b0d0b3000086868000060200000000000000002300000ae2d5e4e2d5e44be2e5c317000902e2d5c1e2e5c3d4c70b04e2d5e4e2d5e44be2e5c3000fe2d6d3d5c5e34be2f1f0f5f4f5f0f460131f5ceb9c1a3f94480ae2d5e4e2d5e44be2e5c3");
+    assert!(ee
+        .send(wire::SessionEvent {
+            event: Some(SessionEvent::BindRequest(reduced_of(&bind))),
+        })
+        .unwrap());
+    assert_eq!(h.wait_delivered(), bind);
+    h.guest_sends(unhex("2f0002000000eb800031001307b0b050b300078686870006020000000000000090234000001c000902e2d5c1e2e5c3d4c71005e2d6d3d5c5e34be2f1f0f5f4f5f0f4000060131f5ceb9c1a3f94480ae2d5e4e2d5e44be2e5c3"));
+    h.guest_sends(unhex("2e00020000010290000053"));
+    let mut events = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    while events.len() < 2 {
+        assert!(Instant::now() < deadline, "EE side received {events:?}");
+        h.step();
+        if let Some(SessionWsUpdate::Event(event)) = ee.poll().unwrap() {
+            events.push(event.event.unwrap());
+        }
+    }
+    assert!(matches!(&events[0], SessionEvent::BindResult(r) if r.accepted));
+    assert_eq!(events[1], information(unhex("00010290000053")));
+    // The EE side goes away: the guest's bound session is cleaned up.
+    drop(ee);
+    assert_eq!(h.wait_delivered(), unhex("2f00000200006b8000320f"));
+}
+
+#[test]
+fn local_session_is_refused_while_the_guest_link_is_down() {
+    let mut h = Harness::new();
+    h.carrier.link_mut().connected = false;
+    h.carrier.link_mut().inbox.push_back(Event::Disconnected);
+    h.settle();
+    let (_ee, guest_side) = crate::session_circuit::loop_pair();
+    assert!(h.carrier.mux_mut().local_open(guest_side).is_err());
+    assert_eq!(h.carrier.session_count(), 0);
+}

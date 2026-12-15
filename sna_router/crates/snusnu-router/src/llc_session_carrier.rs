@@ -933,6 +933,35 @@ impl<L: LlcLink> LlcSessionMux<L> {
         Ok(())
     }
 
+    /// Accept a session that another attachment of this router starts
+    /// toward the guest (an EE peer's session) on an in-process circuit. It
+    /// is handled as a concentrator session: its first event is the BIND,
+    /// SNASVCMG included, and every unit is relayed end to end.
+    pub(crate) fn local_open(
+        &mut self,
+        circuit: impl crate::session_circuit::SessionCircuit + 'static,
+    ) -> io::Result<()> {
+        if !self.link_up() && !self.dialling() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "LLC guest link is down",
+            ));
+        }
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "LLC guest association is at its session limit",
+            ));
+        }
+        tracing::info!(attachment = %self.config.id, "local session circuit accepted");
+        self.insert_session(
+            None,
+            RelayedSession::local(circuit, CarrierPacing::Session),
+            String::new(),
+        );
+        Ok(())
+    }
+
     /// The router's link station role, as the XID3 exchange settled it: a
     /// dial resolves it against the guest, otherwise the presented XID3
     /// fixes it.
@@ -1195,6 +1224,11 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
     #[cfg(test)]
     pub(crate) fn session_count(&self) -> usize {
         self.mux.session_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mux_mut(&mut self) -> &mut LlcSessionMux<L> {
+        &mut self.mux
     }
 
     #[cfg(test)]

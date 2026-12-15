@@ -168,6 +168,7 @@ mod remote;
 mod routing;
 #[cfg(target_os = "linux")]
 mod runtime;
+mod session_circuit;
 mod session_relay;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // Some switch operations are reserved for adapter withdrawal.

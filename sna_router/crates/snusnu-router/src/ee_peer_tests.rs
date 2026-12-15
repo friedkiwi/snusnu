@@ -648,6 +648,11 @@ impl Harness {
     /// Accept the router's next BIND (initial on a new connection or
     /// subsequent on an established one); returns the peer session index.
     fn accept_router_bind(&mut self, reply: [u8; 4]) -> (usize, SessionUnit) {
+        self.accept_router_bind_from(reply, SERVICE_LU)
+    }
+
+    /// As `accept_router_bind`, for a BIND whose PLU node is `plu_cp`.
+    fn accept_router_bind_from(&mut self, reply: [u8; 4], plu_cp: &str) -> (usize, SessionUnit) {
         let message = self.wait_unclaimed("router BIND");
         let scope = self.peer.rtp.user_scope_for(&message.observation).unwrap();
         let local_sa = self.peer.allocate_sa();
@@ -663,7 +668,7 @@ impl Harness {
             scope,
             local_sa,
             Some(q(PEER_CP)),
-            Some(q(SERVICE_LU)),
+            Some(q(plu_cp)),
         )
         .unwrap()
         .relay_pacing();
@@ -1288,4 +1293,128 @@ fn peer_deactivates_its_idle_connection_and_we_reply_ok() {
     h.wait_until("our side of the connection ends", |h| {
         h.runtime().rtp.active_user_scopes().is_empty()
     });
+}
+
+#[test]
+fn refused_bind_gets_a_negative_response_and_the_link_stays_up() {
+    let mut h = Harness::new(151);
+    let open = |h: &mut Harness, request: SessionUnit| {
+        let index = h.peer_bind(request.clone());
+        let circuit = h.opened_circuit();
+        let WireEvent::BindRequest(relayed) = h.wait_event(&circuit) else {
+            panic!("expected the host BIND");
+        };
+        assert_eq!(unit(&relayed).ru(), request.ru());
+        h.server.event(
+            &circuit,
+            WireEvent::BindResult(wire::SessionBindResult {
+                accepted: true,
+                reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+            }),
+        );
+        assert!(matches!(
+            h.peer_event(index),
+            SessionEvent::BindResult { accepted: true, .. }
+        ));
+        (index, circuit)
+    };
+    let (first, first_circuit) = open(&mut h, bind(PEER_LU, PEER_NET_LU, "QRMTWSC", FIXED_OFFER));
+
+    // A subsequent BIND for an LU that the connection's RouteSetup did not
+    // name and that no route reaches: only it is refused, by -RSP(BIND)
+    // X'0801' on its own address.
+    let refused = h.peer_bind(bind(PEER_LU, "SOLNET.NOWHERE", "QRMTWSC", FIXED_OFFER));
+    let SessionEvent::BindResult {
+        accepted: false,
+        unit: refusal,
+    } = h.peer_event(refused)
+    else {
+        panic!("peer expected -RSP(BIND)");
+    };
+    assert_eq!(refusal.ru(), [8, 1, 0, 0, 0x31]);
+    assert_eq!(h.runtime().sessions.len(), 1);
+
+    // The EE link and the first session carry on; the next BIND works.
+    let paced = data(1, false, &[0x11; 8]);
+    h.peer.send_session(
+        first,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: paced.clone(),
+        },
+    );
+    assert_eq!(information(h.wait_event(&first_circuit)), paced);
+    open(&mut h, bind(PEER_LU, PEER_NET_LU, "QPCSUPP", FIXED_OFFER));
+    assert_eq!(h.runtime().sessions.len(), 2);
+}
+
+#[test]
+fn partner_unbind_instead_of_a_bind_response_refuses_only_that_bind() {
+    let mut h = Harness::new(153);
+    let request = bind(PEER_LU, PEER_NET_LU, "SNASVCMG", FIXED_OFFER);
+    let index = h.peer_bind(request);
+    let circuit = h.opened_circuit();
+    assert!(matches!(h.wait_event(&circuit), WireEvent::BindRequest(_)));
+    // As the V4R4 guest did on 2026-12-15 for a BIND whose route it did
+    // not accept: UNBIND type X'0F', sense X'80040000', and no response.
+    h.server.event(
+        &circuit,
+        WireEvent::Unbind(vec![0, 0, 0x6b, 0x80, 0, 0x32, 0x0f, 0x80, 4, 0, 0]),
+    );
+    let SessionEvent::BindResult {
+        accepted: false,
+        unit: refusal,
+    } = h.peer_event(index)
+    else {
+        panic!("peer expected -RSP(BIND)");
+    };
+    assert_eq!(refusal.ru(), [0x80, 4, 0, 0, 0x31]);
+    h.wait_closed(&circuit);
+    // The link carries the next session.
+    let next = h.peer_bind(bind(PEER_LU, PEER_NET_LU, "QRMTWSC", FIXED_OFFER));
+    let circuit = h.opened_circuit();
+    assert!(matches!(h.wait_event(&circuit), WireEvent::BindRequest(_)));
+    h.server.event(
+        &circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(next),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+}
+
+#[test]
+fn server_relayed_guest_bind_reaches_the_peer_and_a_bad_one_is_refused() {
+    let mut h = Harness::new(155);
+    // An LLC guest's session relayed by SNUSNU.SVC as an intermediate
+    // node: the circuit comes from the server, the PLU is the guest LU.
+    let guest = h.concentrator_open(vec![0xea; 16]);
+    let guest_bind = bind("SOLNET.GUEST", PEER_LU, "SNASVCMG", FIXED_OFFER);
+    h.server.event(&guest, wire_bind(&guest_bind));
+    h.answer_route_setup();
+    let (peer_guest, seen) = h.accept_router_bind_from(FIXED_REPLY, "SOLNET.GUEST");
+    assert_eq!(seen, guest_bind);
+    bind_result(h.wait_event(&guest));
+
+    // A circuit whose BIND names another SLU is refused alone.
+    let stray = h.concentrator_open(vec![0xeb; 16]);
+    h.server.event(
+        &stray,
+        wire_bind(&bind("SOLNET.GUEST", "SOLNET.ELSE", "QPCSUPP", FIXED_OFFER)),
+    );
+    let WireEvent::BindResult(refusal) = h.wait_event(&stray) else {
+        panic!("expected -RSP(BIND)");
+    };
+    assert!(!refusal.accepted);
+    assert_eq!(unit(&refusal.reduced_unit).ru(), [8, 1, 0, 0, 0x31]);
+    h.wait_closed(&stray);
+
+    // The first session still carries data.
+    let cnos = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
+    h.server.event(&guest, wire_info(&cnos, false));
+    assert_eq!(peer_information(h.peer_event(peer_guest)), cnos);
 }

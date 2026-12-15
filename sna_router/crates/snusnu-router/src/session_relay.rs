@@ -20,10 +20,13 @@
 
 use std::{collections::VecDeque, io};
 
-use router_core::session_pacing::{CarrierPacing, FromPartner, PacingRelay};
+use router_core::{
+    session::QualifiedName,
+    session_pacing::{CarrierPacing, FromPartner, PacingRelay},
+};
 use transport_ws::wire;
 
-use crate::remote::{SessionWsPort, SessionWsUpdate};
+use crate::{remote::SessionWsUpdate, session_circuit::SessionCircuit};
 
 /// Sense X'0801': resource not available. Answers a partner BIND whose
 /// circuit could not be opened.
@@ -85,6 +88,85 @@ pub(crate) fn negative_response(request: &[u8], sense: [u8; 4]) -> Vec<u8> {
     out
 }
 
+/// The offset in `ru` of a BIND request's control vector `key`: after the
+/// fixed part come the PLU name, user data, URC and SLU name, each with a
+/// one-byte length, then control vectors (key, length).
+fn bind_vector(ru: &[u8], key: u8) -> io::Result<Option<usize>> {
+    let mut at = 27;
+    for _ in 0..4 {
+        let Some(&length) = ru.get(at) else {
+            return Err(invalid("BIND fields truncated"));
+        };
+        at += 1 + usize::from(length);
+    }
+    if at > ru.len() {
+        return Err(invalid("BIND fields truncated"));
+    }
+    while at < ru.len() {
+        if at + 2 > ru.len() || at + 2 + usize::from(ru[at + 1]) > ru.len() {
+            return Err(invalid("BIND control vector truncated"));
+        }
+        if ru[at] == key {
+            return Ok(Some(at));
+        }
+        at += 2 + usize::from(ru[at + 1]);
+    }
+    Ok(None)
+}
+
+/// Raise the current hop count of a BIND request's Route Selection (X'2B')
+/// control vector by one, as an intermediate node does before it forwards
+/// the BIND on its next hop (SNA Formats, X'2B'). `reduced` is SNF, RH and
+/// RU. A BIND without the vector is unchanged; false means the route has
+/// no hop left.
+pub(crate) fn advance_route_selection(reduced: &mut [u8]) -> io::Result<bool> {
+    if classify(reduced) != UnitKind::BindRequest {
+        return Err(invalid("not a BIND request"));
+    }
+    let ru = &mut reduced[5..];
+    let Some(at) = bind_vector(ru, 0x2b)? else {
+        return Ok(true);
+    };
+    if ru[at + 1] < 2 {
+        return Err(invalid("BIND route selection vector truncated"));
+    }
+    let (max, current) = (ru[at + 2], ru[at + 3]);
+    if current >= max {
+        return Ok(false);
+    }
+    ru[at + 3] = current + 1;
+    Ok(true)
+}
+
+/// The control point named in a BIND request's fully qualified PCID
+/// (X'60'): the node that started the session. `ru` is the BIND RU.
+pub(crate) fn bind_origin_cp(ru: &[u8]) -> Option<QualifiedName> {
+    let at = bind_vector(ru, 0x60).ok()??;
+    let vector = &ru[at + 2..at + 2 + usize::from(ru[at + 1])];
+    let length = usize::from(*vector.get(8)?);
+    let name = vector.get(9..9 + length)?;
+    let text = name
+        .iter()
+        .map(|&byte| ebcdic_name_char(byte))
+        .collect::<Option<String>>()?;
+    let (netid, name) = text.split_once('.')?;
+    QualifiedName::new(netid, name).ok()
+}
+
+fn ebcdic_name_char(byte: u8) -> Option<char> {
+    Some(match byte {
+        0xc1..=0xc9 => (byte - 0xc1 + b'A') as char,
+        0xd1..=0xd9 => (byte - 0xd1 + b'J') as char,
+        0xe2..=0xe9 => (byte - 0xe2 + b'S') as char,
+        0xf0..=0xf9 => (byte - 0xf0 + b'0') as char,
+        0x5b => '$',
+        0x7b => '#',
+        0x7c => '@',
+        0x4b => '.',
+        _ => return None,
+    })
+}
+
 /// A cleanup UNBIND (type X'0F') for a session whose other end is gone.
 pub(crate) fn cleanup_unbind() -> Vec<u8> {
     vec![0, 0, 0x6b, 0x80, 0x00, 0x32, 0x0f]
@@ -111,7 +193,7 @@ pub(crate) struct Pump {
 }
 
 pub(crate) struct RelayedSession {
-    port: SessionWsPort,
+    port: Box<dyn SessionCircuit>,
     partner_initiated: bool,
     pacing: PacingRelay,
     to_hub: VecDeque<wire::SessionEvent>,
@@ -134,14 +216,14 @@ impl RelayedSession {
     /// A session the partner started with `bind` (reduced). The circuit
     /// may still be opening; the BIND waits for it.
     pub(crate) fn partner(
-        port: SessionWsPort,
+        port: impl SessionCircuit + 'static,
         carrier: CarrierPacing,
         bind: &[u8],
     ) -> io::Result<Self> {
         if classify(bind) != UnitKind::BindRequest {
             return Err(invalid("partner session must start with BIND"));
         }
-        let mut session = Self::new(port, carrier, true);
+        let mut session = Self::new(Box::new(port), carrier, true);
         session.pacing.observe_bind_request(&bind[5..], true);
         session.bind_seen = true;
         session.bind_request = Some(bind.to_vec());
@@ -151,11 +233,11 @@ impl RelayedSession {
 
     /// A session the concentrator starts through an accepted IncomingOpen.
     /// Its first event must be `bind_request`.
-    pub(crate) fn local(port: SessionWsPort, carrier: CarrierPacing) -> Self {
-        Self::new(port, carrier, false)
+    pub(crate) fn local(port: impl SessionCircuit + 'static, carrier: CarrierPacing) -> Self {
+        Self::new(Box::new(port), carrier, false)
     }
 
-    fn new(port: SessionWsPort, carrier: CarrierPacing, partner_initiated: bool) -> Self {
+    fn new(port: Box<dyn SessionCircuit>, carrier: CarrierPacing, partner_initiated: bool) -> Self {
         Self {
             port,
             partner_initiated,
@@ -455,6 +537,48 @@ fn event_size(event: &wire::SessionEvent) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_selection_advances_one_hop_toward_the_guest() {
+        // V5R4 SOLNET.S1054504 -> SOLNET.S1044444 SNASVCMG BIND through
+        // SNUSNU.SVC, as relayed at 10:57:29 on 2026-12-15: RSCV max 2,
+        // current 1. The V4R4 guest unbound it with sense X'8004'.
+        const RU: [&str; 6] = [
+            "31001307b0b05133078786868707060200000000000000944340000fe2d6d3d5",
+            "c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c70903015a9a19f59700",
+            "001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b05a9a19f5970000000fe2",
+            "d6d3d5c5e34be2f1f0f4f4f4f4f46018d35b3e4ae1963b2e0fe2d6d3d5c5e34b",
+            "d7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e32b29020111460f80010ae2d5",
+            "e4e2d5e44be2e5c32116461480010fe2d6d3d5c5e34be2f1f0f4f4f4f4f400",
+        ];
+        let ru = RU.concat();
+        let mut bind = vec![0, 0, 0x6b, 0x80, 0];
+        bind.extend(
+            (0..ru.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&ru[i..i + 2], 16).unwrap()),
+        );
+        let at = bind
+            .windows(4)
+            .position(|w| w == [0x2b, 0x29, 2, 1])
+            .unwrap();
+        let before = bind.clone();
+        assert!(advance_route_selection(&mut bind).unwrap());
+        assert_eq!(bind[at + 3], 2);
+        bind[at + 3] = 1;
+        assert_eq!(bind, before);
+        bind[at + 3] = 2;
+        assert!(!advance_route_selection(&mut bind).unwrap());
+        // No vector: unchanged.
+        let mut plain = before[..at].to_vec();
+        assert!(advance_route_selection(&mut plain).unwrap());
+        assert_eq!(plain, before[..at]);
+        // Its FQPCID names the V5R4 CP, not the PLU's location name.
+        assert_eq!(
+            bind_origin_cp(&before[5..]),
+            Some(QualifiedName::new("SOLNET", "PRTGUEST").unwrap())
+        );
+    }
 
     #[test]
     fn classifies_session_control_by_request_code() {

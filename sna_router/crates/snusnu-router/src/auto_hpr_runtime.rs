@@ -41,7 +41,9 @@ use crate::{
     llc_session_ws::LlcSessionWs,
     native_peer_port::NativePeerPort,
     publication::EeOwnerExport,
-    remote::{AutoWsHub, SessionWsPort, SessionWsUpdate},
+    remote::{AutoWsHub, SessionWsUpdate},
+    session_circuit::loop_pair,
+    session_circuit::SessionCircuit,
     session_relay::{negative_response, SENSE_RESOURCE_UNAVAILABLE},
     session_switch::{
         ee_bridge as ee_session_bridge, SessionSwitch, SwitchError, HPR_ADAPTER, LOCAL_ADAPTER,
@@ -230,7 +232,7 @@ struct ActiveHprSession {
     bind_request: SessionUnit,
     adapter: HprSessionAdapter,
     egress: AdapterId,
-    ws: Option<SessionWsPort>,
+    ws: Option<Box<dyn SessionCircuit>>,
     local: Option<HprLocalSession>,
     local_attachment_id: Option<String>,
     ws_closed: bool,
@@ -346,6 +348,16 @@ pub(crate) struct DirectHprRuntime<'a> {
     /// end to end and session pacing is not terminated on this hop
     /// (`[[hpr_ip]] sessions = "relayed"`, the default).
     relay_sessions: bool,
+    /// Sessions to a local LLC guest go end to end on the guest's
+    /// association (`AutoLocalSessionRunner::open_local_llc_session`),
+    /// SNASVCMG included, instead of a leased exclusive adjacency.
+    llc_end_to_end: bool,
+    /// Negative BIND responses owed to the EE peer: a BIND this router
+    /// cannot carry is refused on its RTP connection, never by a reset.
+    bind_refusals: VecDeque<(
+        router_core::hpr_session_address::RtpAssociationScope,
+        Vec<u8>,
+    )>,
 }
 
 impl<'a> DirectHprRuntime<'a> {
@@ -393,6 +405,8 @@ impl<'a> DirectHprRuntime<'a> {
             shared_publication: false,
             active_shared_llc: HashMap::new(),
             relay_sessions: true,
+            llc_end_to_end: false,
+            bind_refusals: VecDeque::new(),
         }
     }
 
@@ -413,6 +427,12 @@ impl<'a> DirectHprRuntime<'a> {
 
     pub(crate) fn use_shared_publication(&mut self) {
         self.shared_publication = true;
+    }
+
+    /// With a concentrator, the router carries sessions to its LLC guests
+    /// on their associations, end to end.
+    pub(crate) fn carry_llc_sessions_end_to_end(&mut self) {
+        self.llc_end_to_end = true;
     }
 
     /// A local source (LLC, AnyNet, another EE peer) can start a session
@@ -1113,6 +1133,7 @@ impl<'a> DirectHprRuntime<'a> {
         self.try_cp_replies(link, now_us)?;
         self.try_reciprocal_replies(link, now_us)?;
         self.try_external_management_replies(link, now_us)?;
+        self.try_bind_refusals(link, now_us)?;
         while let Some(message) = self.pending_rtp.front().cloned() {
             let result = match message.kind {
                 RtpIngressKind::RouteSetup | RtpIngressKind::RouteSetupOut => {
@@ -1146,6 +1167,7 @@ impl<'a> DirectHprRuntime<'a> {
             self.try_cp_replies(link, now_us)?;
             self.try_reciprocal_replies(link, now_us)?;
             self.try_external_management_replies(link, now_us)?;
+            self.try_bind_refusals(link, now_us)?;
         }
         self.pump_pending_opens(link)?;
         if let Some(relay) = self.cp_relay.as_mut() {
@@ -2125,8 +2147,8 @@ impl<'a> DirectHprRuntime<'a> {
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                     tracing::warn!(error = %error, generation = message.observation.generation.get(),
                         user_tcid = format_args!("{:016x}", message.observation.tcid),
-                        "external CP BIND rejected without dropping EE adjacency");
-                    return Ok(());
+                        "external CP BIND refused without dropping EE adjacency");
+                    return self.refuse_bind(message, SENSE_RESOURCE_UNAVAILABLE);
                 }
                 Err(error) => return Err(error),
             }
@@ -2143,6 +2165,9 @@ impl<'a> DirectHprRuntime<'a> {
                 tracing::warn!(error = %error, generation = message.observation.generation.get(),
                     user_tcid = format_args!("{:016x}", message.observation.tcid),
                     "external CP management BIU rejected without dropping EE adjacency");
+                if bind.is_some() {
+                    return self.refuse_bind(message, SENSE_RESOURCE_UNAVAILABLE);
+                }
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -2157,29 +2182,42 @@ impl<'a> DirectHprRuntime<'a> {
                 .values()
                 .find(|session| session.peer_sa == peer_sa)
             {
-                if session.bind_message == message.bytes {
-                    if self.rtp.user_scope_for(&message.observation) != Some(session.rtp_scope) {
-                        return Err(protocol("duplicate HPR BIND on wrong RTP connection"));
-                    }
+                if session.bind_message == message.bytes
+                    && self.rtp.user_scope_for(&message.observation) == Some(session.rtp_scope)
+                {
                     tracing::debug!(
                         peer_sa = format_args!("{peer_sa:016x}"),
                         "duplicate HPR BIND ignored on existing session"
                     );
                     return Ok(());
                 }
-                return Err(protocol(format!(
-                    "conflicting HPR BIND peer session address={peer_sa:016x}"
-                )));
+                tracing::warn!(
+                    peer_sa = format_args!("{peer_sa:016x}"),
+                    "HPR BIND conflicts with an active session's address; refused"
+                );
+                return self.refuse_bind(message, SENSE_RESOURCE_UNAVAILABLE);
             }
-            self.start_user_session(hub, message, shared)?;
-            return Ok(());
+            // A BIND this router cannot carry ends only that session: it
+            // gets a negative response, and the EE link stays up.
+            return match self.start_user_session(hub, message, shared) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    tracing::warn!(error = %error, generation = message.observation.generation.get(),
+                        user_tcid = format_args!("{:016x}", message.observation.tcid),
+                        "HPR BIND refused without dropping EE adjacency");
+                    self.refuse_bind(message, SENSE_RESOURCE_UNAVAILABLE)
+                }
+                other => other,
+            };
         }
         let handle = u64::from_be_bytes(fid5.session_address);
-        let session = self.sessions.get_mut(&handle).ok_or_else(|| {
-            protocol(format!(
-                "HPR user BIU has no verified session address={handle:016x}"
-            ))
-        })?;
+        let Some(session) = self.sessions.get_mut(&handle) else {
+            // For instance a unit of a session whose BIND was refused.
+            tracing::warn!(
+                sa = format_args!("{handle:016x}"),
+                "HPR user BIU for no active session dropped"
+            );
+            return Ok(());
+        };
         if let Some(credit) = session.pending_credit.take() {
             if let Err(error) = self
                 .switch
@@ -2223,6 +2261,50 @@ impl<'a> DirectHprRuntime<'a> {
         Ok(())
     }
 
+    /// Queue a negative response to the peer's BIND in `message`, on the
+    /// RTP connection it came on. Only that session is refused.
+    fn refuse_bind(&mut self, message: &RtpIngress, sense: [u8; 4]) -> io::Result<()> {
+        let fid5 = Fid5WholeBiu::parse_complete(&message.bytes)
+            .map_err(|error| protocol(format!("invalid HPR BIND BIU: {error:?}")))?;
+        let Some(scope) = self.rtp.user_scope_for(&message.observation) else {
+            tracing::warn!(
+                user_tcid = format_args!("{:016x}", message.observation.tcid),
+                "HPR BIND on no current user RTP connection dropped"
+            );
+            return Ok(());
+        };
+        let refusal = bind_refusal(fid5, sense)?;
+        if self.bind_refusals.len() >= MAX_PENDING_CP_REPLIES {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "HPR BIND refusals pending",
+            ));
+        }
+        self.bind_refusals.push_back((scope, refusal));
+        Ok(())
+    }
+
+    fn try_bind_refusals(&mut self, link: &EeLdlcEndpoint, now_us: u64) -> io::Result<()> {
+        while let Some((scope, refusal)) = self.bind_refusals.front() {
+            let scope = *scope;
+            if !self.rtp.send_user_on_scope(link, scope, refusal, now_us)? {
+                break;
+            }
+            self.bind_refusals.pop_front();
+            // The connection's first BIND is answered: later BINDs on it
+            // are subsequent ones.
+            if !self.bound_user_scopes.contains(&scope) {
+                self.bound_user_scopes.push(scope);
+            }
+            tracing::info!(
+                generation = scope.generation.get(),
+                user_tcid = format_args!("{:016x}", scope.initial_plu_tcid),
+                "negative HPR BIND response transmitted"
+            );
+        }
+        Ok(())
+    }
+
     fn external_management_start(
         &mut self,
         hub: Option<&AutoWsHub>,
@@ -2252,6 +2334,11 @@ impl<'a> DirectHprRuntime<'a> {
         {
             // The concentrator publishes this name as an LU: its SNASVCMG
             // session is relayed end to end, CNOS included.
+            return Ok(None);
+        }
+        if self.llc_end_to_end && matches!(destination, Destination::Llc { .. }) {
+            // The guest's own LU answers SNASVCMG and CNOS on its
+            // association; the BIND is an ordinary carried session.
             return Ok(None);
         }
         let (hosting_cp, attachment_id) = match &destination {
@@ -2513,9 +2600,12 @@ impl<'a> DirectHprRuntime<'a> {
         .map_err(|error| protocol(format!("HPR session address: {error:?}")))?;
         // A SessionV1 circuit always sees the SessionV1 pacing contract:
         // relayed end to end, or hop-local with the peer's indicator kept.
+        // A session carried on a local LLC guest's association crosses the
+        // same SessionV1 circuit contract as a concentrator session.
+        let carried_llc = self.llc_end_to_end && matches!(destination, Destination::Llc { .. });
         let adapter = match (
-            self.relay_sessions,
-            matches!(destination, Destination::Ws { .. }),
+            self.relay_sessions || carried_llc,
+            matches!(destination, Destination::Ws { .. }) || carried_llc,
         ) {
             (true, true) => adapter.relay_pacing(),
             (false, true) => adapter.keep_pacing_indicator(),
@@ -2555,8 +2645,22 @@ impl<'a> DirectHprRuntime<'a> {
             Some(SessionEvent::BindRequest(ref unit)) => unit.clone(),
             _ => return Err(protocol("HPR first session unit is not BIND")),
         };
+        // Toward a carried LLC guest this router is the network node the
+        // BIND's route crosses: it takes the route one hop on, or the guest
+        // refuses the BIND (UNBIND sense X'8004').
+        let bind_request = if carried_llc {
+            let mut reduced = bind_request.as_reduced().to_vec();
+            if !crate::session_relay::advance_route_selection(&mut reduced)? {
+                return Err(protocol("HPR BIND route ends before the LLC guest"));
+            }
+            SessionUnit::from_reduced(&reduced)
+                .map_err(|error| protocol(format!("HPR BIND route: {error:?}")))?
+        } else {
+            bind_request
+        };
         let egress = match &destination {
             Destination::Ws { .. } => WS_ADAPTER,
+            Destination::Llc { .. } if carried_llc => WS_ADAPTER,
             Destination::Llc { .. } | Destination::Mptn { .. } | Destination::Ee { .. } => {
                 LOCAL_ADAPTER
             }
@@ -2591,15 +2695,56 @@ impl<'a> DirectHprRuntime<'a> {
             .map_err(|error| protocol(format!("HPR BIND route unavailable: {error:?}")))?;
         let (ws, local, local_attachment_id) = match &destination {
             Destination::Ws { .. } => {
-                let ws = hub
-                    .ok_or_else(|| protocol("concentrator route unavailable in standalone mode"))?
-                    .open_session_lu(&target_lu, &source_lu)?;
+                let ws = match hub
+                    .ok_or_else(|| protocol("concentrator route unavailable in standalone mode"))
+                    .and_then(|hub| hub.open_session_lu(&target_lu, &source_lu))
+                {
+                    Ok(ws) => ws,
+                    Err(error) => {
+                        self.switch
+                            .discard_unopened(HPR_ADAPTER, handle)
+                            .map_err(|failure| protocol(format!("HPR WS rollback: {failure:?}")))?;
+                        return Err(error);
+                    }
+                };
                 if ws.is_some() {
                     self.switch
                         .bind_egress(fabric_id, WS_ADAPTER, handle)
                         .map_err(|error| protocol(format!("HPR WS bind failed: {error:?}")))?;
                 }
-                (ws, None, None)
+                (
+                    ws.map(|ws| Box::new(ws) as Box<dyn SessionCircuit>),
+                    None,
+                    None,
+                )
+            }
+            Destination::Llc {
+                hosting_cp,
+                attachment_id,
+            } if carried_llc => {
+                let (ours, guest_side) = loop_pair();
+                let opened = match (hub.as_deref(), shared.as_deref_mut()) {
+                    (Some(hub), Some(access)) => access.runner.open_local_llc_session(
+                        hub,
+                        attachment_id,
+                        hosting_cp,
+                        &self.bootstrap.peer.cp,
+                        guest_side,
+                    ),
+                    _ => Err(protocol("local LLC guest carrier unavailable")),
+                };
+                if let Err(error) = opened {
+                    self.switch
+                        .discard_unopened(HPR_ADAPTER, handle)
+                        .map_err(|failure| protocol(format!("HPR LLC rollback: {failure:?}")))?;
+                    return Err(protocol(format!(
+                        "local LLC guest cannot take the session: {error}"
+                    )));
+                }
+                self.switch
+                    .bind_egress(fabric_id, WS_ADAPTER, handle)
+                    .map_err(|error| protocol(format!("HPR LLC circuit bind failed: {error:?}")))?;
+                (Some(Box::new(ours) as Box<dyn SessionCircuit>), None, None)
             }
             Destination::Llc { attachment_id, .. } => {
                 let session = if let Some(access) = shared.as_deref_mut() {
@@ -2879,7 +3024,7 @@ impl<'a> DirectHprRuntime<'a> {
                     self.switch
                         .bind_egress(session.fabric_id, WS_ADAPTER, session.handle)
                         .map_err(|error| protocol(format!("HPR WS open: {error:?}")))?;
-                    session.ws = Some(port);
+                    session.ws = Some(Box::new(port));
                 } else {
                     return Ok(());
                 }
@@ -2896,23 +3041,12 @@ impl<'a> DirectHprRuntime<'a> {
                         // A circuit refused or lost before the BIND result
                         // still owes the guest a BIND response, or its BIND
                         // (and its CNOS) waits until the guest gives up.
-                        let event = if session.adapter.phase() == HprSessionPhase::AwaitBindResult {
-                            tracing::warn!(source_lu = %session.identity.source_lu,
-                                target_lu = %session.identity.target_lu,
-                                "concentrator session circuit refused; rejecting the guest BIND");
-                            SessionEvent::BindResult {
-                                accepted: false,
-                                unit: SessionUnit::from_reduced(&negative_response(
-                                    session.bind_request.as_reduced(),
-                                    SENSE_RESOURCE_UNAVAILABLE,
-                                ))
-                                .map_err(|error| {
-                                    protocol(format!("HPR BIND refusal: {error:?}"))
-                                })?,
-                            }
-                        } else {
-                            SessionEvent::Reset
-                        };
+                        let event = circuit_closed_event(
+                            &session.adapter,
+                            &session.identity,
+                            &session.bind_request,
+                            SENSE_RESOURCE_UNAVAILABLE,
+                        )?;
                         self.switch
                             .submit(WS_ADAPTER, session.handle, event)
                             .map_err(|error| protocol(format!("HPR WS close: {error:?}")))?;
@@ -2922,6 +3056,7 @@ impl<'a> DirectHprRuntime<'a> {
                 }
             }
             if let Some((event, charge)) = session.pending_ws.clone() {
+                let event_unit = event.clone();
                 match self.switch.submit(WS_ADAPTER, session.handle, event) {
                     Ok(()) => {
                         if charge {
@@ -2931,9 +3066,23 @@ impl<'a> DirectHprRuntime<'a> {
                     }
                     Err(SwitchError::Fabric(FabricError::Capacity)) => {}
                     Err(error) => {
-                        return Err(protocol(format!(
-                            "HPR WS session event rejected: {error:?}"
-                        )))
+                        // For instance a partner's UNBIND instead of a BIND
+                        // response: that session ends, the EE link stays.
+                        tracing::warn!(source_lu = %session.identity.source_lu,
+                            target_lu = %session.identity.target_lu, error = ?error,
+                            "session unit out of sequence; closing that session only");
+                        session.pending_ws = None;
+                        ws.close()?;
+                        let event = circuit_closed_event(
+                            &session.adapter,
+                            &session.identity,
+                            &session.bind_request,
+                            unbind_sense(&event_unit),
+                        )?;
+                        self.switch
+                            .submit(WS_ADAPTER, session.handle, event)
+                            .map_err(|error| protocol(format!("HPR WS close: {error:?}")))?;
+                        session.ws_closed = true;
                     }
                 }
             }
@@ -3059,6 +3208,55 @@ impl<'a> DirectHprRuntime<'a> {
         }
         Ok(())
     }
+}
+
+/// What the EE side of a session gets when its circuit ends: a negative
+/// BIND response with `sense` while its BIND is unanswered, else a reset.
+fn circuit_closed_event(
+    adapter: &HprSessionAdapter,
+    identity: &SessionIdentity,
+    bind_request: &SessionUnit,
+    sense: [u8; 4],
+) -> io::Result<SessionEvent> {
+    if adapter.phase() != HprSessionPhase::AwaitBindResult {
+        return Ok(SessionEvent::Reset);
+    }
+    tracing::warn!(source_lu = %identity.source_lu,
+        target_lu = %identity.target_lu,
+        sense = format_args!("{:08x}", u32::from_be_bytes(sense)),
+        "session circuit ended before the BIND response; rejecting the guest BIND");
+    Ok(SessionEvent::BindResult {
+        accepted: false,
+        unit: SessionUnit::from_reduced(&negative_response(bind_request.as_reduced(), sense))
+            .map_err(|error| protocol(format!("HPR BIND refusal: {error:?}")))?,
+    })
+}
+
+/// The sense an UNBIND carries (types X'08' and X'0F' and others with
+/// sense data), else X'0801'.
+fn unbind_sense(event: &SessionEvent) -> [u8; 4] {
+    match event {
+        SessionEvent::Unbind(unit)
+            if unit.ru().first() == Some(&0x32)
+                && unit.ru().get(2..6).is_some_and(|sense| sense[0] != 0) =>
+        {
+            unit.ru()[2..6].try_into().unwrap()
+        }
+        _ => SENSE_RESOURCE_UNAVAILABLE,
+    }
+}
+
+/// The FID5 negative response to the peer's BIND `fid5`: its SNF, the
+/// address with the assignor bit cleared, and `sense`.
+fn bind_refusal(fid5: Fid5WholeBiu<'_>, sense: [u8; 4]) -> io::Result<Vec<u8>> {
+    let mut reduced = fid5.sequence_number.to_be_bytes().to_vec();
+    reduced.extend_from_slice(&fid5.rh);
+    reduced.extend_from_slice(fid5.ru);
+    let unit = SessionUnit::from_reduced(&negative_response(&reduced, sense))
+        .map_err(|error| protocol(format!("HPR BIND refusal: {error:?}")))?;
+    let address = u64::from_be_bytes(fid5.session_address) & !(1u64 << 63);
+    router_core::hpr_fid5::encode_whole_biu(address.to_be_bytes(), Flow::Expedited, &unit)
+        .map_err(|error| protocol(format!("HPR BIND refusal: {error:?}")))
 }
 
 /// The initial direct EE rollout serves one attachment while the remaining
@@ -3264,6 +3462,7 @@ fn run_connected(
                     runtime.configure_peer_lus(attachment)?;
                     runtime.relay_cp_to_concentrator();
                     runtime.use_shared_publication();
+                    runtime.carry_llc_sessions_end_to_end();
                     shared.configure_ee(
                         local,
                         config,
@@ -3516,6 +3715,7 @@ fn run_connected_multi<'a>(
                             runtime.configure_peer_lus(slot.attachment)?;
                             runtime.relay_cp_to_concentrator();
                             runtime.use_shared_publication();
+                            runtime.carry_llc_sessions_end_to_end();
                             shared.configure_ee(
                                 local,
                                 config,
@@ -4055,6 +4255,82 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn snasvcmg_to_a_carried_llc_guest_is_a_session_for_any_source_lu() {
+        use router_core::fid2_bind::BindIdentity;
+
+        // The lab shape: CP PRTGUEST, location (PLU) S1054504, and an LLC
+        // guest whose CP is its location. SWANKY's shape (PLU == CP) too.
+        let generation = ConnectionGeneration::new(1).unwrap();
+        let bootstrap = HprControlBootstrap::new(
+            generation,
+            advertisement("SNUSNU.SVC", 1),
+            advertisement("SOLNET.PRTGUEST", 2),
+        )
+        .unwrap();
+        let mut runtime = DirectHprRuntime::new(bootstrap);
+        runtime.route_targets.insert(
+            q("SOLNET.S1044444"),
+            Destination::Llc {
+                hosting_cp: q("SOLNET.S1044444"),
+                attachment_id: "v4".into(),
+            },
+        );
+        let message = RtpIngress {
+            kind: RtpIngressKind::User,
+            observation: RtpObservation {
+                generation,
+                tcid: 0x804f_decd_3900_0240,
+            },
+            bytes: Vec::new(),
+        };
+        let bind = |plu: &str| BindIdentity {
+            class: BindClass::Management {
+                mode: "SNASVCMG".into(),
+            },
+            plu: plu.into(),
+            slu: "SOLNET.S1044444".into(),
+        };
+        // Without end-to-end carriage the router's own proxy applies, and
+        // a PLU that is not the peer CP is refused.
+        assert_eq!(
+            runtime
+                .external_management_start(None, &message, &bind("SOLNET.S1054504"))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        runtime.carry_llc_sessions_end_to_end();
+        for plu in ["SOLNET.S1054504", "SOLNET.PRTGUEST"] {
+            assert!(runtime
+                .external_management_start(None, &message, &bind(plu))
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn refused_bind_gets_its_own_negative_response() {
+        // V5R4 SOLNET.S1054504 -> SOLNET.S1044444 SNASVCMG BIND, head and
+        // FQPCID shape as captured; the RU tail does not matter here.
+        let bind = [
+            0x5d, 0, 0, 0, 0x80, 2, 7, 0, 0xf0, 0xf1, 0, 1, 0x6b, 0x80, 0, 0x31, 0, 0x13, 7, 0xb0,
+            0xb0, 0x51, 0x33, 7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let fid5 = Fid5WholeBiu::parse_complete(&bind).unwrap();
+        let refusal = bind_refusal(fid5, SENSE_RESOURCE_UNAVAILABLE).unwrap();
+        let response = Fid5WholeBiu::parse_complete(&refusal).unwrap();
+        assert!(response.expedited);
+        assert_eq!(response.sequence_number, fid5.sequence_number);
+        assert_eq!(
+            u64::from_be_bytes(response.session_address),
+            0x0002_0700_f0f1_0001
+        );
+        assert_eq!(response.rh, [0xef, 0x90, 0]);
+        assert_eq!(response.ru, [8, 1, 0, 0, 0x31]);
     }
 
     #[test]
