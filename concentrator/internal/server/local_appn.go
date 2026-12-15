@@ -753,7 +753,14 @@ func (c *cpServer) outbound(u lu62.Unit) error {
 		case lu62.EventConfirm:
 			c.outConv.Confirmed(e.Request)
 		case lu62.EventUnbound:
+			// Either session's end ends the pair, and with it the end
+			// node's registrations (SC30-3422 2.8.5.10).
+			c.logf("end node ended SVC's CP-CP session")
 			c.unbound = true
+			c.svc.forgetRegistrations(c.owner)
+			if c.inHS != nil && !c.inHS.Closed() {
+				c.inHS.Unbind()
+			}
 		case lu62.EventError, lu62.EventNegative:
 			c.logf("end node answered sense %08X on SVC's CP-CP session", e.Sense)
 		}

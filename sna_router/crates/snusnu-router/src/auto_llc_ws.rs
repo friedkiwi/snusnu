@@ -864,4 +864,36 @@ mod tests {
         assert!(bridge.set_registered(&RegisteredLus::new()));
         assert!(bridge.select_lu(&app1).is_err());
     }
+
+    #[test]
+    fn registered_lus_leave_with_the_link_and_return_with_it() {
+        let mut bridge = AutoLlcWsBridge::default();
+        let alice = PortId::new("alice");
+        bridge
+            .register(alice.clone(), "tap0".into(), [2, 0, 0, 0, 0, 1])
+            .unwrap();
+        let mut registered = RegisteredLus::new();
+        registered.insert(
+            ("NETA".into(), "CPA".into()),
+            [("NETA".into(), "APP1".into())].into(),
+        );
+        bridge.set_registered(&registered);
+        bridge.observe_cp(&alice, "NETA.CPA").unwrap();
+        let app1 = parse_cp("NETA.APP1").unwrap();
+        let resource = wire::route_export::Resource::LogicalUnit(wire::LuReachability {
+            lu: Some(app1.clone()),
+            hosting_cp: Some(parse_cp("NETA.CPA").unwrap()),
+            supported_types: vec![wire::LuType::LuType62 as i32],
+        });
+        assert_eq!(bridge.select_lu(&app1).unwrap(), alice);
+        // The guest's link goes: its proof, and the LU with it.
+        assert!(bridge.withdraw(&alice).unwrap());
+        assert!(bridge.route_records(&alice).unwrap().is_empty());
+        assert!(bridge.select_lu(&app1).is_err());
+        assert!(bridge.select_local_resource(&resource).is_err());
+        // It comes back while the registration persists: so does the LU.
+        bridge.observe_cp(&alice, "NETA.CPA").unwrap();
+        assert_eq!(bridge.select_lu(&app1).unwrap(), alice);
+        assert_eq!(bridge.select_local_resource(&resource).unwrap(), alice);
+    }
 }

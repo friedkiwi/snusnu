@@ -2404,7 +2404,7 @@ pub(crate) fn local_route_snapshot(
         if !identities.insert((name.netid.clone(), name.name.clone(), true)) {
             return Err(protocol("duplicate local LU export"));
         }
-        let id = stable_route_id(b'L', name);
+        let id = stable_lu_route_id(name, host);
         if id == 0 || !ids.insert(id) {
             return Err(protocol("local route ID collision"));
         }
@@ -2426,13 +2426,29 @@ pub(crate) fn local_route_snapshot(
 // IDs in a signed SQLite INTEGER, so reserve the high bit. A zero or collision
 // is rejected above rather than allowing a circuit to reach another route.
 fn stable_route_id(kind: u8, name: &wire::SnaName) -> u64 {
+    fnv_route_id([kind].into_iter().chain(name_bytes(name)))
+}
+
+/// An LU's route ID covers its hosting CP too: Go refuses a route ID that
+/// names another resource without a new generation, and an LU may leave
+/// one CP (a Delete, a guest's changed CP) and appear under another on the
+/// same connection.
+fn stable_lu_route_id(lu: &wire::SnaName, host: &wire::SnaName) -> u64 {
+    fnv_route_id(
+        std::iter::once(b'L')
+            .chain(name_bytes(lu))
+            .chain([0])
+            .chain(name_bytes(host)),
+    )
+}
+
+fn name_bytes(name: &wire::SnaName) -> impl Iterator<Item = u8> + '_ {
+    name.netid.bytes().chain([0]).chain(name.name.bytes())
+}
+
+fn fnv_route_id(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in [kind]
-        .into_iter()
-        .chain(name.netid.bytes())
-        .chain([0])
-        .chain(name.name.bytes())
-    {
+    for byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -2501,7 +2517,7 @@ pub(crate) fn automatic_route_snapshot(
         if !identities.insert((name.netid.clone(), name.name.clone(), true)) {
             return Err(protocol("duplicate local LU export"));
         }
-        let id = stable_route_id(b'L', name);
+        let id = stable_lu_route_id(name, host);
         if id == 0 || !route_ids.insert(id) {
             return Err(protocol("local route ID collision"));
         }
@@ -2606,8 +2622,9 @@ impl AutoDirectory {
     }
 
     /// Keep a registered LU snapshot with a newer revision. An invalid one
-    /// is ignored: registered LUs are an addition, never a reason to drop
-    /// the connection.
+    /// withdraws them all: each snapshot replaces the last, so keeping the
+    /// previous one could keep LUs it withdrew. Registered LUs are an
+    /// addition, never a reason to drop the connection.
     pub(crate) fn replace_registered(&mut self, snapshot: &wire::RegisteredLuSnapshot) {
         if snapshot.revision == 0
             || self
@@ -2637,8 +2654,13 @@ impl AutoDirectory {
                 warn_limited!(
                     revision = snapshot.revision,
                     reason,
-                    "ignoring invalid registered LU snapshot"
+                    "invalid registered LU snapshot; withdrawing registered LUs"
                 );
+                self.registered = Some((
+                    snapshot.recipient_epoch.clone(),
+                    snapshot.revision,
+                    RegisteredLus::new(),
+                ));
             }
         }
     }
@@ -3635,13 +3657,20 @@ mod tests {
             lus(&directory),
             Some((2, vec![("NETA".into(), "APP1".into())]))
         );
-        // Stale, zero and invalid snapshots are ignored.
+        // Stale and zero snapshots are ignored.
         directory.replace_registered(&snapshot(1, 2, "APP2"));
         directory.replace_registered(&snapshot(1, 0, "APP2"));
-        directory.replace_registered(&snapshot(1, 3, "1BAD"));
         assert_eq!(
             lus(&directory),
             Some((2, vec![("NETA".into(), "APP1".into())]))
+        );
+        // An invalid one withdraws them: it may have been a withdrawal.
+        directory.replace_registered(&snapshot(1, 3, "1BAD"));
+        assert_eq!(lus(&directory), Some((3, Vec::new())));
+        directory.replace_registered(&snapshot(1, 4, "APP1"));
+        assert_eq!(
+            lus(&directory),
+            Some((4, vec![("NETA".into(), "APP1".into())]))
         );
         // A new connection starts its own revisions.
         directory.replace_registered(&snapshot(2, 1, "APP2"));
@@ -5938,6 +5967,37 @@ mod tests {
             local_route_snapshot(&[1; 16], 1, &primary, &[], std::slice::from_ref(&unhosted))
                 .unwrap();
         assert_eq!(only_cp.routes.len(), 1);
+    }
+
+    #[test]
+    fn an_lu_under_another_cp_gets_another_route_id() {
+        // A registered LU deleted by one end node and registered by
+        // another behind the same router must not reuse its route ID: Go
+        // refuses a retargeted ID and drops the connection.
+        let (cpa, cpb) = (name("SOLNET", "CPA"), name("SOLNET", "CPB"));
+        let lu_id = |host: &wire::SnaName| {
+            let snapshot = automatic_route_snapshot(
+                &[1; 16],
+                1,
+                "SOLNET",
+                &[cpa.clone(), cpb.clone()],
+                &[lu_export(name("SOLNET", "APP1"), host.clone(), Vec::new())],
+            )
+            .unwrap();
+            snapshot
+                .routes
+                .iter()
+                .find(|route| {
+                    matches!(
+                        route.resource,
+                        Some(wire::route_export::Resource::LogicalUnit(_))
+                    )
+                })
+                .unwrap()
+                .id
+        };
+        assert_ne!(lu_id(&cpa), lu_id(&cpb));
+        assert_eq!(lu_id(&cpa), lu_id(&cpa));
     }
 
     #[test]

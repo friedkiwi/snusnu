@@ -10,18 +10,28 @@ import (
 	"github.com/friedkiwi/snusnu/sna/lu62"
 )
 
-// registerRecord is a Register (or Delete) variable naming LUs.
+// registerRecord is a Register (or Delete) variable naming LUs, with the
+// command parameters OS/400 sends on a Register (X'30': central
+// registration) or the architecture's unconditional Delete (X'40').
 func registerRecord(t *testing.T, del bool, lus ...string) []byte {
 	t.Helper()
-	var vs []appn.Vector
+	params, key := byte(0x30), appn.KeyRegister
+	if del {
+		params, key = 0x40, appn.KeyDelete
+	}
+	vs := []appn.Vector{{Key: 0x80, Data: []byte{params}}}
 	for _, lu := range lus {
 		vs = append(vs, appn.Vector{Key: 0x3d, Data: append([]byte{0x00, 0xf3}, mustName(t, lu)...)})
 	}
-	key := appn.KeyRegister
-	if del {
-		key = appn.KeyDelete
-	}
 	return appn.GDS{Key: key, Data: appn.EncodeVectors(vs...)}.Encode()
+}
+
+// registrationCount is the number of CP servers with registrations.
+func registrationCount(a *App) int {
+	svc := a.printerService.appn
+	svc.regMu.Lock()
+	defer svc.regMu.Unlock()
+	return len(svc.registrations)
 }
 
 // startEndNodeSession binds an end node's CPSVCMG session from plu to SVC
@@ -246,6 +256,8 @@ func TestAPPNRegisteredLUOnNativeLink(t *testing.T) {
 	in.flush()
 	if u := l.next(enKey); u.IsRequest() || u.Negative() {
 		t.Fatalf("registration answered %v", u)
+	} else if _, err := in.conv.Receive(u); err != nil {
+		t.Fatal(err)
 	}
 
 	// ENC's BIND for SOLNET.AP1 reaches the end node on its native link.
@@ -259,5 +271,161 @@ func TestAPPNRegisteredLUOnNativeLink(t *testing.T) {
 	got := l.next(revKey)
 	if rb, err := lu62.ParseBind(appnPIU(got)); err != nil || !got.IsBindRequest() || rb.SLU != "SOLNET.AP1" {
 		t.Fatalf("BIND on the native link %v: %+v %v", got, rb, err)
+	}
+
+	// After the end node's Delete, a search for SOLNET.AP1 finds nothing.
+	svc := a.printerService.appn
+	if _, ok := svc.lookup(enc.owner, "SOLNET.AP1"); !ok {
+		t.Fatal("SOLNET.AP1 not found before its Delete")
+	}
+	_ = in.conv.AttachBracket(appn.Attach(appn.TPRegister, true))
+	_ = in.conv.Send(registerRecord(t, true, "SOLNET.AP1"))
+	_ = in.conv.Flush(lu62.FlushEnd, true)
+	in.flush()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if _, ok := svc.lookup(enc.owner, "SOLNET.AP1"); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("SOLNET.AP1 found after its Delete")
+		}
+	}
+}
+
+// The Delete forms the architecture defines: LU entries after the ENCP's
+// X'3C', and the ENCP's own X'3D', which takes its subordinate LUs with it.
+// A Delete reply (X'80' byte 2 bit 0) is a network node's and changes
+// nothing.
+func TestAPPNDeleteForms(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	cc := newSessionCarrier(t, a, enc)
+	en := startEndNodeSession(t, cc, 1, "SNAWORLD.ENC")
+	en.register([][]byte{registerRecord(t, false, "SNAWORLD.AP1", "SNAWORLD.AP2", "SNAWORLD.ENC")})
+	if set := registeredSet(nextRegistered(t, cc)); len(set["SNAWORLD.ENC"]) != 3 {
+		t.Fatalf("registered %v", set)
+	}
+
+	encp := append([]byte{0x00, 0xf4}, mustName(t, "SNAWORLD.ENC")...)
+	reply := appn.GDS{Key: appn.KeyDelete, Data: appn.EncodeVectors(
+		appn.Vector{Key: 0x80, Data: []byte{0x80}},
+		appn.Vector{Key: 0x3d, Data: append([]byte{0x00, 0xf3}, mustName(t, "SNAWORLD.AP1")...)},
+	)}.Encode()
+	withParent := appn.GDS{Key: appn.KeyDelete, Data: appn.EncodeVectors(
+		appn.Vector{Key: 0x80, Data: []byte{0x40}},
+		appn.Vector{Key: 0x37, Data: []byte{0, 1}},
+		appn.Vector{Key: 0x3c, Data: encp},
+		appn.Vector{Key: 0x3d, Data: append([]byte{0x00, 0xf3}, mustName(t, "AP2")...)},
+	)}.Encode()
+	en.register([][]byte{reply, withParent})
+	got := nextRegistered(t, cc)
+	if set := registeredSet(got); got.Revision != 2 || len(set["SNAWORLD.ENC"]) != 2 ||
+		set["SNAWORLD.ENC"][0] != "SNAWORLD.AP1" || set["SNAWORLD.ENC"][1] != "SNAWORLD.ENC" {
+		t.Fatalf("after the reply and the Delete of AP2: revision %d %v", got.Revision, set)
+	}
+
+	// Deleting the end node's CP entry deletes all its LUs.
+	en.register([][]byte{appn.GDS{Key: appn.KeyDelete, Data: appn.EncodeVectors(
+		appn.Vector{Key: 0x80, Data: []byte{0x40}}, appn.Vector{Key: 0x3d, Data: encp})}.Encode()})
+	if got := nextRegistered(t, cc); got.Revision != 3 || len(got.ControlPoints) != 0 {
+		t.Fatalf("after deleting the CP: %+v", got)
+	}
+	// Registering again works.
+	en.register([][]byte{registerRecord(t, false, "SNAWORLD.AP3")})
+	if got := nextRegistered(t, cc); got.Revision != 4 || registeredSet(got)["SNAWORLD.ENC"][0] != "SNAWORLD.AP3" {
+		t.Fatalf("after registering again: %+v", got)
+	}
+}
+
+// A new CP-CP session from the same end node replaces the old CP server:
+// the old one's registrations go, and its later end does not take the new
+// one's with it.
+func TestAPPNReplacedCPServerKeepsNewRegistrations(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	cc := newSessionCarrier(t, a, enc)
+	old := startEndNodeSession(t, cc, 1, "SNAWORLD.ENC")
+	old.register([][]byte{registerRecord(t, false, "SNAWORLD.AP1")})
+	if got := nextRegistered(t, cc); got.Revision != 1 {
+		t.Fatalf("first registration %+v", got)
+	}
+
+	en := startEndNodeSession(t, cc, 3, "SNAWORLD.ENC")
+	if got := nextRegistered(t, cc); got.Revision != 2 || len(got.ControlPoints) != 0 {
+		t.Fatalf("after the replacement: %+v", got)
+	}
+	en.register([][]byte{registerRecord(t, false, "SNAWORLD.AP2")})
+	if set := registeredSet(nextRegistered(t, cc)); len(set["SNAWORLD.ENC"]) != 1 || set["SNAWORLD.ENC"][0] != "SNAWORLD.AP2" {
+		t.Fatalf("new registration %v", set)
+	}
+	// The old session's circuit ends late; the new registrations stay.
+	sendTestEnvelope(t, enc.conn, &wire.WsEnvelope_CircuitClose{CircuitClose: &wire.CircuitClose{CircuitId: uuidBytes(cc.circuits[1])}})
+	en.register([][]byte{registerRecord(t, false, "SNAWORLD.AP3")})
+	got := nextRegistered(t, cc)
+	if set := registeredSet(got); got.Revision != 4 || len(set["SNAWORLD.ENC"]) != 2 {
+		t.Fatalf("after the old circuit ended: revision %d %v", got.Revision, set)
+	}
+	if n := registrationCount(a); n != 1 {
+		t.Fatalf("%d registrations; want 1", n)
+	}
+}
+
+// The end node's UNBIND of SVC's own CP-CP session ends the pair: SVC
+// withdraws the registrations and unbinds the end node's session.
+func TestAPPNSVCSessionUnbindWithdraws(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enb := connectTestLURouter(t, a, url, "CYBER", "ENB", "ENB")
+	ce := newSessionCarrier(t, a, enb)
+	in, out := startCPSessions(t, ce)
+	in.register([][]byte{registerRecord(t, false, "CYBER.AP1")})
+	if set := registeredSet(nextRegistered(t, ce)); len(set["CYBER.ENB"]) != 1 {
+		t.Fatalf("registered %v", set)
+	}
+	out.hs.Unbind()
+	out.flush()
+	if got := nextRegistered(t, ce); got.Revision != 2 || len(got.ControlPoints) != 0 {
+		t.Fatalf("after SVC's session ended: %+v", got)
+	}
+	for {
+		u := unitFromEvent(t, ce.nextOn(1))
+		if u.IsRequest() && len(u.RU) != 0 && u.RU[0] == 0x32 {
+			break // UNBIND of the end node's session
+		}
+	}
+	if n := registrationCount(a); n != 0 {
+		t.Fatalf("%d registrations after the pair ended", n)
+	}
+}
+
+// Registrations belong to the router connection their CP-CP session runs
+// on: a reconnected router starts with none, at a new epoch, and its own
+// registrations start their revisions again.
+func TestAPPNRegistrationsFollowRouterReconnect(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	cc := newSessionCarrier(t, a, enc)
+	en := startEndNodeSession(t, cc, 1, "SNAWORLD.ENC")
+	en.register([][]byte{registerRecord(t, false, "SNAWORLD.AP1")})
+	_ = nextRegistered(t, cc)
+
+	enc2 := reconnectTestLURouter(t, a, url, enc)
+	for deadline := time.Now().Add(3 * time.Second); registrationCount(a) != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the old connection's registrations stayed")
+		}
+	}
+	cc2 := newSessionCarrier(t, a, enc2)
+	en2 := startEndNodeSession(t, cc2, 1, "SNAWORLD.ENC")
+	en2.register([][]byte{registerRecord(t, false, "SNAWORLD.AP2")})
+	got := nextRegistered(t, cc2)
+	if got.Revision != 1 || !bytes.Equal(got.RecipientEpoch, enc2.welcome.ConnectionEpoch) ||
+		registeredSet(got)["SNAWORLD.ENC"][0] != "SNAWORLD.AP2" {
+		t.Fatalf("on the new connection: %+v", got)
+	}
+	// A late publish for the router changes nothing it was sent.
+	a.printerService.appn.publishRegistered(uuidBytesString(enc2.welcome.RouterId))
+	en2.register([][]byte{registerRecord(t, true, "SNAWORLD.AP2")})
+	if got := nextRegistered(t, cc2); got.Revision != 2 || len(got.ControlPoints) != 0 {
+		t.Fatalf("Delete on the new connection: %+v", got)
 	}
 }

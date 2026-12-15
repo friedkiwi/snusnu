@@ -71,6 +71,43 @@ func TestRegistration(t *testing.T) {
 	if err != nil || r.Delete || len(r.Resources) != 1 || r.Resources[0] != (Resource{Type: ResourceLU, Name: "CYBER.ENB"}) {
 		t.Fatalf("registration %+v %v", r, err)
 	}
+	if r.Reply {
+		t.Fatal("OS/400's Register (X'80' byte 2 X'30') read as a reply")
+	}
+}
+
+// A Delete request (X'80' byte 2 bit 1: unconditional) names its entries
+// in X'3D' vectors, optionally after the ENCP's X'3C' and with X'37'
+// correlators (GA27-3136-20 13.3.2.7); a network node's negative reply sets
+// bit 0.
+func TestDelete(t *testing.T) {
+	name := func(s string) []byte {
+		b, err := EncodeName(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	del := GDS{Key: KeyDelete, Data: EncodeVectors(
+		Vector{Key: 0x80, Data: []byte{0x40}},
+		Vector{Key: 0x37, Data: []byte{0, 1}},
+		Vector{Key: 0x3c, Data: append([]byte{0x00, 0xf4}, name("SOLNET.PRTGUEST")...)},
+		Vector{Key: 0x3d, Data: append([]byte{0x00, 0xf3}, name("S1054504")...)},
+		Vector{Key: 0x3d, Data: append([]byte{0x00, 0xf4}, name("SOLNET.PRTGUEST")...)},
+	)}
+	r, err := ParseRegistration(del)
+	if err != nil || !r.Delete || r.Reply || len(r.Resources) != 2 ||
+		r.Resources[0] != (Resource{Type: ResourceLU, Name: "S1054504"}) ||
+		r.Resources[1] != (Resource{Type: ResourceENCP, Name: "SOLNET.PRTGUEST"}) {
+		t.Fatalf("delete %+v %v", r, err)
+	}
+	reply := GDS{Key: KeyDelete, Data: EncodeVectors(
+		Vector{Key: 0x80, Data: []byte{0x80}},
+		Vector{Key: 0x36, Data: []byte{0x08, 0x40, 0x00, 0x07}},
+	)}
+	if r, err := ParseRegistration(reply); err != nil || !r.Delete || !r.Reply || len(r.Resources) != 0 {
+		t.Fatalf("delete reply %+v %v", r, err)
+	}
 }
 
 // The reply to ENB's search for SNAWORLD.ENC is the real network node's

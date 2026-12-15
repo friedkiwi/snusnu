@@ -25,15 +25,22 @@ func ParseCPCapabilities(g GDS) (networkNode bool, err error) {
 }
 
 // Registration is the directory content of a Register (X'12C3') or Delete
-// (X'12C9') variable: the resources it names.
+// (X'12C9') variable: the resources it names. A Register adds entries and
+// a Delete removes them, with an ENCP entry's subordinate LUs; there is no
+// replace (SC30-3422 2.8.5.10). Reply marks a network node's negative
+// reply rather than an end node's request.
 type Registration struct {
 	Delete    bool
+	Reply     bool
 	Resources []Resource
 }
 
 // ParseRegistration reads a Register or Delete variable: control vectors,
 // a X'80' command parameters vector first, whose X'3D' Directory Entries
-// name the resources (GA27-3136-20 13.3.2.28).
+// name the resources (GA27-3136-20 13.3.2.7, 13.3.2.28). The X'80'
+// vector's byte 2 bit 0 is the request/reply indicator; its other bits
+// (central registration, unconditional delete) change nothing here; a
+// variable without it is taken as a request.
 func ParseRegistration(g GDS) (Registration, error) {
 	if g.Key != KeyRegister && g.Key != KeyDelete {
 		return Registration{}, fmt.Errorf("%w: registration", ErrFormat)
@@ -43,6 +50,9 @@ func ParseRegistration(g GDS) (Registration, error) {
 		return Registration{}, err
 	}
 	r := Registration{Delete: g.Key == KeyDelete}
+	if len(vs) != 0 && vs[0].Key == 0x80 && len(vs[0].Data) != 0 {
+		r.Reply = vs[0].Data[0]&0x80 != 0
+	}
 	for _, v := range vs {
 		if v.Key == 0x3d {
 			res, err := parseResource(v.Data)

@@ -4790,6 +4790,18 @@ mod session_profile_tests {
                 name: "APP1".into()
             })
             && lu.supported_types == vec![wire::LuType::LuType62 as i32]));
+        // The EE peer resets: its proof goes, and the LU with it; the
+        // proof comes back while the registration persists, and so does
+        // the LU.
+        assert!(runner.withdraw_ee_records("ee").unwrap());
+        assert!(!exported(&runner));
+        runner
+            .replace_ee_records(
+                "ee",
+                vec![RouteRecord::from(RouteKey::ControlPoint(ee_cp.clone()))],
+            )
+            .unwrap();
+        assert!(exported(&runner));
         // A withdrawn registration, or the lost concentrator, removes it.
         runner.apply_registered(RegisteredLus::new()).unwrap();
         assert!(runner.take_registered_changed());
