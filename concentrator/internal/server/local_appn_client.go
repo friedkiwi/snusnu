@@ -447,6 +447,9 @@ func (c *cpClient) lookup(s *appn.Search) (appnDestination, bool) {
 // gets the reply, or an error when the sessions end or the search times
 // out. Call it with the owner's lock held.
 func (c *cpClient) locate(lu, originLU string, done func(*appn.Reply, error)) error {
+	if !c.vouchesFor(lu) {
+		return fmt.Errorf("%s is not in the network node's NETID %s", lu, c.guest.NetID)
+	}
 	var pcid [8]byte
 	_, _ = rand.Read(pcid[:])
 	r := appn.Request{Target: lu, Server: c.nnCP, Client: appnServerCP, OriginLU: originLU, PCID: pcid, PCIDCP: appnServerCP,
@@ -475,6 +478,10 @@ func (c *cpClient) reply(gs []appn.GDS) {
 		return
 	}
 	delete(c.searches, key)
+	if r.Found && !c.trusted(s.target, r) {
+		c.logf("search for %s: Found refused: owner %s or route %v leaves NETID %s", s.target, r.OwnerCP(), r.Route, c.guest.NetID)
+		r = &appn.Reply{Sense: senseResourceUnknown, FQPCID: r.FQPCID}
+	}
 	if r.Found {
 		c.logf("search for %s: found at %s, route %v", s.target, r.OwnerCP(), r.Route)
 	} else {
@@ -607,4 +614,30 @@ func (s *appnService) extendRoute(origin LocalPeer, bind lu62.Unit, dest appnDes
 		return lu62.Unit{}, false
 	}
 	return forward, true
+}
+
+// vouchesFor reports whether a name is one the network node may answer
+// for: its owner registered the network node's NETID with its CP, so the
+// network node vouches only for names in that NETID. An unqualified name
+// is a LEN node's, which takes its network node's NETID.
+func (c *cpClient) vouchesFor(name string) bool {
+	netID, _, qualified := strings.Cut(name, ".")
+	return !qualified || netID == c.guest.NetID
+}
+
+// trusted checks a Found before SVC acts on it: the LU, its owning CP and
+// every node on the route past the network node must be in the network
+// node's own NETID. A Found that names another NETID's resource would
+// let one owner's network node claim names that another owner registers.
+func (c *cpClient) trusted(target string, r *appn.Reply) bool {
+	owner := r.OwnerCP()
+	if !c.vouchesFor(target) || owner == "" || !c.vouchesFor(owner) {
+		return false
+	}
+	for _, hop := range r.Route {
+		if !c.vouchesFor(hop.Partner) {
+			return false
+		}
+	}
+	return true
 }

@@ -207,8 +207,44 @@ func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if got == nil || !got.Found || got.OwnerCP() != "SOLNET.EN2" || len(got.Route) != 2 || got.Route[1].Partner != "SOLNET.EN2" {
 		t.Fatalf("SVC's search answered %+v", got)
+	}
+
+	// The network node vouches only for its own NETID: SVC does not ask it
+	// about another NETID's LU, and refuses a Found whose owner is elsewhere.
+	if err := o.k.machine.(*cpClient).locate("SNAWORLD.ENC", "SNAWORLD.ENC", func(*appn.Reply, error) {}); err == nil {
+		t.Fatal("SVC searched the network node for another NETID's LU")
+	}
+	got = nil
+	err = o.k.machine.(*cpClient).locate("SOLNET.EN3LU", "SNAWORLD.ENC", func(r *appn.Reply, err error) { got = r })
+	o.k.deliver(o.k.machine.(*cpClient).take(), err)
+	o.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gs, err = appn.ParseGDS(eventRecords(out.receive(hasEvent(lu62.EventEnd)))); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = appn.ParseSearch(gs); err != nil {
+		t.Fatal(err)
+	}
+	if answer, err = s.Found(appn.Answer{Server: "SOLNET.NN", OwnerCP: "SNAWORLD.ENC", LU: "SOLNET.EN3LU", OwnerTG: 3}); err != nil {
+		t.Fatal(err)
+	}
+	in.sendBracket(appn.TPLocate, nnRecords(t, answer))
+	for range 300 {
+		o.mu.Lock()
+		done := got != nil
+		o.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if got == nil || got.Found {
+		t.Fatalf("Found for another NETID's owner accepted: %+v", got)
 	}
 }
