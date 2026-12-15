@@ -755,6 +755,9 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     ee_llc_targets: HashMap<[u8; 6], (String, QualifiedName)>,
     ee_llc_handoffs: Vec<ReadyLocalLlc>,
     on_demand: OnDemandGuests,
+    /// LLC attachments whose known guest this router has dialled since it
+    /// started (`dial_known_guests`).
+    startup_dials: HashSet<String>,
     next_expiry_check: Instant,
     node_probes: Vec<NodeProbeState>,
     /// The router is stopping (`begin_shutdown`): sessions are ending and
@@ -926,6 +929,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
             ee_llc_targets: HashMap::new(),
             ee_llc_handoffs: Vec::new(),
             on_demand,
+            startup_dials: HashSet::new(),
             next_expiry_check: Instant::now() + ON_DEMAND_EXPIRY_CHECK,
             node_probes: Vec::new(),
             stopping: false,
@@ -1350,7 +1354,68 @@ impl<'a> AutoLocalSessionRunner<'a> {
             .collect()
     }
 
+    /// Once per router start, dial each LLC guest whose CP the router
+    /// knows (a remembered guest, or `local_cp`) from SNUSNU.SVC's managed
+    /// MAC, unless its link is already up. An OS/400 controller to SVC with
+    /// INLCNN(*DIAL) retries its own dial only for a short while after a
+    /// link loss: a guest whose retries ran out while the router was
+    /// stopped sat in VARY ON PENDING until a session needed it. A guest
+    /// that does not answer is left alone; a later session dials it again.
+    fn dial_known_guests(&mut self, connected: &AutoWsHub) {
+        if self.stopping {
+            return;
+        }
+        let Ok(server) = QualifiedName::new("SNUSNU", "SVC") else {
+            return;
+        };
+        let Ok(Some(proxy_mac)) = connected.managed_mac_for_cp(&wire_name(&server)) else {
+            // The managed MAC bindings have not arrived yet.
+            return;
+        };
+        let peers = self
+            .config
+            .llc
+            .iter()
+            .filter(|peer| !self.startup_dials.contains(&peer.id))
+            .map(|peer| {
+                (
+                    peer.id.clone(),
+                    peer.interface.clone(),
+                    peer.guest_mac.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (id, interface, guest_mac) in peers {
+            let attachment = PortId::new(&id);
+            if self.bridge.observed_cp(&attachment).is_none() {
+                continue;
+            }
+            self.startup_dials.insert(id.clone());
+            if self.llc_muxes.values().any(|upstream| {
+                upstream.attachment == attachment
+                    && (upstream.mux.link_up() || upstream.mux.dialling())
+            }) {
+                continue;
+            }
+            let selection = crate::config::parse_mac(&guest_mac).map(|guest_mac| {
+                crate::auto_llc_ws::IncomingLlcSelection {
+                    attachment,
+                    interface,
+                    guest_mac,
+                    proxy_mac,
+                }
+            });
+            match selection.and_then(|selection| self.dial_guest(connected, &selection)) {
+                Ok(session) => tracing::info!(session, attachment = %id,
+                    "dialling a known LLC guest from SNUSNU.SVC at router start"),
+                Err(error) => tracing::info!(attachment = %id, error = %error,
+                    "known LLC guest not dialled at router start"),
+            }
+        }
+    }
+
     pub(crate) fn sync_upstream(&mut self, connected: &AutoWsHub) -> io::Result<()> {
+        self.dial_known_guests(connected);
         self.sync_registered(connected)?;
         let addresses = connected.advertised_addresses();
         let next_macs = connected.managed_macs().into_iter().collect::<HashSet<_>>();
