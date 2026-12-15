@@ -1169,7 +1169,7 @@ fn reset_mid_file_cleans_up_one_session_only() {
 /// last record makes the deferral certain instead of timing-dependent.
 #[test]
 fn reset_cleanup_unbind_waits_for_the_rtp_send_rate() {
-    let mut h = Harness::new(151);
+    let mut h = Harness::new(157);
     let first = h.concentrator_open(vec![0xe7; 16]);
     h.server.event(
         &first,
