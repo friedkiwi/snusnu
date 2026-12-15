@@ -3251,11 +3251,15 @@ impl DirectHprRuntime {
                     }
                 }
             }
-            if let Some(event) = self
-                .switch
-                .next_delivery(WS_ADAPTER, session.handle)
-                .map_err(|error| protocol(format!("HPR WS delivery: {error:?}")))?
-            {
+            let delivery = match self.switch.next_delivery(WS_ADAPTER, session.handle) {
+                Ok(delivery) => delivery,
+                // Both sides ended the session earlier in this pump and the
+                // switch retired it; what the peer is still owed goes out
+                // below, and pump_sessions then removes it as stale.
+                Err(SwitchError::UnknownHandle) => None,
+                Err(error) => return Err(protocol(format!("HPR WS delivery: {error:?}"))),
+            };
+            if let Some(event) = delivery {
                 if session.ws_closed {
                     self.switch
                         .mark_sent(WS_ADAPTER, session.handle)
