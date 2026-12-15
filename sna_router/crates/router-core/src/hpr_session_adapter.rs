@@ -107,6 +107,11 @@ pub struct HprSessionAdapter {
     pacing: Option<FixedPacing>,
     pending_pacing_snf: Option<u16>,
     pending_unbind_snf: Option<[u8; 2]>,
+    /// The pending UNBIND is ours (sent to the peer), not the peer's.
+    unbind_sent: bool,
+    /// The positive response to a peer UNBIND that crossed ours, encoded
+    /// before the session closed (`take_pacing_reply`).
+    crossed_unbind_reply: Option<HprEgress>,
     /// End-to-end session pacing: the RH crosses unchanged and each
     /// isolated pacing response is one credit (`relay_pacing`).
     relay: Option<PacingRelay>,
@@ -184,6 +189,8 @@ impl HprSessionAdapter {
             pacing: None,
             pending_pacing_snf: None,
             pending_unbind_snf: None,
+            unbind_sent: false,
+            crossed_unbind_reply: None,
             relay: None,
             keep_pacing_indicator: false,
             pacing_reply: None,
@@ -228,9 +235,13 @@ impl HprSessionAdapter {
         self.relay.is_some()
     }
 
-    /// An adaptive pacing reset acknowledgement owed to the peer, encoded
-    /// for the session's outbound RTP connection.
+    /// An adaptive pacing reset acknowledgement owed to the peer, or the
+    /// response to a peer UNBIND that crossed ours, encoded for the
+    /// session's outbound RTP connection.
     pub fn take_pacing_reply(&mut self) -> Result<Option<HprEgress>, HprAdapterError> {
+        if let Some(reply) = self.crossed_unbind_reply.take() {
+            return Ok(Some(reply));
+        }
         let Some(unit) = self.pacing_reply.take() else {
             return Ok(None);
         };
@@ -382,9 +393,10 @@ impl HprSessionAdapter {
                 let unit = fid5.session_unit()?;
                 if is_unbind_request(&unit) {
                     if self.phase != HprSessionPhase::Open {
-                        return Err(HprAdapterError::InvalidPhase);
+                        return self.crossed_unbind(&unit);
                     }
                     self.pending_unbind_snf = Some(unit.snf().try_into().unwrap());
+                    self.unbind_sent = false;
                     self.phase = HprSessionPhase::AwaitUnbindResult;
                     return Ok(HprIngress {
                         identity: None,
@@ -674,6 +686,26 @@ impl HprSessionAdapter {
                     .ok_or(HprAdapterError::InvalidPhase)?;
                 (self.outbound_tcid(), Flow::Expedited, address, unit)
             }
+            (_, HprSessionPhase::AwaitUnbindResult, SessionEvent::Unbind(unit))
+                if !self.unbind_sent && is_unbind_request(&unit) =>
+            {
+                // Our partner's UNBIND crossed the peer's, which is still
+                // unanswered: the peer gets the response to its own, and
+                // the session ends.
+                let snf = self
+                    .pending_unbind_snf
+                    .ok_or(HprAdapterError::InvalidPhase)?;
+                let address = self
+                    .association
+                    .data_address(self.outbound_direction())
+                    .ok_or(HprAdapterError::InvalidPhase)?;
+                (
+                    self.outbound_tcid(),
+                    Flow::Expedited,
+                    address,
+                    unbind_response(snf)?,
+                )
+            }
             (
                 _,
                 HprSessionPhase::Open | HprSessionPhase::AwaitUnbindResult,
@@ -712,6 +744,7 @@ impl HprSessionAdapter {
         let message = encode_whole_biu(address, flow, &unit)?;
         if is_unbind_request {
             self.pending_unbind_snf = Some(unit.snf().try_into().unwrap());
+            self.unbind_sent = true;
             self.phase = HprSessionPhase::AwaitUnbindResult;
         } else if is_unbind_response {
             self.disconnect();
@@ -725,12 +758,46 @@ impl HprSessionAdapter {
         }))
     }
 
+    /// The peer's UNBIND request crossed ours (we await the peer's
+    /// response). Each partner answers the other's UNBIND positively and
+    /// the session ends: the peer gets the response to its UNBIND (taken
+    /// with `take_pacing_reply`), and the caller's side the response to
+    /// ours, as if the peer had sent it. A second UNBIND from the peer is a
+    /// protocol error.
+    fn crossed_unbind(&mut self, unit: &SessionUnit) -> Result<HprIngress, HprAdapterError> {
+        let ours = match self.pending_unbind_snf {
+            Some(snf) if self.unbind_sent => snf,
+            _ => return Err(HprAdapterError::InvalidPhase),
+        };
+        let theirs: [u8; 2] = unit.snf().try_into().unwrap();
+        let address = self
+            .association
+            .data_address(self.outbound_direction())
+            .ok_or(HprAdapterError::InvalidPhase)?;
+        let reply = HprEgress {
+            observation: RtpObservation {
+                generation: self.scope.generation,
+                tcid: self.outbound_tcid(),
+            },
+            message: encode_whole_biu(address, Flow::Expedited, &unbind_response(theirs)?)?,
+        };
+        self.disconnect();
+        self.crossed_unbind_reply = Some(reply);
+        Ok(HprIngress {
+            identity: None,
+            event: Some(SessionEvent::Unbind(unbind_response(ours)?)),
+            extra_credit: None,
+        })
+    }
+
     pub fn disconnect(&mut self) {
         self.phase = HprSessionPhase::Closed;
         self.association.disconnect();
         self.pacing = None;
         self.pending_pacing_snf = None;
         self.pending_unbind_snf = None;
+        self.unbind_sent = false;
+        self.crossed_unbind_reply = None;
         self.identity = None;
         self.pacing_reply = None;
     }
@@ -858,6 +925,13 @@ fn user_bind_identity(
 
 fn is_concentrator_service_lu(name: &str) -> bool {
     QualifiedName::from_str(name).is_ok_and(|lu| lu.netid == "SNUSNU" && lu.name != "SVC")
+}
+
+/// The positive response to the UNBIND with sequence number `snf`.
+fn unbind_response(snf: [u8; 2]) -> Result<SessionUnit, HprAdapterError> {
+    Ok(SessionUnit::from_reduced(&[
+        snf[0], snf[1], 0xeb, 0x80, 0, 0x32,
+    ])?)
 }
 
 fn is_unbind_request(unit: &SessionUnit) -> bool {
@@ -1547,6 +1621,97 @@ mod tests {
             SessionEvent::Unbind(response)
         );
         assert_eq!(router_plu.phase(), HprSessionPhase::Closed);
+    }
+
+    /// The router-PLU session of `unbind_waits_for_correlated_response_in_both_directions`, bound.
+    fn bound_router_plu() -> HprSessionAdapter {
+        let s = scope();
+        let mut adapter =
+            HprSessionAdapter::new(HprSessionRole::RouterPlu, s, PLU_SA, None, None).unwrap();
+        adapter
+            .encode_event(SessionEvent::BindRequest(bind_unit()))
+            .unwrap();
+        let response = add_cv62(&bind_response_unit(), SLU_SA).unwrap();
+        let message = encode_whole_biu(
+            (PLU_SA & !ASSIGNOR).to_be_bytes(),
+            Flow::Expedited,
+            &response,
+        )
+        .unwrap();
+        adapter
+            .ingest_verified(observation(s.slu_tcid), &message)
+            .unwrap();
+        adapter
+    }
+
+    fn unit(reduced: &[u8]) -> SessionUnit {
+        SessionUnit::from_reduced(reduced).unwrap()
+    }
+
+    /// Lab, V5R4 varying its EE line off: SVC's UNBIND of its CP-CP session
+    /// crossed V5R4's cleanup UNBIND of the same session. Each UNBIND gets
+    /// its positive response and the session ends; a second UNBIND from
+    /// the peer is still a protocol error.
+    #[test]
+    fn crossed_unbinds_are_both_answered_and_end_the_session() {
+        let s = scope();
+        let mut adapter = bound_router_plu();
+        adapter
+            .encode_event(SessionEvent::Unbind(unit(&[0, 7, 0x6b, 0x80, 0, 0x32, 1])))
+            .unwrap();
+        let theirs = encode_whole_biu(
+            (PLU_SA & !ASSIGNOR).to_be_bytes(),
+            Flow::Expedited,
+            &unit(&[0, 9, 0x6b, 0x80, 0, 0x32, 0x0f]),
+        )
+        .unwrap();
+        let ingress = adapter
+            .ingest_verified(observation(s.slu_tcid), &theirs)
+            .unwrap();
+        // Toward the circuit: the response to our UNBIND.
+        assert_eq!(
+            ingress.event,
+            Some(SessionEvent::Unbind(unit(&[0, 7, 0xeb, 0x80, 0, 0x32])))
+        );
+        assert_eq!(adapter.phase(), HprSessionPhase::Closed);
+        // Toward the peer: the response to its UNBIND.
+        let reply = adapter.take_pacing_reply().unwrap().unwrap();
+        let fid5 = Fid5WholeBiu::parse_complete(&reply.message).unwrap();
+        assert_eq!(
+            fid5.session_unit().unwrap(),
+            unit(&[0, 9, 0xeb, 0x80, 0, 0x32])
+        );
+        assert_eq!(fid5.session_address, (SLU_SA & !ASSIGNOR).to_be_bytes());
+        assert_eq!(adapter.take_pacing_reply().unwrap(), None);
+
+        // The peer's UNBIND first, then our partner's: the peer gets the
+        // response to its own.
+        let mut adapter = bound_router_plu();
+        adapter
+            .ingest_verified(observation(s.slu_tcid), &theirs)
+            .unwrap();
+        let egress = adapter
+            .encode_event(SessionEvent::Unbind(unit(&[0, 7, 0x6b, 0x80, 0, 0x32, 1])))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Fid5WholeBiu::parse_complete(&egress.message)
+                .unwrap()
+                .session_unit()
+                .unwrap(),
+            unit(&[0, 9, 0xeb, 0x80, 0, 0x32])
+        );
+        assert_eq!(adapter.phase(), HprSessionPhase::Closed);
+
+        // A peer UNBIND while its own is unanswered is refused.
+        let mut repeated = bound_router_plu();
+        repeated
+            .ingest_verified(observation(s.slu_tcid), &theirs)
+            .unwrap();
+        assert_eq!(
+            repeated.ingest_verified(observation(s.slu_tcid), &theirs),
+            Err(HprAdapterError::InvalidPhase)
+        );
     }
 
     #[test]
