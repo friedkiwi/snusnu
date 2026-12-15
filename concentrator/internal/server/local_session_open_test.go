@@ -24,8 +24,9 @@ type testLURouter struct {
 	token   string
 	netID   string
 	cp, lu  string
-	// networkNode publishes the CP as an APPN network node.
-	networkNode bool
+	// networkNode publishes the CP as an APPN network node; hpr says its TG
+	// to SVC is HPR with the RTP tower (Enterprise Extender).
+	networkNode, hpr bool
 }
 
 func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testLURouter {
@@ -35,6 +36,21 @@ func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testL
 
 func connectTestRouterNode(t *testing.T, a *App, url, netID, cp, lu string, networkNode bool) *testLURouter {
 	t.Helper()
+	return connectNewTestRouter(t, a, url, &testLURouter{netID: netID, cp: cp, lu: lu, networkNode: networkNode})
+}
+
+// connectTestEENetworkNode is connectTestRouterNode for a network node on
+// an Enterprise Extender link.
+func connectTestEENetworkNode(t *testing.T, a *App, url, netID, cp, lu string) *testLURouter {
+	t.Helper()
+	return connectNewTestRouter(t, a, url, &testLURouter{netID: netID, cp: cp, lu: lu, networkNode: true, hpr: true})
+}
+
+// connectNewTestRouter registers a new owner of r.netID with a router, then
+// connects r as that router.
+func connectNewTestRouter(t *testing.T, a *App, url string, r *testLURouter) *testLURouter {
+	t.Helper()
+	netID := r.netID
 	ctx := context.Background()
 	owner := store.RandomUUID()
 	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, owner+"@example.test", "unused", store.Now(), netID); err != nil {
@@ -44,14 +60,15 @@ func connectTestRouterNode(t *testing.T, a *App, url, netID, cp, lu string, netw
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reconnectTestLURouter(t, a, url, &testLURouter{owner: owner, token: token, netID: netID, cp: cp, lu: lu, networkNode: networkNode})
+	r.owner, r.token = owner, token
+	return reconnectTestLURouter(t, a, url, r)
 }
 
 // reconnectTestLURouter connects router r (again) to the concentrator at
 // url, whose App is a, and publishes its routes.
 func reconnectTestLURouter(t *testing.T, a *App, url string, r *testLURouter) *testLURouter {
 	t.Helper()
-	owner, token, netID, cp, lu, networkNode := r.owner, r.token, r.netID, r.cp, r.lu, r.networkNode
+	owner, token, netID, cp, lu, networkNode, hpr := r.owner, r.token, r.netID, r.cp, r.lu, r.networkNode, r.hpr
 	conn, welcome := connectTestRouterVersion(t, url, token, "snusnu.v2")
 	// Routers of other owners are visible too, and their snapshots arrive in
 	// no fixed order: keep the services' own one.
@@ -65,10 +82,10 @@ func reconnectTestLURouter(t *testing.T, a *App, url string, r *testLURouter) *t
 		}
 	}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}, NetworkNode: networkNode},
+		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}, NetworkNode: networkNode, Hpr: hpr},
 		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: netID, Name: lu}, HostingCp: &wire.SnaName{Netid: netID, Name: cp}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
 	}}})
-	r = &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin, token: token, netID: netID, cp: cp, lu: lu, networkNode: networkNode,
+	r = &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin, token: token, netID: netID, cp: cp, lu: lu, networkNode: networkNode, hpr: hpr,
 		route: &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}}
 	// The snapshot is applied asynchronously; wait until the hub sees it.
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {

@@ -48,6 +48,7 @@ type cpClient struct {
 	guest      LocalPeer
 	nnCP       string
 	guestRoute *wire.RouteReference
+	hpr        bool // the network node's TG to SVC is HPR with the RTP tower
 
 	out      lu62.Session
 	outBind  lu62.Unit
@@ -83,7 +84,7 @@ func clientKey(ownerID, cp string) string { return "nn/" + ownerID + "/" + cp }
 // reached on route (the LU route of its CP), or on link when the guest has
 // a native link to SVC. It does nothing while one runs, or within
 // clientRetry of the last start.
-func (s *appnService) startClient(guest LocalPeer, route *wire.RouteReference, link *nativeLink) {
+func (s *appnService) startClient(guest LocalPeer, route *wire.RouteReference, hpr bool, link *nativeLink) {
 	nnCP := guest.NetID + "." + guest.CP
 	key := clientKey(guest.OwnerID, nnCP)
 	s.mu.Lock()
@@ -93,7 +94,7 @@ func (s *appnService) startClient(guest LocalPeer, route *wire.RouteReference, l
 	}
 	s.clientStarts[key] = time.Now()
 	s.mu.Unlock()
-	c := &cpClient{svc: s, guest: guest, nnCP: nnCP, searches: make(map[string]*clientSearch)}
+	c := &cpClient{svc: s, guest: guest, nnCP: nnCP, hpr: hpr, searches: make(map[string]*clientSearch)}
 	if route != nil {
 		c.guestRoute = proto.Clone(route).(*wire.RouteReference)
 	}
@@ -144,7 +145,7 @@ func (s *appnService) runClients(ctx context.Context) {
 			if s.printers != nil {
 				link = s.printers.linkFor(g.peer)
 			}
-			s.startClient(g.peer, g.ref, link)
+			s.startClient(g.peer, g.ref, g.hpr, link)
 		}
 	}
 }
@@ -153,6 +154,7 @@ type networkNodeGuest struct {
 	peer LocalPeer
 	ref  *wire.RouteReference
 	rs   *routerSession
+	hpr  bool // its TG to SVC is HPR with the RTP tower (EE)
 }
 
 // networkNodeGuests lists the CPs the live routers publish as network
@@ -166,10 +168,10 @@ func (s *appnService) networkNodeGuests() []networkNodeGuest {
 		}
 		rs.mu.Lock()
 		if rs.snapshot != nil {
-			nodes := make(map[string]bool)
+			nodes := make(map[string]bool) // CP: TG to SVC is HPR
 			for _, route := range rs.snapshot.Routes {
 				if cp := route.GetControlPoint(); cp != nil && route.NetworkNode && cp.Netid == rs.allowedNetID {
-					nodes[cp.Netid+"."+cp.Name] = true
+					nodes[cp.Netid+"."+cp.Name] = route.Hpr
 				}
 			}
 			for _, route := range rs.snapshot.Routes {
@@ -178,10 +180,11 @@ func (s *appnService) networkNodeGuests() []networkNodeGuest {
 					continue
 				}
 				cp := unit.HostingCp.Netid + "." + unit.HostingCp.Name
-				if !nodes[cp] || unit.Lu.Netid+"."+unit.Lu.Name != cp {
+				hpr, ok := nodes[cp]
+				if !ok || unit.Lu.Netid+"."+unit.Lu.Name != cp {
 					continue
 				}
-				out = append(out, networkNodeGuest{peer: routePeer(rs, route), rs: rs,
+				out = append(out, networkNodeGuest{peer: routePeer(rs, route), rs: rs, hpr: hpr,
 					ref: &wire.RouteReference{RouterId: uuidBytes(rs.router.ID), Epoch: uuidBytes(rs.epoch), RouteId: route.Id, RouteGeneration: route.Generation}})
 			}
 		}
@@ -422,8 +425,7 @@ func (c *cpClient) answer(gs []appn.GDS) error {
 	}
 	var reply []byte
 	if dest, ok := c.lookup(s); ok {
-		tg := appn.TG{Number: appnOwnerTG, Partner: c.nnCP}
-		if reply, err = s.EndNodeFound(c.nnCP, appnServerCP, tg, nil); err != nil {
+		if reply, err = s.EndNodeFound(c.nnCP, appnServerCP, c.tg(), nil); err != nil {
 			return err
 		}
 		c.logf("search for %s: found at %s", s.Target.Name, map[bool]string{true: appnServerCP, false: dest.ownerCP}[dest.ownerCP == ""])
@@ -432,6 +434,18 @@ func (c *cpClient) answer(gs []appn.GDS) error {
 		reply = s.NotFound(appn.SenseNotFound, appnServerCP)
 	}
 	return c.enqueue(reply)
+}
+
+// tg is SVC's TG to the network node, as SVC describes it in its TG
+// vectors. A network node routes over an Enterprise Extender TG only with
+// HPR and the RTP tower, so the vector must say so (lab: V5R4 sent no BIND
+// to an LU behind SVC while the vector said neither).
+func (c *cpClient) tg() appn.TG {
+	tg := appn.TG{Number: appnOwnerTG, Partner: c.nnCP}
+	if c.hpr {
+		tg.Flags = appn.TGFlagHPR | appn.TGFlagRTP
+	}
+	return tg
 }
 
 // lookup finds a searched LU in the directory of the guest's owner. The
@@ -454,7 +468,7 @@ func (c *cpClient) locate(lu, originLU string, done func(*appn.Reply, error)) er
 	var pcid [8]byte
 	_, _ = rand.Read(pcid[:])
 	r := appn.Request{Target: lu, Server: c.nnCP, Client: appnServerCP, OriginLU: originLU, PCID: pcid, PCIDCP: appnServerCP,
-		TG: appn.TG{Number: appnOwnerTG, Partner: c.nnCP}}
+		TG: c.tg()}
 	data, err := r.Encode()
 	if err != nil {
 		return err

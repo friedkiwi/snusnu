@@ -3450,17 +3450,18 @@ fn publish_shared_routes<'a>(
 
 /// The CPs of EE peers that the router presents SVC to as an end node
 /// (`[appn] network_node_guests`): network nodes of the router's NETID.
+/// An EE TG is HPR with the RTP tower.
 fn ee_network_nodes<'a>(
     ee: impl IntoIterator<Item = &'a AuthorizedEeAttachment>,
     netid: &str,
-) -> std::collections::BTreeSet<(String, String)> {
+) -> crate::remote::NetworkNodes {
     ee.into_iter()
         .map(AuthorizedEeAttachment::link)
         .filter(|link| link.presents_end_node_image())
         .filter_map(|link| link.peer_cp())
         .filter_map(|cp| cp.parse::<router_core::session::QualifiedName>().ok())
         .filter(|cp| cp.netid == netid)
-        .map(|cp| (cp.netid, cp.name))
+        .map(|cp| ((cp.netid, cp.name), true))
         .collect()
 }
 

@@ -62,6 +62,11 @@ message RouteExport {
   // APPN network node. The router then presents SNUSNU.SVC to that node as
   // an end node, and SNUSNU.SVC is that network node's end node client.
   bool network_node = 5;
+
+  // Set with network_node when the node's TG to SNUSNU.SVC supports HPR
+  // with the RTP tower (an Enterprise Extender link). SNUSNU.SVC then marks
+  // that TG HPR and RTP capable in the TG vectors it sends the node.
+  bool hpr = 6;
 }
 
 // Network-qualified SNA name: each component is 1-8 SNA name characters.

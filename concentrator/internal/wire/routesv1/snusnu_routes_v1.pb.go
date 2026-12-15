@@ -430,7 +430,11 @@ type RouteExport struct {
 	// Set on a control_point route whose node said in its XID3 that it is an
 	// APPN network node. The router then presents SNUSNU.SVC to that node as
 	// an end node, and SNUSNU.SVC is that network node's end node client.
-	NetworkNode   bool `protobuf:"varint,5,opt,name=network_node,json=networkNode,proto3" json:"network_node,omitempty"`
+	NetworkNode bool `protobuf:"varint,5,opt,name=network_node,json=networkNode,proto3" json:"network_node,omitempty"`
+	// Set with network_node when the node's TG to SNUSNU.SVC supports HPR
+	// with the RTP tower (an Enterprise Extender link). SNUSNU.SVC then marks
+	// that TG HPR and RTP capable in the TG vectors it sends the node.
+	Hpr           bool `protobuf:"varint,6,opt,name=hpr,proto3" json:"hpr,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -507,6 +511,13 @@ func (x *RouteExport) GetLogicalUnit() *LuReachability {
 func (x *RouteExport) GetNetworkNode() bool {
 	if x != nil {
 		return x.NetworkNode
+	}
+	return false
+}
+
+func (x *RouteExport) GetHpr() bool {
+	if x != nil {
+		return x.Hpr
 	}
 	return false
 }
@@ -898,7 +909,7 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\bsnapshot\x18\x02 \x01(\v2 .snusnu.control.v1.RouteSnapshotR\bsnapshot\"C\n" +
 	"\x0eOriginWithdraw\x12\x1b\n" +
 	"\trouter_id\x18\x01 \x01(\fR\brouterId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\xf7\x01\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\x89\x02\n" +
 	"\vRouteExport\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x1e\n" +
 	"\n" +
@@ -906,7 +917,8 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"generation\x12A\n" +
 	"\rcontrol_point\x18\x03 \x01(\v2\x1a.snusnu.control.v1.SnaNameH\x00R\fcontrolPoint\x12F\n" +
 	"\flogical_unit\x18\x04 \x01(\v2!.snusnu.control.v1.LuReachabilityH\x00R\vlogicalUnit\x12!\n" +
-	"\fnetwork_node\x18\x05 \x01(\bR\vnetworkNodeB\n" +
+	"\fnetwork_node\x18\x05 \x01(\bR\vnetworkNode\x12\x10\n" +
+	"\x03hpr\x18\x06 \x01(\bR\x03hprB\n" +
 	"\n" +
 	"\bresource\"3\n" +
 	"\aSnaName\x12\x14\n" +

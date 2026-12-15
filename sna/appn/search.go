@@ -163,12 +163,19 @@ func cdInitFixedEnd(data []byte) (int, error) {
 }
 
 // TG is one transmission group of a route: its number, the CP at its far
-// end, and the TG Descriptor flags byte (X'20': HPR supported).
+// end, and the TG Identifier's flags byte (SV40-1018 X'4680').
 type TG struct {
 	Number  byte
 	Partner string
 	Flags   byte
 }
+
+// TG Identifier flags: HPR is supported over the TG, and so is the RTP
+// tower. A TG without HPR has neither.
+const (
+	TGFlagHPR byte = 0x20
+	TGFlagRTP byte = 0x01
+)
 
 // descriptor is the TG Descriptor (X'46') control vector with its TG
 // Identifier (X'80') subfield (GA27-3136-20 9.3.2.72).

@@ -155,6 +155,7 @@ fn lu_route(id: u64, lu: &str) -> wire::RouteExport {
 fn hosted_lu_route(id: u64, lu: &str, cp: &str) -> wire::RouteExport {
     wire::RouteExport {
         network_node: false,
+        hpr: false,
         id,
         generation: 1,
         resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -328,6 +329,7 @@ fn serve(
                                 lu_route(PRINTER_LU_ROUTE, "SNUSNU.PRINTER"),
                                 wire::RouteExport {
                                     network_node: false,
+                                    hpr: false,
                                     id: SVC_CP_ROUTE,
                                     generation: 1,
                                     resource: Some(wire::route_export::Resource::ControlPoint(
@@ -337,6 +339,7 @@ fn serve(
                                 hosted_lu_route(PEER_NET_LU_ROUTE, PEER_NET_LU, PEER_NET_CP),
                                 wire::RouteExport {
                                     network_node: false,
+                                    hpr: false,
                                     id: PEER_NET_CP_ROUTE,
                                     generation: 1,
                                     resource: Some(wire::route_export::Resource::ControlPoint(

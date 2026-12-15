@@ -46,8 +46,8 @@ func startNetworkNodeClient(t *testing.T, svc *appnService, cn *sessionCarrier) 
 		t.Fatalf("network node guests %+v", guests)
 	}
 	cn.pendingOpens = append(cn.pendingOpens, 1)
-	svc.startClient(guests[0].peer, guests[0].ref, nil)
-	svc.startClient(guests[0].peer, guests[0].ref, nil) // one client only
+	svc.startClient(guests[0].peer, guests[0].ref, guests[0].hpr, nil)
+	svc.startClient(guests[0].peer, guests[0].ref, guests[0].hpr, nil) // one client only
 
 	// SVC's CPSVCMG session, and SVC's end node CP capabilities.
 	awaitOpen(cn, 1)
@@ -114,6 +114,52 @@ func startNetworkNodeClient(t *testing.T, svc *appnService, cn *sessionCarrier) 
 	return in, out
 }
 
+// tgFlagsTo returns the flags of the TG Identifier (X'4680') to partner
+// in data, the last one there.
+func tgFlagsTo(t *testing.T, data []byte, partner string) byte {
+	t.Helper()
+	name := mustName(t, partner)
+	for i := len(data) - len(name) - 1; i >= 3; i-- {
+		if data[i-3] == 0x80 && int(data[i-1]) == len(name) && bytes.Equal(data[i:i+len(name)], name) {
+			return data[i+len(name)]
+		}
+	}
+	t.Fatalf("no TG vector to %s in %x", partner, data)
+	return 0
+}
+
+// SVC's TG to a network node on Enterprise Extender is HPR only. The TG
+// vectors SVC gives that node say HPR and the RTP tower are supported
+// (X'21'), or the node finds no route to an LU behind SVC (lab: V5R4 sent
+// no BIND).
+func TestAPPNClientTGVectorForEENetworkNode(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	nn := connectTestEENetworkNode(t, a, url, "SOLNET", "NN", "NN")
+	connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	cn := newSessionCarrier(t, a, nn)
+	svc := a.printerService.appn
+	in, out := startNetworkNodeClient(t, svc, cn)
+
+	in.sendBracket(appn.TPLocate, appnRecords(t, "b2_enb_locate"))
+	found := eventRecords(out.receive(hasEvent(lu62.EventEnd)))
+	if flags := tgFlagsTo(t, found, "SOLNET.NN"); flags != appn.TGFlagHPR|appn.TGFlagRTP {
+		t.Fatalf("Found TG vector flags %#02x, want X'21'", flags)
+	}
+
+	o := svc.client(nn.owner, "SOLNET.NN")
+	o.mu.Lock()
+	err := o.k.machine.(*cpClient).locate("SOLNET.EN2LU", "SNAWORLD.ENC", func(*appn.Reply, error) {})
+	o.k.deliver(o.k.machine.(*cpClient).take(), err)
+	o.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := eventRecords(out.receive(hasEvent(lu62.EventEnd)))
+	if flags := tgFlagsTo(t, request, "SOLNET.NN"); flags != appn.TGFlagHPR|appn.TGFlagRTP {
+		t.Fatalf("Locate TG vector flags %#02x, want X'21'", flags)
+	}
+}
+
 // A router publishes SOLNET.NN as a network node: SVC becomes its end node
 // client. SVC binds its CPSVCMG session first and sends end node CP
 // capabilities that ask to be searched; the network node binds its own
@@ -141,6 +187,9 @@ func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
 	r, err := appn.ParseReply(gs)
 	if err != nil || !r.Found || r.OwnerCP() != "SNUSNU.SVC" {
 		t.Fatalf("reply %+v %v", r, err)
+	}
+	if flags := tgFlagsTo(t, eventRecords(found), "SOLNET.NN"); flags != 0 {
+		t.Fatalf("LLC TG vector flags %#02x, want none", flags)
 	}
 
 	// The network node binds to SNAWORLD.ENC on its route into SVC, which

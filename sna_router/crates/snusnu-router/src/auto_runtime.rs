@@ -33,7 +33,7 @@ use router_core::{
     session::{QualifiedName, SessionIdentity},
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io,
     sync::atomic::Ordering,
     thread,
@@ -1322,14 +1322,14 @@ impl<'a> AutoLocalSessionRunner<'a> {
 
     /// The guest CPs of `netid` whose live association presents SNUSNU.SVC
     /// to them as an end node: they are network nodes, and the concentrator
-    /// is their end node client.
-    pub(crate) fn network_nodes(&self, netid: &str) -> BTreeSet<(String, String)> {
+    /// is their end node client. An LLC TG carries no HPR.
+    pub(crate) fn network_nodes(&self, netid: &str) -> crate::remote::NetworkNodes {
         self.llc_muxes
             .values()
             .filter(|upstream| upstream.mux.link_up() && upstream.mux.presents_end_node_image())
             .map(|upstream| &upstream.guest_cp)
             .filter(|cp| cp.netid == netid)
-            .map(|cp| (cp.netid.clone(), cp.name.clone()))
+            .map(|cp| ((cp.netid.clone(), cp.name.clone()), false))
             .collect()
     }
 
@@ -5382,6 +5382,7 @@ mod session_profile_tests {
         };
         let mut route = wire::RouteExport {
             network_node: false,
+            hpr: false,
             id: 1,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),

@@ -943,6 +943,7 @@ mod tests {
                 revision: 1,
                 routes: vec![wire::RouteExport {
                     network_node: false,
+                    hpr: false,
                     id: 3,
                     generation: 7,
                     resource: Some(wire::route_export::Resource::LogicalUnit(
