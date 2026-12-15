@@ -31,9 +31,6 @@ mod auto_hpr_identity;
 #[cfg(target_os = "linux")]
 mod auto_hpr_inbound;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)] // Prepared for HPR gateway integration; automatic config remains gated.
-mod auto_hpr_ip;
-#[cfg(target_os = "linux")]
 mod auto_hpr_local_ingress;
 #[cfg(target_os = "linux")]
 mod auto_hpr_reverse;
