@@ -80,6 +80,7 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	appnServer := newAPPNService(a.hub)
 	appnServer.printers, printers.appn = printers, appnServer
 	go appnServer.run(ctx)
+	go appnServer.runClients(ctx)
 	svc := newSVCDispatcher(a.hub, printers, appnServer)
 	a.gateway = newTN5250Gateway(a)
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {

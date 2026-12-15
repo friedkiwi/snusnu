@@ -9,7 +9,7 @@ use crate::{
 use router_core::packet_log::{decode_llc_pdu, decode_sna_information, hex_dump};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io,
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
@@ -2358,6 +2358,7 @@ pub(crate) fn local_route_snapshot(
     let mut ids = HashSet::new();
     ids.insert(1);
     let mut routes = vec![wire::RouteExport {
+        network_node: false,
         id: 1,
         generation: 1,
         resource: Some(wire::route_export::Resource::ControlPoint(
@@ -2377,6 +2378,7 @@ pub(crate) fn local_route_snapshot(
             return Err(protocol("local route ID collision"));
         }
         routes.push(wire::RouteExport {
+            network_node: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -2409,6 +2411,7 @@ pub(crate) fn local_route_snapshot(
             return Err(protocol("local route ID collision"));
         }
         routes.push(wire::RouteExport {
+            network_node: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
@@ -2487,6 +2490,7 @@ pub(crate) fn automatic_route_snapshot(
             return Err(protocol("local route ID collision"));
         }
         routes.push(wire::RouteExport {
+            network_node: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -2522,6 +2526,7 @@ pub(crate) fn automatic_route_snapshot(
             return Err(protocol("local route ID collision"));
         }
         routes.push(wire::RouteExport {
+            network_node: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
@@ -2799,6 +2804,9 @@ pub(crate) struct AutoWsHub {
     welcome: wire::RouterWelcome,
     local_routes: HashMap<u64, wire::RouteExport>,
     revision: u64,
+    /// The published CPs whose XID3 said they are APPN network nodes; the
+    /// concentrator becomes their end node client.
+    network_nodes: BTreeSet<(String, String)>,
 }
 
 impl AutoWsHub {
@@ -2870,6 +2878,7 @@ impl AutoWsHub {
             welcome,
             local_routes: HashMap::new(),
             revision: 0,
+            network_nodes: BTreeSet::new(),
         };
         hub.publish_local(control_points, logical_units)?;
         Ok(hub)
@@ -2942,13 +2951,20 @@ impl AutoWsHub {
             .revision
             .checked_add(1)
             .ok_or_else(|| protocol("route revision exhausted"))?;
-        let snapshot = automatic_route_snapshot(
+        let mut snapshot = automatic_route_snapshot(
             &self.welcome.connection_epoch,
             revision,
             &self.welcome.allowed_netid,
             control_points,
             logical_units,
         )?;
+        for route in &mut snapshot.routes {
+            if let Some(wire::route_export::Resource::ControlPoint(cp)) = &route.resource {
+                route.network_node = self
+                    .network_nodes
+                    .contains(&(cp.netid.clone(), cp.name.clone()));
+            }
+        }
         let ids = snapshot.routes.iter().map(|route| route.id).collect();
         self.shared
             .borrow_mut()
@@ -2967,6 +2983,16 @@ impl AutoWsHub {
         info!(revision, export_count = self.local_routes.len(), assigned_netid = %self.welcome.allowed_netid,
             "published automatic local reachability");
         Ok(())
+    }
+
+    /// Replaces the set of CPs published as network nodes; true when it
+    /// changed, so the caller publishes again.
+    pub(crate) fn set_network_nodes(&mut self, nodes: BTreeSet<(String, String)>) -> bool {
+        if self.network_nodes == nodes {
+            return false;
+        }
+        self.network_nodes = nodes;
+        true
     }
 
     pub(crate) fn local_reference_lu(&self, lu: &wire::SnaName) -> Option<wire::RouteReference> {
@@ -3685,11 +3711,13 @@ mod tests {
         let lu = name("TARGET", "APP1");
         let cp = name("TARGET", "CPA");
         let cp_export = wire::RouteExport {
+            network_node: false,
             id: 30,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
         };
         let lu_export = wire::RouteExport {
+            network_node: false,
             id: 31,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3759,6 +3787,7 @@ mod tests {
     fn automatic_directory_resolves_unique_lu_and_fences_withdrawal_epoch() {
         let mut directory = AutoDirectory::default();
         let route = wire::RouteExport {
+            network_node: false,
             id: 41,
             generation: 2,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3833,6 +3862,7 @@ mod tests {
                 epoch: vec![2; 16],
                 revision: 1,
                 routes: vec![wire::RouteExport {
+                    network_node: false,
                     id: 41,
                     generation: 2,
                     resource: Some(wire::route_export::Resource::ControlPoint(
@@ -3949,6 +3979,7 @@ mod tests {
                         epoch: vec![10; 16],
                         revision: 1,
                         routes: vec![wire::RouteExport {
+                            network_node: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3993,6 +4024,7 @@ mod tests {
                         epoch: vec![11; 16],
                         revision: 1,
                         routes: vec![wire::RouteExport {
+                            network_node: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4021,6 +4053,7 @@ mod tests {
                         epoch: vec![10; 16],
                         revision: 2,
                         routes: vec![wire::RouteExport {
+                            network_node: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4461,6 +4494,7 @@ mod tests {
                                 revision: 1,
                                 routes: vec![
                                     wire::RouteExport {
+                                        network_node: false,
                                         id: 30,
                                         generation: 1,
                                         resource: Some(wire::route_export::Resource::ControlPoint(
@@ -4468,6 +4502,7 @@ mod tests {
                                         )),
                                     },
                                     wire::RouteExport {
+                                        network_node: false,
                                         id: 31,
                                         generation: 1,
                                         resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5116,6 +5151,7 @@ mod tests {
                         epoch: vec![10; 16],
                         revision: 1,
                         routes: vec![wire::RouteExport {
+                            network_node: false,
                             id: 99,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5198,6 +5234,7 @@ mod tests {
                         revision: 1,
                         routes: vec![
                             wire::RouteExport {
+                                network_node: false,
                                 id: 22,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5205,6 +5242,7 @@ mod tests {
                                 ))),
                             },
                             wire::RouteExport {
+                                network_node: false,
                                 id: 99,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5304,6 +5342,7 @@ mod tests {
                         epoch: vec![10; 16],
                         revision: 1,
                         routes: vec![wire::RouteExport {
+                            network_node: false,
                             id: 99,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5446,6 +5485,7 @@ mod tests {
                             .into_iter()
                             .enumerate()
                             .map(|(index, lu)| wire::RouteExport {
+                                network_node: false,
                                 id: 90 + index as u64,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5580,6 +5620,7 @@ mod tests {
                             .into_iter()
                             .enumerate()
                             .map(|(index, lu)| wire::RouteExport {
+                                network_node: false,
                                 id: 90 + index as u64,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(

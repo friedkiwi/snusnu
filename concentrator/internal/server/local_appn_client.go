@@ -1,0 +1,610 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
+	"github.com/friedkiwi/snusnu/sna/appn"
+	"github.com/friedkiwi/snusnu/sna/lu62"
+	"google.golang.org/protobuf/proto"
+)
+
+// A guest that is an APPN network node is served the other way round. An
+// OS/400 network node treats a network node in another NETID as an end
+// node and searches it only for its own NETID; it is a peripheral border
+// node (SV40-0128 3.1.1). So the router presents SVC to such a guest as an
+// end node (its XID3 says network node: the route's network_node flag),
+// and SVC becomes the end node client of the guest's network node: SVC
+// binds its CPSVCMG session first and sends end node CP capabilities that
+// ask to be searched for LUs (ENCP search control); the network node binds
+// its own session after that. The network node then sends SVC Locate
+// searches for LUs it does not know, which SVC answers from the directory
+// of the guest's owner as the LUs' end node, and SVC may search the
+// network node for LUs behind it.
+//
+// As on the end nodes' CP-CP sessions (cpServer), each CP sends only on
+// the session it bound: SVC sends its searches and its replies on SVC's
+// session, and receives the network node's on the network node's.
+
+// clientRetry is how long SVC waits before it starts a CP-CP client again
+// for the same network node.
+const clientRetry = 30 * time.Second
+
+// clientSearchTimeout bounds a search SVC sends its network node server.
+const clientSearchTimeout = 30 * time.Second
+
+// cpClient is SVC's end node side of the CP-CP session pair with one
+// network node guest.
+type cpClient struct {
+	svc        *appnService
+	owner      *appnOwner
+	guest      LocalPeer
+	nnCP       string
+	guestRoute *wire.RouteReference
+
+	out      lu62.Session
+	outBind  lu62.Unit
+	outHS    *lu62.HalfSession
+	outConv  *lu62.Conversation
+	bindSent bool
+	capsDone bool
+
+	in      lu62.Session
+	inHS    *lu62.HalfSession
+	inConv  *lu62.Conversation
+	inTP    []byte
+	records [][]byte
+
+	queue    [][][]byte // Locate requests and replies awaiting SVC's session
+	searches map[string]*clientSearch
+	unbound  bool
+}
+
+// clientSearch is one of SVC's searches waiting for the network node's
+// reply.
+type clientSearch struct {
+	target   string
+	deadline time.Time
+	done     func(*appn.Reply, error)
+}
+
+// clientKey keys a CP-CP client in the service's servers, apart from the
+// CP servers of end nodes.
+func clientKey(ownerID, cp string) string { return "nn/" + ownerID + "/" + cp }
+
+// startClient starts SVC's CP-CP sessions with the network node guest
+// reached on route (the LU route of its CP), or on link when the guest has
+// a native link to SVC. It does nothing while one runs, or within
+// clientRetry of the last start.
+func (s *appnService) startClient(guest LocalPeer, route *wire.RouteReference, link *nativeLink) {
+	nnCP := guest.NetID + "." + guest.CP
+	key := clientKey(guest.OwnerID, nnCP)
+	s.mu.Lock()
+	if s.servers[key] != nil || time.Since(s.clientStarts[key]) < clientRetry {
+		s.mu.Unlock()
+		return
+	}
+	s.clientStarts[key] = time.Now()
+	s.mu.Unlock()
+	c := &cpClient{svc: s, guest: guest, nnCP: nnCP, searches: make(map[string]*clientSearch)}
+	if route != nil {
+		c.guestRoute = proto.Clone(route).(*wire.RouteReference)
+	}
+	label := fmt.Sprintf("APPN CP client owner=%s network node=%s", guest.OwnerID, nnCP)
+	o, err := s.newOwner(c, label, key)
+	if err != nil {
+		log.Printf("%s: %v", label, err)
+		return
+	}
+	c.owner = o
+	o.k.openCircuit = c.openCircuit
+	if link != nil {
+		o.k.linkOpen = func(lu62.Output) *nativeLink { return link }
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if err := c.openOut(); err != nil {
+		log.Printf("%s: %v", label, err)
+		o.k.end(err.Error())
+		s.settle(o)
+		return
+	}
+	log.Printf("%s: starting CP-CP sessions as an end node", label)
+	o.k.deliver(c.take(), nil)
+	s.settle(o)
+}
+
+// client returns the CP-CP client of ownerID's network node cp, or nil.
+func (s *appnService) client(ownerID, cp string) *appnOwner {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.servers[clientKey(ownerID, cp)]
+}
+
+// runClients starts the CP-CP clients of the network node guests the live
+// routers publish, until ctx ends.
+func (s *appnService) runClients(ctx context.Context) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		for _, g := range s.networkNodeGuests() {
+			var link *nativeLink
+			if s.printers != nil {
+				link = s.printers.linkFor(g.peer)
+			}
+			s.startClient(g.peer, g.ref, link)
+		}
+	}
+}
+
+type networkNodeGuest struct {
+	peer LocalPeer
+	ref  *wire.RouteReference
+}
+
+// networkNodeGuests lists the CPs the live routers publish as network
+// nodes, with the LU route of each CP. A router publishes CPs of its
+// owner's NETID only.
+func (s *appnService) networkNodeGuests() []networkNodeGuest {
+	var out []networkNodeGuest
+	for _, rs := range s.hub.sessions() {
+		if rs.local || rs.closed.Load() || !s.hub.current(rs) {
+			continue
+		}
+		rs.mu.Lock()
+		if rs.snapshot != nil {
+			nodes := make(map[string]bool)
+			for _, route := range rs.snapshot.Routes {
+				if cp := route.GetControlPoint(); cp != nil && route.NetworkNode && cp.Netid == rs.allowedNetID {
+					nodes[cp.Netid+"."+cp.Name] = true
+				}
+			}
+			for _, route := range rs.snapshot.Routes {
+				unit := route.GetLogicalUnit()
+				if unit.GetLu() == nil || unit.GetHostingCp() == nil || !sourceLUValid(rs, route) || !sourceLUSupports62(route) {
+					continue
+				}
+				cp := unit.HostingCp.Netid + "." + unit.HostingCp.Name
+				if !nodes[cp] || unit.Lu.Netid+"."+unit.Lu.Name != cp {
+					continue
+				}
+				out = append(out, networkNodeGuest{peer: routePeer(rs, route),
+					ref: &wire.RouteReference{RouterId: uuidBytes(rs.router.ID), Epoch: uuidBytes(rs.epoch), RouteId: route.Id, RouteGeneration: route.Generation}})
+			}
+		}
+		rs.mu.Unlock()
+	}
+	return out
+}
+
+func (c *cpClient) logf(format string, args ...any) {
+	log.Printf(c.owner.label+": "+format, args...)
+}
+
+func (c *cpClient) openCircuit(o lu62.Output) (uint64, error) {
+	if c.guestRoute == nil {
+		return 0, errors.New("no route to the network node")
+	}
+	routeID := c.svc.hub.localServices.routeIDFor("SVC")
+	return c.svc.request(c.owner, func() (uint64, error) {
+		return c.svc.hub.localServices.openSession(routeID, c.guestRoute, c.guest, printerSessionAllowance)
+	})
+}
+
+// openOut builds SVC's CPSVCMG BIND to the network node.
+func (c *cpClient) openOut() error {
+	var pcid [8]byte
+	var instance [7]byte
+	_, _ = rand.Read(pcid[:])
+	_, _ = rand.Read(instance[:5])
+	bind, _, err := lu62.BuildBind(lu62.BindParams{Profile: lu62.ProfileCPSVCMG, PLU: appnServerCP, SLU: c.nnCP, Mode: "CPSVCMG",
+		Instance: &instance, PCID: pcid, COS: "CPSVCMG", TPF: 4})
+	if err != nil {
+		return err
+	}
+	c.out, c.outBind = lu62.Session{Initiator: lu62.LocalInitiated, Number: 1}, bind
+	return nil
+}
+
+func (c *cpClient) Receive(session lu62.Session, u lu62.Unit) ([]lu62.Output, error) {
+	var err error
+	switch {
+	case session.Initiator == lu62.PartnerInitiated && u.IsBindRequest():
+		return c.bind(session, u)
+	case session == c.out && u.IsBindResponse():
+		err = c.bound(u)
+	case session == c.out && c.outConv != nil:
+		err = c.outbound(u)
+	case session == c.in && c.inConv != nil:
+		err = c.inbound(u)
+	default:
+		err = fmt.Errorf("unit on unknown CP-CP session %s", session)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return c.take(), nil
+}
+
+// bound starts SVC's session and sends SVC's end node CP capabilities.
+func (c *cpClient) bound(u lu62.Unit) error {
+	if u.Negative() {
+		return fmt.Errorf("network node refused SVC's CPSVCMG BIND: sense %X", u.RU[:min(4, len(u.RU))])
+	}
+	hs, err := lu62.NewHalfSession(c.out, true, c.outBind, u)
+	if err != nil {
+		return err
+	}
+	hs.SetForm(localManagementForm)
+	c.outHS = hs
+	c.outConv = lu62.NewConversation(hs)
+	c.outConv.SetForm(cpSessionForm)
+	if err := c.outConv.Attach(appn.Attach(appn.TPCPCapabilities, false)); err != nil {
+		return err
+	}
+	if err := c.outConv.Send(appn.ENCapabilities()); err != nil {
+		return err
+	}
+	c.logf("SVC's CP-CP session bound")
+	return c.outConv.Flush(lu62.FlushTurn, false)
+}
+
+// outbound takes a unit of SVC's session: the network node's CP
+// capabilities, then responses.
+func (c *cpClient) outbound(u lu62.Unit) error {
+	events, err := c.outConv.Receive(u)
+	if err != nil {
+		return err
+	}
+	for _, e := range events {
+		switch e.Kind {
+		case lu62.EventRecord:
+			if !c.capsDone {
+				c.records = append(c.records, e.Record)
+			}
+		case lu62.EventEnd:
+			if !c.capsDone {
+				if err := c.serverCapabilities(); err != nil {
+					return err
+				}
+				c.capsDone = true
+				c.logf("CP capabilities exchanged on SVC's session")
+			}
+		case lu62.EventConfirm:
+			c.outConv.Confirmed(e.Request)
+		case lu62.EventUnbound:
+			c.unbound = true
+		case lu62.EventError, lu62.EventNegative:
+			c.logf("network node answered sense %08X on SVC's CP-CP session", e.Sense)
+		}
+	}
+	return c.flushQueue()
+}
+
+// serverCapabilities checks the CP capabilities the network node replied
+// with on SVC's session.
+func (c *cpClient) serverCapabilities() error {
+	gs, err := c.collect()
+	if err != nil {
+		return err
+	}
+	if len(gs) == 0 {
+		return errors.New("empty CP capabilities from the network node")
+	}
+	if nn, err := appn.ParseCPCapabilities(gs[0]); err != nil || !nn {
+		return fmt.Errorf("CP capabilities from an end node or malformed: %v", err)
+	}
+	return nil
+}
+
+func (c *cpClient) collect() ([]appn.GDS, error) {
+	var data []byte
+	for _, r := range c.records {
+		data = append(data, r...)
+	}
+	c.records = nil
+	return appn.ParseGDS(data)
+}
+
+// bind accepts the network node's CPSVCMG session.
+func (c *cpClient) bind(session lu62.Session, u lu62.Unit) ([]lu62.Output, error) {
+	if c.in.Valid() {
+		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, 0x08050000)}}, nil
+	}
+	rsp, err := lu62.CPSessionResponse(u, appnServerCP)
+	if err != nil {
+		c.logf("CPSVCMG BIND refused: %v", err)
+		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseRouteSelection)}}, nil
+	}
+	hs, err := lu62.NewHalfSession(session, false, u, rsp)
+	if err != nil {
+		return nil, err
+	}
+	hs.SetForm(localManagementForm)
+	c.in, c.inHS = session, hs
+	c.inConv = lu62.NewConversation(hs)
+	c.inConv.SetForm(cpSessionForm)
+	c.logf("network node's CP-CP session bound")
+	return append([]lu62.Output{{Session: session, Unit: rsp}}, c.take()...), nil
+}
+
+// inbound takes a unit of the network node's session.
+func (c *cpClient) inbound(u lu62.Unit) error {
+	events, err := c.inConv.Receive(u)
+	if err != nil {
+		return err
+	}
+	for _, e := range events {
+		switch e.Kind {
+		case lu62.EventAttach:
+			tp, err := appn.AttachTP(e.Attach)
+			if err != nil {
+				return err
+			}
+			c.inTP, c.records = append([]byte(nil), tp...), nil
+		case lu62.EventRecord:
+			c.records = append(c.records, e.Record)
+		case lu62.EventTurn, lu62.EventEnd:
+			if err := c.message(); err != nil {
+				return err
+			}
+		case lu62.EventConfirm:
+			if err := c.message(); err != nil {
+				return err
+			}
+			c.inConv.Confirmed(e.Request)
+		case lu62.EventUnbound:
+			c.logf("network node ended its CP-CP session")
+			c.unbound = true
+			if c.outHS != nil && !c.outHS.Closed() {
+				c.outHS.Unbind()
+			}
+		case lu62.EventError, lu62.EventNegative:
+			c.logf("network node reported sense %08X on its CP-CP session", e.Sense)
+		}
+	}
+	return nil
+}
+
+// message handles one conversation from the network node.
+func (c *cpClient) message() error {
+	if len(c.records) == 0 {
+		return nil
+	}
+	gs, err := c.collect()
+	if err != nil {
+		return err
+	}
+	switch string(c.inTP) {
+	case string(appn.TPCPCapabilities):
+		if len(gs) == 0 {
+			return errors.New("empty CP capabilities")
+		}
+		if nn, err := appn.ParseCPCapabilities(gs[0]); err != nil || !nn {
+			return fmt.Errorf("CP capabilities from an end node or malformed: %v", err)
+		}
+		if err := c.inConv.Send(appn.ENCapabilities()); err != nil {
+			return err
+		}
+		c.logf("CP capabilities exchanged on the network node's session")
+		return c.inConv.Flush(lu62.FlushEnd, false)
+	case string(appn.TPLocate):
+		if appn.IsSearchRequest(gs) {
+			return c.answer(gs)
+		}
+		c.reply(gs)
+		return nil
+	}
+	c.logf("conversation for TP %X ignored", c.inTP)
+	return nil
+}
+
+// answer replies to the network node's search for an LU, as the end node
+// that owns the LUs SVC can reach for the guest's owner.
+func (c *cpClient) answer(gs []appn.GDS) error {
+	s, err := appn.ParseSearch(gs)
+	if err != nil {
+		c.logf("Locate ignored: %v", err)
+		return nil
+	}
+	var reply []byte
+	if dest, ok := c.lookup(s); ok {
+		tg := appn.TG{Number: appnOwnerTG, Partner: c.nnCP}
+		if reply, err = s.EndNodeFound(c.nnCP, appnServerCP, tg, nil); err != nil {
+			return err
+		}
+		c.logf("search for %s: found at %s", s.Target.Name, map[bool]string{true: appnServerCP, false: dest.ownerCP}[dest.ownerCP == ""])
+	} else {
+		c.logf("search for %s: not found", s.Target.Name)
+		reply = s.NotFound(appn.SenseNotFound)
+	}
+	return c.enqueue(reply)
+}
+
+// lookup finds a searched LU in the directory of the guest's owner. The
+// network node knows its own NETID itself, so SVC never claims an LU there
+// (nor the network node's own CP).
+func (c *cpClient) lookup(s *appn.Search) (appnDestination, bool) {
+	if s.Target.Type != appn.ResourceLU || strings.HasPrefix(s.Target.Name, c.guest.NetID+".") {
+		return appnDestination{}, false
+	}
+	return c.svc.lookup(c.guest.OwnerID, s.Target.Name)
+}
+
+// locate searches the network node for lu on behalf of originLU; done
+// gets the reply, or an error when the sessions end or the search times
+// out. Call it with the owner's lock held.
+func (c *cpClient) locate(lu, originLU string, done func(*appn.Reply, error)) error {
+	var pcid [8]byte
+	_, _ = rand.Read(pcid[:])
+	r := appn.Request{Target: lu, Server: c.nnCP, Client: appnServerCP, OriginLU: originLU, PCID: pcid, PCIDCP: appnServerCP,
+		TG: appn.TG{Number: appnOwnerTG, Partner: c.nnCP}}
+	data, err := r.Encode()
+	if err != nil {
+		return err
+	}
+	id, _ := r.FQPCID()
+	c.searches[hex.EncodeToString(id)] = &clientSearch{target: lu, deadline: time.Now().Add(clientSearchTimeout), done: done}
+	c.logf("searching the network node for %s", lu)
+	return c.enqueue(data)
+}
+
+// reply hands the network node's reply to the search it answers.
+func (c *cpClient) reply(gs []appn.GDS) {
+	r, err := appn.ParseReply(gs)
+	if err != nil {
+		c.logf("Locate reply ignored: %v", err)
+		return
+	}
+	key := hex.EncodeToString(r.FQPCID)
+	s := c.searches[key]
+	if s == nil {
+		c.logf("Locate reply for no search of SVC's")
+		return
+	}
+	delete(c.searches, key)
+	if r.Found {
+		c.logf("search for %s: found at %s, route %v", s.target, r.OwnerCP(), r.Route)
+	} else {
+		c.logf("search for %s: not found (sense %08X)", s.target, r.Sense)
+	}
+	s.done(r, nil)
+}
+
+func (c *cpClient) enqueue(data []byte) error {
+	gs, err := appn.ParseGDS(data)
+	if err != nil {
+		return err
+	}
+	records := make([][]byte, 0, len(gs))
+	for _, g := range gs {
+		records = append(records, g.Encode())
+	}
+	c.queue = append(c.queue, records)
+	return c.flushQueue()
+}
+
+// flushQueue sends queued Locates on SVC's session, one bracket each, once
+// the CP capabilities exchange there is complete.
+func (c *cpClient) flushQueue() error {
+	if !c.capsDone || c.outConv == nil || c.unbound {
+		return nil
+	}
+	for len(c.queue) != 0 && !c.outConv.Active() {
+		records := c.queue[0]
+		c.queue = c.queue[1:]
+		if err := c.outConv.AttachBracket(appn.Attach(appn.TPLocate, false)); err != nil {
+			return err
+		}
+		for _, r := range records {
+			if err := c.outConv.Send(r); err != nil {
+				return err
+			}
+		}
+		if err := c.outConv.Flush(lu62.FlushEnd, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// take collects the units both half-sessions queued, opening SVC's
+// session with its BIND.
+func (c *cpClient) take() []lu62.Output {
+	var outs []lu62.Output
+	if c.out.Valid() && !c.bindSent {
+		c.bindSent = true
+		outs = append(outs, lu62.Output{Session: c.out, Open: &lu62.Open{LocalLU: appnServerCP, PartnerLU: c.nnCP, Mode: "CPSVCMG"}, Unit: c.outBind.Clone()})
+	}
+	if c.outHS != nil {
+		for _, u := range c.outHS.Take() {
+			outs = append(outs, lu62.Output{Session: c.out, Unit: u})
+		}
+	}
+	if c.inHS != nil {
+		for _, u := range c.inHS.Take() {
+			outs = append(outs, lu62.Output{Session: c.in, Unit: u})
+		}
+	}
+	return outs
+}
+
+// failSearches ends SVC's searches waiting for replies.
+func (c *cpClient) failSearches(err error) {
+	for key, s := range c.searches {
+		delete(c.searches, key)
+		s.done(nil, err)
+	}
+}
+
+func (c *cpClient) SessionEnded(session lu62.Session) ([]lu62.Output, error) {
+	c.failSearches(errors.New("CP-CP session ended"))
+	if c.unbound {
+		return c.take(), nil
+	}
+	return nil, fmt.Errorf("CP-CP session %s lost", session)
+}
+
+func (c *cpClient) OpenFailed(session lu62.Session) ([]lu62.Output, error) {
+	c.failSearches(errors.New("CP-CP session not opened"))
+	return nil, errors.New("SVC's CP-CP session to the network node could not be opened")
+}
+
+// Tick times out SVC's searches.
+func (c *cpClient) Tick() ([]lu62.Output, error) {
+	now := time.Now()
+	for key, s := range c.searches {
+		if now.After(s.deadline) {
+			delete(c.searches, key)
+			c.logf("search for %s: no reply", s.target)
+			s.done(nil, errors.New("no reply from the network node"))
+		}
+	}
+	return nil, nil
+}
+
+// extendRoute starts the next leg of a BIND whose route ends at SVC: a
+// network node guest that SVC serves as an end node computed its route to
+// an LU that SVC owns for it (SVC's Found), so the BIND's route selection
+// stops at SVC. SVC routes the session on as for an end node's BIND: the
+// route becomes the network node's TG into SVC, then SVC's TG to the
+// LU's owner, with both hops taken. Other origins get no extension.
+func (s *appnService) extendRoute(origin LocalPeer, bind lu62.Unit, dest appnDestination) (lu62.Unit, bool) {
+	if dest.ownerCP == "" || s.client(origin.OwnerID, origin.NetID+"."+origin.CP) == nil {
+		return lu62.Unit{}, false
+	}
+	data, err := lu62.RSCV(bind)
+	if err != nil || data == nil {
+		return lu62.Unit{}, false
+	}
+	hops, err := appn.ParseRoute(data)
+	if err != nil || len(hops) == 0 {
+		return lu62.Unit{}, false
+	}
+	last := hops[len(hops)-1]
+	if last.Partner != appnServerCP && "SNUSNU."+last.Partner != appnServerCP {
+		return lu62.Unit{}, false
+	}
+	route, err := appn.RouteSelection(last, appn.TG{Number: appnOwnerTG, Partner: dest.ownerCP})
+	if err != nil {
+		return lu62.Unit{}, false
+	}
+	route.Data[1] = 2
+	forward, err := lu62.ReplaceRSCV(bind, route.Data)
+	if err != nil {
+		return lu62.Unit{}, false
+	}
+	return forward, true
+}

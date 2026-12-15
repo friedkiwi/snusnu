@@ -197,6 +197,25 @@ impl Xid3 {
         self.fixed[9] |= 0x70;
     }
 
+    /// Whether the sender says it is an APPN network node (bytes 8-9 bit 9),
+    /// whatever its CP services and CP-CP session bits.
+    pub fn sender_network_node(&self) -> bool {
+        self.fixed[9] & 0x40 != 0
+    }
+
+    /// Whether the sender says it is an APPN peripheral border node (byte
+    /// 10 bit 4), as an OS/400 network node does.
+    pub fn peripheral_border_node(&self) -> bool {
+        self.fixed[10] & 0x08 != 0
+    }
+
+    /// Present this node as an APPN end node that requests CP services and
+    /// supports CP-CP sessions (bytes 8-9 bits 9-11 B'011'), so that an
+    /// adjacent network node may serve it.
+    pub fn set_end_node_image(&mut self) {
+        self.fixed[9] = self.fixed[9] & !0x70 | 0x30;
+    }
+
     pub fn max_receive_btu(&self) -> u16 {
         u16::from_be_bytes([self.fixed[21], self.fixed[22]])
     }

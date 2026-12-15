@@ -183,6 +183,13 @@ mod virtual_ws_port;
 mod ws_native_responder;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// `[appn] network_node_guests`, set once from the configuration.
+static NETWORK_NODE_GUESTS: AtomicBool = AtomicBool::new(false);
+
+/// Whether guest network nodes see SNUSNU.SVC as an end node.
+fn network_node_guests() -> bool {
+    NETWORK_NODE_GUESTS.load(Ordering::Relaxed)
+}
 #[cfg(target_os = "linux")]
 static LOCAL_STATUS: OnceLock<local_status::LocalStatus> = OnceLock::new();
 
@@ -252,6 +259,7 @@ fn run() -> io::Result<()> {
             return Err(usage_error());
         }
         let config = config::load(std::path::Path::new(&path))?;
+        NETWORK_NODE_GUESTS.store(config.appn.network_node_guests, Ordering::Relaxed);
         install_signals();
         let cache_path = std::path::Path::new(&path).with_extension("peers.toml");
         let status = local_status::LocalStatus::with_cache(&cache_path).unwrap_or_else(|error| {

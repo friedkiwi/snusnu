@@ -426,7 +426,11 @@ type RouteExport struct {
 	//
 	//	*RouteExport_ControlPoint
 	//	*RouteExport_LogicalUnit
-	Resource      isRouteExport_Resource `protobuf_oneof:"resource"`
+	Resource isRouteExport_Resource `protobuf_oneof:"resource"`
+	// Set on a control_point route whose node said in its XID3 that it is an
+	// APPN network node. The router then presents SNUSNU.SVC to that node as
+	// an end node, and SNUSNU.SVC is that network node's end node client.
+	NetworkNode   bool `protobuf:"varint,5,opt,name=network_node,json=networkNode,proto3" json:"network_node,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -498,6 +502,13 @@ func (x *RouteExport) GetLogicalUnit() *LuReachability {
 		}
 	}
 	return nil
+}
+
+func (x *RouteExport) GetNetworkNode() bool {
+	if x != nil {
+		return x.NetworkNode
+	}
+	return false
 }
 
 type isRouteExport_Resource interface {
@@ -887,14 +898,15 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\bsnapshot\x18\x02 \x01(\v2 .snusnu.control.v1.RouteSnapshotR\bsnapshot\"C\n" +
 	"\x0eOriginWithdraw\x12\x1b\n" +
 	"\trouter_id\x18\x01 \x01(\fR\brouterId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\xd4\x01\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\xf7\x01\n" +
 	"\vRouteExport\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x02 \x01(\x04R\n" +
 	"generation\x12A\n" +
 	"\rcontrol_point\x18\x03 \x01(\v2\x1a.snusnu.control.v1.SnaNameH\x00R\fcontrolPoint\x12F\n" +
-	"\flogical_unit\x18\x04 \x01(\v2!.snusnu.control.v1.LuReachabilityH\x00R\vlogicalUnitB\n" +
+	"\flogical_unit\x18\x04 \x01(\v2!.snusnu.control.v1.LuReachabilityH\x00R\vlogicalUnit\x12!\n" +
+	"\fnetwork_node\x18\x05 \x01(\bR\vnetworkNodeB\n" +
 	"\n" +
 	"\bresource\"3\n" +
 	"\aSnaName\x12\x14\n" +

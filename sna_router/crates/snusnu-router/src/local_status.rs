@@ -589,6 +589,7 @@ mod tests {
                 epoch: vec![0x22; 16],
                 revision: 1,
                 routes: vec![wire::RouteExport {
+                    network_node: false,
                     id: 3,
                     generation: 7,
                     resource: Some(wire::route_export::Resource::LogicalUnit(

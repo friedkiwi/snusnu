@@ -315,6 +315,19 @@ state_file = "/var/lib/snusnu-router/guests.json"
 
 When the file cannot be read or written, the router logs a warning and keeps the state in memory only.
 
+### APPN network node guests (test)
+
+By default the router shows `SNUSNU.SVC` to every LLC guest as an APPN network node. An OS/400 network node in another NETID then treats `SNUSNU.SVC` as an end node and only searches it for `SNUSNU.*` LUs. The optional `[appn]` table changes this:
+
+```toml
+[appn]
+network_node_guests = true
+```
+
+- `network_node_guests`: a guest whose XID3 says it is a network node sees `SNUSNU.SVC` as an end node, and the concentrator becomes that network node's end node client. The network node then searches `SNUSNU.SVC` for LUs in any NETID. Default: `false`.
+
+This is a test setting for release 0.3.9. Leave it off unless you are testing network node guests.
+
 ## HPR/IP support for Enterprise Extender peers
 
 `[[hpr_ip]]` is the router's HPR over IP attachment. It implements the Enterprise Extender (EE) IP-side link format. EE is the familiar name for this APPN/HPR transport over UDP; HPR/IP names the protocol used by the attachment.

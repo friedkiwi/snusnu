@@ -83,6 +83,7 @@ fn snapshot(epoch: Vec<u8>, name: &str) -> wire::RouteSnapshot {
         epoch,
         revision: 1,
         routes: vec![wire::RouteExport {
+            network_node: false,
             id: 1,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp(name))),

@@ -24,9 +24,16 @@ type testLURouter struct {
 	token   string
 	netID   string
 	cp, lu  string
+	// networkNode publishes the CP as an APPN network node.
+	networkNode bool
 }
 
 func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testLURouter {
+	t.Helper()
+	return connectTestRouterNode(t, a, url, netID, cp, lu, false)
+}
+
+func connectTestRouterNode(t *testing.T, a *App, url, netID, cp, lu string, networkNode bool) *testLURouter {
 	t.Helper()
 	ctx := context.Background()
 	owner := store.RandomUUID()
@@ -37,14 +44,14 @@ func connectTestLURouter(t *testing.T, a *App, url, netID, cp, lu string) *testL
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reconnectTestLURouter(t, a, url, &testLURouter{owner: owner, token: token, netID: netID, cp: cp, lu: lu})
+	return reconnectTestLURouter(t, a, url, &testLURouter{owner: owner, token: token, netID: netID, cp: cp, lu: lu, networkNode: networkNode})
 }
 
 // reconnectTestLURouter connects router r (again) to the concentrator at
 // url, whose App is a, and publishes its routes.
 func reconnectTestLURouter(t *testing.T, a *App, url string, r *testLURouter) *testLURouter {
 	t.Helper()
-	owner, token, netID, cp, lu := r.owner, r.token, r.netID, r.cp, r.lu
+	owner, token, netID, cp, lu, networkNode := r.owner, r.token, r.netID, r.cp, r.lu, r.networkNode
 	conn, welcome := connectTestRouterVersion(t, url, token, "snusnu.v2")
 	// Routers of other owners are visible too, and their snapshots arrive in
 	// no fixed order: keep the services' own one.
@@ -58,10 +65,10 @@ func reconnectTestLURouter(t *testing.T, a *App, url string, r *testLURouter) *t
 		}
 	}
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}},
+		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: netID, Name: cp}}, NetworkNode: networkNode},
 		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: netID, Name: lu}, HostingCp: &wire.SnaName{Netid: netID, Name: cp}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
 	}}})
-	r = &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin, token: token, netID: netID, cp: cp, lu: lu,
+	r = &testLURouter{conn: conn, welcome: welcome, owner: owner, origin: origin, token: token, netID: netID, cp: cp, lu: lu, networkNode: networkNode,
 		route: &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}}
 	// The snapshot is applied asynchronously; wait until the hub sees it.
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {

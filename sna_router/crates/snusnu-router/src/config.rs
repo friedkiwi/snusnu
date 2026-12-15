@@ -28,6 +28,7 @@ pub(crate) struct RouterConfig {
     pub(crate) route: Vec<RouteConfig>,
     pub(crate) remote: Vec<RemoteConfig>,
     pub(crate) on_demand: OnDemandConfig,
+    pub(crate) appn: AppnConfig,
     /// The file this configuration was loaded from.
     pub(crate) path: Option<std::path::PathBuf>,
 }
@@ -53,6 +54,17 @@ impl Default for OnDemandConfig {
             state_file: None,
         }
     }
+}
+
+/// `[appn]`: how the router presents SNUSNU.SVC to APPN guests.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AppnConfig {
+    /// A guest network node sees SNUSNU.SVC as an end node, and the
+    /// concentrator becomes that network node's end node client. Off: a
+    /// network node sees SNUSNU.SVC as a network node, as before.
+    #[serde(default)]
+    pub(crate) network_node_guests: bool,
 }
 
 fn default_on_demand_days() -> u64 {
@@ -91,6 +103,8 @@ struct RawRouterConfig {
     remote: Vec<RemoteConfig>,
     #[serde(default)]
     on_demand: OnDemandConfig,
+    #[serde(default)]
+    appn: AppnConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +163,7 @@ impl<'de> Deserialize<'de> for RouterConfig {
             route: raw.route,
             remote: raw.remote,
             on_demand: raw.on_demand,
+            appn: raw.appn,
             path: None,
         })
     }

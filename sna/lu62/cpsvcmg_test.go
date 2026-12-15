@@ -96,6 +96,12 @@ func TestReplaceRSCV(t *testing.T) {
 		t.Fatalf("no RSCV: %v", err)
 	}
 	data := append([]byte(nil), fwd.RU[at+2:at+2+int(fwd.RU[at+1])]...)
+	if got, err := RSCV(fwd); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("RSCV %x %v", got, err)
+	}
+	if got, err := RSCV(appnUnit(t, "a2_enb_cpsvcmg_bind")); err != nil || got != nil {
+		t.Fatalf("RSCV of a BIND without one: %x %v", got, err)
+	}
 	same, err := ReplaceRSCV(fwd, data)
 	if err != nil || !bytes.Equal(same.RU, fwd.RU) {
 		t.Fatalf("same route changed the BIND: %v", err)

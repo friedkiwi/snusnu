@@ -57,6 +57,11 @@ message RouteExport {
     SnaName control_point = 3;
     LuReachability logical_unit = 4;
   }
+
+  // Set on a control_point route whose node said in its XID3 that it is an
+  // APPN network node. The router then presents SNUSNU.SVC to that node as
+  // an end node, and SNUSNU.SVC is that network node's end node client.
+  bool network_node = 5;
 }
 
 // Network-qualified SNA name: each component is 1-8 SNA name characters.

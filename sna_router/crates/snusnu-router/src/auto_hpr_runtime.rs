@@ -3369,7 +3369,8 @@ fn publish_shared_routes(
     last: &mut (Vec<wire::SnaName>, Vec<wire::LuReachability>),
 ) -> io::Result<()> {
     let current = runner.exports(hub.allowed_netid());
-    if current != *last {
+    let nodes_changed = hub.set_network_nodes(runner.network_nodes(hub.allowed_netid()));
+    if current != *last || nodes_changed {
         hub.publish_local(&current.0, &current.1)?;
         *last = current;
     }

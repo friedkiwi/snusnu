@@ -99,6 +99,16 @@ func ReplaceRSCV(bind Unit, data []byte) (Unit, error) {
 	return out, nil
 }
 
+// RSCV returns the data of a BIND request's Route Selection (X'2B')
+// control vector: the hop counts and the TG Descriptors; nil without one.
+func RSCV(bind Unit) ([]byte, error) {
+	at, err := bindVector(bind.RU, 0x2b)
+	if err != nil || at < 0 {
+		return nil, err
+	}
+	return append([]byte(nil), bind.RU[at+2:at+2+int(bind.RU[at+1])]...), nil
+}
+
 // RSCVEndsHere reports whether a BIND request's Route Selection (X'2B')
 // control vector has no hop left: the receiving node ends the route.
 func RSCVEndsHere(bind Unit) (bool, error) {

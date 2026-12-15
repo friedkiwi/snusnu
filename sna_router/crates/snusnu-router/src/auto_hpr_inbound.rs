@@ -123,6 +123,7 @@ mod tests {
 
     fn lu_route(lu: wire::SnaName, cp: wire::SnaName) -> wire::RouteExport {
         wire::RouteExport {
+            network_node: false,
             id: 1,
             generation: 1,
             resource: Some(Resource::LogicalUnit(wire::LuReachability {

@@ -97,6 +97,17 @@ pub(crate) fn controller_xid3(cp: &QualifiedName) -> io::Result<Xid3> {
     Ok(xid)
 }
 
+/// The XID3 activation of an association: with network node guests
+/// enabled, a guest network node gets SNUSNU.SVC's end node image.
+fn svc_activation(local_xid: &Xid3) -> io::Result<FixedRoleActivation> {
+    let mut activation = FixedRoleActivation::new(local_xid.clone())
+        .map_err(|e| invalid(format!("local XID3: {e:?}")))?;
+    if crate::network_node_guests() {
+        activation.allow_end_node_image();
+    }
+    Ok(activation)
+}
+
 /// The concentrator's CP, presented as the APPN network node server of the
 /// guests that list it in their network attributes (NETSERVER). Its
 /// associations also carry LU-LU sessions to LUs it does not host: the
@@ -455,8 +466,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
         Ok(())
     }
     pub(crate) fn new(config: MuxConfig, mut link: L, local_xid: Xid3) -> io::Result<Self> {
-        let activation = FixedRoleActivation::new(local_xid.clone())
-            .map_err(|e| invalid(format!("local XID3: {e:?}")))?;
+        let activation = svc_activation(&local_xid)?;
         link.set_connect_allowed(false)?;
         Ok(Self {
             config,
@@ -485,6 +495,12 @@ impl<L: LlcLink> LlcSessionMux<L> {
     #[cfg(test)]
     pub(crate) fn link_ref(&self) -> &L {
         &self.link
+    }
+
+    /// Whether this association presents SNUSNU.SVC to a guest network
+    /// node as an end node.
+    pub(crate) fn presents_end_node_image(&self) -> bool {
+        self.activation.presents_end_node_image()
     }
 
     pub(crate) fn link_up(&self) -> bool {
@@ -650,7 +666,9 @@ impl<L: LlcLink> LlcSessionMux<L> {
                     && !self.link_up
                 {
                     tracing::info!(attachment = %self.config.id, guest_cp = ?self.observed_guest_cp,
-                        presented_cp = %self.config.presented_cp, "XID3 activation complete");
+                        presented_cp = %self.config.presented_cp,
+                        end_node_image = self.activation.presents_end_node_image(),
+                        "XID3 activation complete");
                     self.link.set_connect_allowed(true)?;
                     if self.config.active_contact && self.link.state() == State::Disconnected {
                         self.link.begin_connect_after(CONNECT_BARRIER);
@@ -677,8 +695,7 @@ impl<L: LlcLink> LlcSessionMux<L> {
         self.sessions.clear();
         self.keys.clear();
         self.reassembly.clear();
-        self.activation = FixedRoleActivation::new(self.local_xid.clone())
-            .map_err(|e| invalid(format!("local XID3: {e:?}")))?;
+        self.activation = svc_activation(&self.local_xid)?;
         self.replied_after_ready = false;
         if self.link.state() == State::Disconnected {
             self.link.set_connect_allowed(false)?;

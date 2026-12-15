@@ -33,7 +33,7 @@ use router_core::{
     session::{QualifiedName, SessionIdentity},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io,
     sync::atomic::Ordering,
     thread,
@@ -617,6 +617,8 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
                     }) {
                     Ok(mut connected) => {
                         runner.sync_upstream(&connected)?;
+                        connected
+                            .set_network_nodes(runner.network_nodes(connected.allowed_netid()));
                         let (cps, lus) = runner.exports(connected.allowed_netid());
                         connected.publish_local(&cps, &lus)?;
                         hub = Some(connected);
@@ -658,12 +660,16 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
         }
         let registered_changed = runner.take_registered_changed();
         let result = runner.poll_local(hub.as_mut())?;
+        let network_nodes_changed = hub.as_mut().is_some_and(|connected| {
+            let nodes = runner.network_nodes(connected.allowed_netid());
+            connected.set_network_nodes(nodes)
+        });
         if result.hub_lost {
             runner.on_hub_lost()?;
             hub = None;
             backoff.reset();
             next_connect = Instant::now() + backoff.next_delay(RetryClass::Transient);
-        } else if result.exports_changed || registered_changed {
+        } else if result.exports_changed || registered_changed || network_nodes_changed {
             if let Some(connected) = hub.as_mut() {
                 let (cps, lus) = runner.exports(connected.allowed_netid());
                 connected.publish_local(&cps, &lus)?;
@@ -1280,6 +1286,19 @@ impl<'a> AutoLocalSessionRunner<'a> {
 
     pub(crate) fn exports(&self, netid: &str) -> (Vec<wire::SnaName>, Vec<wire::LuReachability>) {
         publication_records(self.fabric.directory(), netid)
+    }
+
+    /// The guest CPs of `netid` whose live association presents SNUSNU.SVC
+    /// to them as an end node: they are network nodes, and the concentrator
+    /// is their end node client.
+    pub(crate) fn network_nodes(&self, netid: &str) -> BTreeSet<(String, String)> {
+        self.llc_muxes
+            .values()
+            .filter(|upstream| upstream.mux.link_up() && upstream.mux.presents_end_node_image())
+            .map(|upstream| &upstream.guest_cp)
+            .filter(|cp| cp.netid == netid)
+            .map(|cp| (cp.netid.clone(), cp.name.clone()))
+            .collect()
     }
 
     pub(crate) fn sync_upstream(&mut self, connected: &AutoWsHub) -> io::Result<()> {
@@ -5230,6 +5249,7 @@ mod session_profile_tests {
             supported_types: vec![wire::LuType::LuType62 as i32],
         };
         let mut route = wire::RouteExport {
+            network_node: false,
             id: 1,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),

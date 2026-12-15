@@ -506,6 +506,7 @@ mod tests {
 
     fn route(lu: &str, cp: &str) -> wire::RouteExport {
         wire::RouteExport {
+            network_node: false,
             id: 1,
             generation: 1,
             resource: Some(Resource::LogicalUnit(wire::LuReachability {

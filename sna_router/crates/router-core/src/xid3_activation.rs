@@ -42,6 +42,17 @@ pub struct FixedRoleActivation {
     received_complementary_proceeding: bool,
     peer_name: Option<String>,
     peer_node_id: Option<[u8; 4]>,
+    /// The peer said in an XID3 that it is a network node. A local network
+    /// node server image (SNUSNU.SVC) then presents an end node image
+    /// instead: a network node in another NETID shows a nonnative network
+    /// node only an end node image (it is a peripheral border node) and
+    /// searches it only for its own NETID, but it serves a nonnative end
+    /// node (SV40-0128 3.1.1). Once seen, it holds for the activation.
+    peer_network_node: bool,
+    /// Whether the end node image may replace the network node server
+    /// image at all; off until the concentrator serves network node guests
+    /// as their end node client.
+    end_node_image: bool,
 }
 
 impl FixedRoleActivation {
@@ -65,6 +76,8 @@ impl FixedRoleActivation {
             received_complementary_proceeding: false,
             peer_name: None,
             peer_node_id: None,
+            peer_network_node: false,
+            end_node_image: false,
         })
     }
 
@@ -88,6 +101,31 @@ impl FixedRoleActivation {
         self.local_role
     }
 
+    /// Whether the peer said it is a network node.
+    pub fn peer_network_node(&self) -> bool {
+        self.peer_network_node
+    }
+
+    /// Whether this activation presents an end node image in place of the
+    /// local network node server image (see peer_network_node).
+    pub fn presents_end_node_image(&self) -> bool {
+        self.end_node_image && self.peer_network_node && self.local.network_node()
+    }
+
+    /// Lets a network node peer turn the local network node server image
+    /// into an end node image (see peer_network_node).
+    pub fn allow_end_node_image(&mut self) {
+        self.end_node_image = true;
+    }
+
+    fn outgoing(&self) -> Xid3 {
+        let mut outgoing = self.local.clone();
+        if self.presents_end_node_image() {
+            outgoing.set_end_node_image();
+        }
+        outgoing
+    }
+
     /// Respond to a null XID command with a locally owned XID3. Once a peer
     /// XID3 has been seen, retain negotiation-proceeding state. Only the
     /// caller can decide which LLC command/response bit to use.
@@ -95,7 +133,7 @@ impl FixedRoleActivation {
         if self.phase() == Phase::ReadyForSabme {
             return Err(ActivationError::UnexpectedState);
         }
-        let mut outgoing = self.local.clone();
+        let mut outgoing = self.outgoing();
         if self.peer_node_id.is_some() {
             outgoing.set_exchange_state(ExchangeState::NegotiationProceeding);
         }
@@ -146,12 +184,13 @@ impl FixedRoleActivation {
             self.peer_name = Some(name);
         }
         self.peer_node_id = Some(peer.node_id());
+        self.peer_network_node |= peer.sender_network_node();
         if peer.exchange_state() == ExchangeState::NegotiationProceeding
             && peer.role() == Ok(expected_peer_role)
         {
             self.received_complementary_proceeding = true;
         }
-        let mut outgoing = self.local.clone();
+        let mut outgoing = self.outgoing();
         outgoing.set_exchange_state(ExchangeState::NegotiationProceeding);
         self.awaiting_send = Some(outgoing.clone());
         Ok(outgoing)
@@ -303,5 +342,99 @@ mod tests {
             .on_peer_xid(&peer_final.encode().unwrap())
             .unwrap();
         assert_eq!(activation.confirm_sent(&outgoing), Ok(Phase::ReadyForSabme));
+    }
+
+    #[test]
+    fn network_node_server_image_turns_end_node_for_a_network_node_peer() {
+        let mut local = xid("SNUSNU.SVC", Role::Secondary, ExchangeState::Prenegotiation);
+        local.set_network_node();
+        let mut activation = FixedRoleActivation::new(local).unwrap();
+        activation.allow_end_node_image();
+        // An undecided prenegotiation XID3 (bits 9-11 B'000') keeps the
+        // network node image.
+        let neutral = xid("SOLNET.GUEST", Role::Primary, ExchangeState::Prenegotiation);
+        let out = activation.on_peer_xid(&neutral.encode().unwrap()).unwrap();
+        assert!(out.network_node());
+        assert!(!activation.presents_end_node_image());
+        // The peer then says it is a network node and a peripheral border
+        // node, as an OS/400 network node does (byte 9 X'F8', byte 10 X'C8').
+        let mut nn = xid(
+            "SOLNET.GUEST",
+            Role::Primary,
+            ExchangeState::NegotiationProceeding,
+        );
+        let mut bytes = nn.encode().unwrap();
+        bytes[9] |= 0x70;
+        bytes[10] |= 0x08;
+        nn = Xid3::decode(&bytes).unwrap();
+        assert!(nn.sender_network_node() && nn.peripheral_border_node());
+        let out = activation.on_peer_xid(&bytes).unwrap();
+        assert!(activation.peer_network_node() && activation.presents_end_node_image());
+        assert!(!out.network_node() && !out.sender_network_node());
+        assert_eq!(out.encode().unwrap()[9] & 0x70, 0x30);
+        assert_eq!(out.exchange_state(), ExchangeState::NegotiationProceeding);
+        // A null XID afterwards gets the same end node image.
+        let again = activation.on_null_xid().unwrap();
+        assert_eq!(again.encode().unwrap()[9] & 0x70, 0x30);
+    }
+
+    #[test]
+    fn end_node_peer_keeps_the_network_node_server_image() {
+        let mut local = xid("SNUSNU.SVC", Role::Secondary, ExchangeState::Prenegotiation);
+        local.set_network_node();
+        let mut activation = FixedRoleActivation::new(local).unwrap();
+        let mut bytes = xid(
+            "SOLNET.GUEST",
+            Role::Primary,
+            ExchangeState::NegotiationProceeding,
+        )
+        .encode()
+        .unwrap();
+        bytes[9] |= 0x30;
+        activation.allow_end_node_image();
+        let out = activation.on_peer_xid(&bytes).unwrap();
+        assert!(out.network_node());
+        assert!(!activation.peer_network_node());
+    }
+
+    #[test]
+    fn non_server_image_ignores_a_network_node_peer() {
+        let local = xid(
+            "QABOB.ROUTER",
+            Role::Secondary,
+            ExchangeState::Prenegotiation,
+        );
+        let mut activation = FixedRoleActivation::new(local).unwrap();
+        activation.allow_end_node_image();
+        let mut bytes = xid(
+            "SOLNET.GUEST",
+            Role::Primary,
+            ExchangeState::NegotiationProceeding,
+        )
+        .encode()
+        .unwrap();
+        bytes[9] |= 0x70;
+        let out = activation.on_peer_xid(&bytes).unwrap();
+        assert!(activation.peer_network_node());
+        assert!(!activation.presents_end_node_image());
+        assert_eq!(out.encode().unwrap()[9] & 0x70, 0);
+    }
+
+    #[test]
+    fn end_node_image_stays_off_unless_allowed() {
+        let mut local = xid("SNUSNU.SVC", Role::Secondary, ExchangeState::Prenegotiation);
+        local.set_network_node();
+        let mut activation = FixedRoleActivation::new(local).unwrap();
+        let mut bytes = xid(
+            "SOLNET.GUEST",
+            Role::Primary,
+            ExchangeState::NegotiationProceeding,
+        )
+        .encode()
+        .unwrap();
+        bytes[9] |= 0x70;
+        let out = activation.on_peer_xid(&bytes).unwrap();
+        assert!(activation.peer_network_node() && !activation.presents_end_node_image());
+        assert!(out.network_node());
     }
 }

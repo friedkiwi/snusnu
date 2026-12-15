@@ -221,12 +221,17 @@ type appnService struct {
 	regMu         sync.Mutex
 	registrations map[*appnOwner]*appnRegistration
 	regSent       map[string]registeredSent // by router ID
+
+	// clientStarts is when each network node guest's CP-CP client last
+	// started (local_appn_client.go).
+	clientStarts map[string]time.Time
 }
 
 func newAPPNService(h *routerHub) *appnService {
 	return &appnService{hub: h, servers: make(map[string]*appnOwner), owners: make(map[*appnOwner]struct{}),
 		circuits: make(map[string]*appnOwner), opens: make(map[uint64]*appnOwner),
-		registrations: make(map[*appnOwner]*appnRegistration), regSent: make(map[string]registeredSent)}
+		registrations: make(map[*appnOwner]*appnRegistration), regSent: make(map[string]registeredSent),
+		clientStarts: make(map[string]time.Time)}
 }
 
 func (s *appnService) newOwner(m sessionMachine, label, key string) (*appnOwner, error) {
@@ -368,6 +373,10 @@ func (s *appnService) run(ctx context.Context) {
 
 // cpSession starts or refuses an end node's CPSVCMG session to SVC.
 func (s *appnService) cpSession(id string, p svcPending, envelope *wire.WsEnvelope, b *lu62.Bind) {
+	if o := s.client(p.source.OwnerID, b.PLU); o != nil {
+		s.adopt(o, id, p, envelope)
+		return
+	}
 	o, reason := s.newCPServer(p.source, p.open.SourceRoute, b)
 	if o == nil {
 		s.hub.resetCircuit(id, reason)
@@ -451,7 +460,9 @@ func (s *appnService) newSplice(origin LocalPeer, b *lu62.Bind) *appnOwner {
 func (s *appnService) linkBind(link *nativeLink, key linkKey, u lu62.Unit, b *lu62.Bind) {
 	guest := link.pc.source
 	var o *appnOwner
-	if b.Mode == "CPSVCMG" {
+	if b.Mode == "CPSVCMG" && s.client(guest.OwnerID, b.PLU) != nil {
+		o = s.client(guest.OwnerID, b.PLU)
+	} else if b.Mode == "CPSVCMG" {
 		o, _ = s.newCPServer(guest, link.pc.route, b)
 		if o == nil {
 			link.refuse(key, u, senseRouteSelection)
@@ -931,6 +942,9 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
 	}
 	forward, ok, err := lu62.AdvanceRSCV(u)
+	if err == nil && !ok {
+		forward, ok = sp.svc.extendRoute(sp.origin, u, dest)
+	}
 	if err != nil || !ok {
 		log.Printf("%s: refused: route selection vector has no hop past SVC", sp.label)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseRouteSelection)}}
