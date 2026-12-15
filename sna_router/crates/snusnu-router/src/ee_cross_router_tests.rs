@@ -987,23 +987,6 @@ fn routed_bind(
     unit(&reduced)
 }
 
-/// The value of a BIND request RU's control vector `key` (key, length
-/// form), including its key and length.
-fn bind_vector(ru: &[u8], key: u8) -> Option<Vec<u8>> {
-    let mut at = 27;
-    for _ in 0..4 {
-        at += 1 + usize::from(*ru.get(at)?);
-    }
-    while at + 2 <= ru.len() {
-        let end = at + 2 + usize::from(ru[at + 1]);
-        if ru[at] == key {
-            return ru.get(at..end).map(<[u8]>::to_vec);
-        }
-        at = end;
-    }
-    None
-}
-
 /// The current hop count of a BIND's Route Selection vector.
 fn current_hop(bind: &SessionUnit) -> u8 {
     bind_vector(bind.ru(), 0x2b).expect("BIND has an RSCV")[3]

@@ -615,12 +615,7 @@ impl Harness {
         let bind = self.wait_control("router CP BIND", RtpIngressKind::CpSvcMg);
         let fid5 = Fid5WholeBiu::parse_complete(&bind.bytes).unwrap();
         let nonce = u64::from_be_bytes(fid5.session_address) & !ASSIGNOR;
-        let fqpcid_at = fid5
-            .ru
-            .windows(2)
-            .position(|window| window == [0x60, 20])
-            .unwrap();
-        let fqpcid = fid5.ru[fqpcid_at..fqpcid_at + 22].to_vec();
+        let fqpcid = bind_vector(fid5.ru, 0x60).expect("router CP BIND has an FQPCID");
         let mut response = vec![0x5d, 0, 0, 0];
         response.extend_from_slice(&nonce.to_be_bytes());
         response.extend_from_slice(&[0xeb, 0x80, 0]);
@@ -940,6 +935,26 @@ fn cv62(ru: &[u8]) -> u64 {
         .rposition(|window| window == [0x62, 8])
         .expect("RSP(BIND) has CV X'62'");
     u64::from_be_bytes(ru[at + 2..at + 10].try_into().unwrap())
+}
+
+/// The value of a BIND request RU's control vector `key` (key, length
+/// form), including its key and length. The fields before the vectors
+/// are skipped by their lengths: a byte search could match inside them,
+/// for example in the random CP-CP session token that the router's
+/// CPSVCMG BIND carries in its user data.
+fn bind_vector(ru: &[u8], key: u8) -> Option<Vec<u8>> {
+    let mut at = 27;
+    for _ in 0..4 {
+        at += 1 + usize::from(*ru.get(at)?);
+    }
+    while at + 2 <= ru.len() {
+        let end = at + 2 + usize::from(ru[at + 1]);
+        if ru[at] == key {
+            return ru.get(at..end).map(<[u8]>::to_vec);
+        }
+        at = end;
+    }
+    None
 }
 
 fn bind_result(event: WireEvent) -> SessionUnit {
@@ -1472,6 +1487,49 @@ fn server_relayed_guest_bind_reaches_the_peer_and_a_bad_one_is_refused() {
     let cnos = data(1, false, &[0x12, 0x10, 2, 0, 0, 0]);
     h.server.event(&guest, wire_info(&cnos, false));
     assert_eq!(peer_information(h.peer_event(peer_guest)), cnos);
+}
+
+/// The router's CPSVCMG BIND carries its random CP-CP session token in the
+/// user data, before the FQPCID. A token holding X'6014' (the FQPCID key and
+/// length) once in about 5000 links must not make the peer answer with the
+/// wrong FQPCID, which the router rightly rejects.
+#[test]
+fn peer_finds_the_fqpcid_of_a_cp_bind_whose_token_looks_like_one() {
+    use router_core::{
+        hpr_control_bootstrap::ControlAdvertisement,
+        hpr_cv61::{ArbMode, ControlFlowsTower},
+        ConnectionGeneration,
+    };
+    let advertisement = |cp: &str, id: u8| ControlAdvertisement {
+        cp: q(cp),
+        node_id: [0, 0, 0, id],
+        hpr_sap: 4,
+        link_label: vec![0x80, id],
+        tower: ControlFlowsTower {
+            max_send_packet_size: 1461,
+            path_switch_time_ms: 0,
+            mobile: false,
+            multilink_tg: false,
+            arb_mode: ArbMode::Base,
+            cp_nce_instance: [0, 0, 0, id],
+            route_setup_nce_instance: [0, 0, 0, id],
+            cp_nce_label: vec![0xa0, id],
+            route_setup_nce_label: vec![0xa4, id],
+        },
+    };
+    let bootstrap = HprControlBootstrap::new(
+        ConnectionGeneration::new(1).unwrap(),
+        advertisement(ROUTER_CP, 1),
+        advertisement(PEER_CP, 2),
+    )
+    .unwrap();
+    let nonce = 0x0060_1400_0000_0001;
+    let session = ReciprocalCpSession::new(bootstrap, nonce).unwrap();
+    let bind = Fid5WholeBiu::parse_complete(session.prepare_bind().unwrap()).unwrap();
+    let fqpcid = bind_vector(bind.ru, 0x60).unwrap();
+    assert_eq!(fqpcid[..2], [0x60, 20]);
+    assert_eq!(fqpcid[2..10], nonce.to_be_bytes());
+    assert_eq!(fqpcid[11..], ebcdic_name(ROUTER_CP));
 }
 
 #[path = "ee_cross_router_tests.rs"]
