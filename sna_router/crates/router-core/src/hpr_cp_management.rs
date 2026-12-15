@@ -94,6 +94,25 @@ impl CpManagementResponder {
         Some(unbind_request(bound.request_sa, kind, sense))
     }
 
+    /// End the bound CP-CP session after a failure: the expedited UNBIND
+    /// X'FE' with `sense`, carrying the BIND's FQPCID and Extended Sense
+    /// Data (`crate::unbind::session_failure_ru`). None when no session is
+    /// bound or it is already ending.
+    pub fn prepare_failure_unbind(&mut self, sense: u32) -> Option<Vec<u8>> {
+        if self.unbinding || self.ended {
+            return None;
+        }
+        let bound = self.bound.as_ref()?;
+        let bind_ru = Fid5WholeBiu::parse_complete(&bound.bind)
+            .ok()
+            .map(|fid5| fid5.ru.to_vec());
+        self.unbinding = true;
+        Some(unbind_biu(
+            bound.request_sa,
+            &crate::unbind::session_failure_ru(sense, bind_ru.as_deref(), &self.local),
+        ))
+    }
+
     /// No CP-CP session is bound, or it has ended after `prepare_unbind`.
     pub fn session_ended(&self) -> bool {
         self.bound.is_none() || self.ended
@@ -322,10 +341,18 @@ impl CpManagementResponder {
 
 /// An expedited UNBIND request on a CP-CP session, toward `address`.
 pub(crate) fn unbind_request(address: u64, kind: u8, sense: u32) -> Vec<u8> {
+    let mut ru = vec![0x32, kind];
+    ru.extend_from_slice(&sense.to_be_bytes());
+    unbind_biu(address, &ru)
+}
+
+/// An expedited UNBIND request with RU `ru` on a CP-CP session, toward
+/// `address`.
+pub(crate) fn unbind_biu(address: u64, ru: &[u8]) -> Vec<u8> {
     let mut unbind = vec![0x5d, 0, 0, 0];
     unbind.extend_from_slice(&(address & !(ASSIGNOR | RESERVED)).to_be_bytes());
-    unbind.extend_from_slice(&[0x6b, 0x80, 0, 0x32, kind]);
-    unbind.extend_from_slice(&sense.to_be_bytes());
+    unbind.extend_from_slice(&[0x6b, 0x80, 0]);
+    unbind.extend_from_slice(ru);
     unbind
 }
 

@@ -1049,7 +1049,10 @@ fn cp_bind_ru(plu: &str, slu: &str) -> Vec<u8> {
     ru.push(0); // URC.
     ru.push(local.len() as u8);
     ru.extend_from_slice(&local);
-    ru.extend_from_slice(&[0x60, 20, 1, 2, 3, 4, 5, 6, 7, 8, peer.len() as u8]);
+    let pcid = [1, 2, 3, 4, 5, 6, 7, 8];
+    ru.extend_from_slice(&[0x60, (9 + peer.len()) as u8]);
+    ru.extend_from_slice(&pcid);
+    ru.push(peer.len() as u8);
     ru.extend_from_slice(&peer);
     ru.extend_from_slice(&[0x2c, 9, 4, 7]);
     ru.extend_from_slice(&CPSVCMG);
@@ -2075,6 +2078,27 @@ fn unbind_response(address: u64) -> Vec<u8> {
     response
 }
 
+/// The UNBIND X'FE' RU, with `sense`, that SVC's presenter sends on the
+/// CP-CP session `bind_ru` started: the sense, the BIND's FQPCID (X'60')
+/// and Extended Sense Data (X'35') naming SVC (GA27-3136-20 6.3.141).
+fn cp_failure_unbind(sense: u32, bind_ru: &[u8]) -> Vec<u8> {
+    cp_failure_unbind_from(sense, bind_ru, SERVICE_LU)
+}
+
+/// As `cp_failure_unbind`, with `origin` as the CP named in X'35'.
+fn cp_failure_unbind_from(sense: u32, bind_ru: &[u8], origin: &str) -> Vec<u8> {
+    let mut ru = vec![0x32, 0xfe];
+    ru.extend_from_slice(&sense.to_be_bytes());
+    ru.extend_from_slice(&bind_vector(bind_ru, 0x60).unwrap());
+    let svc = ebcdic_name(origin);
+    ru.extend_from_slice(&[0x35, 8 + svc.len() as u8]);
+    ru.extend_from_slice(&sense.to_be_bytes());
+    ru.extend_from_slice(&[0x0c, 0, svc.len() as u8]);
+    ru.extend_from_slice(&svc);
+    ru.push(0);
+    ru
+}
+
 /// A relayed CP-CP session whose circuit to SVC is lost while the EE link
 /// stays up (the concentrator ended it) ends at the peer with UNBIND X'FE'
 /// and sense X'80020000', the recoverable outage of APPN SC30-3422-04
@@ -2085,7 +2109,7 @@ fn unbind_response(address: u64) -> Vec<u8> {
 #[test]
 fn lost_relayed_cp_cp_circuits_end_with_a_recoverable_outage_unbind() {
     let (mut h, peer_circuit, svc_circuit) = Harness::new_relayed(177);
-    let outage = vec![0x32, 0xfe, 0x80, 2, 0, 0];
+    let peer_bind = peer_cp_bind_to(SERVICE_LU);
 
     h.server.send(Command::Close(svc_circuit));
     let unbind = h.wait_control(
@@ -2093,7 +2117,8 @@ fn lost_relayed_cp_cp_circuits_end_with_a_recoverable_outage_unbind() {
         RtpIngressKind::CpSvcMg,
     );
     // Toward the address the peer assigned in its RSP(BIND).
-    assert_eq!(cp_unbind(&unbind), (outage.clone(), 7));
+    let svc_outage = cp_failure_unbind(0x8002_0000, &cp_bind_ru(SERVICE_LU, PEER_CP));
+    assert_eq!(cp_unbind(&unbind), (svc_outage, 7));
     h.peer
         .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
     h.wait_until("SVC CP-CP leg ended", |h| {
@@ -2103,14 +2128,14 @@ fn lost_relayed_cp_cp_circuits_end_with_a_recoverable_outage_unbind() {
             .is_some_and(|relay| !relay.legs().1)
     });
 
-    let peer_bind = peer_cp_bind_to(SERVICE_LU);
     let peer_sa = u64::from_be_bytes(peer_bind[4..12].try_into().unwrap()) & ADDRESS;
     h.server.send(Command::Close(peer_circuit));
     let unbind = h.wait_control(
         "outage UNBIND of the peer's CP-CP session",
         RtpIngressKind::CpSvcMgOut,
     );
-    assert_eq!(cp_unbind(&unbind), (outage, peer_sa));
+    let peer_outage = cp_failure_unbind(0x8002_0000, &peer_bind[15..]);
+    assert_eq!(cp_unbind(&unbind), (peer_outage, peer_sa));
     let response = unbind_response(h.cp_router_sa);
     h.peer.send_control(RtpIngressKind::CpSvcMgOut, &response);
     h.wait_until("peer CP-CP leg ended", |h| {
@@ -2158,4 +2183,137 @@ fn shutdown_ends_relayed_cp_cp_sessions_with_a_cleanup_unbind() {
     h.wait_until("relayed CP-CP sessions ended", |h| {
         h.runtime().cp_relay.as_ref().is_some_and(CpRelay::is_idle)
     });
+}
+
+/// A CP-CP unit the router cannot relay (here one for a session address
+/// the peer's CP-CP session does not use) ends CP-CP service, not the EE
+/// link. Both relayed sessions end at the peer with UNBIND X'FE', sense
+/// X'08090000' (mode inconsistency), which APPN does not treat as
+/// recoverable (SC30-3422-04 2.5.3.4.9, Figure 5-5), so the peer does not
+/// bind again into the same failure; their circuits to SVC close. A fresh
+/// CP-CP RTP connection from the peer starts CP-CP service again.
+#[test]
+fn relayed_cp_cp_protocol_error_unbinds_both_sessions_and_keeps_the_link() {
+    let (mut h, peer_circuit, svc_circuit) = Harness::new_relayed(181);
+    let peer_bind = peer_cp_bind_to(SERVICE_LU);
+    let peer_sa = u64::from_be_bytes(peer_bind[4..12].try_into().unwrap()) & ADDRESS;
+
+    let mut stray = vec![0x5c, 0, 0, 1];
+    stray.extend_from_slice(&(h.cp_router_sa ^ 0x5555).to_be_bytes());
+    stray.extend_from_slice(&[0x03, 0x80, 0, 0x01]);
+    h.peer.send_control(RtpIngressKind::CpSvcMgOut, &stray);
+
+    let sense = 0x0809_0000;
+    let unbind = h.wait_control(
+        "UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    assert_eq!(
+        cp_unbind(&unbind),
+        (cp_failure_unbind(sense, &peer_bind[15..]), peer_sa)
+    );
+    let unbind = h.wait_control("UNBIND of SVC's CP-CP session", RtpIngressKind::CpSvcMg);
+    assert_eq!(
+        cp_unbind(&unbind),
+        (
+            cp_failure_unbind(sense, &cp_bind_ru(SERVICE_LU, PEER_CP)),
+            7
+        )
+    );
+    h.wait_closed(&peer_circuit);
+    h.wait_closed(&svc_circuit);
+    assert!(h.runtime().cp_failed);
+    assert!(h.runtime().serves(&h.router));
+
+    // The peer's answers are dropped; its fresh CP-CP connection binds.
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMgOut, &unbind_response(h.cp_router_sa));
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
+    settle(&mut h);
+    h.peer.rtp.reset_cp_out();
+    let now_us = h.peer.now_us();
+    assert!(h
+        .peer
+        .rtp
+        .open_cp(&h.peer.link, &peer_bind, now_us)
+        .unwrap());
+    let fqpcid = bind_vector(&peer_bind[15..], 0x60).unwrap();
+    h.relayed_peer_cp_bind(&fqpcid);
+    assert!(!h.runtime().cp_failed);
+    assert!(h.runtime().serves(&h.router));
+}
+
+/// A BIND on the peer's CP-CP connection that starts no relayed session
+/// (here one whose session address lacks the assignor bit) gets a negative
+/// response, sense X'08090000', instead of silence. CP-CP service stays
+/// up: the peer's next CPSVCMG BIND reaches SVC.
+#[test]
+fn unrelayable_cp_connection_bind_is_refused_and_cp_service_stays() {
+    let mut h = Harness::start(183, true);
+    let now_us = h.peer.now_us();
+    let mut wrong = peer_cp_bind_to(SERVICE_LU);
+    wrong[4] &= 0x7f;
+    assert!(h.peer.rtp.open_cp(&h.peer.link, &wrong, now_us).unwrap());
+    let refusal = h.wait_control("CP-CP BIND refusal", RtpIngressKind::CpSvcMgOut);
+    let fid5 = Fid5WholeBiu::parse_complete(&refusal.bytes).unwrap();
+    assert_eq!(fid5.rh[1] & 0x10, 0x10, "negative response (RTI)");
+    assert_eq!(fid5.ru, [8, 9, 0, 0, 0x31]);
+    assert!(!h.runtime().cp_failed);
+
+    settle(&mut h);
+    h.peer.rtp.reset_cp_out();
+    let bind = peer_cp_bind_to(SERVICE_LU);
+    let now_us = h.peer.now_us();
+    assert!(h.peer.rtp.open_cp(&h.peer.link, &bind, now_us).unwrap());
+    let fqpcid = bind_vector(&bind[15..], 0x60).unwrap();
+    h.relayed_peer_cp_bind(&fqpcid);
+}
+
+/// Let both sides exchange what is in flight (RTP acknowledgements).
+fn settle(h: &mut Harness) {
+    let until = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < until {
+        h.step();
+    }
+}
+
+/// With the router answering the CP-CP sessions itself (no concentrator),
+/// a unit its CP management cannot handle ends both sessions with UNBIND
+/// X'FE', sense X'08090000', carrying each BIND's FQPCID and Extended Sense
+/// Data naming the router's CP; the EE link stays up.
+#[test]
+fn router_cp_cp_protocol_error_unbinds_both_sessions() {
+    let mut h = Harness::new(185);
+    let peer_bind = peer_cp_bind();
+    let peer_sa = u64::from_be_bytes(peer_bind[4..12].try_into().unwrap()) & ADDRESS;
+    let mut unknown = vec![0x5c, 0, 0, 2];
+    unknown.extend_from_slice(&h.cp_router_sa.to_be_bytes());
+    unknown.extend_from_slice(&[0x0b, 0x91, 0x20, 0, 4, 0x12, 0x34]);
+    h.peer.send_control(RtpIngressKind::CpSvcMgOut, &unknown);
+
+    let sense = 0x0809_0000;
+    let unbind = h.wait_control(
+        "UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    assert_eq!(
+        cp_unbind(&unbind),
+        (
+            cp_failure_unbind_from(sense, &peer_bind[15..], ROUTER_CP),
+            peer_sa
+        )
+    );
+    let unbind = h.wait_control(
+        "UNBIND of the router's CP-CP session",
+        RtpIngressKind::CpSvcMg,
+    );
+    let (ru, address) = cp_unbind(&unbind);
+    assert_eq!(address, 7);
+    assert_eq!(ru[..6], [0x32, 0xfe, 8, 9, 0, 0]);
+    assert_eq!(ru[6], 0x60);
+    let name = ebcdic_name(ROUTER_CP);
+    assert!(ru.ends_with(&[&[0x0c, 0, name.len() as u8][..], &name, &[0]].concat()));
+    assert!(h.runtime().cp_failed);
+    assert!(h.runtime().serves(&h.router));
 }

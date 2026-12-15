@@ -1159,7 +1159,10 @@ impl<L: LlcLink> LlcSessionMux<L> {
                     "session circuit lost; guest session cleaned up");
                 session.cleanup_since = Some(Instant::now());
                 let reduced = if session.mode == "CPSVCMG" {
-                    cp_session_outage_unbind()
+                    cp_session_outage_unbind(
+                        session.relay.bind_request(),
+                        &self.config.presented_cp,
+                    )
                 } else {
                     cleanup_unbind()
                 };
@@ -1353,9 +1356,17 @@ impl<L: LlcLink> LlcSessionCarrier<L> {
 /// treats only this outage sense (and X'08120010') as recoverable, so the
 /// guest's control point reactivates its CP-CP sessions on the same link;
 /// after a cleanup UNBIND X'0F', which carries no sense, OS/400 V4R4 left
-/// them down until its controller was varied off and on.
-fn cp_session_outage_unbind() -> Vec<u8> {
-    vec![0, 0, 0x6b, 0x80, 0x00, 0x32, 0xfe, 0x80, 0x02, 0x00, 0x00]
+/// them down until its controller was varied off and on. The CP-CP BIND is
+/// extended, so the UNBIND carries its FQPCID and Extended Sense Data
+/// naming `presented_cp` (GA27-3136-20 6.3.141).
+fn cp_session_outage_unbind(bind: Option<&[u8]>, presented_cp: &QualifiedName) -> Vec<u8> {
+    let mut reduced = vec![0, 0, 0x6b, 0x80, 0x00];
+    reduced.extend_from_slice(&router_core::unbind::session_failure_ru(
+        router_core::unbind::SENSE_LINK_FAILURE,
+        bind.and_then(|bind| bind.get(5..)),
+        presented_cp,
+    ));
+    reduced
 }
 
 fn bind_mode(class: &router_core::fid2_bind::BindClass) -> String {

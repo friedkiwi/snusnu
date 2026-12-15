@@ -65,6 +65,7 @@ use router_core::{
     route_registry::{LuType, RouteKey, RouteOrigin, RouteRecord, RouteSelection},
     session::{Flow, QualifiedName, SessionEvent, SessionIdentity, SessionUnit},
     session_fabric::{AdapterId, FabricError, FabricSessionId, Reachability},
+    unbind::SENSE_MODE_INCONSISTENCY,
     ConnectionGeneration,
 };
 use transport_ws::{wire, RetryClass};
@@ -1595,11 +1596,38 @@ impl DirectHprRuntime {
             }
             Ok(false) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                self.fail_cp_sessions(&error.to_string());
+                let unbound = self.cp_relay.as_ref().is_some_and(|relay| !relay.legs().0);
+                if !(unbound && self.refuse_cp_bind(message, &error.to_string())?) {
+                    self.fail_cp_sessions(&error.to_string());
+                }
                 Ok(())
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// A CPSVCMG BIND from the peer that starts no session (none is bound
+    /// on its connection) and cannot be taken gets a negative response,
+    /// sense X'08090000'; CP-CP service stays up for the next BIND, which
+    /// the peer sends as for any recoverable activation failure
+    /// (SC30-3422-04 2.5.3.4.9, Figure 5-4). False if `message` is not
+    /// such a BIND.
+    fn refuse_cp_bind(&mut self, message: &RtpIngress, reason: &str) -> io::Result<bool> {
+        if message.kind != RtpIngressKind::CpSvcMg {
+            return Ok(false);
+        }
+        let Ok(fid5) = Fid5WholeBiu::parse_complete(&message.bytes) else {
+            return Ok(false);
+        };
+        if !matches!(fid5.classify_bind(), Ok(Some(_))) {
+            return Ok(false);
+        }
+        let refusal = bind_refusal(fid5, SENSE_MODE_INCONSISTENCY.to_be_bytes())?;
+        tracing::warn!(peer_cp = %self.bootstrap.peer.cp, reason,
+            "HPR CP-CP BIND refused; CP-CP service kept");
+        self.pending_cp_reply_bytes += refusal.len();
+        self.pending_cp_replies.push_back(refusal);
+        Ok(true)
     }
 
     /// Sort admitted concentrator circuits by their BIND: SVC's CPSVCMG
@@ -1647,22 +1675,57 @@ impl DirectHprRuntime {
     }
 
     /// A CP-CP unit the router cannot handle ends CP-CP service on this
-    /// link, not the link: the peer's LU sessions and routes stay up.
+    /// link, not the link: the peer's LU sessions and routes stay up. Each
+    /// CP-CP session ends at the peer with UNBIND X'FE', sense X'08090000'
+    /// (mode inconsistency: the unit cannot be handled in this state), so
+    /// the peer knows its CP-CP sessions are down instead of waiting on
+    /// them. The sense is not recoverable (SC30-3422-04 2.5.3.4.9, Figure
+    /// 5-5): the same units would fail again, and a recoverable sense would
+    /// have the peer bind again at once, in a loop. The peer starts its
+    /// CP-CP sessions again when it reactivates the link or its operator
+    /// restarts them; its fresh CP-CP RTP connection clears the failure.
     fn fail_cp_sessions(&mut self, reason: &str) {
         tracing::warn!(local_cp = %self.bootstrap.local.cp,
             peer_cp = %self.bootstrap.peer.cp,
             generation = self.bootstrap.generation.get(),
             reason, "HPR CP-CP session failed; EE link kept");
         self.cp_failed = true;
-        if let Some(relay) = self.cp_relay.as_mut() {
-            if let Err(error) = relay.reset() {
-                tracing::warn!(error = %error, "CP-CP circuits could not be closed");
-            }
-        }
         self.pending_cp_replies.clear();
         self.pending_cp_reply_bytes = 0;
         self.pending_reciprocal_replies.clear();
         self.pending_reciprocal_reply_bytes = 0;
+        let sense = SENSE_MODE_INCONSISTENCY;
+        let mut units = Vec::new();
+        if let Some(relay) = self.cp_relay.as_mut() {
+            match relay.fail(sense) {
+                Ok(ending) => units = ending,
+                Err(error) => {
+                    tracing::warn!(error = %error, "CP-CP sessions could not be ended")
+                }
+            }
+        } else {
+            units.extend(
+                self.cp_management
+                    .as_mut()
+                    .and_then(|responder| responder.prepare_failure_unbind(sense))
+                    .map(|unbind| (RtpIngressKind::CpSvcMg, unbind)),
+            );
+            units.extend(
+                self.reciprocal_cp
+                    .as_mut()
+                    .and_then(|session| session.prepare_failure_unbind(sense))
+                    .map(|unbind| (RtpIngressKind::CpSvcMgOut, unbind)),
+            );
+        }
+        for (kind, unit) in units {
+            if kind == RtpIngressKind::CpSvcMg {
+                self.pending_cp_reply_bytes += unit.len();
+                self.pending_cp_replies.push_back(unit);
+            } else {
+                self.pending_reciprocal_reply_bytes += unit.len();
+                self.pending_reciprocal_replies.push_back(unit);
+            }
+        }
     }
 
     fn reciprocal_cp_message(&mut self, message: &RtpIngress) -> io::Result<()> {
@@ -1792,7 +1855,14 @@ impl DirectHprRuntime {
         let replies = match candidate.ingest(message.observation, &message.bytes) {
             Ok(replies) => replies,
             Err(error) => {
-                self.fail_cp_sessions(&format!("HPR CP management BIU rejected: {error}"));
+                let reason = format!("HPR CP management BIU rejected: {error}");
+                let unbound = self
+                    .cp_management
+                    .as_ref()
+                    .is_none_or(CpManagementResponder::session_ended);
+                if !(unbound && self.refuse_cp_bind(message, &reason)?) {
+                    self.fail_cp_sessions(&reason);
+                }
                 return Ok(());
             }
         };

@@ -779,9 +779,18 @@ fn lost_cp_cp_session_gets_a_recoverable_outage_unbind() {
     );
     h.wait_delivered();
     // The circuit is lost with the link up: UNBIND X'FE', sense X'80020000'
-    // (link failure), which the guest CP treats as recoverable.
+    // (link failure), which the guest CP treats as recoverable. The BIND
+    // was extended, so the UNBIND carries its FQPCID (X'60') and Extended
+    // Sense Data (X'35') naming the presented CP.
     h.server.send(Command::Reset(circuit));
-    assert_eq!(h.wait_delivered(), unhex("2d00020100006b800032fe80020000"));
+    assert_eq!(
+        h.wait_delivered(),
+        unhex(concat!(
+            "2d00020100006b800032fe80020000",
+            "6018d35b3e4ae184ba930fe2d6d3d5c5e34bd7d9e3c7e4c5e2e3",
+            "3512800200000c000ae2d5e4e2d5e44be2e5c300"
+        ))
+    );
     h.guest_sends(unhex("2d0001020000eb800032"));
     h.wait_until("session cleanup", |h| h.carrier.session_count() == 0);
 }

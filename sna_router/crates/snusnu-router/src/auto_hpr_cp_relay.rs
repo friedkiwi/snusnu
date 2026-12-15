@@ -28,6 +28,7 @@ use router_core::{
     hpr_session_adapter::{HprSessionAdapter, HprSessionPhase, HprSessionRole},
     hpr_session_address::{RtpAssociationScope, RtpObservation},
     session::{Flow, QualifiedName, SessionEvent, SessionIdentity, SessionUnit},
+    unbind::{session_failure_ru, SENSE_LINK_FAILURE},
 };
 use transport_ws::wire;
 
@@ -37,6 +38,7 @@ use crate::{
     hpr_rtp_port::{HprRtpPort, RtpIngressKind},
     hpr_session_source::{SessionSource, SourceUpdate},
     remote::AutoWsHub,
+    session_relay::{negative_response, SENSE_RESOURCE_UNAVAILABLE},
 };
 
 /// Units held for one direction of one CP-CP session.
@@ -50,14 +52,36 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// (2.5.3.4.3), whatever the UNBIND said. The sense bytes are reserved for
 /// this type (SNA Formats GA27-3136-20 6.3.141).
 const CLEANUP_UNBIND: [u8; 11] = [0, 0, 0x6b, 0x80, 0, 0x32, 0x0f, 0x08, 1, 0, 0];
-/// UNBIND X'FE' (session failure) with sense X'80020000' (data link
-/// failure) for a CP-CP session whose circuit to SVC was lost while the EE
-/// link stays up. Only this outage sense and X'08120010' are recoverable
-/// (SC30-3422-04 2.5.3.4.9, Figure 5-5), so the peer reactivates its own
-/// (contention-winner) session at once (Figure 5-28, step 7); after any
-/// other UNBIND it waits for an operator or a new XID exchange. SVC's
-/// session is the peer's contention loser: SVC binds it again.
-const CP_OUTAGE_UNBIND: [u8; 11] = [0, 0, 0x6b, 0x80, 0, 0x32, 0xfe, 0x80, 2, 0, 0];
+
+/// How a relayed CP-CP session ends at the peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ending {
+    /// The router stops: cleanup UNBIND (`CLEANUP_UNBIND`).
+    Stop,
+    /// The circuit to SVC was lost while the EE link stays up (SVC's half
+    /// ended, or the concentrator connection dropped): UNBIND X'FE' with
+    /// sense X'80020000' (data link failure). Only this outage sense and
+    /// X'08120010' are recoverable (SC30-3422-04 2.5.3.4.9, Figure 5-5),
+    /// so the peer reactivates its own (contention-winner) session at once
+    /// (Figure 5-28, step 7); after any other UNBIND it waits for an
+    /// operator or a new XID exchange. SVC's session is the peer's
+    /// contention loser: SVC binds it again.
+    Outage,
+    /// A CP-CP protocol error: UNBIND X'FE' with this sense.
+    Failure(u32),
+}
+
+impl Ending {
+    /// The sense of the negative response to a peer BIND not yet answered.
+    /// Every sense but three is a recoverable activation failure (Figure
+    /// 5-4): the peer retries its BIND.
+    fn refusal_sense(self) -> [u8; 4] {
+        match self {
+            Ending::Stop | Ending::Outage => SENSE_RESOURCE_UNAVAILABLE,
+            Ending::Failure(sense) => sense.to_be_bytes(),
+        }
+    }
+}
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -91,6 +115,11 @@ impl Side {
 struct CpLeg {
     side: Side,
     adapter: HprSessionAdapter,
+    /// The BIND that started the session, as the circuit carries it.
+    bind: SessionUnit,
+    /// The CP this router presents on the link (SVC), which originates
+    /// the UNBINDs it sends.
+    origin: QualifiedName,
     /// None while the peer's circuit to SVC is being opened.
     source: Option<WsSessionSource>,
     to_ws: VecDeque<SessionEvent>,
@@ -98,11 +127,16 @@ struct CpLeg {
     started: Instant,
     /// The circuit ended: the peer gets an UNBIND, then the leg goes.
     circuit_closed: bool,
+    /// SVC's BIND is with the peer, which has not answered it: the UNBIND
+    /// (reduced) to send once it does.
+    unbind_when_open: Option<Vec<u8>>,
 }
 
 /// SVC's BIND, waiting for the outbound CP-CP RTP connection.
 struct SvcStart {
-    source: WsSessionSource,
+    /// None once the circuit is lost with the BIND already sent: the
+    /// session ends with an outage UNBIND as soon as the peer answers.
+    source: Option<WsSessionSource>,
     bind: SessionUnit,
     local_sa: u64,
     setup: Vec<u8>,
@@ -171,7 +205,10 @@ impl CpRelay {
                 .identity
                 .clone()
                 .ok_or_else(|| invalid("peer CPSVCMG BIND has no identity"))?;
-            let mut leg = CpLeg::new(Side::Peer, adapter, None);
+            let Some(SessionEvent::BindRequest(bind)) = ingress.event.clone() else {
+                return Err(invalid("peer CPSVCMG BIND did not become a BIND"));
+            };
+            let mut leg = CpLeg::new(Side::Peer, adapter, bind, self.svc.clone(), None);
             leg.take_ingress(ingress.event, ingress.extra_credit);
             self.peer_leg = Some(leg);
             tracing::info!(peer_cp = %self.peer, svc = %self.svc,
@@ -224,7 +261,7 @@ impl CpRelay {
         let setup = encode_whole_biu(local_sa.to_be_bytes(), Flow::Expedited, &bind)
             .map_err(|error| invalid(format!("SVC CPSVCMG BIND: {error:?}")))?;
         self.svc_start = Some(SvcStart {
-            source,
+            source: Some(source),
             bind,
             local_sa,
             setup,
@@ -262,8 +299,21 @@ impl CpRelay {
             return Err(invalid("SVC CPSVCMG BIND replay differs from RTP setup"));
         }
         let mut start = self.svc_start.take().unwrap();
-        start.source.complete_received(true)?;
-        self.svc_leg = Some(CpLeg::new(Side::Svc, adapter, Some(start.source)));
+        let lost = start.source.is_none();
+        if let Some(source) = start.source.as_mut() {
+            source.complete_received(true)?;
+        }
+        let mut leg = CpLeg::new(
+            Side::Svc,
+            adapter,
+            start.bind,
+            self.svc.clone(),
+            start.source,
+        );
+        if lost {
+            leg.end_circuit(Ending::Outage)?;
+        }
+        self.svc_leg = Some(leg);
         Ok(())
     }
 
@@ -283,19 +333,26 @@ impl CpRelay {
             self.activate_svc(scope)?;
         }
         if let Some(leg) = self.peer_leg.as_mut() {
-            if leg.source.is_none() {
-                // Without the concentrator, or before it accepts, keep the
-                // BIND until the open deadline.
+            if leg.source.is_none() && !leg.circuit_closed {
+                // Before the concentrator accepts, keep the BIND until the
+                // open deadline. While the concentrator connection is down
+                // the BIND waits for it, however long: the deadline counts
+                // only while it is up.
                 let port = match hub {
                     Some(hub) => {
                         hub.open_session_lu(&wire_name(&self.svc), &wire_name(&self.peer))?
                     }
-                    None => None,
+                    None => {
+                        leg.started = Instant::now();
+                        None
+                    }
                 };
                 match port {
                     Some(port) => leg.source = Some(WsSessionSource::new(port)),
                     None if leg.started.elapsed() > OPEN_TIMEOUT => {
-                        return Err(invalid("no circuit to SVC for the peer's CP-CP session"));
+                        tracing::warn!(peer_cp = %self.peer, svc = %self.svc,
+                            "no circuit to SVC for the peer's CP-CP session; its BIND refused");
+                        leg.end_circuit(Ending::Outage)?;
                     }
                     None => {}
                 }
@@ -320,8 +377,9 @@ impl CpRelay {
     /// UNBIND to the peer (see `CLEANUP_UNBIND`), and their circuits to
     /// SVC close.
     pub(crate) fn begin_shutdown(&mut self) -> io::Result<()> {
-        if let Some(mut start) = self.svc_start.take() {
-            start.source.close()?;
+        if let Some(source) = self.svc_start.take().and_then(|start| start.source) {
+            let mut source = source;
+            source.close()?;
         }
         for leg in [&mut self.peer_leg, &mut self.svc_leg]
             .into_iter()
@@ -330,13 +388,36 @@ impl CpRelay {
             if let Some(source) = leg.source.as_mut() {
                 source.close()?;
             }
-            leg.end_circuit(&CLEANUP_UNBIND)?;
+            leg.end_circuit(Ending::Stop)?;
         }
         Ok(())
     }
 
+    /// A CP-CP protocol error ends both sessions: each gets UNBIND X'FE'
+    /// with `sense` (a peer BIND not yet answered, a negative response),
+    /// and their circuits to SVC close. Returns the units for the peer and
+    /// the connection each goes on (`RtpIngressKind::CpSvcMg` for the
+    /// peer's session, `CpSvcMgOut` for SVC's); the legs are gone.
+    pub(crate) fn fail(&mut self, sense: u32) -> io::Result<Vec<(RtpIngressKind, Vec<u8>)>> {
+        if let Some(mut source) = self.svc_start.take().and_then(|start| start.source) {
+            let _ = source.close();
+        }
+        let mut units = Vec::new();
+        for slot in [&mut self.peer_leg, &mut self.svc_leg] {
+            let Some(mut leg) = slot.take() else {
+                continue;
+            };
+            if let Some(source) = leg.source.as_mut() {
+                let _ = source.close();
+            }
+            leg.to_rtp.clear();
+            leg.end_circuit(Ending::Failure(sense))?;
+            units.extend(leg.to_rtp.drain(..).map(|unit| (leg.side.kind(), unit)));
+        }
+        Ok(units)
+    }
+
     /// Whether the peer's CP-CP session and SVC's are relayed.
-    #[cfg(test)]
     pub(crate) fn legs(&self) -> (bool, bool) {
         (self.peer_leg.is_some(), self.svc_leg.is_some())
     }
@@ -351,7 +432,7 @@ impl CpRelay {
         let sources = [
             self.peer_leg.take().and_then(|leg| leg.source),
             self.svc_leg.take().and_then(|leg| leg.source),
-            self.svc_start.take().map(|start| start.source),
+            self.svc_start.take().and_then(|start| start.source),
         ];
         for mut source in sources.into_iter().flatten() {
             source.close()?;
@@ -361,40 +442,83 @@ impl CpRelay {
 }
 
 impl CpLeg {
-    fn new(side: Side, adapter: HprSessionAdapter, source: Option<WsSessionSource>) -> Self {
+    fn new(
+        side: Side,
+        adapter: HprSessionAdapter,
+        bind: SessionUnit,
+        origin: QualifiedName,
+        source: Option<WsSessionSource>,
+    ) -> Self {
         Self {
             side,
             adapter,
+            bind,
+            origin,
             source,
             to_ws: VecDeque::new(),
             to_rtp: VecDeque::new(),
             started: Instant::now(),
             circuit_closed: false,
+            unbind_when_open: None,
         }
     }
 
-    /// The circuit ended: the peer gets `unbind` unless the session is
-    /// already ending.
-    fn end_circuit(&mut self, unbind: &[u8]) -> io::Result<()> {
+    /// The UNBIND (reduced) that ends this session at the peer. The CP-CP
+    /// BIND is extended, so UNBIND X'FE' carries its FQPCID and Extended
+    /// Sense Data (GA27-3136-20 6.3.141).
+    fn unbind(&self, ending: Ending) -> Vec<u8> {
+        let sense = match ending {
+            Ending::Stop => return CLEANUP_UNBIND.to_vec(),
+            Ending::Outage => SENSE_LINK_FAILURE,
+            Ending::Failure(sense) => sense,
+        };
+        let mut reduced = vec![0, 0, 0x6b, 0x80, 0];
+        reduced.extend_from_slice(&session_failure_ru(
+            sense,
+            Some(self.bind.ru()),
+            &self.origin,
+        ));
+        reduced
+    }
+
+    /// The circuit ended: the peer's session ends as `ending` says unless
+    /// it is already ending. A peer BIND still unanswered gets a negative
+    /// response; SVC's BIND, still unanswered by the peer, is followed by
+    /// the UNBIND once the peer answers it.
+    fn end_circuit(&mut self, ending: Ending) -> io::Result<()> {
         if self.circuit_closed {
             return Ok(());
         }
         self.circuit_closed = true;
         self.to_ws.clear();
-        if !matches!(
-            self.adapter.phase(),
-            HprSessionPhase::Closed | HprSessionPhase::AwaitUnbindResult
-        ) {
-            let unbind = SessionUnit::from_reduced(unbind)
-                .map_err(|error| invalid(format!("CP-CP UNBIND: {error:?}")))?;
-            if let Ok((adapter, Some(egress))) =
-                self.adapter.preview_egress(SessionEvent::Unbind(unbind))
-            {
-                self.adapter = adapter;
-                self.to_rtp.push_back(egress.message);
+        let event = match (self.adapter.phase(), self.side) {
+            (HprSessionPhase::Closed | HprSessionPhase::AwaitUnbindResult, _) => return Ok(()),
+            (HprSessionPhase::AwaitBindResult, Side::Peer) => SessionEvent::BindResult {
+                accepted: false,
+                unit: SessionUnit::from_reduced(&negative_response(
+                    self.bind.as_reduced(),
+                    ending.refusal_sense(),
+                ))
+                .map_err(|error| invalid(format!("CP-CP BIND refusal: {error:?}")))?,
+            },
+            (HprSessionPhase::AwaitBindResult, Side::Svc) => {
+                self.unbind_when_open = Some(self.unbind(ending));
+                return Ok(());
             }
-        }
+            _ => SessionEvent::Unbind(
+                SessionUnit::from_reduced(&self.unbind(ending))
+                    .map_err(|error| invalid(format!("CP-CP UNBIND: {error:?}")))?,
+            ),
+        };
+        self.send_ending(event);
         Ok(())
+    }
+
+    fn send_ending(&mut self, event: SessionEvent) {
+        if let Ok((adapter, Some(egress))) = self.adapter.preview_egress(event) {
+            self.adapter = adapter;
+            self.to_rtp.push_back(egress.message);
+        }
     }
 
     fn take_ingress(&mut self, event: Option<SessionEvent>, credit: Option<SessionEvent>) {
@@ -418,6 +542,13 @@ impl CpLeg {
         // the session here.
         if !self.circuit_closed {
             self.take_ingress(ingress.event, ingress.extra_credit);
+        } else if self.adapter.phase() == HprSessionPhase::Open {
+            // The peer accepted SVC's BIND after its circuit was lost.
+            if let Some(unbind) = self.unbind_when_open.take() {
+                let unbind = SessionUnit::from_reduced(&unbind)
+                    .map_err(|error| invalid(format!("CP-CP UNBIND: {error:?}")))?;
+                self.send_ending(SessionEvent::Unbind(unbind));
+            }
         }
         Ok(())
     }
@@ -462,7 +593,7 @@ impl CpLeg {
             // so the peer binds again on its own.
             tracing::info!(side = ?self.side,
                 "CP-CP circuit to SVC lost; peer gets a recoverable outage UNBIND");
-            self.end_circuit(&CP_OUTAGE_UNBIND)?;
+            self.end_circuit(Ending::Outage)?;
         }
         let mut candidate = self.adapter.clone();
         if let Some(reply) = candidate
@@ -485,6 +616,7 @@ impl CpLeg {
         Ok(drained
             && (unbound
                 || self.circuit_closed
+                    && self.unbind_when_open.is_none()
                     && self.adapter.phase() != HprSessionPhase::AwaitUnbindResult))
     }
 

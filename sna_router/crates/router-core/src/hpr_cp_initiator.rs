@@ -175,6 +175,28 @@ impl ReciprocalCpSession {
         ))
     }
 
+    /// End the bound CP-CP session after a failure: the expedited UNBIND
+    /// X'FE' with `sense`, carrying the BIND's FQPCID and Extended Sense
+    /// Data (`crate::unbind::session_failure_ru`). None before the BIND
+    /// response or when the session is already ending.
+    pub fn prepare_failure_unbind(&mut self, sense: u32) -> Option<Vec<u8>> {
+        if self.unbinding || self.ended {
+            return None;
+        }
+        let address = self
+            .association
+            .as_ref()?
+            .data_address(Direction::PluToSlu)?;
+        let bind_ru = Fid5WholeBiu::parse_complete(&self.bind)
+            .ok()
+            .map(|fid5| fid5.ru.to_vec());
+        self.unbinding = true;
+        Some(crate::hpr_cp_management::unbind_biu(
+            u64::from_be_bytes(address),
+            &crate::unbind::session_failure_ru(sense, bind_ru.as_deref(), &self.local),
+        ))
+    }
+
     /// `prepare_unbind` ended the session from this side.
     pub fn is_unbinding(&self) -> bool {
         self.unbinding

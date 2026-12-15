@@ -45,6 +45,7 @@ pub mod route_registry;
 pub mod session;
 pub mod session_fabric;
 pub mod session_pacing;
+pub mod unbind;
 pub mod user_bind;
 pub mod user_fmh5;
 pub mod user_pacing;

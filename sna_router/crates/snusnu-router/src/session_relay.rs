@@ -259,7 +259,8 @@ impl RelayedSession {
         self.closed
     }
 
-    /// The partner BIND that started this session.
+    /// The BIND (reduced) that started this session, from the partner or
+    /// the concentrator.
     pub(crate) fn bind_request(&self) -> Option<&[u8]> {
         self.bind_request.as_deref()
     }
@@ -446,6 +447,7 @@ impl RelayedSession {
                 }
                 self.bind_seen = true;
                 self.pacing.observe_bind_request(&unit[5..], false);
+                self.bind_request = Some(unit.clone());
                 out.to_partner.push(expedited_unit(unit));
             }
             Event::BindResult(result) => {
