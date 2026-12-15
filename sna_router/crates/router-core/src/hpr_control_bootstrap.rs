@@ -205,10 +205,6 @@ impl HprControlBootstrap {
         &self.peer.tower.route_setup_nce_label
     }
 
-    pub fn inbound_cp_label(&self) -> &[u8] {
-        &self.local.tower.cp_nce_label
-    }
-
     pub fn inbound_route_setup_label(&self) -> &[u8] {
         &self.local.tower.route_setup_nce_label
     }

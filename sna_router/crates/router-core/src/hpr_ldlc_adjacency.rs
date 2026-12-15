@@ -2,8 +2,7 @@
 //!
 //! RFC 2353 sections 2.3 and 2.5 identify a link by its IP and SAP pairs.
 //! The caller owns the IP pair and supplies observations for both directions.
-//! This state validates the negotiated SAPs before accepting an NLP as link
-//! traffic, expires idle state, and debounces an active link's restart XID.
+//! This state expires idle state and debounces an active link's restart XID.
 //! It never emits an XID, advertises a CV61 capability, or authorizes RTP.
 
 use crate::{
@@ -22,7 +21,6 @@ pub enum AdjacencyError {
     Activation(ActivationError),
     IdentityChanged,
     NotActive,
-    SapMismatch,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -176,40 +174,6 @@ impl HprLdlcAdjacency {
         Ok(result)
     }
 
-    /// UI NLP is accepted only under the SAPs exchanged in CV61. This is
-    /// framing evidence, not proof that any RTP connection is established.
-    pub fn observe_nlp(
-        &mut self,
-        side: Side,
-        dsap: u8,
-        ssap: u8,
-        now_ms: u64,
-    ) -> Result<(), AdjacencyError> {
-        self.expire(now_ms)?;
-        if self.phase() != Phase::Active {
-            return Err(AdjacencyError::NotActive);
-        }
-        let agreement = self
-            .activation
-            .agreement()
-            .ok_or(AdjacencyError::NotActive)?;
-        let (destination, source) = match side {
-            Side::Local => (
-                agreement.remote.advertised_sap,
-                agreement.local.advertised_sap,
-            ),
-            Side::Remote => (
-                agreement.local.advertised_sap,
-                agreement.remote.advertised_sap,
-            ),
-        };
-        if dsap != destination || ssap != source {
-            return Err(AdjacencyError::SapMismatch);
-        }
-        self.last_seen_ms = Some(now_ms);
-        Ok(())
-    }
-
     pub fn observe_disconnect(&mut self) -> Observation {
         self.reset();
         Observation::Deactivated
@@ -332,10 +296,6 @@ mod tests {
             Ok(Observation::None)
         );
         assert_eq!(link.phase(), Phase::Down);
-        assert_eq!(
-            link.observe_nlp(Side::Remote, 4, 4, 101),
-            Err(AdjacencyError::NotActive)
-        );
         assert_eq!(link.expire(99), Err(AdjacencyError::ClockMovedBackwards));
         assert_eq!(link.expire(60_100), Ok(true));
         assert_eq!(link.generation(), 2);
@@ -344,14 +304,9 @@ mod tests {
     }
 
     #[test]
-    fn negotiated_sap_and_restart_debounce() {
+    fn restart_debounce() {
         let mut link = HprLdlcAdjacency::new(Side::Remote);
         activate(&mut link);
-        assert_eq!(link.observe_nlp(Side::Remote, 4, 4, 9), Ok(()));
-        assert_eq!(
-            link.observe_nlp(Side::Remote, 5, 4, 10),
-            Err(AdjacencyError::SapMismatch)
-        );
         let restart = xid(
             Side::Remote,
             ExchangeState::Prenegotiation,
@@ -370,10 +325,6 @@ mod tests {
         );
         assert_eq!(link.phase(), Phase::Negotiating);
         assert_eq!(link.generation(), 2);
-        assert_eq!(
-            link.observe_nlp(Side::Remote, 4, 4, 13),
-            Err(AdjacencyError::NotActive)
-        );
     }
 
     #[test]
