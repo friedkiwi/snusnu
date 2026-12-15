@@ -243,6 +243,10 @@ type Answer struct {
 	LU string
 	// OwnerTG is the TG from the server to OwnerCP put in the route.
 	OwnerTG byte
+	// Via, when set, is the route on from the server instead of OwnerTG:
+	// the server's TG to a network node and the hops the network node
+	// gave it, for an LU behind that network node.
+	Via []TG
 }
 
 // Found returns the reply to a search the server can answer (SC30-3422
@@ -279,7 +283,9 @@ func (s *Search) Found(a Answer) ([]byte, error) {
 		first = TG{Number: 1, Partner: a.Server}
 	}
 	hops := []TG{first}
-	if a.OwnerCP != "" {
+	if a.Via != nil {
+		hops = append(hops, a.Via...)
+	} else if a.OwnerCP != "" {
 		hops = append(hops, TG{Number: a.OwnerTG, Partner: a.OwnerCP})
 	}
 	route, err := RouteSelection(hops...)

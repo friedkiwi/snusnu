@@ -487,6 +487,9 @@ type appnDestination struct {
 	// native: an LU its end node registered, reached only on the end
 	// node's native link to SVC (ref is nil).
 	native bool
+	// viaNetworkNode: an LU behind a network node guest, reached on the
+	// network node's CP route (ownerCP is the network node).
+	viaNetworkNode bool
 }
 
 // lookup finds lu for userID: a concentrator LU, an LU 6.2 route of a live
@@ -788,6 +791,12 @@ func (c *cpServer) search(gs []appn.GDS) error {
 	}
 	var reply []byte
 	dest, found := lookupForSearch(c, s)
+	if !found && s.Target.Type == appn.ResourceLU {
+		if nn, ok := c.svc.networkNodeFor(c.guest.OwnerID, s.Target.Name); ok {
+			go c.svc.searchBehind(c.owner, s, nn)
+			return nil
+		}
+	}
 	switch {
 	case !found:
 		c.logf("search for %s: not found", s.Target.Name)
@@ -799,6 +808,11 @@ func (c *cpServer) search(gs []appn.GDS) error {
 		}
 		c.logf("search for %s: found at %s", s.Target.Name, map[bool]string{true: appnServerCP, false: dest.ownerCP}[dest.ownerCP == ""])
 	}
+	return c.queueReply(reply)
+}
+
+// queueReply sends a Locate reply on SVC's session when it is free.
+func (c *cpServer) queueReply(reply []byte) error {
 	gsReply, err := appn.ParseGDS(reply)
 	if err != nil {
 		return err
@@ -933,6 +947,9 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 	}
 	sp.a = session
 	dest, ok := sp.svc.lookup(sp.origin.OwnerID, sp.slu)
+	if !ok {
+		dest, ok = sp.svc.behindNetworkNode(sp.origin.OwnerID, sp.slu, u)
+	}
 	if !ok || (dest.ref == nil && !dest.native) {
 		log.Printf("%s: refused: %s is not in the directory", sp.label, sp.slu)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}

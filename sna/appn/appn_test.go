@@ -138,6 +138,30 @@ func TestFoundMatchesNetworkNodeForAnotherEndNode(t *testing.T) {
 	}
 }
 
+// For an LU behind a network node guest, SVC's route goes on through the
+// network node: SVC's TG to it, then the hops the network node returned.
+func TestFoundThroughNetworkNode(t *testing.T) {
+	_, gs := conversationData(t, frame(t, "b2_enb_locate"))
+	s, err := ParseSearch(gs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	via := []TG{{Number: 1, Partner: "SOLNET.S1044444"}, {Number: 1, Partner: "SOLNET.PRTGUEST", Flags: 0x20}}
+	got, err := s.Found(Answer{Server: "SNUSNU.SVC", OwnerCP: "SOLNET.PRTGUEST", LU: "SOLNET.PRTGUEST", Via: via})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs, err = ParseGDS(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := ParseReply(gs)
+	if err != nil || !r.Found || r.OwnerCP() != "SOLNET.PRTGUEST" || len(r.Route) != 3 ||
+		r.Route[0] != (TG{Number: 1, Partner: "SNUSNU.SVC", Flags: 0x20}) || r.Route[1] != via[0] || r.Route[2] != via[1] {
+		t.Fatalf("Found %+v %v", r, err)
+	}
+}
+
 func TestFoundMatchesNetworkNodeForItsOwnLU(t *testing.T) {
 	_, gs := conversationData(t, frame(t, "b1_enb_locate"))
 	s, err := ParseSearch(gs)

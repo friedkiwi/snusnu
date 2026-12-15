@@ -152,6 +152,7 @@ func (s *appnService) runClients(ctx context.Context) {
 type networkNodeGuest struct {
 	peer LocalPeer
 	ref  *wire.RouteReference
+	rs   *routerSession
 }
 
 // networkNodeGuests lists the CPs the live routers publish as network
@@ -180,7 +181,7 @@ func (s *appnService) networkNodeGuests() []networkNodeGuest {
 				if !nodes[cp] || unit.Lu.Netid+"."+unit.Lu.Name != cp {
 					continue
 				}
-				out = append(out, networkNodeGuest{peer: routePeer(rs, route),
+				out = append(out, networkNodeGuest{peer: routePeer(rs, route), rs: rs,
 					ref: &wire.RouteReference{RouterId: uuidBytes(rs.router.ID), Epoch: uuidBytes(rs.epoch), RouteId: route.Id, RouteGeneration: route.Generation}})
 			}
 		}
@@ -640,4 +641,128 @@ func (c *cpClient) trusted(target string, r *appn.Reply) bool {
 		}
 	}
 	return true
+}
+
+// networkNodeFor finds the network node guest that answers for lu for
+// userID: one in lu's NETID, on a router userID may reach, whose CP-CP
+// client is up. The destination is the network node's CP route, which
+// sessions to LUs behind it take.
+func (s *appnService) networkNodeFor(userID, lu string) (appnDestination, bool) {
+	netID, _, qualified := strings.Cut(lu, ".")
+	if !qualified {
+		return appnDestination{}, false
+	}
+	for _, g := range s.networkNodeGuests() {
+		if g.peer.NetID != netID || !s.hub.actorAllowed(userID, g.rs) {
+			continue
+		}
+		nnCP := g.peer.NetID + "." + g.peer.CP
+		o := s.client(g.peer.OwnerID, nnCP)
+		if o == nil {
+			continue
+		}
+		o.mu.Lock()
+		c, _ := o.k.machine.(*cpClient)
+		up := !o.k.ended && c != nil && c.capsDone && !c.unbound
+		o.mu.Unlock()
+		if up {
+			return appnDestination{ownerCP: nnCP, ref: g.ref, peer: g.peer, viaNetworkNode: true}, true
+		}
+	}
+	return appnDestination{}, false
+}
+
+// searchBehind answers an end node's search that the directory missed by
+// searching the network node guest for it (nn, from networkNodeFor). The
+// end node gets a route on through the network node: SVC's TG to it, then
+// the hops the network node returned. It runs on its own goroutine, so
+// that no owner lock is held while another is taken.
+func (s *appnService) searchBehind(server *appnOwner, search *appn.Search, nn appnDestination) {
+	o := s.client(nn.peer.OwnerID, nn.ownerCP)
+	if o == nil {
+		s.answerBehind(server, search, nil, errors.New("network node client gone"))
+		return
+	}
+	origin := ""
+	for _, r := range search.Origin {
+		if r.Type == appn.ResourceLU {
+			origin = r.Name
+		}
+	}
+	o.mu.Lock()
+	c, _ := o.k.machine.(*cpClient)
+	var err error
+	if c == nil || o.k.ended {
+		err = errors.New("network node client ended")
+	} else {
+		if origin == "" {
+			origin = appnServerCP
+		}
+		err = c.locate(search.Target.Name, origin, func(r *appn.Reply, err error) {
+			go s.answerBehind(server, search, r, err)
+		})
+		o.k.deliver(c.take(), err)
+		s.settle(o)
+	}
+	o.mu.Unlock()
+	if err != nil {
+		s.answerBehind(server, search, nil, err)
+	}
+}
+
+// answerBehind sends an end node the reply to its search from the network
+// node's reply.
+func (s *appnService) answerBehind(server *appnOwner, search *appn.Search, r *appn.Reply, err error) {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	c, _ := server.k.machine.(*cpServer)
+	if c == nil || server.k.ended {
+		return
+	}
+	var reply []byte
+	if err != nil || r == nil || !r.Found {
+		c.logf("search for %s: not found behind the network node", search.Target.Name)
+		reply = search.NotFound(appn.SenseNotFound)
+	} else {
+		owner := r.OwnerCP()
+		if !strings.Contains(owner, ".") {
+			owner, _, _ = strings.Cut(search.Target.Name, ".")
+			owner += "." + r.OwnerCP()
+		}
+		a := appn.Answer{Server: appnServerCP, OwnerCP: owner, LU: search.Target.Name, Via: r.Route}
+		if reply, err = search.Found(a); err != nil {
+			c.logf("search for %s: %v", search.Target.Name, err)
+			reply = search.NotFound(appn.SenseNotFound)
+		} else {
+			c.logf("search for %s: found at %s behind the network node, route %v", search.Target.Name, owner, r.Route)
+		}
+	}
+	err = c.queueReply(reply)
+	server.k.deliver(c.take(), err)
+	s.settle(server)
+}
+
+// behindNetworkNode finds where a BIND for an LU that is not in the
+// directory goes: to the network node guest of the LU's NETID, when the
+// BIND's route runs from SVC to that network node (the route SVC gave in
+// answer to the origin's search, from the network node's reply).
+func (s *appnService) behindNetworkNode(userID, lu string, bind lu62.Unit) (appnDestination, bool) {
+	dest, ok := s.networkNodeFor(userID, lu)
+	if !ok {
+		return appnDestination{}, false
+	}
+	data, err := lu62.RSCV(bind)
+	if err != nil || data == nil {
+		return appnDestination{}, false
+	}
+	hops, err := appn.ParseRoute(data)
+	if err != nil {
+		return appnDestination{}, false
+	}
+	for i := 0; i+1 < len(hops); i++ {
+		if hops[i].Partner == appnServerCP && hops[i+1].Partner == dest.ownerCP {
+			return dest, true
+		}
+	}
+	return appnDestination{}, false
 }

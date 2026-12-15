@@ -36,20 +36,11 @@ func (e *testEndNode) sendBracket(tp []byte, records [][]byte) {
 	e.flush()
 }
 
-// A router publishes SOLNET.NN as a network node: SVC becomes its end node
-// client. SVC binds its CPSVCMG session first and sends end node CP
-// capabilities that ask to be searched; the network node binds its own
-// session. SVC answers the network node's searches from the directory of
-// the guest's owner (an LU of another NETID: found at SVC; an LU of
-// SOLNET: not SVC's to claim), and its own search gets the network node's
-// reply.
-func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
-	a, url, _ := startSessionPrinter(t)
-	nn := connectTestRouterNode(t, a, url, "SOLNET", "NN", "NN", true)
-	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
-	cn, cc := newSessionCarrier(t, a, nn), newSessionCarrier(t, a, enc)
-	svc := a.printerService.appn
-
+// startNetworkNodeClient brings up SVC's CP-CP sessions with the network
+// node SOLNET.NN on carrier cn: SVC's session (out) first, then the
+// network node's (in), with CP capabilities both ways.
+func startNetworkNodeClient(t *testing.T, svc *appnService, cn *sessionCarrier) (in, out *testEndNode) {
+	t.Helper()
 	guests := svc.networkNodeGuests()
 	if len(guests) != 1 || guests[0].peer.NetID+"."+guests[0].peer.CP != "SOLNET.NN" {
 		t.Fatalf("network node guests %+v", guests)
@@ -75,7 +66,7 @@ func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	hsOut.SetForm(localManagementForm)
-	out := &testEndNode{t: t, c: cn, session: 1, hs: hsOut, conv: lu62.NewConversation(hsOut)}
+	out = &testEndNode{t: t, c: cn, session: 1, hs: hsOut, conv: lu62.NewConversation(hsOut)}
 	out.conv.SetForm(lu62.ConversationForm{Tolerant: true})
 	caps := out.receive(hasEvent(lu62.EventTurn))
 	gs, err := appn.ParseGDS(eventRecords(caps))
@@ -108,7 +99,7 @@ func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 	hsIn.SetForm(localManagementForm)
-	in := &testEndNode{t: t, c: cn, session: 2, hs: hsIn, conv: lu62.NewConversation(hsIn)}
+	in = &testEndNode{t: t, c: cn, session: 2, hs: hsIn, conv: lu62.NewConversation(hsIn)}
 	in.conv.SetForm(lu62.ConversationForm{Tolerant: true})
 	_ = in.conv.Attach(appn.Attach(appn.TPCPCapabilities, false))
 	for _, r := range nnRecords(t, appn.NNCapabilities()) {
@@ -120,12 +111,30 @@ func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
 	if gs, err := appn.ParseGDS(eventRecords(reply)); err != nil || len(gs) != 1 || !appn.SearchesEndNode(gs[0]) {
 		t.Fatalf("SVC's CP capabilities reply %x %v", eventRecords(reply), err)
 	}
+	return in, out
+}
+
+// A router publishes SOLNET.NN as a network node: SVC becomes its end node
+// client. SVC binds its CPSVCMG session first and sends end node CP
+// capabilities that ask to be searched; the network node binds its own
+// session. SVC answers the network node's searches from the directory of
+// the guest's owner (an LU of another NETID: found at SVC; an LU of
+// SOLNET: not SVC's to claim), and its own search gets the network node's
+// reply.
+func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	nn := connectTestRouterNode(t, a, url, "SOLNET", "NN", "NN", true)
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	cn, cc := newSessionCarrier(t, a, nn), newSessionCarrier(t, a, enc)
+	svc := a.printerService.appn
+
+	in, out := startNetworkNodeClient(t, svc, cn)
 
 	// The network node searches SVC for SNAWORLD.ENC: SVC owns it as an
 	// end node.
 	in.sendBracket(appn.TPLocate, appnRecords(t, "b2_enb_locate"))
 	found := out.receive(hasEvent(lu62.EventEnd))
-	gs, err = appn.ParseGDS(eventRecords(found))
+	gs, err := appn.ParseGDS(eventRecords(found))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,5 +255,90 @@ func TestAPPNClientOfNetworkNodeGuest(t *testing.T) {
 	defer o.mu.Unlock()
 	if got == nil || got.Found {
 		t.Fatalf("Found for another NETID's owner accepted: %+v", got)
+	}
+}
+
+// A member's end node reaches an LU behind a network node guest: SVC's
+// directory has no SOLNET.EN2LU, so SVC searches the network node SOLNET.NN
+// and answers the end node with the route on through it. The end node's
+// BIND on that route goes to the network node's CP route, advanced one hop.
+func TestAPPNMemberReachesLUBehindNetworkNode(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	nn := connectTestRouterNode(t, a, url, "SOLNET", "NN", "NN", true)
+	enb := connectTestLURouter(t, a, url, "CYBER", "ENB", "ENB")
+	cn, ce := newSessionCarrier(t, a, nn), newSessionCarrier(t, a, enb)
+	svc := a.printerService.appn
+	nnIn, nnOut := startNetworkNodeClient(t, svc, cn)
+	enbIn, enbOut := startCPSessions(t, ce)
+
+	var search []byte
+	for _, r := range appnRecords(t, "b2_enb_locate") {
+		search = append(search, r...)
+	}
+	enbIn.sendBracket(appn.TPLocate, nnRecords(t, renamed(t, search, "SNAWORLD.ENC", "SOLNET.EN2LU")))
+
+	// SVC asks the network node, which finds the LU at its end node EN2.
+	gs, err := appn.ParseGDS(eventRecords(nnOut.receive(hasEvent(lu62.EventEnd))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := appn.ParseSearch(gs)
+	if err != nil || s.Target.Name != "SOLNET.EN2LU" {
+		t.Fatalf("SVC's search %+v %v", s, err)
+	}
+	if len(s.Origin) == 0 || s.Origin[len(s.Origin)-1].Name != "CYBER.ENB" {
+		t.Fatalf("SVC's search names origin %+v", s.Origin)
+	}
+	answer, err := s.Found(appn.Answer{Server: "SOLNET.NN", OwnerCP: "SOLNET.EN2", LU: "SOLNET.EN2LU", OwnerTG: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nnIn.sendBracket(appn.TPLocate, nnRecords(t, answer))
+
+	// The end node's reply: found at EN2, routed ENB -> SVC -> NN -> EN2.
+	if gs, err = appn.ParseGDS(eventRecords(enbOut.receive(hasEvent(lu62.EventEnd)))); err != nil {
+		t.Fatal(err)
+	}
+	r, err := appn.ParseReply(gs)
+	nnTG, enTG := appn.TG{Number: appnOwnerTG, Partner: "SOLNET.NN"}, appn.TG{Number: 3, Partner: "SOLNET.EN2"}
+	if err != nil || !r.Found || r.OwnerCP() != "SOLNET.EN2" || len(r.Route) != 3 || r.Route[0].Partner != "SNUSNU.SVC" ||
+		r.Route[1] != nnTG || r.Route[2] != enTG {
+		t.Fatalf("end node's reply %+v %v", r, err)
+	}
+
+	// The BIND on that route, one hop taken, goes to the network node.
+	route, err := appn.RouteSelection(r.Route...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route.Data[1] = 1
+	bind, err := lu62.ReplaceRSCV(appnVector(t, "b2_enb_bind"), route.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind.RU = renamed(t, bind.RU, "SNAWORLD.ENC", "SOLNET.EN2LU")
+	ce.open(3, "SVC")
+	cn.pendingOpens = append(cn.pendingOpens, 3)
+	ce.send(3, sessionEventFor(bind, true, true))
+	awaitOpen(cn, 3)
+	forward := unitFromEvent(t, cn.nextOn(3))
+	rscv, err := lu62.RSCV(forward)
+	if err != nil || len(rscv) < 2 || rscv[0] != 3 || rscv[1] != 2 {
+		t.Fatalf("forwarded route %x %v", rscv, err)
+	}
+
+	// Without the network node on its route, a BIND for the LU is refused.
+	direct, err := appn.RouteSelection(r.Route[0], enTG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct.Data[1] = 1
+	if bind, err = lu62.ReplaceRSCV(bind, direct.Data); err != nil {
+		t.Fatal(err)
+	}
+	ce.open(4, "SVC")
+	ce.send(4, sessionEventFor(bind, true, true))
+	if rsp := unitFromEvent(t, ce.nextOn(4)); !rsp.IsBindResponse() || !rsp.Negative() {
+		t.Fatalf("BIND off the network node's route answered %v", rsp)
 	}
 }
