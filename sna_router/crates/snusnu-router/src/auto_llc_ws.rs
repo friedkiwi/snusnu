@@ -88,9 +88,33 @@ impl AutoLlcWsBridge {
 
     /// Replace the LUs end nodes registered with SNUSNU.SVC. Returns whether
     /// they changed.
+    ///
+    /// An LU its end node withdraws (Delete, or the end of its CP-CP
+    /// sessions) also leaves the LUs learned from the guest's BINDs on the
+    /// attachment of that CP: otherwise a session the guest once bound as
+    /// that LU would keep it published after the Delete. Configured LUs and
+    /// the CP's own name stay.
     pub(crate) fn set_registered(&mut self, registered: &RegisteredLus) -> bool {
         if self.registered == *registered {
             return false;
+        }
+        for (cp, lus) in &self.registered {
+            let kept = registered.get(cp);
+            for lu in lus
+                .iter()
+                .filter(|lu| kept.is_none_or(|kept| !kept.contains(*lu)))
+            {
+                for local in self.local.values_mut() {
+                    let Some(observed) = &local.cp else { continue };
+                    if (&observed.netid, &observed.name) != (&cp.0, &cp.1)
+                        || (&lu.0, &lu.1) == (&cp.0, &cp.1)
+                        || (local.cp == local.expected_cp && local.configured_lus.contains_key(lu))
+                    {
+                        continue;
+                    }
+                    local.lus.remove(lu);
+                }
+            }
         }
         self.registered = registered.clone();
         true
@@ -811,6 +835,49 @@ mod tests {
         bridge.observe_cp(&alice, "NETA.CPA").unwrap();
         assert!(bridge.set_registered(&RegisteredLus::new()));
         assert!(bridge.select_lu(&app1).is_err());
+    }
+
+    #[test]
+    fn withdrawn_registered_lus_leave_the_lus_learned_from_binds() {
+        let mut bridge = AutoLlcWsBridge::default();
+        let alice = PortId::new("alice");
+        bridge
+            .register(alice.clone(), "tap0".into(), [2, 0, 0, 0, 0, 1])
+            .unwrap();
+        bridge
+            .configure_lu_hints(&alice, "NETA.CPA", &["NETA.HINT".into()], &HashMap::new())
+            .unwrap();
+        bridge.observe_cp(&alice, "NETA.CPA").unwrap();
+        let registered = |lus: &[&str]| {
+            let mut registered = RegisteredLus::new();
+            registered.insert(
+                ("NETA".into(), "CPA".into()),
+                lus.iter().map(|lu| ("NETA".into(), (*lu).into())).collect(),
+            );
+            registered
+        };
+        bridge.set_registered(&registered(&["APP1", "APP2", "HINT", "CPA"]));
+        // The guest binds a session as APP1 and APP2, and as an LU it never
+        // registered.
+        for lu in ["NETA.APP1", "NETA.APP2", "NETA.OTHER"] {
+            bridge.observe_bound_lu62(&alice, lu).unwrap();
+        }
+        let selects =
+            |bridge: &AutoLlcWsBridge, lu: &str| bridge.select_lu(&parse_cp(lu).unwrap()).is_ok();
+        // A Delete of APP1: it goes, although a BIND named it.
+        assert!(bridge.set_registered(&registered(&["APP2", "HINT", "CPA"])));
+        assert!(!selects(&bridge, "NETA.APP1"));
+        assert!(selects(&bridge, "NETA.APP2"));
+        // The end of the CP-CP sessions withdraws the rest; configured LUs,
+        // the CP's own name and LUs never registered stay.
+        assert!(bridge.set_registered(&RegisteredLus::new()));
+        assert!(!selects(&bridge, "NETA.APP2"));
+        assert!(selects(&bridge, "NETA.HINT"));
+        assert!(selects(&bridge, "NETA.CPA"));
+        assert!(selects(&bridge, "NETA.OTHER"));
+        // A later BIND for the LU learns it again.
+        bridge.observe_bound_lu62(&alice, "NETA.APP1").unwrap();
+        assert!(selects(&bridge, "NETA.APP1"));
     }
 
     #[test]
