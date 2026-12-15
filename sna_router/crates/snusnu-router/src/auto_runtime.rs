@@ -1006,6 +1006,11 @@ impl<'a> AutoLocalSessionRunner<'a> {
         Ok(())
     }
 
+    /// The LUs end nodes registered with SNUSNU.SVC, by hosting CP.
+    pub(crate) fn registered(&self) -> &RegisteredLus {
+        &self.registered
+    }
+
     /// Whether registered LUs changed the local records since the last call.
     pub(crate) fn take_registered_changed(&mut self) -> bool {
         std::mem::take(&mut self.registered_changed)

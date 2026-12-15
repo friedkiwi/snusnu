@@ -1821,3 +1821,69 @@ fn shutdown_refuses_a_new_cp_cp_bind() {
     assert!(h.runtime().cp_management.is_none());
     assert!(h.runtime().sessions_ended());
 }
+
+/// The peer's end node withdraws an LU (Delete, or the end of its CP-CP
+/// sessions) that the router learned from its BIND: the LU leaves the EE
+/// attachment's records, the configured LU and the peer CP stay, and the
+/// session already bound as that LU continues.
+#[test]
+fn withdrawn_registered_lu_leaves_the_ee_records_and_its_session_stays() {
+    const APP: &str = "SOLNET.APP1";
+    let mut h = Harness::new(175);
+    let peer = h.peer_bind(bind(APP, PEER_NET_LU, "QRMTWSC", FIXED_OFFER));
+    let circuit = h.opened_circuit();
+    assert!(matches!(h.wait_event(&circuit), WireEvent::BindRequest(_)));
+    h.server.event(
+        &circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(peer),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+    let exported = |h: &Harness, lu: &str| {
+        h.runtime().ee_owner_export().records.iter().any(|record| {
+            matches!(&record.key,
+                RouteKey::LogicalUnit { lu: found, .. } if *found == q(lu))
+        })
+    };
+    assert!(exported(&h, APP));
+
+    let registered = |lus: &[&str]| {
+        let mut registered = RegisteredLus::new();
+        registered.insert(
+            ("SOLNET".into(), "SNAB".into()),
+            lus.iter()
+                .map(|lu| ("SOLNET".into(), lu.rsplit('.').next().unwrap().into()))
+                .collect(),
+        );
+        registered
+    };
+    let runtime = h.runtime.as_mut().unwrap();
+    assert!(!runtime
+        .sync_registered(&registered(&[APP, PEER_LU]))
+        .unwrap());
+    assert!(exported(&h, APP));
+    // The end node's CP-CP sessions end: the snapshot lists none.
+    let runtime = h.runtime.as_mut().unwrap();
+    assert!(runtime.sync_registered(&RegisteredLus::new()).unwrap());
+    assert!(!exported(&h, APP));
+    assert!(exported(&h, PEER_LU));
+
+    // The bound session still carries data both ways.
+    let from_peer = data(1, false, &[0x21; 8]);
+    h.peer.send_session(
+        peer,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: from_peer.clone(),
+        },
+    );
+    assert_eq!(information(h.wait_event(&circuit)), from_peer);
+    let to_peer = data(1, false, &[0x22; 8]);
+    h.server.event(&circuit, wire_info(&to_peer, false));
+    assert_eq!(peer_information(h.peer_event(peer)), to_peer);
+}

@@ -131,6 +131,31 @@ impl EePeerLus {
         inserted
     }
 
+    /// Forget LUs that the live CP's end node withdrew from SNUSNU.SVC
+    /// (Delete, or the end of its CP-CP sessions): a BIND that once named
+    /// one must not keep it published. Configured LUs and the CP's own name
+    /// stay; a later BIND learns the LU again. Returns whether any went.
+    pub(crate) fn forget_withdrawn<'a>(
+        &mut self,
+        withdrawn: impl IntoIterator<Item = &'a QualifiedName>,
+    ) -> bool {
+        let Some(peer_cp) = self.active_cp.clone() else {
+            return false;
+        };
+        let mut forgot = false;
+        for lu in withdrawn {
+            if *lu == peer_cp || self.configured.contains(lu) {
+                continue;
+            }
+            forgot |= self.learned.remove(lu);
+        }
+        if forgot {
+            self.cached_lus = self.learned.clone();
+            self.persist("active");
+        }
+        forgot
+    }
+
     pub(crate) fn advertised(&self) -> Vec<QualifiedName> {
         let Some(peer_cp) = &self.active_cp else {
             return Vec::new();
@@ -273,5 +298,58 @@ mod tests {
             .with_control_points(Some(name("SOLNET.OTHER")), Some(name("SNUSNU.SVC")))
             .unwrap();
         assert!(!directory.observe(&wrong));
+    }
+
+    #[test]
+    fn withdrawn_registered_lus_leave_the_lus_learned_from_binds() {
+        let mut directory = EePeerLus::from_parts(
+            "ee1".into(),
+            "192.0.2.2".parse().unwrap(),
+            &["SOLNET.HINT".into()],
+            None,
+        )
+        .unwrap();
+        directory.activate(&name("SOLNET.SNAB"));
+        for lu in ["SOLNET.APP1", "SOLNET.APP2", "SOLNET.HINT", "SOLNET.SNAB"] {
+            let identity = SessionIdentity::new(name(lu), name("SNUSNU.SVC"))
+                .with_control_points(Some(name("SOLNET.SNAB")), Some(name("SNUSNU.SVC")))
+                .unwrap();
+            directory.observe(&identity);
+        }
+        // A Delete of APP1: it goes, although a BIND named it.
+        assert!(directory.forget_withdrawn(&[name("SOLNET.APP1")]));
+        assert_eq!(
+            directory.advertised(),
+            vec![
+                name("SOLNET.APP2"),
+                name("SOLNET.HINT"),
+                name("SOLNET.SNAB")
+            ]
+        );
+        // The end of the CP-CP sessions withdraws the rest: the configured
+        // LU and the CP's own name stay.
+        assert!(directory.forget_withdrawn(&[
+            name("SOLNET.APP2"),
+            name("SOLNET.HINT"),
+            name("SOLNET.SNAB"),
+        ]));
+        assert_eq!(
+            directory.advertised(),
+            vec![name("SOLNET.HINT"), name("SOLNET.SNAB")]
+        );
+        assert!(!directory.forget_withdrawn(&[name("SOLNET.APP2")]));
+        // A later BIND learns it again; the next activation does not bring
+        // back what was forgotten.
+        let again = SessionIdentity::new(name("SOLNET.APP2"), name("SNUSNU.SVC"))
+            .with_control_points(Some(name("SOLNET.SNAB")), Some(name("SNUSNU.SVC")))
+            .unwrap();
+        assert!(directory.observe(&again));
+        directory.forget_withdrawn(&[name("SOLNET.APP2")]);
+        directory.deactivate();
+        directory.activate(&name("SOLNET.SNAB"));
+        assert_eq!(
+            directory.advertised(),
+            vec![name("SOLNET.HINT"), name("SOLNET.SNAB")]
+        );
     }
 }

@@ -36,6 +36,7 @@ use crate::{
     hpr_shared_local::{HprSharedLocal, ReadyLocalHpr},
     native_peer_port::NativePeerPort,
     publication::EeOwnerExport,
+    registered_lus::RegisteredLus,
     remote::{AutoWsHub, SessionWsUpdate},
     session_circuit::loop_pair,
     session_circuit::SessionCircuit,
@@ -406,6 +407,9 @@ pub(crate) struct DirectHprRuntime {
     next_handle: u64,
     bound_user_scopes: Vec<router_core::hpr_session_address::RtpAssociationScope>,
     peer_lus: Option<EePeerLus>,
+    /// The LUs the peer's end node last had registered with SNUSNU.SVC
+    /// (`sync_registered`).
+    registered_peer_lus: HashSet<router_core::session::QualifiedName>,
     ee_attachment_id: Option<String>,
     ee_peer_ip: Option<std::net::IpAddr>,
     reverses: BTreeMap<u64, ReverseSlot>,
@@ -471,6 +475,7 @@ impl DirectHprRuntime {
             next_handle: 1,
             bound_user_scopes: Vec::new(),
             peer_lus: None,
+            registered_peer_lus: HashSet::new(),
             ee_attachment_id: None,
             ee_peer_ip: None,
             reverses: BTreeMap::new(),
@@ -877,6 +882,35 @@ impl DirectHprRuntime {
         self.ee_peer_ip = Some(attachment.peer_ip);
         self.relay_sessions = attachment.sessions.relayed();
         self.refresh_ee_directory(&attachment.id)
+    }
+
+    /// Follow the LUs the peer's end node registered with SNUSNU.SVC
+    /// (`AutoLocalSessionRunner::registered`): one it withdraws (Delete,
+    /// or the end of its CP-CP sessions) also leaves the LUs learned from
+    /// its BINDs, so it is no longer published. Configured LUs and the
+    /// peer CP stay. Sessions already bound to the LU continue (SC30-3422
+    /// 2.8.5.10). Returns whether the published LUs changed.
+    pub(crate) fn sync_registered(&mut self, registered: &RegisteredLus) -> io::Result<bool> {
+        let Some(peer_lus) = self.peer_lus.as_mut() else {
+            return Ok(false);
+        };
+        let Some(peer_cp) = peer_lus.peer_cp().cloned() else {
+            return Ok(false);
+        };
+        let current = crate::registered_lus::lus_of(registered, &peer_cp).collect::<HashSet<_>>();
+        if current == self.registered_peer_lus {
+            return Ok(false);
+        }
+        let previous = std::mem::replace(&mut self.registered_peer_lus, current);
+        let forgot = peer_lus.forget_withdrawn(previous.difference(&self.registered_peer_lus));
+        if forgot {
+            tracing::info!(peer_cp = %peer_cp,
+                "LUs the EE end node withdrew no longer published from its BINDs");
+            if let Some(attachment_id) = self.ee_attachment_id.clone() {
+                self.refresh_ee_directory(&attachment_id)?;
+            }
+        }
+        Ok(forgot)
     }
 
     fn refresh_ee_directory(&mut self, attachment_id: &str) -> io::Result<()> {
@@ -3580,6 +3614,7 @@ fn run_connected(
                     ee.elapsed().as_micros() as u64,
                     Some(&mut access),
                 )?;
+                runtime.sync_registered(local.registered())?;
                 let export = runtime.ee_owner_export();
                 local.replace_ee_records(&export.owner, export.records)?;
                 publish_shared_routes(local, hub, &mut published, std::iter::once(&*ee))?;
@@ -3975,6 +4010,7 @@ fn run_connected_multi<'a>(
                         runner: local,
                     };
                     runtime.pump(link.link(), Some(hub), now_us, Some(&mut access))?;
+                    runtime.sync_registered(local.registered())?;
                     let export = runtime.ee_owner_export();
                     local.replace_ee_records(&export.owner, export.records)?;
                     handoffs.extend(runtime.take_ee_handoffs());
