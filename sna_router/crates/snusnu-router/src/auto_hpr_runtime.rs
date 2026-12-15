@@ -573,6 +573,10 @@ impl DirectHprRuntime {
     /// The router's own CP-CP sessions with the peer (no concentrator to
     /// relay them to) end with an UNBIND from this side, type X'0F'
     /// (cleanup), as LU sessions do; each ends on the peer's response.
+    /// A planned stop is a normal CP-CP deactivation (SC30-3422-04
+    /// 2.5.3.5), not a recoverable outage: the peer does not bind again
+    /// into a stopping router, and starts its CP-CP sessions again when it
+    /// reactivates the link after the DISC (2.5.3.4.3).
     fn unbind_cp_sessions(&mut self) {
         let sense = u32::from_be_bytes(SENSE_RESOURCE_UNAVAILABLE);
         if let Some(unbind) = self

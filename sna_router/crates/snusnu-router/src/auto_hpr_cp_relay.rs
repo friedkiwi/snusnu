@@ -43,9 +43,21 @@ use crate::{
 const MAX_QUEUED: usize = 64;
 /// How long the peer's BIND waits for its circuit to SVC.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
-/// UNBIND type X'0F' (cleanup), sense X'08010000': the other half of the
-/// session is gone.
+/// UNBIND type X'0F' (cleanup) for a planned stop of the router. SVC
+/// stopping its service is a normal CP-CP session deactivation (APPN
+/// SC30-3422-04 2.5.3.5); the LDLC DISC that follows ends the link, and
+/// the peer starts its CP-CP sessions again when the link is reactivated
+/// (2.5.3.4.3), whatever the UNBIND said. The sense bytes are reserved for
+/// this type (SNA Formats GA27-3136-20 6.3.141).
 const CLEANUP_UNBIND: [u8; 11] = [0, 0, 0x6b, 0x80, 0, 0x32, 0x0f, 0x08, 1, 0, 0];
+/// UNBIND X'FE' (session failure) with sense X'80020000' (data link
+/// failure) for a CP-CP session whose circuit to SVC was lost while the EE
+/// link stays up. Only this outage sense and X'08120010' are recoverable
+/// (SC30-3422-04 2.5.3.4.9, Figure 5-5), so the peer reactivates its own
+/// (contention-winner) session at once (Figure 5-28, step 7); after any
+/// other UNBIND it waits for an operator or a new XID exchange. SVC's
+/// session is the peer's contention loser: SVC binds it again.
+const CP_OUTAGE_UNBIND: [u8; 11] = [0, 0, 0x6b, 0x80, 0, 0x32, 0xfe, 0x80, 2, 0, 0];
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -84,7 +96,7 @@ struct CpLeg {
     to_ws: VecDeque<SessionEvent>,
     to_rtp: VecDeque<Vec<u8>>,
     started: Instant,
-    /// The circuit ended: the peer gets a cleanup UNBIND, then the leg goes.
+    /// The circuit ended: the peer gets an UNBIND, then the leg goes.
     circuit_closed: bool,
 }
 
@@ -305,7 +317,8 @@ impl CpRelay {
     }
 
     /// The router is stopping: both CP-CP sessions end with a cleanup
-    /// UNBIND to the peer, and their circuits to SVC close.
+    /// UNBIND to the peer (see `CLEANUP_UNBIND`), and their circuits to
+    /// SVC close.
     pub(crate) fn begin_shutdown(&mut self) -> io::Result<()> {
         if let Some(mut start) = self.svc_start.take() {
             start.source.close()?;
@@ -317,9 +330,15 @@ impl CpRelay {
             if let Some(source) = leg.source.as_mut() {
                 source.close()?;
             }
-            leg.end_circuit()?;
+            leg.end_circuit(&CLEANUP_UNBIND)?;
         }
         Ok(())
+    }
+
+    /// Whether the peer's CP-CP session and SVC's are relayed.
+    #[cfg(test)]
+    pub(crate) fn legs(&self) -> (bool, bool) {
+        (self.peer_leg.is_some(), self.svc_leg.is_some())
     }
 
     /// No CP-CP session is left.
@@ -354,9 +373,9 @@ impl CpLeg {
         }
     }
 
-    /// The circuit ended: the peer gets a cleanup UNBIND unless the
-    /// session is already ending.
-    fn end_circuit(&mut self) -> io::Result<()> {
+    /// The circuit ended: the peer gets `unbind` unless the session is
+    /// already ending.
+    fn end_circuit(&mut self, unbind: &[u8]) -> io::Result<()> {
         if self.circuit_closed {
             return Ok(());
         }
@@ -366,8 +385,8 @@ impl CpLeg {
             self.adapter.phase(),
             HprSessionPhase::Closed | HprSessionPhase::AwaitUnbindResult
         ) {
-            let unbind = SessionUnit::from_reduced(&CLEANUP_UNBIND)
-                .map_err(|error| invalid(format!("cleanup UNBIND: {error:?}")))?;
+            let unbind = SessionUnit::from_reduced(unbind)
+                .map_err(|error| invalid(format!("CP-CP UNBIND: {error:?}")))?;
             if let Ok((adapter, Some(egress))) =
                 self.adapter.preview_egress(SessionEvent::Unbind(unbind))
             {
@@ -395,8 +414,8 @@ impl CpLeg {
             .preview_ingress(observation, message)
             .map_err(|error| invalid(format!("CP-CP unit from the peer: {error:?}")))?;
         self.adapter = adapter;
-        // With the circuit gone, the peer's answer to our cleanup UNBIND
-        // only ends the session here.
+        // With the circuit gone, the peer's answer to our UNBIND only ends
+        // the session here.
         if !self.circuit_closed {
             self.take_ingress(ingress.event, ingress.extra_credit);
         }
@@ -439,7 +458,11 @@ impl CpLeg {
             }
         }
         if ended {
-            self.end_circuit()?;
+            // SVC's half is gone but the link is up: a recoverable outage,
+            // so the peer binds again on its own.
+            tracing::info!(side = ?self.side,
+                "CP-CP circuit to SVC lost; peer gets a recoverable outage UNBIND");
+            self.end_circuit(&CP_OUTAGE_UNBIND)?;
         }
         let mut candidate = self.adapter.clone();
         if let Some(reply) = candidate

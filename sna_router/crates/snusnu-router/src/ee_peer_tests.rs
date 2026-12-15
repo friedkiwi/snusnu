@@ -36,7 +36,7 @@ use super::*;
 use crate::{
     config::{EeConfig, EeSessionMode},
     ee_ldlc_endpoint::{
-        test_support::{active_pair, send_control_bytes},
+        test_support::{active_pair, active_pair_named, send_control_bytes},
         EeLdlcEndpoint,
     },
     hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind, UserOutLease},
@@ -329,6 +329,22 @@ impl Harness {
     /// `ip_octet` and the next one are this test's loopback /16s (other
     /// tests in the crate use 127.73-98).
     fn new(ip_octet: u8) -> Self {
+        let mut harness = Self::start(ip_octet, false);
+        harness.cp_sessions();
+        harness
+    }
+
+    /// As behind a concentrator: the router presents SNUSNU.SVC on the
+    /// link and relays the peer's CP-CP sessions to it (`CpRelay`); the
+    /// fake concentrator plays SVC. Returns the harness and the circuits
+    /// of the peer's CP-CP session and of SVC's.
+    fn new_relayed(ip_octet: u8) -> (Self, Vec<u8>, Vec<u8>) {
+        let mut harness = Self::start(ip_octet, true);
+        let (peer_circuit, svc_circuit) = harness.relayed_cp_sessions();
+        (harness, peer_circuit, svc_circuit)
+    }
+
+    fn start(ip_octet: u8, relayed: bool) -> Self {
         let trace = std::env::var("EE_PEER_TRACE").ok().map(|filter| {
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
@@ -340,10 +356,15 @@ impl Harness {
         let pid = std::process::id();
         let local_ip = IpAddr::from([127, ip_octet, (pid >> 8) as u8, pid as u8]);
         let peer_ip = IpAddr::from([127, ip_octet.wrapping_add(1), (pid >> 8) as u8, pid as u8]);
-        let (router, peer_link) = active_pair(local_ip, peer_ip);
+        let router_cp = if relayed { SERVICE_LU } else { ROUTER_CP };
+        let (router, peer_link) = if relayed {
+            active_pair_named(local_ip, peer_ip, SERVICE_LU, PEER_CP)
+        } else {
+            active_pair(local_ip, peer_ip)
+        };
         let bootstrap = router.control_bootstrap().unwrap().unwrap();
         let peer_bootstrap = peer_link.control_bootstrap().unwrap().unwrap();
-        assert_eq!(bootstrap.local.cp, q(ROUTER_CP));
+        assert_eq!(bootstrap.local.cp, q(router_cp));
         assert_eq!(peer_bootstrap.local.cp, q(PEER_CP));
 
         let server = FakeConcentrator::start("SOLNET");
@@ -368,11 +389,15 @@ impl Harness {
             id: "ibmi".into(),
             local_ip,
             peer_ip,
-            local_cp: Some(ROUTER_CP.into()),
+            local_cp: Some(router_cp.into()),
             peer_lus: vec![PEER_LU.into()],
             sessions: EeSessionMode::Relayed,
         };
-        let runtime = start_runtime(bootstrap, &attachment, &mut hub);
+        let mut runtime = start_runtime(bootstrap, &attachment, &mut hub);
+        if relayed {
+            // As the attachment loop does behind a concentrator.
+            runtime.relay_cp_to_concentrator();
+        }
         let peer = Peer {
             link: peer_link,
             rtp: HprRtpPort::new(peer_bootstrap.clone()),
@@ -388,7 +413,7 @@ impl Harness {
             alive: true,
             last_route_nce: None,
         };
-        let mut harness = Self {
+        Self {
             server,
             hub,
             router,
@@ -403,9 +428,7 @@ impl Harness {
             cp_router_sa: 0,
             cp_nonce: 0,
             _trace: trace,
-        };
-        harness.cp_sessions();
-        harness
+        }
     }
 
     /// The router process restarts and the EE link comes back with it,
@@ -602,6 +625,68 @@ impl Harness {
             );
             self.step();
         }
+    }
+
+    /// The peer's CPSVCMG session with SVC, then SVC's, relayed by the
+    /// router; the router answers neither.
+    fn relayed_cp_sessions(&mut self) -> (Vec<u8>, Vec<u8>) {
+        // The peer's session: its BIND goes to SVC on a circuit, and SVC's
+        // RSP(BIND) comes back to the peer.
+        let now_us = self.peer.now_us();
+        let bind = peer_cp_bind_to(SERVICE_LU);
+        let fqpcid = bind_vector(&bind[15..], 0x60).unwrap();
+        assert!(self
+            .peer
+            .rtp
+            .open_cp(&self.peer.link, &bind, now_us)
+            .unwrap());
+        let peer_circuit = self.relayed_peer_cp_bind(&fqpcid);
+
+        // SVC's session: a circuit from the concentrator whose BIND rides
+        // the router's CP-CP connection to the peer.
+        let svc_circuit = self.concentrator_open(vec![0xcc; 16]);
+        let mut reduced = vec![0, 0, 0x6b, 0x80, 0];
+        reduced.extend_from_slice(&cp_bind_ru(SERVICE_LU, PEER_CP));
+        self.server
+            .event(&svc_circuit, WireEvent::BindRequest(reduced));
+        let bind = self.wait_control("SVC's CP BIND", RtpIngressKind::CpSvcMg);
+        let fid5 = Fid5WholeBiu::parse_complete(&bind.bytes).unwrap();
+        let nonce = u64::from_be_bytes(fid5.session_address) & !ASSIGNOR;
+        self.cp_nonce = nonce;
+        let fqpcid = bind_vector(fid5.ru, 0x60).unwrap();
+        let mut response = vec![0x5d, 0, 0, 0];
+        response.extend_from_slice(&nonce.to_be_bytes());
+        response.extend_from_slice(&[0xeb, 0x80, 0]);
+        response.extend_from_slice(&cp_bind_response_ru(&fqpcid));
+        response.extend_from_slice(&[0x62, 8]);
+        response.extend_from_slice(&0x8000_0000_0000_0007u64.to_be_bytes());
+        self.peer.send_control(RtpIngressKind::CpSvcMg, &response);
+        bind_result(self.wait_event(&svc_circuit));
+        (peer_circuit, svc_circuit)
+    }
+
+    /// The peer's CPSVCMG BIND, already sent, reaches SVC on a new circuit;
+    /// SVC accepts it and the peer gets the RSP(BIND). Returns the circuit.
+    fn relayed_peer_cp_bind(&mut self, fqpcid: &[u8]) -> Vec<u8> {
+        let circuit = self.opened_circuit_to(SERVICE_LU);
+        let WireEvent::BindRequest(request) = self.wait_event(&circuit) else {
+            panic!("the peer's CP-CP circuit did not start with its BIND");
+        };
+        assert!(unit(&request).ru().windows(7).any(|w| w == CPSVCMG));
+        let mut reduced = vec![0, 0, 0xeb, 0x80, 0];
+        reduced.extend_from_slice(&cp_bind_response_ru(fqpcid));
+        self.server.event(
+            &circuit,
+            WireEvent::BindResult(wire::SessionBindResult {
+                accepted: true,
+                reduced_unit: reduced,
+            }),
+        );
+        let response = self.wait_control("SVC's CP RSP(BIND)", RtpIngressKind::CpSvcMgOut);
+        let fid5 = Fid5WholeBiu::parse_complete(&response.bytes).unwrap();
+        assert_eq!(fid5.rh, [0xeb, 0x80, 0], "CPSVCMG BIND refused");
+        self.cp_router_sa = cv62(fid5.ru) & ADDRESS;
+        circuit
     }
 
     /// The peer's CPSVCMG session to the router, then the router's
@@ -889,6 +974,10 @@ impl Harness {
     }
 
     fn opened_circuit(&mut self) -> Vec<u8> {
+        self.opened_circuit_to(PEER_NET_LU)
+    }
+
+    fn opened_circuit_to(&mut self, lu: &str) -> Vec<u8> {
         let Seen::Opened {
             circuit,
             accepted,
@@ -898,7 +987,7 @@ impl Harness {
             unreachable!()
         };
         assert!(accepted);
-        assert_eq!(target_lu.as_deref(), Some(PEER_NET_LU));
+        assert_eq!(target_lu.as_deref(), Some(lu));
         circuit
     }
 
@@ -926,12 +1015,26 @@ fn start_runtime(
 /// The peer's CPSVCMG BIND (sanitized V5R4 shape, as in the CP management
 /// unit test), from SOLNET.SNAB to the router's CP.
 fn peer_cp_bind() -> Vec<u8> {
+    peer_cp_bind_to(ROUTER_CP)
+}
+
+/// The peer's CPSVCMG BIND to `slu`, as a whole FID5 BIU.
+fn peer_cp_bind_to(slu: &str) -> Vec<u8> {
+    let mut message = vec![0x5d, 0, 0, 0];
+    message.extend_from_slice(&0x8002_0100_f0f1_0001u64.to_be_bytes());
+    message.extend_from_slice(&[0x6b, 0x80, 0]);
+    message.extend_from_slice(&cp_bind_ru(PEER_CP, slu));
+    message
+}
+
+/// A CPSVCMG BIND RU from `plu` to `slu`, V5R4-shaped.
+fn cp_bind_ru(plu: &str, slu: &str) -> Vec<u8> {
     let mut ru = vec![
         0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2, 0, 0, 0, 0,
         0, 0, 0, 0x94, 0x43, 0, 0,
     ];
-    let peer = ebcdic_name(PEER_CP);
-    let local = ebcdic_name(ROUTER_CP);
+    let peer = ebcdic_name(plu);
+    let local = ebcdic_name(slu);
     let mut user = vec![0, 8, 2];
     user.extend_from_slice(&CPSVCMG);
     user.extend_from_slice(&[9, 3, 1, 1, 2, 3, 4, 5, 6, 7]);
@@ -950,11 +1053,21 @@ fn peer_cp_bind() -> Vec<u8> {
     ru.extend_from_slice(&peer);
     ru.extend_from_slice(&[0x2c, 9, 4, 7]);
     ru.extend_from_slice(&CPSVCMG);
-    let mut message = vec![0x5d, 0, 0, 0];
-    message.extend_from_slice(&0x8002_0100_f0f1_0001u64.to_be_bytes());
-    message.extend_from_slice(&[0x6b, 0x80, 0]);
-    message.extend_from_slice(&ru);
-    message
+    ru
+}
+
+/// A positive RSP(BIND) RU to a CPSVCMG BIND carrying `fqpcid` (CV
+/// X'60'), without CV X'62'.
+fn cp_bind_response_ru(fqpcid: &[u8]) -> Vec<u8> {
+    let mut ru = vec![
+        0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 0, 0x80, 0x86, 0x86, 0x80, 0, 6, 2, 0, 0, 0, 0,
+        0, 0, 0, 0, 0x23, 0x40, 0,
+    ];
+    ru.extend_from_slice(&[0, 13, 0, 8, 2]);
+    ru.extend_from_slice(&CPSVCMG);
+    ru.extend_from_slice(&[2, 3, 2, 0, 0]);
+    ru.extend_from_slice(fqpcid);
+    ru
 }
 
 /// The SA in a RSP(BIND)'s CV X'62'.
@@ -1943,4 +2056,106 @@ fn withdrawn_registered_lu_leaves_the_ee_records_and_its_session_stays() {
     let to_peer = data(1, false, &[0x22; 8]);
     h.server.event(&circuit, wire_info(&to_peer, false));
     assert_eq!(peer_information(h.peer_event(peer)), to_peer);
+}
+
+/// The UNBIND the peer received on one of its CP-CP sessions: its RU and
+/// session address.
+fn cp_unbind(message: &RtpIngress) -> (Vec<u8>, u64) {
+    let fid5 = Fid5WholeBiu::parse_complete(&message.bytes).unwrap();
+    assert!(fid5.expedited);
+    assert_eq!(fid5.rh, [0x6b, 0x80, 0]);
+    (fid5.ru.to_vec(), u64::from_be_bytes(fid5.session_address))
+}
+
+/// The peer's positive response to an UNBIND, toward `address`.
+fn unbind_response(address: u64) -> Vec<u8> {
+    let mut response = vec![0x5d, 0, 0, 0];
+    response.extend_from_slice(&address.to_be_bytes());
+    response.extend_from_slice(&[0xeb, 0x80, 0, 0x32]);
+    response
+}
+
+/// A relayed CP-CP session whose circuit to SVC is lost while the EE link
+/// stays up (the concentrator ended it) ends at the peer with UNBIND X'FE'
+/// and sense X'80020000', the recoverable outage of APPN SC30-3422-04
+/// 2.5.3.4.9 (Figure 5-5). For SVC's session (the peer's contention loser)
+/// SVC binds again; for the peer's own, the peer does (Figure 5-28, step
+/// 7), as V5R4 does, on a fresh CP-CP RTP connection, and its new BIND
+/// reaches SVC on a new circuit.
+#[test]
+fn lost_relayed_cp_cp_circuits_end_with_a_recoverable_outage_unbind() {
+    let (mut h, peer_circuit, svc_circuit) = Harness::new_relayed(177);
+    let outage = vec![0x32, 0xfe, 0x80, 2, 0, 0];
+
+    h.server.send(Command::Close(svc_circuit));
+    let unbind = h.wait_control(
+        "outage UNBIND of SVC's CP-CP session",
+        RtpIngressKind::CpSvcMg,
+    );
+    // Toward the address the peer assigned in its RSP(BIND).
+    assert_eq!(cp_unbind(&unbind), (outage.clone(), 7));
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
+    h.wait_until("SVC CP-CP leg ended", |h| {
+        h.runtime()
+            .cp_relay
+            .as_ref()
+            .is_some_and(|relay| !relay.legs().1)
+    });
+
+    let peer_bind = peer_cp_bind_to(SERVICE_LU);
+    let peer_sa = u64::from_be_bytes(peer_bind[4..12].try_into().unwrap()) & ADDRESS;
+    h.server.send(Command::Close(peer_circuit));
+    let unbind = h.wait_control(
+        "outage UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    assert_eq!(cp_unbind(&unbind), (outage, peer_sa));
+    let response = unbind_response(h.cp_router_sa);
+    h.peer.send_control(RtpIngressKind::CpSvcMgOut, &response);
+    h.wait_until("peer CP-CP leg ended", |h| {
+        h.runtime()
+            .cp_relay
+            .as_ref()
+            .is_some_and(|relay| relay.is_idle())
+    });
+
+    // The link stayed up; the peer reactivates its session at once.
+    assert!(h.runtime().serves(&h.router));
+    h.peer.rtp.reset_cp_out();
+    let now_us = h.peer.now_us();
+    assert!(h
+        .peer
+        .rtp
+        .open_cp(&h.peer.link, &peer_bind, now_us)
+        .unwrap());
+    let fqpcid = bind_vector(&peer_bind[15..], 0x60).unwrap();
+    h.relayed_peer_cp_bind(&fqpcid);
+    assert!(h.runtime().serves(&h.router));
+}
+
+/// A graceful stop ends relayed CP-CP sessions as a normal deactivation:
+/// cleanup UNBIND X'0F' (APPN SC30-3422-04 2.5.3.5). The peer does not
+/// bind again into the stopping router; it starts its CP-CP sessions when
+/// it reactivates the link after the DISC (2.5.3.4.3).
+#[test]
+fn shutdown_ends_relayed_cp_cp_sessions_with_a_cleanup_unbind() {
+    let (mut h, peer_circuit, svc_circuit) = Harness::new_relayed(179);
+    h.runtime.as_mut().unwrap().begin_shutdown().unwrap();
+    let unbind = h.wait_control(
+        "UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    assert_eq!(cp_unbind(&unbind).0, [0x32, 0x0f, 8, 1, 0, 0]);
+    let unbind = h.wait_control("UNBIND of SVC's CP-CP session", RtpIngressKind::CpSvcMg);
+    assert_eq!(cp_unbind(&unbind).0, [0x32, 0x0f, 8, 1, 0, 0]);
+    h.wait_closed(&peer_circuit);
+    h.wait_closed(&svc_circuit);
+    let response = unbind_response(h.cp_router_sa);
+    h.peer.send_control(RtpIngressKind::CpSvcMgOut, &response);
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
+    h.wait_until("relayed CP-CP sessions ended", |h| {
+        h.runtime().cp_relay.as_ref().is_some_and(CpRelay::is_idle)
+    });
 }
