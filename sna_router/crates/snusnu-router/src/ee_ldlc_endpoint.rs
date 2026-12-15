@@ -249,15 +249,17 @@ impl EeLdlcEndpoint {
         self.end_node_image && self.phase() == Phase::Active
     }
 
-    /// Switch the negotiation XID3 to the end node image once the peer's
-    /// negotiation XID3 says network node. The prenegotiation XID3 already
-    /// sent said network node; an OS/400 network node accepts the change,
-    /// as on LLC.
+    /// Switch to the end node image once a peer XID3 shows a network node:
+    /// its network node bit, or the peripheral border node bit that an
+    /// OS/400 network node sets already in its first, otherwise neutral,
+    /// prenegotiation XID3. The prenegotiation XID3 becomes neutral, as an
+    /// OS/400 end node's (byte 9 X'88'), and the negotiation XID3 an end
+    /// node's (X'B4'). An OS/400 network node answered with the network
+    /// node image keeps sending prenegotiation XID3s, then disconnects.
     fn choose_image(&mut self, peer: &Xid3) -> io::Result<()> {
         if !self.end_node_image_allowed
             || self.end_node_image
-            || peer.exchange_state() != ExchangeState::NegotiationProceeding
-            || !peer.sender_network_node()
+            || !(peer.sender_network_node() || peer.peripheral_border_node())
         {
             return Ok(());
         }
@@ -270,6 +272,7 @@ impl EeLdlcEndpoint {
         xids.negotiation = np
             .encode()
             .map_err(|_| invalid("invalid local EE XID encoding"))?;
+        xids.prenegotiation[9] &= !0x70;
         self.end_node_image = true;
         tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
             peer_cp=?peer.cp_name().ok(), "EE peer is a network node: SVC presented as its end node");
@@ -472,6 +475,14 @@ impl EeLdlcEndpoint {
                 }
             }
             match xid.exchange_state() {
+                // An OS/400 network node repeats its prenegotiation XID3,
+                // now with the network node bits, until the end node it
+                // serves moves to negotiation, as on LLC.
+                ExchangeState::Prenegotiation
+                    if self.end_node_image && xid.sender_network_node() =>
+                {
+                    &profile.negotiation
+                }
                 ExchangeState::Prenegotiation => &profile.prenegotiation,
                 ExchangeState::NegotiationProceeding => &profile.negotiation,
                 _ => return Err(invalid("unsupported EE XID phase")),
@@ -1209,15 +1220,42 @@ pub(crate) mod test_support {
             if allowed {
                 router.allow_end_node_image();
             }
-            let mut np = peer_xid_for(&peer, true);
+            // An OS/400 network node: the peripheral border node bit in its
+            // otherwise neutral first XID3, then the network node bits.
+            let (mut pre, mut np) = (peer_xid_for(&peer, false), peer_xid_for(&peer, true));
             if peer_nn {
+                pre[10] |= 0x08;
                 np[9] |= 0x70;
             }
-            activate_secondary(
-                &mut router,
-                &peer_xid_for(&peer, false),
-                &np,
-                Instant::now(),
+            let now = Instant::now();
+            negotiate(&mut router, &pre, &np, now);
+            if peer_nn {
+                // OS/400 repeats its prenegotiation XID3 with the network
+                // node bits (X'F8') until it sees an end node negotiating.
+                let mut again = pre.clone();
+                again[9] |= 0x70;
+                let peer = std::net::UdpSocket::bind((peer_ip, CONTROL_PORT)).unwrap();
+                peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                router.process(control(&again, 0xaf), now).unwrap();
+                let mut reply = [0u8; 512];
+                let (size, _) = peer.recv_from(&mut reply).unwrap();
+                assert!(size > 12, "XID3 reply");
+                assert_eq!(
+                    reply[3 + 9],
+                    if image { 0xb4 } else { 0xc8 },
+                    "repeated prenegotiation answered, allowed={allowed}"
+                );
+                router.process(control(&np, 0xaf), now).unwrap();
+            }
+            let done = [vec![4, 4, 3], XidDone::Request.encode().to_vec()].concat();
+            router
+                .process(Datagram::decode(CONTROL_PORT, done).unwrap(), now)
+                .unwrap();
+            assert_eq!(
+                router.phase(),
+                Phase::Active,
+                "allowed={allowed} nn={peer_nn}"
             );
             assert_eq!(
                 router.presents_end_node_image(),
@@ -1228,6 +1266,12 @@ pub(crate) mod test_support {
             assert_eq!(
                 sent,
                 if image { 0xb4 } else { 0xf4 },
+                "allowed={allowed} nn={peer_nn}"
+            );
+            let pre_sent = router.xids.as_ref().unwrap().prenegotiation[9];
+            assert_eq!(
+                pre_sent,
+                if image { 0x88 } else { 0xc8 },
                 "allowed={allowed} nn={peer_nn}"
             );
             if image {
