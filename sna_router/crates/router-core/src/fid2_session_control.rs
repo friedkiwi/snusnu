@@ -319,34 +319,6 @@ fn response_mode_and_fqpcid(ru: &[u8]) -> Result<(bool, Vec<u8>), SessionControl
     Ok((mode, vector))
 }
 
-/// A solicited adaptive pacing message (IPM) observed on native V4R4.
-/// IBM GA27-3136-12 §4-13 defines its three-byte extension after the RH.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SolicitedIpm {
-    pub daf: u8,
-    pub oaf: u8,
-    /// Source TH ODAI bit. Adaptive BIND pacing uses zero; an LU session may
-    /// use either value, so callers must correlate the addresses as well.
-    pub odai: bool,
-    pub next_window: u16,
-}
-
-pub fn solicited_ipm(piu: &[u8]) -> Option<SolicitedIpm> {
-    if piu.len() != 12 || piu[0] >> 4 != 2 || ((piu[0] >> 2) & 3) != 3 {
-        return None;
-    }
-    let next_window = u16::from_be_bytes([piu[10], piu[11]]);
-    // Type 00=solicited. Reset and reserved bits are zero; next-window is
-    // nonzero 15-bit. Other IPM types need explicit reset/withdrawal state.
-    (piu[6..9] == [0x83, 0x01, 0x00] && piu[9] == 0 && (1..=32767).contains(&next_window))
-        .then_some(SolicitedIpm {
-            daf: piu[2],
-            oaf: piu[3],
-            odai: piu[0] & 0x02 != 0,
-            next_window,
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,26 +566,5 @@ mod tests {
         let mut request = management_request();
         request[9 + 31 + 4] = 0x40;
         assert!(ManagementBind::from_request(&request, "ABC", "DEF").is_err());
-    }
-
-    #[test]
-    fn recognizes_solicited_adaptive_pacing_window_grants() {
-        let piu = [0x2d, 0, 1, 0, 0, 0, 0x83, 0x01, 0, 0, 0x7f, 0xff];
-        assert_eq!(
-            solicited_ipm(&piu),
-            Some(SolicitedIpm {
-                daf: 1,
-                oaf: 0,
-                odai: false,
-                next_window: 32767
-            })
-        );
-        assert_eq!(solicited_ipm(&piu[..9]), None);
-        let mut not_pacing = piu;
-        not_pacing[7] = 0;
-        assert_eq!(solicited_ipm(&not_pacing), None);
-        not_pacing = piu;
-        not_pacing[9] = 0x40; // Unsolicited needs reset handling.
-        assert_eq!(solicited_ipm(&not_pacing), None);
     }
 }
