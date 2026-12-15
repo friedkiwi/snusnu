@@ -67,6 +67,34 @@ Without a server in `NETSERVER`, OS/400 brings the link up but starts no CP-CP s
 - A session that a guest starts toward an EE peer LU goes through `SNUSNU.SVC` and back to the EE peer, also end to end.
 - A session that an EE peer starts toward an LU on another router goes on the `SNUSNU.SVC` LU's circuit, like an LLC guest's session on its association with `SNUSNU.SVC`. The concentrator advances the BIND's route and opens the circuit to the destination from `SNUSNU.SVC`, so an LLC guest there receives it on its association with `SNUSNU.SVC`. Sent straight to the destination's router, the guest would see it from the EE peer's CP with the route one hop short, and refuse it (UNBIND X'8004').
 
+### Direct link to a guest on another router
+
+An LLC guest can also dial the managed MAC of a CP on another router. The router presents that CP as an adjacent end node.
+
+- The link carries sessions with the LUs that CP hosts, each on its own circuit. A BIND for any other LU gets -RSP(BIND) X'0806'.
+- Sessions that the other guest starts still arrive through `SNUSNU.SVC`.
+- An end node uses the link only for a remote location listed under that CP. Otherwise it asks its network node server, and the session goes through `SNUSNU.SVC`.
+
+On the end node:
+
+1. Create the controller, with `ADPTADR` set to the CP's managed MAC from the directory:
+
+   ```
+   CRTCTLAPPC CTLD(name) LINKTYPE(*LAN) SWTLINLST(line) RMTNETID(netid) RMTCPNAME(cp) ADPTADR(mac)
+   ```
+
+2. List each remote location under that CP:
+
+   ```
+   ADDCFGLE TYPE(*APPNRMT) APPNRMTE((location netid *NETATR cp netid *NONE *NO *NO *NO *NO *BLANK))
+   ```
+
+3. Vary the controller on:
+
+   ```
+   VRYCFG CFGOBJ(name) CFGTYPE(*CTL) STATUS(*ON)
+   ```
+
 ### Idle guests: on-demand state and dialling
 
 IBM i drops an idle switched LAN link about 30 seconds after its last session ends. The router keeps such a guest advertised in an on-demand state.

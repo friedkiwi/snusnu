@@ -101,6 +101,7 @@ struct Harness {
     backlog: VecDeque<Seen>,
     reassembly: Reassembler,
     delivered: VecDeque<Vec<u8>>,
+    presented: QualifiedName,
 }
 
 impl Harness {
@@ -109,7 +110,15 @@ impl Harness {
     }
 
     fn with_delay(debug_delay: Option<(String, Duration)>) -> Self {
-        let mut harness = Self::build(debug_delay, None);
+        let mut harness = Self::build(debug_delay, None, "SNUSNU.SVC");
+        harness.bring_up();
+        harness
+    }
+
+    /// A linked carrier whose association presents `cp`, not SNUSNU.SVC:
+    /// a guest that dialled the managed MAC of another router's CP.
+    fn presenting(cp: &str) -> Self {
+        let mut harness = Self::build(None, None, cp);
         harness.bring_up();
         harness
     }
@@ -123,10 +132,10 @@ impl Harness {
         .unwrap()
         .xid()
         .unwrap();
-        Self::build(None, Some(local))
+        Self::build(None, Some(local), "SNUSNU.SVC")
     }
 
-    fn build(debug_delay: Option<(String, Duration)>, dial: Option<Xid3>) -> Self {
+    fn build(debug_delay: Option<(String, Duration)>, dial: Option<Xid3>, presented: &str) -> Self {
         let server = FakeConcentrator::start("SOLNET");
         let guest_lu: QualifiedName = GUEST_LU.parse().unwrap();
         let config = LlcSessionConfig {
@@ -136,8 +145,8 @@ impl Harness {
             proxy_mac: Some([2, 0x53, 0x4e, 0xff, 0xff, 0xff]),
             guest_cp: GUEST_CP.parse().unwrap(),
             guest_lus: vec![(guest_lu, vec![wire::LuType::LuType62 as i32])],
-            presented_cp: "SNUSNU.SVC".parse().unwrap(),
-            default_target_lu: Some("SNUSNU.SVC".parse().unwrap()),
+            presented_cp: presented.parse().unwrap(),
+            default_target_lu: Some(presented.parse().unwrap()),
             url: server.url.clone(),
             bearer: String::new(),
             debug_delay,
@@ -171,6 +180,7 @@ impl Harness {
             backlog: VecDeque::new(),
             reassembly: Reassembler::default(),
             delivered: VecDeque::new(),
+            presented: presented.parse().unwrap(),
         }
     }
 
@@ -201,9 +211,16 @@ impl Harness {
         let sent = &self.carrier.link_mut().type1_out;
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0][..3], [4, 5, 0xbf]);
-        let mut network_node = unhex(PRINTER_XID3);
-        network_node[9] |= 0x70;
-        assert_eq!(sent[0][3..], network_node);
+        let xid = Xid3::decode(&sent[0][3..]).unwrap();
+        assert_eq!(xid.cp_name().unwrap(), self.presented.to_string());
+        if self.presented.to_string() == NETWORK_NODE_SERVER {
+            let mut network_node = unhex(PRINTER_XID3);
+            network_node[9] |= 0x70;
+            assert_eq!(sent[0][3..], network_node);
+        } else {
+            // Any other CP is presented as an end node.
+            assert!(!xid.network_node());
+        }
         assert!(self.carrier.link_mut().connected, "LLC2 contact after XID3");
     }
 
@@ -954,6 +971,38 @@ fn automatic_bind_for_an_lu_svc_does_not_host_is_routed_through_svc() {
         );
     }
     assert_eq!(h.carrier.session_count(), 2);
+}
+
+#[test]
+fn association_with_another_routers_cp_carries_only_the_lus_it_hosts() {
+    // A guest that dialled the managed MAC of another router's CP sees
+    // that CP as an adjacent end node, and its BIND route ends there. A
+    // BIND for an LU that CP hosts goes straight to that LU, unchanged;
+    // one for any other LU is refused, not routed on through SNUSNU.SVC.
+    let peer_cp = crate::test_concentrator::PEER_NET_CP;
+    let peer_lu = crate::test_concentrator::PEER_NET_LU;
+    let mut h = Harness::presenting(peer_cp);
+    h.carrier
+        .set_automatic_admission(GUEST_CP.parse().unwrap(), peer_cp.parse().unwrap());
+    let bind = with_slu(&unhex(HOST_SNASVCMG_BIND), "SNUSNU.SVC", peer_lu);
+    let (circuit, target) = guest_bind_outcome(&mut h, &bind).expect("relayed");
+    assert_eq!(target.as_deref(), Some(peer_lu));
+    assert_eq!(
+        h.wait_event(&circuit),
+        SessionEvent::BindRequest(reduced_of(&bind))
+    );
+    for (daf, slu) in [(2, "SNUSNU.PRINTER"), (3, "OTHERNET.PING")] {
+        let mut other = with_slu(&unhex(HOST_SNASVCMG_BIND), "SNUSNU.SVC", slu);
+        other[2] = daf;
+        let refused = guest_bind_outcome(&mut h, &other).expect_err(slu);
+        // -RSP(BIND) X'0806', resource unknown.
+        assert_eq!(
+            reduced_of(&refused)[2..10],
+            [0xef, 0x90, 0, 8, 6, 0, 0, 0x31],
+            "{slu}"
+        );
+    }
+    assert_eq!(h.carrier.session_count(), 1);
 }
 
 #[test]
