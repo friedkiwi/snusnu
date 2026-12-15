@@ -19,7 +19,6 @@ use router_core::session::QualifiedName;
 pub(crate) const DISCOVERY_LEASE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)] // Consumed when the shared route registry replaces per-runtime export maps.
 pub(crate) struct MptnDiscoverySnapshot {
     pub(crate) revision: u64,
     pub(crate) routes: Vec<(QualifiedName, QualifiedName)>,
@@ -111,6 +110,7 @@ impl MptnDiscovery {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn next_expiry(&self) -> Option<Instant> {
         self.routes.values().map(|(_, expiry)| *expiry).min()
     }

@@ -1,22 +1,20 @@
-//! Identity helpers for session-selected TCP62/native gateway circuits.
+//! The automatic TCP62 gateway: one MPTN listener, its relayed sessions and
+//! the concentrator-initiated converter toward the MPTN peer.
 //!
-//! A TCP62 Connect names LUs, not APPN control points. The router therefore
-//! gives its virtual APPN link a stable, distinct CP name in the source LU's
-//! network. The target CP must come from an actual route's `hosting_cp` (or an
-//! explicit operator hint); it cannot be guessed from the target LU name.
+//! A TCP62 Connect names LUs, not APPN control points. The virtual APPN link
+//! toward the peer therefore uses the CP of an actual route's `hosting_cp`;
+//! it cannot be guessed from the target LU name.
 
 use crate::{
     config::{self, MptnGatewayConfig},
     local_status::{self, CircuitStatus},
-    mptn_bidirectional_gateway::{fresh_management, pump_virtual},
     mptn_discovery::{MptnDiscovery, MptnDiscoverySnapshot, DISCOVERY_LEASE},
     mptn_gateway_port::{GatewayConfig, GatewayEvent, MptnGatewayPort, UNOWNED_ASSOCIATION_ID},
     mptn_outbound_port::OutboundEndpoint,
     mptn_session_carrier::{GuestAdmission, MptnRelayMux},
     mptn_ws_reverse::{AutoReverseWsSession, ReverseWsConfig},
     remote::{AutoWsHub, Config as RemoteConfig, WsRoutePort},
-    routing::{FailureScope, IdentityObservation, RoutePort, RoutedUnit, RouterEvent},
-    virtual_ws_port::VirtualWsPort,
+    routing::IdentityObservation,
     ws_native_responder::WsNativeResponder,
 };
 
@@ -25,14 +23,14 @@ use router_core::{
     xid3_local::LocalLlcProfile,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     io,
     net::SocketAddr,
     time::{Duration, Instant},
 };
 use transport_ip_sna::{
-    anynet::TcpRecord, mptn_compensations::CompensationSet, mptn_ingress::IngressOffer,
-    mptn_management_responder::V5Options, mptn_reverse_user_bind::NativeAddress,
+    mptn_compensations::CompensationSet, mptn_ingress::IngressOffer,
+    mptn_management_responder::V5Options,
 };
 use transport_ws::wire;
 
@@ -51,9 +49,6 @@ pub(crate) fn confirmed_mptn_transport_failure(error: &io::Error) -> bool {
     }
 }
 
-#[allow(dead_code)] // Virtual CP generation remains covered for explicit/native routes.
-const BASE36: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
 fn stable_hash(seed: &[u8], netid: &str, name: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in seed
@@ -68,41 +63,6 @@ fn stable_hash(seed: &[u8], netid: &str, name: &str) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
-}
-
-/// Build the router-owned CP for one TCP62 attachment. `seed` should contain
-/// a stable router identity and attachment ID, so reconnects retain the name.
-/// An explicit CP may override the generated name, but must be in the LU's
-/// NETID because the concentrator can only publish this router's NETID.
-#[allow(dead_code)]
-pub(crate) fn virtual_cp_for_source(
-    source_lu: &wire::SnaName,
-    seed: &[u8],
-    configured_cp: Option<&str>,
-) -> io::Result<wire::SnaName> {
-    let source = config::parse_cp(&format!("{}.{}", source_lu.netid, source_lu.name))?;
-    if let Some(configured_cp) = configured_cp.filter(|value| !value.is_empty()) {
-        let cp = config::parse_cp(configured_cp)?;
-        if cp.netid != source.netid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "configured virtual CP is outside the source LU NETID",
-            ));
-        }
-        return Ok(cp);
-    }
-    // FNV-1a has defined, repeatable output across runs and Rust versions.
-    // The seven base-36 digits give a stable router-specific SNA name.
-    let mut hash = stable_hash(seed, &source.netid, &source.name);
-    let mut name = [b'R'; 8];
-    for position in (1..8).rev() {
-        name[position] = BASE36[(hash % 36) as usize];
-        hash /= 36;
-    }
-    Ok(wire::SnaName {
-        netid: source.netid,
-        name: String::from_utf8(name.to_vec()).expect("base36 is ASCII"),
-    })
 }
 
 /// Build a virtual native APPN profile for a selected MPTN session. This
@@ -150,45 +110,11 @@ pub(crate) fn virtual_xid(
     })
 }
 
-/// An LU route needs a proven hosting CP before native APPN conversion.
-#[allow(dead_code)] // Used when an automatic local target supplies only a CP hint.
-pub(crate) fn require_hosting_cp(
-    target_lu: &wire::SnaName,
-    hosting_cp: Option<wire::SnaName>,
-    configured_cp: Option<&str>,
-) -> io::Result<wire::SnaName> {
-    let hint = configured_cp
-        .filter(|value| !value.is_empty())
-        .map(config::parse_cp)
-        .transpose()?;
-    let cp = match hosting_cp {
-        Some(cp) => cp,
-        None => hint.clone().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "target LU has no hosting CP")
-        })?,
-    };
-    if cp.netid != target_lu.netid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "target LU hosting CP is in another NETID",
-        ));
-    }
-    let cp = config::parse_cp(&format!("{}.{}", cp.netid, cp.name))?;
-    if hint.is_some_and(|hint| hint != cp) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "configured target CP disagrees with advertised LU hosting CP",
-        ));
-    }
-    Ok(cp)
-}
-
-/// One TCP62 listener and its active, independent native WebSocket circuits.
+/// One TCP62 listener with its relayed sessions and reverse WebSocket circuit.
 /// The owning runtime calls `poll_once` alongside LLC and upstream polling.
 pub(crate) struct AutoMptnGateway<'a> {
     config: &'a MptnGatewayConfig,
     listener: MptnGatewayPort,
-    sessions: HashMap<u64, MptnToWsSession>,
     reverse: Option<AutoReverseWsSession>,
     reverse_status_id: Option<String>,
     udp_leased: bool,
@@ -207,9 +133,6 @@ impl Drop for AutoMptnGateway<'_> {
     fn drop(&mut self) {
         self.relay.shutdown(&mut self.listener);
         if let Some(status) = crate::status() {
-            for session in self.sessions.values() {
-                status.remove_circuit(&session.status_id);
-            }
             if let Some(id) = &self.reverse_status_id {
                 status.remove_circuit(id);
             }
@@ -245,7 +168,6 @@ impl<'a> AutoMptnGateway<'a> {
         Ok(Self {
             config,
             listener,
-            sessions: HashMap::new(),
             reverse: None,
             reverse_status_id: None,
             udp_leased: false,
@@ -276,7 +198,6 @@ impl<'a> AutoMptnGateway<'a> {
         &self.config.id
     }
 
-    #[allow(dead_code)] // Local MPTN converter checks this optional CP hint.
     pub(crate) fn configured_local_cp(&self) -> io::Result<Option<wire::SnaName>> {
         if self.config.local_cp.is_empty() {
             Ok(None)
@@ -292,35 +213,25 @@ impl<'a> AutoMptnGateway<'a> {
         }
     }
 
-    #[allow(dead_code)] // Mixed local gateway routing consumes this observation queue.
     pub(crate) fn take_identity_observations(&mut self) -> Vec<(u64, String, IdentityObservation)> {
         std::mem::take(&mut self.identity_observations)
     }
 
-    #[allow(dead_code)] // The mixed runtime releases reserved LLC proxy MACs through this queue.
     pub(crate) fn take_closed_local_attachments(&mut self) -> Vec<(u64, String)> {
         std::mem::take(&mut self.closed_local_attachments)
     }
 
     /// Validated management Connect names make a cold local MPTN peer's LU
     /// visible before it starts any user BIND. CP comes from FQPCID.
-    #[allow(dead_code)] // The mixed runtime consumes this queue during cold-start publication.
     pub(crate) fn take_management_lus(&mut self) -> Vec<(String, String, String)> {
         std::mem::take(&mut self.management_lus)
     }
 
     /// Complete, attachment-owned LU/CP reachability after a membership change.
-    #[allow(dead_code)] // The shared registry integration will consume this snapshot.
     pub(crate) fn take_discovery_snapshot(&mut self) -> Option<MptnDiscoverySnapshot> {
         self.discovery.take_changed_snapshot()
     }
 
-    #[allow(dead_code)] // The shared registry runtime will use this to schedule expiry.
-    pub(crate) fn next_discovery_expiry(&self) -> Option<Instant> {
-        self.discovery.next_expiry()
-    }
-
-    #[allow(dead_code)] // Called when the owning attachment is explicitly lost.
     pub(crate) fn withdraw_discovery(&mut self) -> io::Result<()> {
         self.discovery.withdraw_all()
     }
@@ -346,10 +257,7 @@ impl<'a> AutoMptnGateway<'a> {
     }
 
     pub(crate) fn udp_available(&self) -> bool {
-        !self.udp_leased
-            && self.sessions.is_empty()
-            && self.reverse.is_none()
-            && self.relay.session_count() == 0
+        !self.udp_leased && self.reverse.is_none() && self.relay.session_count() == 0
     }
 
     /// The concentrator LUs (network-qualified) whose sessions this
@@ -421,7 +329,7 @@ impl<'a> AutoMptnGateway<'a> {
         self.relay.close_circuits();
     }
 
-    /// Poll one transport event while progressing all active converters. A
+    /// Poll one transport event while progressing the reverse circuit. A
     /// validated user BIND is returned to the owning fabric for destination
     /// selection; it remains pending in the TCP62 association until accepted.
     pub(crate) fn poll_once(&mut self) -> io::Result<Option<(u64, IngressOffer)>> {
@@ -458,36 +366,8 @@ impl<'a> AutoMptnGateway<'a> {
                 }
             }
         }
-        let ids = self.sessions.keys().copied().collect::<Vec<_>>();
-        for id in ids {
-            let session = self.sessions.get_mut(&id).expect("session ID collected");
-            let result = session.pump(&mut self.listener);
-            if let Some(attachment) = &session.target_attachment {
-                self.identity_observations.extend(
-                    session
-                        .port
-                        .take_inner_identity_observations()
-                        .into_iter()
-                        .map(|identity| (id, attachment.clone(), identity)),
-                );
-            }
-            match result {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.retire_session(id);
-                }
-                Err(error) => {
-                    tracing::warn!(gateway = %self.config.id, association = id, error = %error,
-                        "automatic TCP62 circuit failed");
-                    let _ = self.listener.close_association_for(id);
-                    self.retire_session(id);
-                }
-            }
-        }
-        let sessions = &self.sessions;
         let busy = self.relay.busy_associations();
-        let can_accept =
-            |id| !busy.contains(&id) && sessions.get(&id).is_none_or(MptnToWsSession::can_accept);
+        let can_accept = |id| !busy.contains(&id);
         let event_result = if self.udp_leased {
             self.listener.poll_tcp_only_with_credit(can_accept)
         } else {
@@ -534,21 +414,6 @@ impl<'a> AutoMptnGateway<'a> {
             }
             return Ok(None);
         }
-        if let Some(session) = self.sessions.get_mut(&id) {
-            match session.on_event(event, &mut self.listener) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.retire_session(id);
-                }
-                Err(error) => {
-                    tracing::warn!(gateway = %self.config.id, association = id, error = %error,
-                        "automatic TCP62 circuit event rejected");
-                    let _ = self.listener.close_association_for(id);
-                    self.retire_session(id);
-                }
-            }
-            return Ok(None);
-        }
         match event {
             GatewayEvent::UserBind(offer) if !self.udp_leased => {
                 let (source, _) = Self::offer_lus(&offer)?;
@@ -588,131 +453,6 @@ impl<'a> AutoMptnGateway<'a> {
 
     pub(crate) fn offer_lus(offer: &IngressOffer) -> io::Result<(String, String)> {
         MptnGatewayPort::offer_lus(offer)
-    }
-
-    /// Legacy native-DLC converter used by explicit routes. Automatic LU 6.2
-    /// routing uses SessionV1 after the validated TCP62 association detaches.
-    /// Start one independently credited converter after the runtime has
-    /// selected a unique destination and obtained a WebSocket circuit port.
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)] // Circuit identity and converter policy are distinct inputs.
-    pub(crate) fn start_to_ws(
-        &mut self,
-        association: u64,
-        offer: IngressOffer,
-        ws: WsRoutePort,
-        local_cp: &wire::SnaName,
-        target_cp: &wire::SnaName,
-        seed: &[u8],
-        timeout: Duration,
-    ) -> io::Result<()> {
-        self.start_to_native(
-            association,
-            offer,
-            Box::new(ws),
-            local_cp,
-            target_cp,
-            seed,
-            timeout,
-            "concentrator",
-            None,
-        )
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)] // Called by the local LLC gateway path.
-    pub(crate) fn start_to_local(
-        &mut self,
-        association: u64,
-        offer: IngressOffer,
-        llc: Box<dyn RoutePort>,
-        target_attachment: &str,
-        local_cp: &wire::SnaName,
-        target_cp: &wire::SnaName,
-        seed: &[u8],
-        timeout: Duration,
-    ) -> io::Result<()> {
-        self.start_to_native(
-            association,
-            offer,
-            llc,
-            local_cp,
-            target_cp,
-            seed,
-            timeout,
-            "llc",
-            Some(target_attachment.to_owned()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)] // Shared constructor for two transport adapters.
-    fn start_to_native(
-        &mut self,
-        association: u64,
-        offer: IngressOffer,
-        native: Box<dyn RoutePort>,
-        local_cp: &wire::SnaName,
-        target_cp: &wire::SnaName,
-        seed: &[u8],
-        timeout: Duration,
-        egress_transport: &str,
-        target_attachment: Option<String>,
-    ) -> io::Result<()> {
-        if self.udp_leased || self.sessions.contains_key(&association) || timeout.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TCP62 association already active or timeout invalid",
-            ));
-        }
-        let (source_lu, destination_lu) = Self::offer_lus(&offer)?;
-        let source = config::parse_cp(&source_lu)?;
-        let destination = config::parse_cp(&destination_lu)?;
-        if source.netid != local_cp.netid || destination.netid != target_cp.netid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "TCP62 offer NETIDs disagree with selected CPs",
-            ));
-        }
-        let xid = virtual_xid(
-            local_cp,
-            seed,
-            Some(&self.config.local_station),
-            Some(&self.config.local_node_id),
-            self.config.tg_number,
-        )?;
-        let local = format!("{}.{}", local_cp.netid, local_cp.name);
-        let target = format!("{}.{}", target_cp.netid, target_cp.name);
-        let mut port = VirtualWsPort::new(NativePort(native), xid, &local, &target)?;
-        port.attach_management(fresh_management(&local, &target)?)?;
-        let status_id = format!("mptn:{}:{association}", self.config.id);
-        self.sessions.insert(
-            association,
-            MptnToWsSession {
-                association,
-                status_id: status_id.clone(),
-                target_attachment,
-                port,
-                pending_offer: Some(offer),
-                pending_tcp: None,
-                pending_udp: None,
-                user_started: false,
-                setup_deadline: Instant::now() + timeout,
-            },
-        );
-        tracing::info!(gateway = %self.config.id, association, source_lu, destination_lu,
-            local_cp = %local, target_cp = %target,
-            egress_transport, "automatic TCP62 circuit selected destination");
-        if let Some(status) = crate::status() {
-            status.upsert_circuit(CircuitStatus {
-                id: status_id,
-                ingress: format!("mptn:{}:{source_lu}", self.config.id),
-                egress: format!("{egress_transport}:{destination_lu}"),
-                state: "opening".into(),
-                bytes_in: 0,
-                bytes_out: 0,
-                last_change_ms: local_status::now_ms(),
-            });
-        }
-        Ok(())
     }
 
     pub(crate) fn reject_offer(&mut self, association: u64, reason: &str) -> io::Result<()> {
@@ -760,17 +500,6 @@ impl<'a> AutoMptnGateway<'a> {
             Err(error) => {
                 self.release_udp();
                 Err(error)
-            }
-        }
-    }
-
-    fn retire_session(&mut self, id: u64) {
-        if let Some(session) = self.sessions.remove(&id) {
-            if let Some(attachment) = session.target_attachment {
-                self.closed_local_attachments.push((id, attachment));
-            }
-            if let Some(status) = crate::status() {
-                status.remove_circuit(&session.status_id);
             }
         }
     }
@@ -900,215 +629,6 @@ impl<'a> AutoMptnGateway<'a> {
     }
 }
 
-struct MptnToWsSession {
-    association: u64,
-    status_id: String,
-    target_attachment: Option<String>,
-    port: VirtualWsPort<NativePort>,
-    pending_offer: Option<IngressOffer>,
-    pending_tcp: Option<TcpRecord>,
-    pending_udp: Option<(u16, Vec<u8>, bool)>,
-    user_started: bool,
-    setup_deadline: Instant,
-}
-
-/// Keep each converter's native circuit independent while allowing either a
-/// WebSocket or a local LLC egress behind the same semantic MPTN converter.
-struct NativePort(Box<dyn RoutePort>);
-
-impl RoutePort for NativePort {
-    fn poll(&mut self, credit: bool) -> io::Result<Option<Vec<RouterEvent>>> {
-        self.0.poll(credit)
-    }
-    fn tick(&mut self) -> io::Result<Vec<RouterEvent>> {
-        self.0.tick()
-    }
-    fn send(&mut self, unit: RoutedUnit) -> io::Result<bool> {
-        self.0.send(unit)
-    }
-    fn has_capacity(&self) -> bool {
-        self.0.has_capacity()
-    }
-    fn available_receive_slots(&self) -> usize {
-        self.0.available_receive_slots()
-    }
-    fn on_downstream_capacity(&mut self, slots: usize) -> io::Result<()> {
-        self.0.on_downstream_capacity(slots)
-    }
-    fn take_completed_information_count(&mut self) -> usize {
-        self.0.take_completed_information_count()
-    }
-    fn on_downstream_completed(&mut self, count: usize) -> io::Result<()> {
-        self.0.on_downstream_completed(count)
-    }
-    fn take_identity_observations(&mut self) -> Vec<IdentityObservation> {
-        self.0.take_identity_observations()
-    }
-    fn set_ingress_busy(&mut self, busy: bool) -> io::Result<()> {
-        self.0.set_ingress_busy(busy)
-    }
-    fn on_peer_ready(&mut self) -> io::Result<()> {
-        self.0.on_peer_ready()
-    }
-    fn on_managed_mac(&mut self, mac: [u8; 6]) -> io::Result<()> {
-        self.0.on_managed_mac(mac)
-    }
-    fn failure_scope(&self, error: &io::Error) -> FailureScope {
-        self.0.failure_scope(error)
-    }
-    fn disconnect(&mut self) -> io::Result<()> {
-        self.0.disconnect()
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl MptnToWsSession {
-    fn can_accept(&self) -> bool {
-        self.pending_tcp.is_none() && self.pending_udp.is_none()
-    }
-
-    /// Return false when this private circuit has completed and can retire.
-    fn pump(&mut self, listener: &mut MptnGatewayPort) -> io::Result<bool> {
-        if !self.user_started && Instant::now() >= self.setup_deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "automatic TCP62 gateway setup timed out",
-            ));
-        }
-        pump_virtual(&mut self.port)?;
-        if self.port.management_complete() {
-            if let Some(offer) = self.pending_offer.take() {
-                // Native address assignment remains private to this circuit.
-                self.port.begin_user_bind(
-                    &offer,
-                    NativeAddress {
-                        daf: 2,
-                        oaf: 2,
-                        odai: true,
-                    },
-                )?;
-            }
-        }
-        if self.port.user_closed() {
-            return Ok(false);
-        }
-        if self.port.take_expedited_native_completed() {
-            listener.complete_tcp_expedited_for(self.association)?;
-        }
-        if let Some(sequence) = self.port.take_completed_udp_expedited() {
-            listener.complete_udp_expedited_for(self.association, sequence)?;
-        }
-        if let Some(sequence) = self.port.take_completed_udp_abort() {
-            listener.complete_udp_abort_for(self.association, sequence)?;
-            return Ok(false);
-        }
-        if let Some((sequence, reduced, abort)) = self.pending_udp.as_ref() {
-            let accepted = if *abort {
-                self.port.submit_udp_abort(*sequence, reduced)?
-            } else {
-                self.port.submit_udp_expedited(*sequence, reduced)?
-            };
-            if accepted {
-                self.pending_udp = None;
-            }
-        }
-        if let Some(record) = self.pending_tcp.as_ref() {
-            if self.port.submit_tcp_user_record(record)? {
-                self.pending_tcp = None;
-                listener.complete_user_record_for(self.association)?;
-            }
-        }
-        if let Some(bytes) = self.port.tcp_bind_response().map(ToOwned::to_owned) {
-            if listener.queue_user_bind_response_for(self.association, &bytes)? {
-                self.port.mark_tcp_bind_response_enqueued(&bytes)?;
-            }
-        }
-        let was_started = self.user_started;
-        self.user_started |= listener.user_active_for(self.association);
-        if self.user_started && !was_started {
-            if let Some(status) = crate::status() {
-                if let Some(mut circuit) = status
-                    .snapshot()
-                    .circuits
-                    .into_iter()
-                    .find(|circuit| circuit.id == self.status_id)
-                {
-                    circuit.state = "connected".into();
-                    circuit.last_change_ms = local_status::now_ms();
-                    status.upsert_circuit(circuit);
-                }
-            }
-        }
-        if self.user_started {
-            if let Some(record) = self.port.udp_abort_record().cloned() {
-                if listener.queue_udp_abort_for(self.association, &record)? {
-                    self.port.mark_udp_abort_enqueued(&record)?;
-                }
-            }
-            if let Some(record) = self.port.tcp_user_record().cloned() {
-                if listener.queue_user_record_for(self.association, &record)? {
-                    self.port.mark_tcp_user_record_enqueued(&record)?;
-                }
-            }
-        }
-        self.port.complete_tcp_user_records(
-            listener.take_completed_user_records_for(self.association),
-        )?;
-        Ok(true)
-    }
-
-    fn on_event(
-        &mut self,
-        event: GatewayEvent,
-        listener: &mut MptnGatewayPort,
-    ) -> io::Result<bool> {
-        match event {
-            GatewayEvent::ManagementReady => Ok(true),
-            GatewayEvent::UserBind(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "duplicate TCP62 user BIND",
-            )),
-            GatewayEvent::UserNormal(record)
-            | GatewayEvent::UserExpedited(record)
-            | GatewayEvent::UserAbort(record) => {
-                if self.port.submit_tcp_user_record(&record)? {
-                    listener.complete_user_record_for(self.association)?;
-                } else {
-                    self.pending_tcp = Some(record);
-                }
-                Ok(true)
-            }
-            GatewayEvent::UserUdpExpedited { sequence, reduced } => {
-                if !self.port.submit_udp_expedited(sequence, &reduced)? {
-                    self.pending_udp = Some((sequence, reduced, false));
-                }
-                Ok(true)
-            }
-            GatewayEvent::UserUdpAbort { sequence, reduced } => {
-                if !self.port.submit_udp_abort(sequence, &reduced)? {
-                    self.pending_udp = Some((sequence, reduced, true));
-                }
-                Ok(true)
-            }
-            GatewayEvent::OutboundResponse(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "relay-only TCP62 Connect response",
-            )),
-            GatewayEvent::OutboundUdpAbortAcknowledged => {
-                self.port.complete_udp_abort_response()?;
-                Ok(true)
-            }
-            GatewayEvent::Closed => Ok(false),
-            GatewayEvent::Rejected(reason) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("TCP62 peer rejected: {reason}"),
-            )),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1143,48 +663,8 @@ mod tests {
     }
 
     #[test]
-    fn generated_cp_is_stable_valid_and_source_scoped() {
-        let lu = name("QABOB", "PAYROLL");
-        let a = virtual_cp_for_source(&lu, b"router-one/mptn", None).unwrap();
-        assert_eq!(
-            a,
-            virtual_cp_for_source(&lu, b"router-one/mptn", None).unwrap()
-        );
-        assert_eq!(a.netid, "QABOB");
-        assert_eq!(a.name.len(), 8);
-        assert!(a.name.starts_with('R'));
-        assert_ne!(
-            a,
-            virtual_cp_for_source(&lu, b"router-two/mptn", None).unwrap()
-        );
-        assert_ne!(a.name, lu.name);
-        config::parse_cp(&format!("{}.{}", a.netid, a.name)).unwrap();
-    }
-
-    #[test]
-    fn configured_cp_and_hosting_cp_require_matching_netids() {
-        let lu = name("QABOB", "SNAB");
-        assert_eq!(
-            virtual_cp_for_source(&lu, b"seed", Some("QABOB.GATEWAY"))
-                .unwrap()
-                .name,
-            "GATEWAY"
-        );
-        assert!(virtual_cp_for_source(&lu, b"seed", Some("QAALICE.GATEWAY")).is_err());
-        assert!(require_hosting_cp(&lu, None, None).is_err());
-        assert_eq!(
-            require_hosting_cp(&lu, Some(name("QABOB", "HOST")), None)
-                .unwrap()
-                .name,
-            "HOST"
-        );
-        assert!(require_hosting_cp(&lu, Some(name("QAALICE", "HOST")), None).is_err());
-        assert!(require_hosting_cp(&lu, Some(name("QABOB", "HOST")), Some("QABOB.OTHER")).is_err());
-    }
-
-    #[test]
     fn generated_virtual_xid_uses_router_cp() {
-        let cp = virtual_cp_for_source(&name("QABOB", "SNAB"), b"seed", None).unwrap();
+        let cp = name("QABOB", "RGATEWAY");
         let xid = virtual_xid(&cp, b"seed", None, None, 1).unwrap();
         assert_eq!(xid.cp_name().unwrap(), format!("{}.{}", cp.netid, cp.name));
         assert!(virtual_xid(&cp, b"seed", None, Some("bad"), 1).is_err());
