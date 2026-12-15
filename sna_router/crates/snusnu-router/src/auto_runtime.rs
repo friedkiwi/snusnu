@@ -2754,7 +2754,12 @@ impl<'a> AutoLocalSessionRunner<'a> {
                         "LLC guest BIND not admitted");
                     return Ok(false);
                 }
-                proofs.observe_lu62(&attachment, &owner, &source.to_string())?;
+                proofs.observe_lu62_on_link(
+                    &attachment,
+                    &owner,
+                    &guest_cp.to_string(),
+                    &source.to_string(),
+                )?;
                 let lu = source.to_string();
                 on_demand.remember(
                     &attachment.0,

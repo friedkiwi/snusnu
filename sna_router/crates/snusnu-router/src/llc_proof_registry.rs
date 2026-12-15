@@ -99,6 +99,28 @@ impl LlcProofRegistry {
         Ok(())
     }
 
+    /// An LU 6.2 LU that bound a session over a link whose XID3 named
+    /// `cp`. The link itself proves the CP: a BIND can arrive in the same
+    /// step that brings a dialled link up, before the attachment loop has
+    /// recorded the CP for the association. A CP already recorded stays.
+    pub(crate) fn observe_lu62_on_link(
+        &mut self,
+        attachment: &PortId,
+        association: &AssociationId,
+        cp: &str,
+        lu: &str,
+    ) -> io::Result<()> {
+        let recorded = self
+            .attachments
+            .get(attachment)
+            .and_then(|proofs| proofs.get(association))
+            .is_some_and(|proof| proof.cp.is_some());
+        if !recorded {
+            self.observe_cp(attachment, association.clone(), cp)?;
+        }
+        self.observe_lu62(attachment, association, lu)
+    }
+
     /// The identity one association proved: its CP, LUs and LU 6.2 LUs.
     pub(crate) fn association(
         &self,
@@ -178,6 +200,31 @@ mod tests {
             origin: origin.into(),
             id,
         }
+    }
+
+    /// A dialled guest's CP-CP BIND came with its link up, before the
+    /// attachment loop recorded the dialled CP (lab: V4R4's CPSVCMG BIND
+    /// refused, CP-CP sessions back only after its 5-minute retry).
+    #[test]
+    fn lu_bound_over_a_link_is_proved_with_the_links_cp() {
+        let attachment = PortId::new("llc-a");
+        let mut registry = LlcProofRegistry::default();
+        let link = id("llc_upstream", 1);
+        assert!(registry
+            .observe_lu62(&attachment, &link, "SOLNET.S1044444")
+            .is_err());
+        registry
+            .observe_lu62_on_link(&attachment, &link, "SOLNET.S1044444", "SOLNET.S1044444")
+            .unwrap();
+        let (cp, lus, lu62) = registry.association(&attachment, &link).unwrap();
+        assert_eq!(cp, "SOLNET.S1044444".parse().unwrap());
+        assert_eq!(lus, vec!["SOLNET.S1044444".parse().unwrap()]);
+        assert_eq!(lu62, lus);
+        // The CP recorded first stays, with its LUs.
+        registry
+            .observe_lu62_on_link(&attachment, &link, "SOLNET.S1044444", "SOLNET.APP2")
+            .unwrap();
+        assert_eq!(registry.association(&attachment, &link).unwrap().1.len(), 2);
     }
 
     #[test]
