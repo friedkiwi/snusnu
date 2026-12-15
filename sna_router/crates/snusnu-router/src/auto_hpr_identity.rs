@@ -129,6 +129,19 @@ impl AuthorizedEeIdentity {
         }))
     }
 
+    /// Whether `other` presents the same node on the EE link: CP, node ID,
+    /// link label, control flows and the peer NETID it admits. The link's
+    /// XID exchange and RTP bootstrap stay valid with it; only the route
+    /// reference that authorizes it may differ (a new concentrator
+    /// connection).
+    pub(crate) fn presents_same(&self, other: &Self) -> bool {
+        self.local_cp == other.local_cp
+            && self.allowed_peer_netid == other.allowed_peer_netid
+            && self.node_id == other.node_id
+            && self.link_label == other.link_label
+            && self.tower == other.tower
+    }
+
     /// A route withdrawal invalidates the identity even if a different
     /// origin later publishes the same CP name.
     pub(crate) fn still_authorized(&self, hub: &AutoWsHub) -> io::Result<bool> {

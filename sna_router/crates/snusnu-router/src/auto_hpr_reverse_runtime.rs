@@ -724,6 +724,21 @@ impl ReverseRuntime {
         self.source_ended(switch)
     }
 
+    /// The session's source is a concentrator circuit.
+    pub(crate) fn sourced_by_concentrator(&self) -> bool {
+        self.source_adapter == WS_ADAPTER
+    }
+
+    /// The source is gone with the concentrator connection: as when it
+    /// closes itself, a bound session ends with a cleanup UNBIND to the EE
+    /// peer. Nothing is sent on the lost connection.
+    pub(crate) fn source_lost(&mut self, switch: &mut SessionSwitch) -> io::Result<()> {
+        if self.source_closed {
+            return Ok(());
+        }
+        self.source_ended(switch)
+    }
+
     fn source_ended(&mut self, switch: &mut SessionSwitch) -> io::Result<()> {
         self.source_closed = true;
         match self.phase {

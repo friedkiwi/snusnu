@@ -43,6 +43,17 @@ impl AuthorizedEeAttachment {
         self.identity.still_authorized(hub)
     }
 
+    /// After a concentrator reconnect, authorize the link by `identity`,
+    /// resolved on the new connection. False, and nothing changes, when it
+    /// would present a different node than the link already does.
+    pub(crate) fn reauthorize(&mut self, identity: AuthorizedEeIdentity) -> bool {
+        if !self.identity.presents_same(&identity) {
+            return false;
+        }
+        self.identity = identity;
+        true
+    }
+
     pub(crate) fn local_cp(&self) -> &router_core::session::QualifiedName {
         &self.identity.local_cp
     }

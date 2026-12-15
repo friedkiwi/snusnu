@@ -305,6 +305,9 @@ impl Peer {
 struct Harness {
     server: FakeConcentrator,
     hub: AutoWsHub,
+    /// The concentrator connection is down (`lose_concentrator`): the
+    /// runtime is pumped without one.
+    offline: bool,
     router: EeLdlcEndpoint,
     runtime: Option<DirectHprRuntime>,
     attachment: EeConfig,
@@ -367,24 +370,7 @@ impl Harness {
         assert_eq!(bootstrap.local.cp, q(router_cp));
         assert_eq!(peer_bootstrap.local.cp, q(PEER_CP));
 
-        let server = FakeConcentrator::start("SOLNET");
-        let mut hub = AutoWsHub::connect(
-            &server.url,
-            "",
-            &[name(ROUTER_CP)],
-            &[wire::LuReachability {
-                lu: Some(name(PEER_LU)),
-                hosting_cp: Some(name(PEER_CP)),
-                supported_types: vec![wire::LuType::LuType62 as i32],
-            }],
-        )
-        .unwrap();
-        let deadline = Instant::now() + WAIT;
-        while hub.resolve_lu(&name(PEER_NET_LU)).unwrap().is_none() {
-            hub.poll_incoming().unwrap();
-            assert!(Instant::now() < deadline, "service routes not received");
-            thread::sleep(Duration::from_millis(1));
-        }
+        let (server, mut hub) = connect_concentrator();
         let attachment = EeConfig {
             id: "ibmi".into(),
             local_ip,
@@ -416,6 +402,7 @@ impl Harness {
         Self {
             server,
             hub,
+            offline: false,
             router,
             runtime: Some(runtime),
             attachment,
@@ -504,7 +491,10 @@ impl Harness {
         {
             self.runtime = None;
         }
-        if let Some(runtime) = self.runtime.as_mut() {
+        if let Some(runtime) = self.runtime.as_mut().filter(|_| self.offline) {
+            runtime.tick(&self.router, now_us).unwrap();
+            runtime.pump(&self.router, None, now_us, None).unwrap();
+        } else if let Some(runtime) = self.runtime.as_mut() {
             runtime.tick(&self.router, now_us).unwrap();
             if let Some(open) = self.hub.poll_incoming().unwrap() {
                 if runtime.can_accept_remote() {
@@ -627,6 +617,28 @@ impl Harness {
         }
     }
 
+    /// The concentrator connection drops; the EE link stays up, as in the
+    /// attachment loop (`keep_ee_across_hub_loss`).
+    fn lose_concentrator(&mut self) {
+        self.runtime.as_mut().unwrap().on_hub_lost().unwrap();
+        self.offline = true;
+    }
+
+    /// A new concentrator connection, after `lose_concentrator`.
+    fn reconnect_concentrator(&mut self) {
+        let (server, mut hub) = connect_concentrator();
+        // As the attachment loop publishes on each new connection.
+        self.runtime
+            .as_ref()
+            .unwrap()
+            .publish_reachability(&mut hub, None)
+            .unwrap();
+        self.server = server;
+        self.hub = hub;
+        self.backlog.clear();
+        self.offline = false;
+    }
+
     /// The peer's CPSVCMG session with SVC, then SVC's, relayed by the
     /// router; the router answers neither.
     fn relayed_cp_sessions(&mut self) -> (Vec<u8>, Vec<u8>) {
@@ -641,10 +653,15 @@ impl Harness {
             .open_cp(&self.peer.link, &bind, now_us)
             .unwrap());
         let peer_circuit = self.relayed_peer_cp_bind(&fqpcid);
+        let svc_circuit = self.relayed_svc_cp_bind(vec![0xcc; 16]);
+        (peer_circuit, svc_circuit)
+    }
 
-        // SVC's session: a circuit from the concentrator whose BIND rides
-        // the router's CP-CP connection to the peer.
-        let svc_circuit = self.concentrator_open(vec![0xcc; 16]);
+    /// SVC's session: a circuit from the concentrator whose BIND rides the
+    /// router's CP-CP connection to the peer, which accepts it. Returns the
+    /// circuit.
+    fn relayed_svc_cp_bind(&mut self, circuit: Vec<u8>) -> Vec<u8> {
+        let svc_circuit = self.concentrator_open(circuit);
         let mut reduced = vec![0, 0, 0x6b, 0x80, 0];
         reduced.extend_from_slice(&cp_bind_ru(SERVICE_LU, PEER_CP));
         self.server
@@ -662,7 +679,7 @@ impl Harness {
         response.extend_from_slice(&0x8000_0000_0000_0007u64.to_be_bytes());
         self.peer.send_control(RtpIngressKind::CpSvcMg, &response);
         bind_result(self.wait_event(&svc_circuit));
-        (peer_circuit, svc_circuit)
+        svc_circuit
     }
 
     /// The peer's CPSVCMG BIND, already sent, reaches SVC on a new circuit;
@@ -998,6 +1015,29 @@ impl Harness {
     fn reverse_count(&self) -> usize {
         self.runtime().reverses.len()
     }
+}
+
+/// A concentrator connection with its service routes received.
+fn connect_concentrator() -> (FakeConcentrator, AutoWsHub) {
+    let server = FakeConcentrator::start("SOLNET");
+    let mut hub = AutoWsHub::connect(
+        &server.url,
+        "",
+        &[name(ROUTER_CP)],
+        &[wire::LuReachability {
+            lu: Some(name(PEER_LU)),
+            hosting_cp: Some(name(PEER_CP)),
+            supported_types: vec![wire::LuType::LuType62 as i32],
+        }],
+    )
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    while hub.resolve_lu(&name(PEER_NET_LU)).unwrap().is_none() {
+        hub.poll_incoming().unwrap();
+        assert!(Instant::now() < deadline, "service routes not received");
+        thread::sleep(Duration::from_millis(1));
+    }
+    (server, hub)
 }
 
 fn start_runtime(
@@ -2316,4 +2356,163 @@ fn router_cp_cp_protocol_error_unbinds_both_sessions() {
     assert!(ru.ends_with(&[&[0x0c, 0, name.len() as u8][..], &name, &[0]].concat()));
     assert!(h.runtime().cp_failed);
     assert!(h.runtime().serves(&h.router));
+}
+
+/// The concentrator connection drops while the EE link is up. The link
+/// stays: both relayed CP-CP sessions end at the peer with the
+/// recoverable outage UNBIND X'FE', sense X'80020000' (SC30-3422-04
+/// 2.5.3.4.9, Figure 5-5), so the peer binds its CP-CP session again at
+/// once. Its BIND waits for the concentrator; on the new connection it
+/// reaches SVC, and SVC's own session follows, with no XID exchange.
+#[test]
+fn concentrator_reconnect_keeps_the_ee_link_and_cp_cp_sessions_return() {
+    let (mut h, _, _) = Harness::new_relayed(187);
+    let peer_bind = peer_cp_bind_to(SERVICE_LU);
+    let peer_sa = u64::from_be_bytes(peer_bind[4..12].try_into().unwrap()) & ADDRESS;
+    let generation = h.router.generation();
+
+    h.lose_concentrator();
+    let unbind = h.wait_control(
+        "outage UNBIND of SVC's CP-CP session",
+        RtpIngressKind::CpSvcMg,
+    );
+    assert_eq!(
+        cp_unbind(&unbind),
+        (
+            cp_failure_unbind(0x8002_0000, &cp_bind_ru(SERVICE_LU, PEER_CP)),
+            7
+        )
+    );
+    let unbind = h.wait_control(
+        "outage UNBIND of the peer's CP-CP session",
+        RtpIngressKind::CpSvcMgOut,
+    );
+    assert_eq!(
+        cp_unbind(&unbind),
+        (cp_failure_unbind(0x8002_0000, &peer_bind[15..]), peer_sa)
+    );
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMgOut, &unbind_response(h.cp_router_sa));
+    h.wait_until("relayed CP-CP sessions ended", |h| {
+        h.runtime().cp_relay.as_ref().is_some_and(CpRelay::is_idle)
+    });
+
+    // The peer binds again at once; without a concentrator its BIND waits.
+    settle(&mut h);
+    h.peer.rtp.reset_cp_out();
+    let now_us = h.peer.now_us();
+    assert!(h
+        .peer
+        .rtp
+        .open_cp(&h.peer.link, &peer_bind, now_us)
+        .unwrap());
+    h.wait_until("peer CP-CP BIND held", |h| {
+        h.runtime()
+            .cp_relay
+            .as_ref()
+            .is_some_and(|relay| relay.legs().0)
+    });
+    settle(&mut h);
+    assert!(h.peer.control.is_empty(), "the held BIND was answered");
+
+    // The concentrator is back: the same link, the same generation.
+    h.reconnect_concentrator();
+    let fqpcid = bind_vector(&peer_bind[15..], 0x60).unwrap();
+    h.relayed_peer_cp_bind(&fqpcid);
+    h.relayed_svc_cp_bind(vec![0xcd; 16]);
+    assert!(h.runtime().serves(&h.router));
+    assert_eq!(h.router.generation(), generation);
+}
+
+/// The concentrator connection drops while the peer holds an LU session
+/// relayed to it: the session ends at the peer with a cleanup UNBIND, as
+/// when its circuit closes, and the EE link stays up. A new BIND toward
+/// the concentrator meanwhile is refused, not held.
+#[test]
+fn concentrator_loss_unbinds_relayed_lu_sessions_and_keeps_the_link() {
+    let mut h = Harness::new(189);
+    let session = h.open_peer_session();
+    h.lose_concentrator();
+    let SessionEvent::Unbind(unit) = h.peer_event(session) else {
+        panic!("the relayed LU session did not end with UNBIND");
+    };
+    assert_eq!(unit.ru()[..2], [0x32, 0x0f]);
+    assert!(h.runtime().serves(&h.router));
+
+    let again = h.peer_bind(bind(PEER_LU, PEER_NET_LU, "QRMTWSC", FIXED_OFFER));
+    let SessionEvent::BindResult { accepted, .. } = h.peer_event(again) else {
+        panic!("the BIND toward the concentrator was not answered");
+    };
+    assert!(!accepted);
+    assert!(h.runtime().serves(&h.router));
+}
+
+/// A stop that comes after the concentrator connection dropped (as when
+/// both are stopped together and the WebSocket resets first) still drains
+/// the EE link, without the concentrator, on the same timeline
+/// (`drain_offline`): the relayed LU session ended at the hub loss, the
+/// router's CP-CP sessions get their cleanup UNBIND, every RTP connection
+/// ends (orderly, then forced) within the shutdown bound, and the link goes
+/// down by DISC. The peer is left with nothing to path-switch.
+#[test]
+fn stop_after_concentrator_loss_still_drains_the_ee_link() {
+    use crate::shutdown::{Drain, Stage, FORCED};
+
+    let mut h = Harness::new(191);
+    let session = h.open_peer_session();
+    h.lose_concentrator();
+    let SessionEvent::Unbind(unit) = h.peer_event(session) else {
+        panic!("the relayed LU session did not end with UNBIND");
+    };
+    assert_eq!(unit.ru()[..2], [0x32, 0x0f]);
+    h.peer.send_session(
+        session,
+        SessionEvent::Unbind(self::unit(&[0, 0, 0xeb, 0x80, 0, 0x32])),
+    );
+    let PeerPath::Outbound(id) = h.peer.sessions[session].path else {
+        panic!("the peer's session rides its own connection");
+    };
+    let local_sa = h.peer.sessions[session].local_sa;
+    h.peer.rtp.release_user_out(id, local_sa);
+    assert!(h.runtime().rtp.open_connections() >= 3);
+
+    // STOP, still without a concentrator.
+    let drain = Drain::start();
+    h.runtime.as_mut().unwrap().begin_shutdown().unwrap();
+    for kind in [RtpIngressKind::CpSvcMgOut, RtpIngressKind::CpSvcMg] {
+        let unbind = h.wait_control("cleanup UNBIND of a CP-CP session", kind);
+        let fid5 = Fid5WholeBiu::parse_complete(&unbind.bytes).unwrap();
+        assert_eq!(fid5.ru[..2], [0x32, 0x0f]);
+    }
+    h.peer.rtp.begin_shutdown();
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMgOut, &unbind_response(h.cp_router_sa));
+    h.peer
+        .send_control(RtpIngressKind::CpSvcMg, &unbind_response(h.cp_nonce));
+    loop {
+        let stage = drain.stage(Instant::now());
+        assert_ne!(stage, Stage::Done, "shutdown overran its bound");
+        if h.runtime
+            .as_mut()
+            .unwrap()
+            .advance_shutdown(stage != Stage::Orderly)
+        {
+            break;
+        }
+        h.step();
+    }
+    assert!(drain.elapsed() < FORCED);
+    assert!(h.runtime().sessions_ended());
+    assert_eq!(h.runtime().rtp.open_connections(), 0);
+
+    h.runtime = None;
+    h.router.disconnect().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while h.peer.link.phase() == router_core::hpr_ip_activation::Phase::Active {
+        assert!(Instant::now() < deadline, "peer link stayed up");
+        let _ = h.peer.link.poll(Instant::now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
 }

@@ -393,6 +393,34 @@ impl CpRelay {
         Ok(())
     }
 
+    /// The concentrator connection is gone, the EE link stays up. Each
+    /// relayed CP-CP session ends at the peer with the recoverable outage
+    /// UNBIND (`Ending::Outage`), so the peer binds again; its BIND then
+    /// waits for the concentrator to come back (`pump`). SVC's BIND not yet
+    /// sent to the peer is dropped; SVC binds again after the reconnect.
+    pub(crate) fn on_hub_lost(&mut self) -> io::Result<()> {
+        if let Some(start) = self.svc_start.as_mut() {
+            if start.setup_sent {
+                start.source = None;
+            } else {
+                self.svc_start = None;
+            }
+        }
+        for leg in [&mut self.peer_leg, &mut self.svc_leg]
+            .into_iter()
+            .flatten()
+        {
+            // The port belongs to the lost connection; dropping it is all
+            // that is left to do with it.
+            if leg.source.take().is_some() {
+                tracing::info!(peer_cp = %self.peer, side = ?leg.side,
+                    "concentrator connection lost; peer CP-CP session gets a recoverable outage UNBIND");
+                leg.end_circuit(Ending::Outage)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A CP-CP protocol error ends both sessions: each gets UNBIND X'FE'
     /// with `sense` (a peer BIND not yet answered, a negative response),
     /// and their circuits to SVC close. Returns the units for the peer and
