@@ -7,7 +7,7 @@
 use crate::{
     config::{parse_cp, ConfiguredLuType},
     registered_lus::{with_registered, RegisteredLus},
-    remote::{AutoWsHub, WsRoutePort},
+    remote::AutoWsHub,
     routing::PortId,
 };
 use router_core::{
@@ -229,7 +229,6 @@ impl AutoLlcWsBridge {
     /// Remove live identity learned on this LLC association while retaining
     /// configuration hints for the next dialout. Stale CP/LU evidence must
     /// never remain in the local directory or an upstream announcement.
-    #[allow(dead_code)] // Replaced by association-scoped proof aggregation during registry migration.
     pub(crate) fn withdraw(&mut self, id: &PortId) -> io::Result<bool> {
         let local = self
             .local
@@ -250,7 +249,6 @@ impl AutoLlcWsBridge {
     /// Use only when a native session parser has validated a user LU 6.2
     /// BIND for this exact attachment. A generic LU observation must not
     /// claim SessionV1 capability.
-    #[allow(dead_code)] // Native BIND observation will call this after FID2 ingress is wired.
     pub(crate) fn observe_bound_lu62(&mut self, id: &PortId, name: &str) -> io::Result<bool> {
         self.observe_bound_lu_typed(id, name, Some(wire::LuType::LuType62 as i32))
     }
@@ -347,48 +345,6 @@ impl AutoLlcWsBridge {
             (&a.netid, &a.name).cmp(&(&b.netid, &b.name))
         });
         Ok((cps, lus))
-    }
-
-    /// Select one current upstream CP for the managed proxy MAC contacted by
-    /// this LLC guest. The guest CP must have been seen in a valid XID3 and
-    /// published in this concentrator epoch before a circuit can be opened.
-    #[allow(dead_code)] // The concentrator's v2 CP-to-CP OPEN case is pending.
-    pub(crate) fn open_managed_cp(
-        &self,
-        hub: &mut AutoWsHub,
-        attachment: &PortId,
-        proxy_mac: [u8; 6],
-    ) -> io::Result<WsRoutePort> {
-        let local_cp = self
-            .local
-            .get(attachment)
-            .and_then(|entry| entry.cp.as_ref())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "LLC guest CP has not been observed",
-                )
-            })?
-            .clone();
-        let source = hub.local_reference_cp(&local_cp).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "observed LLC CP {} is not published",
-                    format_name(&local_cp)
-                ),
-            )
-        })?;
-        let (target, target_cp) = hub.resolve_mac(&proxy_mac)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "managed proxy MAC {} has no live upstream route",
-                    format_mac(proxy_mac)
-                ),
-            )
-        })?;
-        hub.open_ref(target, target_cp, None, Some(source), local_cp)
     }
 
     /// Resolve a concentrator-initiated CP/LU circuit to one local LLC guest
@@ -556,14 +512,6 @@ fn registry_lu_type(kind: i32) -> io::Result<LuType> {
             "unsupported observed LLC LU type",
         )),
     }
-}
-
-#[allow(dead_code)] // Used by the pending CP-scoped upstream OPEN path.
-fn format_mac(mac: [u8; 6]) -> String {
-    mac.iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
 }
 
 /// An OS/400 node on an APPN link always accepts LU 6.2 sessions for its

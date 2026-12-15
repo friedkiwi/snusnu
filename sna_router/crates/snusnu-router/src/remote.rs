@@ -3144,26 +3144,6 @@ impl AutoWsHub {
         self.directory.borrow().resolve_cp(cp)
     }
 
-    // Used by the automatic LLC bridge for concentrator-assigned proxy MACs.
-    #[allow(dead_code)]
-    pub(crate) fn resolve_mac(
-        &self,
-        mac: &[u8; 6],
-    ) -> io::Result<Option<(wire::RouteReference, wire::SnaName)>> {
-        let directory = self.directory.borrow();
-        let Some(reference) = directory.resolve_mac(mac)? else {
-            return Ok(None);
-        };
-        let cp = match directory
-            .route_for_reference(&reference)
-            .and_then(|route| route.resource.as_ref())
-        {
-            Some(wire::route_export::Resource::ControlPoint(cp)) => cp.clone(),
-            _ => return Err(protocol("managed MAC points to missing CP route")),
-        };
-        Ok(Some((reference, cp)))
-    }
-
     pub(crate) fn managed_cp_for_mac(&self, mac: &[u8; 6]) -> Option<wire::SnaName> {
         self.directory.borrow().managed_cp_for_mac(mac)
     }
@@ -4639,7 +4619,11 @@ mod tests {
         let mac = [0x02, 0x53, 0x4e, 0, 0, 1];
         for _ in 0..1000 {
             hub.poll_incoming().unwrap();
-            if hub.resolve_mac(&mac).unwrap().is_some() {
+            if hub
+                .managed_mac_for_cp(&name("TARGET", "CPB"))
+                .unwrap()
+                .is_some()
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
@@ -4655,7 +4639,8 @@ mod tests {
             cp: Some("CPB".into()),
             name: "LUB".into(),
         }));
-        let (target_ref, target_cp) = hub.resolve_mac(&mac).unwrap().unwrap();
+        let target_cp = hub.managed_cp_for_mac(&mac).unwrap();
+        let target_ref = hub.resolve_cp(&target_cp).unwrap().unwrap();
         let local_cp = name("OWNED", "CPA");
         let source_ref = hub.local_reference_cp(&local_cp).unwrap();
         assert_eq!(
