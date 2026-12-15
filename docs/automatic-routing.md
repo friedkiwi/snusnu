@@ -65,6 +65,7 @@ Without a server in `NETSERVER`, OS/400 brings the link up but starts no CP-CP s
 - While a guest is linked to a concentrator CP, a local MPTN session cannot borrow that association.
 - A session that an EE peer on the same router starts toward a guest LU joins the guest's live association with the EE peer's CP, else with `SNUSNU.SVC`. Without either, the router dials the guest from `SNUSNU.SVC`'s managed MAC. The session runs end to end like a concentrator session: the guest answers SNASVCMG and CNOS itself, for whatever LU the EE peer binds from. The router counts itself as one hop on the BIND's route.
 - A session that a guest starts toward an EE peer LU goes through `SNUSNU.SVC` and back to the EE peer, also end to end.
+- A session that an EE peer starts toward an LU on another router goes on the `SNUSNU.SVC` LU's circuit, like an LLC guest's session on its association with `SNUSNU.SVC`. The concentrator advances the BIND's route and opens the circuit to the destination from `SNUSNU.SVC`, so an LLC guest there receives it on its association with `SNUSNU.SVC`. Sent straight to the destination's router, the guest would see it from the EE peer's CP with the route one hop short, and refuse it (UNBIND X'8004').
 
 ### Idle guests: on-demand state and dialling
 

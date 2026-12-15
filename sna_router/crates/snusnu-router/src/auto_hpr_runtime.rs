@@ -130,6 +130,25 @@ fn as_wire_name(value: &router_core::session::QualifiedName) -> wire::SnaName {
     }
 }
 
+/// The LU whose circuit carries an EE peer's BIND for `target`. The peer
+/// is an end node whose network node server is the CP this router presents
+/// on the link: when that is SNUSNU.SVC, the BIND's route selection names
+/// SVC as the next hop, so a BIND for an LU SVC does not host goes to SVC's
+/// own LU, and the concentrator routes it on (advancing the hop and
+/// reaching the destination from SVC), as on an LLC guest's association.
+fn circuit_lu(
+    presented_cp: &router_core::session::QualifiedName,
+    hub: &AutoWsHub,
+    target: &router_core::session::QualifiedName,
+) -> io::Result<wire::SnaName> {
+    let circuit = crate::llc_session_carrier::circuit_target(presented_cp, hub, target)?;
+    if circuit != *target {
+        tracing::info!(target_lu = %target, server = %circuit,
+            "EE peer BIND routed through the network node server");
+    }
+    Ok(as_wire_name(&circuit))
+}
+
 pub(crate) fn verified_upstream_host(
     target: &router_core::session::QualifiedName,
     proxy_cp: &router_core::session::QualifiedName,
@@ -2637,7 +2656,6 @@ impl<'a> DirectHprRuntime<'a> {
             }
         }
         let source_lu = as_wire_name(&identity.source_lu);
-        let target_lu = as_wire_name(&identity.target_lu);
         if let Some(hub) = hub.as_deref_mut() {
             self.publish_reachability(hub, Some(&identity))?;
         }
@@ -2697,8 +2715,11 @@ impl<'a> DirectHprRuntime<'a> {
             Destination::Ws { .. } => {
                 let ws = match hub
                     .ok_or_else(|| protocol("concentrator route unavailable in standalone mode"))
-                    .and_then(|hub| hub.open_session_lu(&target_lu, &source_lu))
-                {
+                    .and_then(|hub| {
+                        let circuit =
+                            circuit_lu(&self.bootstrap.local.cp, hub, &identity.target_lu)?;
+                        hub.open_session_lu(&circuit, &source_lu)
+                    }) {
                     Ok(ws) => ws,
                     Err(error) => {
                         self.switch
@@ -3016,10 +3037,11 @@ impl<'a> DirectHprRuntime<'a> {
         }
         if session.egress == WS_ADAPTER {
             if session.ws.is_none() {
-                let target = as_wire_name(&session.identity.target_lu);
                 let source = as_wire_name(&session.identity.source_lu);
                 let hub = hub
                     .ok_or_else(|| protocol("concentrator route unavailable in standalone mode"))?;
+                let target =
+                    circuit_lu(&self.bootstrap.local.cp, hub, &session.identity.target_lu)?;
                 if let Some(port) = hub.open_session_lu(&target, &source)? {
                     self.switch
                         .bind_egress(session.fabric_id, WS_ADAPTER, session.handle)
@@ -4757,6 +4779,43 @@ mod tests {
         }
         assert!(to_session_wire(&SessionEvent::Reset).is_none());
         assert!(from_session_wire(wire::SessionEvent { event: None }).is_err());
+    }
+
+    /// An EE end node served by SNUSNU.SVC binds a session for an LU on
+    /// another router with a route through SVC (lab: V5R4 PRTGUEST to the
+    /// V4R4 S1044444 on another router). The BIND goes on SVC's circuit so
+    /// that the concentrator advances the route and the destination's
+    /// router delivers it from SVC; a direct circuit reached the guest from
+    /// PRTGUEST with the route one hop short (UNBIND X'8004').
+    #[test]
+    fn ee_peer_bind_past_the_server_goes_on_the_server_circuit() {
+        use crate::test_concentrator::{name, FakeConcentrator, PEER_NET_LU, WAIT};
+        let server = FakeConcentrator::start("SOLNET");
+        let mut hub = AutoWsHub::connect(&server.url, "", &[], &[]).unwrap();
+        let deadline = std::time::Instant::now() + WAIT;
+        while hub.resolve_lu(&name(PEER_NET_LU)).unwrap().is_none() {
+            hub.poll_incoming().unwrap();
+            assert!(std::time::Instant::now() < deadline, "routes not received");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let svc: QualifiedName = "SNUSNU.SVC".parse().unwrap();
+        let other_router_lu: QualifiedName = PEER_NET_LU.parse().unwrap();
+        let printer: QualifiedName = "SNUSNU.PRINTER".parse().unwrap();
+        assert_eq!(
+            circuit_lu(&svc, &hub, &other_router_lu).unwrap(),
+            name("SNUSNU.SVC")
+        );
+        // An LU SVC hosts keeps its own circuit.
+        assert_eq!(
+            circuit_lu(&svc, &hub, &printer).unwrap(),
+            name("SNUSNU.PRINTER")
+        );
+        // A link that does not present SVC opens to the target directly.
+        let own: QualifiedName = "SOLNET.SNAA".parse().unwrap();
+        assert_eq!(
+            circuit_lu(&own, &hub, &other_router_lu).unwrap(),
+            name(PEER_NET_LU)
+        );
     }
 }
 #[cfg(test)]
