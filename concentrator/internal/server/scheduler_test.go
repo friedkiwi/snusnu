@@ -74,21 +74,37 @@ func testTasks(t *testing.T, a *App, settings map[string]TaskSettings) map[strin
 	return ran
 }
 
-func expectRun(t *testing.T, ch chan struct{}, name string) {
+// settle returns the scheduler's next wait once every run it dispatched
+// before parking on that wait has finished and released its task. The
+// scheduler adds each run to workersWG before it calls after, so no Add
+// races the Wait. Firing the wait before the runs finish would make the
+// scheduler skip a still-running task, as it must in production.
+func settle(t *testing.T, a *App, clock *fakeClock) fakeWait {
 	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("task %s did not run", name)
-	}
+	w := clock.nextWait(t)
+	a.workersWG.Wait()
+	return w
 }
 
-func expectNoRun(t *testing.T, ch chan struct{}, name string) {
+// runs reports how many times each task ran since the last call.
+func runs(ran map[string]chan struct{}) map[string]int {
+	got := make(map[string]int)
+	for name, ch := range ran {
+		for len(ch) > 0 {
+			<-ch
+			got[name]++
+		}
+	}
+	return got
+}
+
+func expectRuns(t *testing.T, ran map[string]chan struct{}, want map[string]int) {
 	t.Helper()
-	select {
-	case <-ch:
-		t.Fatalf("task %s ran unexpectedly", name)
-	case <-time.After(50 * time.Millisecond):
+	got := runs(ran)
+	for name := range ran {
+		if got[name] != want[name] {
+			t.Fatalf("task runs %v, want %v", got, want)
+		}
 	}
 }
 
@@ -167,30 +183,35 @@ func TestSchedulerRunsOnScheduleAtStartAndSkipsDisabled(t *testing.T) {
 	go func() { a.maintenance.schedule(ctx); close(done) }()
 	defer func() { cancel(); <-done; a.workersWG.Wait() }()
 
-	expectRun(t, ran["at-start"], "at-start")
-	w := clock.nextWait(t)
+	// 10:15: only the run-at-start task runs.
+	w := settle(t, a, clock)
 	if w.d != time.Hour {
 		t.Fatalf("first wait %s", w.d)
 	}
-	expectNoRun(t, ran["hourly"], "hourly")
+	expectRuns(t, ran, map[string]int{"at-start": 1})
+	// 11:15: both hourly tasks.
 	w.fire <- clock.advance(time.Hour)
-	expectRun(t, ran["at-start"], "at-start")
-	expectRun(t, ran["hourly"], "hourly")
-	expectNoRun(t, ran["daily"], "daily")
-	// 11:15 -> 12:15, then the daily task waits for midnight.
-	w = clock.nextWait(t)
-	w.fire <- clock.advance(w.d)
-	expectRun(t, ran["hourly"], "hourly")
-	for clock.now().Hour() != 0 {
-		w = clock.nextWait(t)
+	w = settle(t, a, clock)
+	expectRuns(t, ran, map[string]int{"at-start": 1, "hourly": 1})
+	// Every hour up to 23:15, then only the daily task at midnight.
+	for clock.now().Hour() != 23 {
 		w.fire <- clock.advance(w.d)
+		w = settle(t, a, clock)
+		expectRuns(t, ran, map[string]int{"at-start": 1, "hourly": 1})
 	}
-	expectRun(t, ran["daily"], "daily")
-	expectNoRun(t, ran["disabled"], "disabled")
+	if w.d != 45*time.Minute {
+		t.Fatalf("wait for midnight %s", w.d)
+	}
+	w.fire <- clock.advance(w.d)
+	w = settle(t, a, clock)
+	expectRuns(t, ran, map[string]int{"daily": 1})
 	if !a.maintenance.nextRun("disabled").IsZero() || a.maintenance.nextRun("hourly").IsZero() {
 		t.Fatal("next run for disabled or enabled task")
 	}
-	waitTaskStatus(t, a, "hourly", "success")
+	var status string
+	if err := a.DB.Row(context.Background(), "SELECT status FROM maintenance_runs WHERE task_name='hourly'").Scan(&status); err != nil || status != "success" {
+		t.Fatalf("hourly status %q (%v)", status, err)
+	}
 }
 
 func TestSchedulerNeverOverlapsATask(t *testing.T) {
