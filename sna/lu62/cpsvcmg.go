@@ -74,6 +74,44 @@ func AdvanceRSCV(bind Unit) (Unit, bool, error) {
 	return out, true, nil
 }
 
+// ReplaceRSCV returns a copy of a BIND request whose Route Selection
+// (X'2B') control vector carries data instead: the maximum and current hop
+// counts and the TG Descriptors of the route. A node that ends the route
+// the BIND arrived on and routes the session on itself uses it to start
+// the next leg. A BIND without the vector gets one appended.
+func ReplaceRSCV(bind Unit, data []byte) (Unit, error) {
+	if len(data) < 2 || len(data) > 255 {
+		return Unit{}, ErrCPSession
+	}
+	out := bind.Clone()
+	at, err := bindVector(out.RU, 0x2b)
+	if err != nil {
+		return Unit{}, err
+	}
+	vector := append([]byte{0x2b, byte(len(data))}, data...)
+	if at < 0 {
+		out.RU = append(out.RU, vector...)
+		return out, nil
+	}
+	end := at + 2 + int(out.RU[at+1])
+	ru := append(append(append([]byte(nil), out.RU[:at]...), vector...), out.RU[end:]...)
+	out.RU = ru
+	return out, nil
+}
+
+// RSCVEndsHere reports whether a BIND request's Route Selection (X'2B')
+// control vector has no hop left: the receiving node ends the route.
+func RSCVEndsHere(bind Unit) (bool, error) {
+	at, err := bindVector(bind.RU, 0x2b)
+	if err != nil || at < 0 {
+		return false, err
+	}
+	if bind.RU[at+1] < 2 {
+		return false, ErrCPSession
+	}
+	return bind.RU[at+3] >= bind.RU[at+2], nil
+}
+
 // CPSessionResponse answers an end node's CPSVCMG BIND to localCP, the
 // network node server's CP: the response echoes the fixed part (the
 // partner's pacing windows and RU sizes), names localCP as SLU and echoes

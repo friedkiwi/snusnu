@@ -85,3 +85,38 @@ func TestAdvanceRSCVMatchesNetworkNode(t *testing.T) {
 		t.Fatalf("BIND without RSCV changed: %t %v", ok, err)
 	}
 }
+
+// Replacing the route of the network node's forwarded BIND with the same
+// route gives the BIND back unchanged; a route that ended at the receiver
+// is detected, and a new route replaces it.
+func TestReplaceRSCV(t *testing.T) {
+	fwd := appnUnit(t, "b2_svc_bind")
+	at, err := bindVector(fwd.RU, 0x2b)
+	if err != nil || at < 0 {
+		t.Fatalf("no RSCV: %v", err)
+	}
+	data := append([]byte(nil), fwd.RU[at+2:at+2+int(fwd.RU[at+1])]...)
+	same, err := ReplaceRSCV(fwd, data)
+	if err != nil || !bytes.Equal(same.RU, fwd.RU) {
+		t.Fatalf("same route changed the BIND: %v", err)
+	}
+	if end, err := RSCVEndsHere(fwd); err != nil || !end {
+		t.Fatalf("forwarded BIND ends here: %t %v", end, err)
+	}
+	if end, err := RSCVEndsHere(appnUnit(t, "b2_enb_bind")); err != nil || end {
+		t.Fatalf("origin BIND ends here: %t %v", end, err)
+	}
+	short := []byte{1, 1, 0x05, 0x46, 0x03, 0x80, 0x01}
+	got, err := ReplaceRSCV(fwd, short)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at2, _ := bindVector(got.RU, 0x2b)
+	if !bytes.Equal(got.RU[at2+2:at2+2+int(got.RU[at2+1])], short) || !bytes.Equal(got.RU[:at2], fwd.RU[:at]) {
+		t.Fatalf("replaced BIND %x", got.RU)
+	}
+	plain := appnUnit(t, "a2_enb_cpsvcmg_bind")
+	if added, err := ReplaceRSCV(plain, short); err != nil || len(added.RU) != len(plain.RU)+2+len(short) {
+		t.Fatalf("append: %v", err)
+	}
+}
