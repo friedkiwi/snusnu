@@ -68,7 +68,9 @@ func controllerCount(a *App, owner string) int {
 // CNOS comes first) and printing a file on it; then the pending resume
 // becomes due and the same controller starts its SNASVCMG and QRMTWSC
 // sessions, as a 5494 at power on, without disturbing the device session.
-func hostRebindsThenResume(t *testing.T, a *App, r *testLURouter, script *sessionScript, clock *atomic.Int64, tick func()) {
+// backedOff says the recovery backoff had grown before the resume: it
+// stands until the resumed conversation is proven.
+func hostRebindsThenResume(t *testing.T, a *App, r *testLURouter, script *sessionScript, clock *atomic.Int64, backedOff bool, tick func()) {
 	t.Helper()
 	device, bind := printerDeviceSession(t, script)
 	var deviceSteps, otherSteps []int
@@ -116,8 +118,16 @@ func hostRebindsThenResume(t *testing.T, a *App, r *testLURouter, script *sessio
 			t.Fatalf("merged controller: established=%t files=%d phase=%s device=%t", established, files, phase, deviceUp)
 		}
 	}
-	if rec, ok := recoveryFor(a, r.owner); !ok || rec.delay != 0 || !rec.next.IsZero() {
+	// The file was printed before the controller's Attach, so the
+	// conversation is proven, and the backoff restarts, only once it has
+	// lasted a minute.
+	if rec, ok := recoveryFor(a, r.owner); !ok || !rec.next.IsZero() || backedOff != (rec.delay != 0) {
 		t.Fatalf("recovery after merging: %+v %t", rec, ok)
+	}
+	clock.Add(int64(2 * time.Minute / time.Second))
+	a.printerService.tickControllers()
+	if rec, ok := recoveryFor(a, r.owner); !ok || rec.delay != 0 || !rec.next.IsZero() {
+		t.Fatalf("recovery after a proven conversation: %+v %t", rec, ok)
 	}
 	if controllerCount(a, r.owner) != 1 {
 		t.Fatal("more than one controller")
@@ -134,7 +144,7 @@ func TestPrinterSessionHostRebindBeforeResumeAfterRestart(t *testing.T) {
 			if loadFirst {
 				b.printerService.tickControllers()
 			}
-			hostRebindsThenResume(t, b, r, script, clock, func() {
+			hostRebindsThenResume(t, b, r, script, clock, false, func() {
 				b.printerService.tickControllers() // loads, if not yet
 				clock.Add(int64((printerRecoveryFirst + time.Second) / time.Second))
 				b.printerService.tickControllers()
@@ -230,7 +240,7 @@ func TestPrinterSessionHostRebindBeforeResumeAfterRouterDrop(t *testing.T) {
 			t.Fatal("advertisement not seen")
 		}
 	}
-	hostRebindsThenResume(t, a, r, script, clock, func() {
+	hostRebindsThenResume(t, a, r, script, clock, true, func() {
 		clock.Store(now.Add(2 * printerRecoveryFirst).Unix())
 		a.printerService.tickControllers()
 	})

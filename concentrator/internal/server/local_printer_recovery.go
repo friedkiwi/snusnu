@@ -52,8 +52,8 @@ type printerRecovery struct {
 	hostCP, routerID string
 	lastActive       time.Time
 	touched          time.Time
-	// delay is the backoff after the next failed attempt; zero after an
-	// established conversation.
+	// delay is the backoff after the next failed attempt; zero after a
+	// proven conversation (rws.EventProven).
 	delay time.Duration
 	// next is when to try again; zero while a controller runs.
 	next time.Time
@@ -128,13 +128,19 @@ func (s *localPrinterService) controllerEvent(ctl *printerController, event rws.
 			s.recovery[ctl.key] = r
 		}
 		r.hostCP, r.routerID, r.lastActive, r.touched, r.next, r.reachable = record.HostCP, record.RouterID, now, now, time.Time{}, true
-		if event == rws.EventEstablished {
+		s.mu.Unlock()
+	case rws.EventProven:
+		// Only a conversation that lasted or printed restarts the
+		// backoff: IBM i may accept each conversation and end it at once.
+		s.mu.Lock()
+		if r := s.recovery[ctl.key]; r != nil {
 			r.delay = 0
 		}
 		s.mu.Unlock()
 	case rws.EventRefused, rws.EventStopped:
 		// IBM i refused the controller (its 5494 controller description
-		// is varied off, say). A resumed controller gives up at the first
+		// is varied off, say), or ended its conversation before it was
+		// proven (rws.EventProven). A resumed controller gives up at the first
 		// refusal and one IBM i started after its retries; a remembered
 		// one is tried again after the backoff, so each attempt costs
 		// IBM i one refused conversation at most every few minutes.

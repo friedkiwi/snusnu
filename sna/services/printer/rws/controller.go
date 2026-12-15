@@ -129,8 +129,14 @@ const (
 	// waits for a new host BIND.
 	EventStopped
 	// EventRefused: IBM i refused one controller attempt (a negative BIND
-	// response, a nonzero D822 status or an FMH-7).
+	// response, a nonzero D822 status or an FMH-7), or ended the
+	// controller conversation before it was proven.
 	EventRefused
+	// EventProven: the controller conversation lasted provenConversation
+	// or carried a print file. Only now do retry delays start again from
+	// the first; EventEstablished alone does not prove that IBM i keeps
+	// the conversation.
+	EventProven
 )
 
 func (e Event) String() string {
@@ -145,6 +151,8 @@ func (e Event) String() string {
 		return "stopped"
 	case EventRefused:
 		return "refused"
+	case EventProven:
+		return "proven"
 	}
 	return fmt.Sprintf("event-%d", e)
 }
@@ -172,13 +180,26 @@ const (
 
 // Controller retry policy.
 const (
-	// Retry delays start at firstRetryDelay and double up to
+	// Retry delays after IBM i ended or refused the controller
+	// conversation or session start at firstRetryDelay and double up to
 	// maxRetryDelay. The cap stays below the ~30 s IBM i APPC controllers
 	// wait (CRTCTLAPPC DSCTMR(170 30) default) before dropping an LLC link
 	// with no sessions, so a re-BIND after a session ended still finds
 	// the link up.
 	firstRetryDelay = 5 * time.Second
 	maxRetryDelay   = 20 * time.Second
+	// maxOpenRetryDelay caps the delays after the carrier could not open
+	// a session toward IBM i (OpenFailed): they start at firstRetryDelay
+	// and double up to it, the concentrator's recovery backoff. IBM i
+	// never sees these attempts, so they are not counted and never stop.
+	maxOpenRetryDelay = 5 * time.Minute
+	// provenConversation is how long a controller conversation must last,
+	// unless a print file completes sooner, before the retry delay and the
+	// refusal count start again from the beginning. A conversation IBM i
+	// ends sooner counts as a refused attempt, so a host that accepts and
+	// then ends each conversation is backed off and, after maxRefusals,
+	// stopped, instead of being sent a new Attach every firstRetryDelay.
+	provenConversation = time.Minute
 	// maxRefusals bounds consecutive refused attempts. Each refused Attach
 	// starts a QND5MAIN job on IBM i that ends with CPF9357, a QSYSOPR
 	// message and a job log, so endless retries would flood the host.
@@ -234,15 +255,22 @@ type SessionController struct {
 	controllerTurn     bool
 	controllerBound    bool // the controller session is bound
 	retryAt            time.Time
-	retryDelay         time.Duration
-	refusals           int       // consecutive refused attempts
-	refusalPending     bool      // a nonzero D822 awaits its FMH-7
-	refusalDeadline    time.Time // when to stop waiting for that FMH-7
-	refusalReason      string
-	psid               psidStep
-	psidProcedure      uint16
-	displayWSFBytes    int
-	displayWSFWant     int // total length of the chained D822/02 being received
+	retryDelay         time.Duration // last in-session retry delay
+	openDelay          time.Duration // last delay after an open failure
+	// attachedAt and attachedFiles are the time and the committed file
+	// count of the current controller Attach; proven says that
+	// conversation lasted provenConversation or carried a print file.
+	attachedAt      time.Time
+	attachedFiles   int
+	proven          bool
+	refusals        int       // consecutive refused attempts
+	refusalPending  bool      // a nonzero D822 awaits its FMH-7
+	refusalDeadline time.Time // when to stop waiting for that FMH-7
+	refusalReason   string
+	psid            psidStep
+	psidProcedure   uint16
+	displayWSFBytes int
+	displayWSFWant  int // total length of the chained D822/02 being received
 
 	deviceBound    bool
 	deviceHandle   Session            // the host-initiated QRMTWSC device session
@@ -364,7 +392,7 @@ func (c *SessionController) SessionEnded(s Session) ([]Output, error) {
 		// Only a session still bound: one already unbound or refused has
 		// scheduled its retry, and its circuit closing adds nothing.
 		c.controllerBound = false
-		c.endController()
+		c.endController(false)
 	case s == c.sourceHandle && c.phase == AwaitSourceUnbindResponse:
 		err = c.bindController()
 	case s == c.sourceHandle && c.phase >= AwaitSourceBindResponse && c.phase < AwaitSourceUnbindResponse:
@@ -378,19 +406,26 @@ func (c *SessionController) SessionEnded(s Session) ([]Output, error) {
 // OpenFailed reports that the carrier could not open session s, which an
 // Output asked for: the route to IBM i is gone, or policy or a limit
 // refused the circuit. IBM i never saw the BIND, so unlike SessionEnded a
-// failed controller session is not counted as a refusal; it is retried
-// after the backoff.
+// failed controller or source session is not counted as a refusal; it is
+// retried after its own backoff, firstRetryDelay doubling up to
+// maxOpenRetryDelay, without end. The controller retries only while it
+// lives: a carrier that has no session left for it (no device session
+// from IBM i) ends it, and the embedding service's recovery, if any,
+// takes over with its own backoff, so the two never retry at once.
 func (c *SessionController) OpenFailed(s Session) ([]Output, error) {
 	if c.phase == Failed {
 		return nil, ErrProtocol
 	}
-	if s == c.controllerHandle && c.phase == AwaitControllerBindResponse {
-		c.out = nil
-		c.cfg.Notef("5494 controller session could not be opened toward IBM i (not refused by IBM i)")
-		c.scheduleRetry()
-		return c.finish(nil)
+	opening := s == c.controllerHandle && c.phase == AwaitControllerBindResponse ||
+		s == c.sourceHandle && c.phase >= AwaitSourceBindResponse && c.phase < AwaitSourceUnbindResponse
+	if !opening {
+		return c.SessionEnded(s)
 	}
-	return c.SessionEnded(s)
+	c.out = nil
+	c.cfg.Notef("5494 controller session could not be opened toward IBM i (not refused by IBM i)")
+	c.openDelay = nextDelay(c.openDelay, maxOpenRetryDelay)
+	c.retryAfter(c.openDelay)
+	return c.finish(nil)
 }
 
 func (c *SessionController) finish(err error) ([]Output, error) {
@@ -657,6 +692,7 @@ func (c *SessionController) controllerBindResponse(u Unit) error {
 	c.controller = lu62.NewConversation(hs)
 	c.controller.SetForm(gdsForm)
 	c.controllerBound = true
+	c.openDelay = 0 // the route to IBM i works again
 	return c.attachController()
 }
 
@@ -681,7 +717,23 @@ func (c *SessionController) attachController() error {
 		return err
 	}
 	c.phase = ControllerActive
+	c.attachedAt, c.attachedFiles, c.proven = c.cfg.Now(), c.files, false
 	return nil
+}
+
+// checkProven starts the retry delay and the refusal count again once the
+// active controller conversation has lasted provenConversation or carried
+// a print file. An accepted D822 alone proves nothing: IBM i may end the
+// conversation right after it.
+func (c *SessionController) checkProven() {
+	if c.phase != ControllerActive || c.proven || c.refusalPending {
+		return
+	}
+	if c.files > c.attachedFiles || !c.cfg.Now().Before(c.attachedAt.Add(provenConversation)) {
+		c.proven = true
+		c.refusals, c.retryDelay = 0, 0
+		c.event(EventProven)
+	}
 }
 
 // bindController sends the 5494 controller BIND with a fresh PCID on a new
@@ -718,11 +770,19 @@ func (c *SessionController) unbindController() {
 }
 
 // endController forgets the ended controller session and schedules its
-// re-BIND. The host's device session is unaffected.
-func (c *SessionController) endController() {
+// re-BIND. The host's device session is unaffected. byHost says IBM i
+// ended the session (UNBIND): an active conversation it ends before it
+// was proven counts as a refused attempt.
+func (c *SessionController) endController(byHost bool) {
+	c.checkProven()
+	unproven := byHost && c.phase == ControllerActive && !c.proven && !c.refusalPending
 	c.controllerBound, c.controller = false, nil
 	c.psid, c.psidProcedure, c.displayWSFBytes, c.refusalPending = psidIdle, 0, 0, false
-	if c.phase != ControllerStopped {
+	switch {
+	case c.phase == ControllerStopped:
+	case unproven:
+		c.refused(fmt.Sprintf("controller session ended by IBM i %s after the Attach", c.cfg.Now().Sub(c.attachedAt).Round(time.Second)))
+	default:
 		c.scheduleRetry()
 	}
 }
@@ -747,22 +807,28 @@ func (c *SessionController) refused(reason string) {
 		c.unbindController()
 	}
 	c.phase = ControllerStopped
-	c.endController()
+	c.endController(false)
 	c.event(EventStopped)
 }
 
 // conversationEnded follows a host end of bracket on the controller
 // session while the controller conversation was active: IBM i ended it
-// (VRYCFG *ON after a vary-off that left the session bound). That is a
-// fresh host trigger, so the refusal count restarts, and the new Attach on
-// the still-bound session follows after the first retry delay.
+// (VRYCFG *ON after a vary-off that left the session bound). The 5494
+// starts a new conversation with a new Attach on the still-bound session.
+// After a proven conversation that is a fresh start: the refusal count
+// restarts and the Attach follows after the first retry delay. One IBM i
+// ended sooner counts as a refused attempt, so the delay keeps doubling.
 func (c *SessionController) conversationEnded() {
 	if c.phase != ControllerActive || c.refusalPending || !c.controllerBound {
 		return
 	}
-	c.cfg.Notef("5494 controller conversation ended by IBM i; starting a new one")
-	c.refusals, c.retryDelay = 0, 0
+	c.checkProven()
 	c.controller.Reset()
+	if !c.proven {
+		c.refused(fmt.Sprintf("conversation ended by IBM i %s after the Attach", c.cfg.Now().Sub(c.attachedAt).Round(time.Second)))
+		return
+	}
+	c.cfg.Notef("5494 controller conversation ended by IBM i; starting a new one")
 	c.scheduleRetry()
 }
 
@@ -776,16 +842,25 @@ func (c *SessionController) resume() {
 	c.phase, c.retryAt = AwaitControllerRetry, c.cfg.Now()
 }
 
+// scheduleRetry schedules the next attempt after IBM i ended or refused
+// the controller session or conversation.
 func (c *SessionController) scheduleRetry() {
-	switch {
-	case c.retryDelay == 0:
-		c.retryDelay = firstRetryDelay
-	case c.retryDelay < maxRetryDelay:
-		c.retryDelay = min(2*c.retryDelay, maxRetryDelay)
-	}
-	c.retryAt = c.cfg.Now().Add(c.retryDelay)
+	c.retryDelay = nextDelay(c.retryDelay, maxRetryDelay)
+	c.retryAfter(c.retryDelay)
+}
+
+func (c *SessionController) retryAfter(delay time.Duration) {
+	c.retryAt = c.cfg.Now().Add(delay)
 	c.phase = AwaitControllerRetry
-	c.cfg.Notef("5494 controller session retry in %s", c.retryDelay)
+	c.cfg.Notef("5494 controller session retry in %s", delay)
+}
+
+// nextDelay doubles a retry delay, from firstRetryDelay up to limit.
+func nextDelay(last, limit time.Duration) time.Duration {
+	if last == 0 {
+		return firstRetryDelay
+	}
+	return min(2*last, limit)
 }
 
 // Tick runs timers; the caller invokes it periodically (about once a
@@ -798,6 +873,7 @@ func (c *SessionController) Tick() ([]Output, error) {
 	}
 	now := c.cfg.Now()
 	c.out = nil
+	c.checkProven()
 	var err error
 	switch {
 	case c.refusalPending && !now.Before(c.refusalDeadline):
@@ -1013,7 +1089,8 @@ func (c *SessionController) record(s Session, u Unit, record []byte) error {
 			c.cfg.Notef("5494 controller conversation refused: %s", c.refusalReason)
 			return nil
 		}
-		c.refusals, c.retryDelay = 0, 0
+		// Accepted; the retry delay restarts only once the conversation
+		// is proven (checkProven).
 		return nil
 	}
 	inner, err := printer.ParseControllerDeviceGDS(record)
@@ -1089,7 +1166,7 @@ func (c *SessionController) unbind(s Session, u Unit) error {
 	case c.isController(s) && (c.phase == ControllerActive || c.phase == AwaitControllerBindResponse ||
 		c.phase == AwaitControllerRetry || c.phase == ControllerStopped):
 		// The mode is still started: retry the controller session.
-		c.endController()
+		c.endController(true)
 	default:
 		c.ignore("UNBIND", s, u)
 	}
@@ -1489,6 +1566,7 @@ func (c *SessionController) printerData(s Session, u Unit, inner printer.LU4PIU)
 		}
 		c.fileBytes = 0
 		c.files++
+		c.checkProven()
 	}
 	if inner.RH[1]&0x10 != 0 {
 		return nil // exception response only

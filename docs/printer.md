@@ -299,8 +299,16 @@ IBM i; a file that was arriving is printed again from the start.
   [Troubleshooting](#troubleshooting)). Each refused attempt costs IBM i a
   `QND5MAIN` job ending in `CPF9357`, so run `ENDMOD` if the printer is to
   stay away.
+  - A conversation that IBM i accepts and then ends within a minute, without
+    printing a file, counts as a refusal. The backoff starts again from 5 s
+    only after a conversation has lasted a minute or printed a file.
   - An open that the router or the concentrator could not make (no route to
-    IBM i, a refused circuit) is not a refusal by IBM i and is retried.
+    IBM i, a refused circuit) is not a refusal by IBM i. It is retried
+    without end: 5 s, doubling up to every 5 minutes. While IBM i still
+    holds a session with the controller (its device session), the
+    controller retries the open itself; once IBM i holds none, the
+    controller ends and the recovery above takes over. Only one of the two
+    retries at a time.
   - Varying the APPC controller (`SNUSVC`) off is not a stop either: the
     concentrator keeps trying until it is varied on again, or for 7 days.
 - **On IBM i**, keep everything the printer needs in place across the
@@ -391,7 +399,8 @@ uses over LLC. The concentrator handles both.
   started):** on vary-off IBM i asks the controller for its maintenance
   statistics (REQMS), which the concentrator answers, and keeps the
   controller session. On vary-on it ends the old controller conversation, and
-  the concentrator starts a new one 5 s later. When IBM i instead ends the
+  the concentrator starts a new one 5 s later (later if the old one lasted
+  under a minute and printed nothing). When IBM i instead ends the
   controller session, the concentrator retries after 5 s, 10 s and then every
   20 s, so the printer returns soon after the vary-on without `STRMOD`. Each
   refused attempt makes IBM i start a `QND5MAIN` job that ends with `CPF9357`
@@ -405,8 +414,9 @@ uses over LLC. The concentrator handles both.
 - **IBM i drops an LLC link that has carried no sessions for a while:** the
   APPC controller's `DSCTMR(170 30)` default disconnects about 30 s after the
   last session ends, once the link has been up for 170 s. The retry delays
-  stay below 30 s for that reason, and the concentrator keeps the controller
-  session bound while IBM i refuses its conversation.
+  after IBM i ends or refuses the controller stay below 30 s for that
+  reason, and the concentrator keeps the controller session bound while
+  IBM i refuses its conversation.
 - **IBM i keeps state for sessions that no longer exist:** with the native
   profile, never restart the router or the concentrator, or end the LLC link,
   while `SNUPRT` has active sessions. Vary `SNUPRT` off first.

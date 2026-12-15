@@ -677,8 +677,13 @@ func TestVaryOffEndsSessionsAndControllerRetries(t *testing.T) {
 		}
 	}
 	replay(t, "minimal after vary-on", c, now, steps[restart:end])
-	if c.Phase() != ControllerActive || !c.deviceAttached || c.retryDelay != 0 || c.refusals != 0 {
-		t.Fatalf("after vary-on: phase=%s attached=%t delay=%s", c.Phase(), c.deviceAttached, c.retryDelay)
+	// The accepted conversation keeps the backoff until it is proven.
+	if c.Phase() != ControllerActive || !c.deviceAttached || c.retryDelay != maxRetryDelay || c.refusals != 3 {
+		t.Fatalf("after vary-on: phase=%s attached=%t delay=%s refusals=%d", c.Phase(), c.deviceAttached, c.retryDelay, c.refusals)
+	}
+	*now = c.attachedAt.Add(provenConversation)
+	if out, err := c.Tick(); out != nil || err != nil || c.retryDelay != 0 || c.refusals != 0 {
+		t.Fatalf("proven: %x %v delay=%s refusals=%d", out, err, c.retryDelay, c.refusals)
 	}
 }
 

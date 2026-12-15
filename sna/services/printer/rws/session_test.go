@@ -531,7 +531,7 @@ func TestInitiateResumesWithoutHostManagement(t *testing.T) {
 			}
 		}
 	}
-	if len(spool.files) != 1 || fmt.Sprint(events) != fmt.Sprint([]Event{EventEstablished}) {
+	if len(spool.files) != 1 || fmt.Sprint(events) != fmt.Sprint([]Event{EventEstablished, EventProven}) {
 		t.Fatalf("files=%d events=%v", len(spool.files), events)
 	}
 }
@@ -543,8 +543,8 @@ func TestSessionControllerEvents(t *testing.T) {
 		name string
 		want []Event
 	}{
-		{"v5r4_llc_minimal.txt", []Event{EventModeStarted, EventEstablished}},
-		{"v5r4_llc_endmod.txt", []Event{EventModeStarted, EventEstablished, EventModeReset, EventModeStarted, EventEstablished}},
+		{"v5r4_llc_minimal.txt", []Event{EventModeStarted, EventEstablished, EventProven}},
+		{"v5r4_llc_endmod.txt", []Event{EventModeStarted, EventEstablished, EventProven, EventModeReset, EventModeStarted, EventEstablished}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			trace, steps := sessionTrace(t, tc.name)
