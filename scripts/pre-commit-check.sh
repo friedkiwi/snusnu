@@ -35,16 +35,18 @@ mkdir -p "$check_state"
 exec {check_lock_fd}> "$check_state/precommit.lock"
 flock "$check_lock_fd"
 check_tree="$check_state/precommit-tree"
+# Git exports GIT_DIR to hooks; in a linked worktree it is absolute, so the
+# check tree's git commands drop it lest they act on this worktree.
 git diff --cached --binary "$base_commit" > "$check_dir/staged.patch"
 if [[ ! -d "$check_tree/.git" ]]; then
-  env -u GIT_INDEX_FILE git clone --quiet --local --shared --no-checkout "$repo_root" "$check_tree"
+  env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git clone --quiet --local --shared --no-checkout "$repo_root" "$check_tree"
 fi
-env -u GIT_INDEX_FILE git -C "$check_tree" checkout --quiet --detach --force "$base_commit"
-env -u GIT_INDEX_FILE git -C "$check_tree" clean --quiet -fdx
+env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C "$check_tree" checkout --quiet --detach --force "$base_commit"
+env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C "$check_tree" clean --quiet -fdx
 if [[ -s "$check_dir/staged.patch" ]]; then
-  env -u GIT_INDEX_FILE git -C "$check_tree" apply --index "$check_dir/staged.patch"
+  env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C "$check_tree" apply --index "$check_dir/staged.patch"
 fi
-if [[ $(env -u GIT_INDEX_FILE git -C "$check_tree" write-tree) != "$staged_tree" ]]; then
+if [[ $(env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C "$check_tree" write-tree) != "$staged_tree" ]]; then
   echo "pre-commit: staged checkout does not match index" >&2
   exit 1
 fi
