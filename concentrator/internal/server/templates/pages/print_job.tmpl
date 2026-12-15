@@ -19,7 +19,7 @@
 {{- end -}}
 {{if not .Pages}}
   <div class="alert alert-warning">
-    No preview is available: this file uses SCS data the renderer does not support, or is too large to preview. The raw print data is kept unchanged.
+    No preview is available: this file uses SCS data the renderer does not support, or is too large to preview. You may download the raw print data instead.
   </div>
 {{end}}
 <dl class="row">
@@ -70,7 +70,7 @@
 <link href="/assets/print.css" rel="stylesheet">
 {{if .MorePages}}
   <div class="alert alert-info">
-    The preview shows the first {{len .Pages}} of {{.TotalPages}} pages. Download the greenbar PDF for the whole print.
+    Previewing the first {{len .Pages}} of {{.TotalPages}} pages. Download the greenbar PDF to view all pages.
   </div>
 {{end -}}
 {{range $index, $page := .Pages}}

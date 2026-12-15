@@ -4,7 +4,7 @@
   <form method="post" action="/profile/edit">
     <input type="hidden" name="csrf" value="{{.CSRF}}"><label class="form-label w-100">Username (3–32 letters, digits, underscores or hyphens)<input class="form-control" name="username" value="{{.User.Username}}" required></label><label class="form-label w-100">SNA NETID (1–8 uppercase SNA characters)<input class="form-control text-uppercase" name="netid" value="{{.User.NetID}}" minlength="1" maxlength="8" pattern="[A-Za-z@#$][A-Za-z0-9@#$]{0,7}" required></label>
     <div class="form-text mb-3">
-      The NETID must be unique. Changing it disconnects your routers and withdraws their advertisements.
+      Your NETID must be unique. Changing it disconnects your routers and withdraws their advertisements.
     </div>
     <div class="row">
       <div class="col">

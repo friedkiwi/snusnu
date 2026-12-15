@@ -2,7 +2,7 @@
 <div class="col-lg-7">
   <h1>Delete my account</h1>
   <div class="alert alert-danger">
-    This permanently removes your profile, routers, API clients, sessions, logs and blocks. Managed CP addresses are retired and remain reserved.
+    This <strong>permanently</strong> removes your profile, routers, API clients, sessions, logs and blocks. Managed CP addresses will be retired, but will remain reserved. Are you sure you want to continue?
   </div>
   <form method="post" action="/settings/delete">
     <input type="hidden" name="csrf" value="{{.CSRF}}">

@@ -33,7 +33,7 @@
     <h2 class="h5">Profile picture</h2>
     <div class="d-flex align-items-center gap-3">
       {{avatar .User.ID .User.Email .UserHasPicture 48}}
-      <p class="mb-0">Your profile picture comes from <a href="https://gravatar.com/" rel="noopener noreferrer" target="_blank">Gravatar (gravatar.com)</a> for your email address. A picture uploaded on <a href="/profile/edit">your profile</a> takes precedence.</p>
+      <p class="mb-0">Upload a profile picture on <a href="/profile/edit">your profile</a>. Otherwise, your email address's <a href="https://gravatar.com/" rel="noopener noreferrer" target="_blank">Gravatar (gravatar.com)</a> will be shown.</p>
     </div>
   </div>
 </section>
@@ -59,7 +59,7 @@
 <section class="card">
   <div class="card-body">
     <h2 class="h5">Passkeys</h2>
-    {{if not .RecentAuth}}<p class="form-text">Adding or removing a passkey or the authenticator app asks for your current password, unless you signed in or confirmed it in the last five minutes.</p><label>Current password<input class="form-control mb-2" type="password" id="passkey-password" autocomplete="current-password"></label> {{end -}}
+    {{if not .RecentAuth}}<p class="form-text">Adding or removing a passkey or an authenticator app requires your current password, unless you signed in or confirmed it in the last five minutes.</p><label>Current password<input class="form-control mb-2" type="password" id="passkey-password" autocomplete="current-password"></label> {{end -}}
     <button class="btn btn-outline-primary mb-3" id="passkey-register">Add passkey</button>
     {{- range .Keys}}
       <form method="post" action="/settings/passkey/remove" class="mb-2">
@@ -85,12 +85,12 @@
         <label>New Telnet password<input class="form-control" type="password" name="telnet_password" minlength="8" maxlength="20" pattern="[A-Za-z0-9]{8,20}" autocomplete="new-password" required></label>
         <label>Repeat Telnet password<input class="form-control" type="password" name="telnet_password_confirm" minlength="8" maxlength="20" pattern="[A-Za-z0-9]{8,20}" autocomplete="new-password" required></label>
         <div class="form-text">
-          8–20 letters A–Z and digits 0–9. Case does not matter. Port 5250 sends it unencrypted: use port 5251 (TLS) if your 5250 client supports it.
+          8–20 letters A–Z and digits 0–9. Case does not matter. Use <strong>Port 5250</strong> for plaintext or <strong>Port 5251</strong> for TLS if your client supports it.
         </div>
         <button class="btn btn-outline-primary mt-2">{{if .TelnetSetAt}}Change Telnet password{{else}}Set Telnet password{{end}}</button>
       </form>
     {{else}}
-      <p>To use one, first set a username on <a href="/profile/edit">your profile</a>.</p>
+      <p>To use a telnet password, first set a username on <a href="/profile/edit">your profile</a>.</p>
     {{end -}}
     {{if .TelnetSetAt}}
       <form method="post" action="/settings/telnet-password/remove">
@@ -105,7 +105,7 @@
   <div class="card-body">
     <h2 class="h5">Print retention</h2>
     {{with .PrintRetention}}
-      <p>{{template "print_retention" .}}{{if .Clamped}} Your saved choice is longer than this concentrator's maximum of {{.Max}} days, so the maximum applies.{{end}}</p>
+      <p>{{template "print_retention" .}}{{if .Clamped}} Your retention length exceeds the concentrator's maximum of {{.Max}} days. The concentrator's maximum will be used instead.{{end}}</p>
       <form method="post" action="/settings/print-retention">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <fieldset>
@@ -146,7 +146,7 @@
         <input class="form-check-input" type="checkbox" name="notify" id="print-notify-on" value="1"{{if and .PrintNotify .MailConfigured}} checked{{end}}{{if not .MailConfigured}} disabled{{end}}><label class="form-check-label" for="print-notify-on">Email me when a new print arrives</label>
       </div>
       {{if not .MailConfigured}}
-        <div class="form-text">Unavailable: this concentrator is not set up to send email.</div>
+        <div class="form-text">This concentrator is not configured to send email.</div>
       {{end -}}
       {{if .MailConfigured -}}
         <button class="btn btn-outline-primary mt-2">Save notifications</button>

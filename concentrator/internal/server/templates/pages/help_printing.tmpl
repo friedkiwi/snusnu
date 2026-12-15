@@ -26,7 +26,7 @@ DSPLIB LIB(QGPL) OUTPUT(*PRINT)</code></pre>
     <li><strong><em>Mode QRMTWSC already started</em>:</strong> vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
     <li><strong>The writer waits with <em>Device SVCPRT01 not available</em>:</strong> it was started before the device was active. Reply <kbd>R</kbd> once <code>SVCPRT01</code> is active.</li>
     <li><strong><code>QSYSOPR</code> keeps getting <code>CPF9357</code>, or varying <code>SNUPRT</code> off takes a minute or more:</strong> try these in order until the printer returns. End any <code>QND5MAIN</code> jobs, vary <code>SNUPRT</code> off and on, vary <code>SNUSVC</code> off and on, then run <code>STRMOD</code> again.</li>
-    <li><strong>Storage full:</strong> new prints are refused, and OS/400 keeps them on the output queue. Delete old prints, then restart the writer.</li>
+    <li><strong>Storage full:</strong> the concentrator refuses new prints, while OS/400 will keep them on the output queue. Delete old print jobs from the concentrator, then restart the writer in OS/400 using <code>WRKWTR</code>.</li>
   </ul>
 </div>
 {{end}}

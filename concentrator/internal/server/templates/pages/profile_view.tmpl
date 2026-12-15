@@ -17,7 +17,7 @@
     <a class="btn btn-outline-primary" href="/profile/edit">Edit profile</a>
   {{- else}}
     <form method="post" action="/profiles/{{.Profile.ID}}/block">
-      <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="blocked" value="{{if .Blocked}}0{{else}}1{{end}}"><button class="btn {{if .Blocked}}btn-outline-success{{else}}btn-outline-danger{{end}}">{{if .Blocked}}Unblock data from this user{{else}}Block data from this user{{end}}</button>
+      <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="blocked" value="{{if .Blocked}}0{{else}}1{{end}}"><button class="btn {{if .Blocked}}btn-outline-success{{else}}btn-outline-danger{{end}}">{{if .Blocked}}Unblock this user{{else}}Block this user{{end}}</button>
     </form>
   {{end -}}
   {{if eq .User.Role "admin"}}

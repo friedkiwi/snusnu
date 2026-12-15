@@ -47,9 +47,9 @@
               <th scope="row">Last APING</th>
               <td>
                 {{if eq .APINGReachedAt .APINGCheckedAt}}
-                  Answered, but did not run APINGD ({{date .APINGCheckedAt}}). Not every system has it; this does not mean it is down.
+                  Answered - APINGD did not run ({{date .APINGCheckedAt}}). (Not all systems have APINGD; this does not indicate a failure.)
                 {{else}}
-                  No answer ({{date .APINGCheckedAt}}). Not every system runs APINGD; the status above decides whether it is up.
+                  No answer - ({{date .APINGCheckedAt}}). (Not all systems run APINGD; the status above indicates if the host is up.)
                 {{end}}
                 <div class="small text-muted">{{.APINGError}}</div>
               </td>
@@ -86,9 +86,9 @@
         <input type="hidden" name="netid" value="{{.CPNetID}}">
         <input type="hidden" name="cp" value="{{.CPName}}">
         <input type="hidden" name="back" value="/directory/{{.Node.Kind}}/{{.Node.NetID}}/{{.Node.Name}}">
-        <label class="form-label" for="node-description">Describe <code>{{.CPNetID}}.{{.CPName}}</code> for other participants: model, release, what runs on it</label>
+        <label class="form-label" for="node-description">Describe <code>{{.CPNetID}}.{{.CPName}}</code> for other participants: machine type/model (MT/M), OS release, what software runs on it</label>
         <textarea class="form-control" id="node-description" name="description" rows="4" maxlength="{{.DescriptionMax}}">{{.Node.Description}}</textarea>
-        <div class="form-text">Up to {{.DescriptionMax}} characters, shown in the directory. Empty removes it.</div>
+        <div class="form-text">{{.DescriptionMax}} characters maximum; description will be shown publically in the directory. To remove the description, select and delete all text in this box.</div>
         <button class="btn btn-outline-primary mt-2">Save description</button>
       </form>
     {{end}}
