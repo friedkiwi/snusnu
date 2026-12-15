@@ -12,7 +12,7 @@
     <li><code>guest_mac</code> in the router configuration must be the OS/400 system's adapter address, not the Linux machine's.</li>
   </ul>
   <h2 class="h5 mt-4">The link drops when idle</h2>
-  <p>With <code>SNUSNU.SVC</code> as network node server, the CP-CP sessions keep the link up; if it drops, check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. Without a server, OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session; that needs <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
+  <p>With <code>SNUSNU.SVC</code> as network node server, the CP-CP sessions keep the link up; if it drops, check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. Without a server, OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system remains listed, and the router will call it again when someone wants a session if you have set <code>AUTOCRTCTL(*YES)</code>. To force the link up regardless of activity, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
   <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
   <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
   <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>

@@ -67,7 +67,7 @@ func TestPrintNotifyNeedsSMTP(t *testing.T) {
 	a := testApp(t)
 	id, cookie, session := uiUser(t, a, "nosmtp@example.com", "user", "nosmtp-password-123")
 	page := uiGet(t, a, "/settings", cookie).Body.String()
-	if !strings.Contains(page, `id="print-notify-on" value="1" disabled>`) || !strings.Contains(page, "Unavailable: this concentrator is not set up to send email.") {
+	if !strings.Contains(page, `id="print-notify-on" value="1" disabled>`) || !strings.Contains(page, "This concentrator is not configured to send email.") {
 		t.Fatalf("option not disabled without SMTP: %s", page)
 	}
 	if code := postForm(a, "/settings/print-notify", url.Values{"csrf": {session.CSRF}, "notify": {"1"}}, cookie).Code; code != http.StatusBadRequest {

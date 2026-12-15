@@ -157,7 +157,7 @@ func TestPrintRetentionChoiceBounds(t *testing.T) {
 	if body := uiGet(t, a, "/prints", cookie).Body.String(); !strings.Contains(body, "Prints are deleted after 60 days.") {
 		t.Fatalf("clamped retention on Prints: %s", body)
 	}
-	if body := uiGet(t, a, "/settings", cookie).Body.String(); !strings.Contains(body, "maximum of 60 days, so the maximum applies") {
+	if body := uiGet(t, a, "/settings", cookie).Body.String(); !strings.Contains(body, "exceeds the concentrator's maximum of 60 days") {
 		t.Fatalf("clamped retention in Settings: %s", body)
 	}
 	a.Config.PrintRetentionDays, a.Config.PrintRetentionMaxDays = -1, -1

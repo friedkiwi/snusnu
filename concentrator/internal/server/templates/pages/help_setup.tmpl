@@ -1,21 +1,21 @@
 {{define "content"}}
 <div class="col-lg-9">
-  <h1>Initial setup for OS/400</h1>
-  <p>You need an OS/400 system on Ethernet and a Linux machine on the same LAN segment to run the gateway. The gateway, <code>snusnu-router</code>, bridges the OS/400 system's LAN link to this site.</p>
+  <h1>Initial setup for OS/400 - AnyNet</h1>
+  <p>A Linux machine is required to run the gateway and binaries are available for AMD64, ARM64, ARMv7, and ARMv6. Your OS/400 machine must be on Ethernet and on the same subnet as your gateway machine. The gateway, <code>snusnu-router</code>, bridges the OS/400 system's LAN link to this site.</p>
   <h2 class="h4 mt-4">1. Register</h2>
   <p>Your NETID must match the OS/400 system's local network ID. Check it with <code>DSPNETA</code> (<em>Local network ID</em>). It applies to all your gateways; you can change it later on your profile.</p>
   <h2 class="h4 mt-4">2. Onboard a gateway</h2>
-  <p>Go to <a href="/dashboard">My gateways</a> → <strong>Onboard a local gateway</strong>, and give it a name. You get a token and a configuration file. The token is shown only once, so download the file before leaving the page.</p>
+  <p>Go to <a href="/dashboard">My gateways</a> → <strong>Onboard a local gateway</strong>, and give it a name. You will be given a token and a configuration file. The token is shown only <strong>once</strong>, so download the file before leaving the page.</p>
   <h2 class="h4 mt-4" id="install">3. Install the router</h2>
   <p>Download the binary for your machine from the gateway page. Fill in the two values in the configuration:</p>
   <ul>
     <li><code>interface</code>: the Linux network interface on the OS/400 system's LAN, for example <code>eth0</code>.</li>
-    <li><code>guest_mac</code>: the OS/400 system's adapter address. <code>DSPLIND LIND(<var>line</var>)</code> shows it as <em>Local adapter address</em>; write it with colons, for example <code>00:20:35:b5:ea:a9</code>.</li>
+    <li><code>guest_mac</code>: the OS/400 system's adapter address. <code>DSPLIND LIND(<var>line</var>)</code> shows it as <em>Local adapter address</em>. The configuration file expects colon separators; for example, <code>00:20:35:b5:ea:a9</code>.</li>
   </ul>
   <pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
 sudo install -m 600 snusnu-router.toml /etc/
 sudo snusnu-router --config /etc/snusnu-router.toml</code></pre>
-  <p>It needs root (or <code>CAP_NET_RAW</code>) to send raw Ethernet frames. The gateway page shows <strong>Connected</strong> once it is up. To run it as a service:</p>
+  <p>The client router requires root access (or <code>CAP_NET_RAW</code>) to send raw Ethernet frames. The gateway page will show <strong>Connected</strong> once it is up. To run it as a systemd service:</p>
   <pre class="bg-light border rounded p-2"><code>[Unit]
 Description=snusnu-router
 After=network-online.target
@@ -53,7 +53,7 @@ VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre></li>
   <p>The concentrator answers APPC connection tests at <code>SNUSNU.PING</code>:</p>
   <pre class="bg-light border rounded p-2"><code>VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
   <h2 class="h4 mt-4">6. Reach another system</h2>
-  <p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID. Then:</p>
+  <p>Search for the system in the <a href="/directory">global directory</a>. Its page will show its location and network ID. Then:</p>
   <pre class="bg-light border rounded p-2"><code>STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
   <h2 class="h4 mt-4" id="other">Other setups</h2>
   <h3 class="h5 mt-3" id="netnode">Network node</h3>
@@ -69,7 +69,7 @@ network_node_guests = true</code></pre></li>
   <h3 class="h5 mt-3" id="noserver">Without a network node server</h3>
   <p>A LEN node, or a <code>*NETNODE</code> system without <code>network_node_guests</code>, needs a controller and a remote location entry for every partner. Each system's directory page shows these commands with the values filled in. Let OS/400 create controllers for callers:</p>
   <pre class="bg-light border rounded p-2"><code>CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)</code></pre>
-  <p>If the line is active, vary it off and on first. That drops every session on it, including your own Telnet session if it uses this line. For the connection test, add an entry for <code>SNUSNU.PING</code> (create the list first with <code>CRTCFGL TYPE(*APPNRMT)</code> if it does not exist):</p>
+  <p>If the line is active, vary it off and on first. <strong>This drops ALL connections on this line, including your Telnet session if it uses the line.</strong> Only issue this command from a local console, an HMC LAN console, or a session on another Ethernet interface. For the connection test, add an entry for <code>SNUSNU.PING</code> (create the list first with <code>CRTCFGL TYPE(*APPNRMT)</code> if it does not exist):</p>
   <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT)
          APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))</code></pre>
   <h3 class="h5 mt-3">Upgrading from an older setup</h3>

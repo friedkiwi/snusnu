@@ -4,11 +4,11 @@
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
   <div>
     <h1 class="mb-1">Task scheduler</h1>
-    <p class="text-muted mb-0">Background maintenance tasks. Schedules are set in the concentrator configuration; times are UTC.</p>
+    <p class="text-muted mb-0">Background maintenance tasks. To set the schedule, edit the concentrator configuration. Times are in UTC.</p>
   </div>
   <a class="btn btn-outline-primary" href="/admin/tasks">Refresh</a>
 </div>
-{{if .AnyRunning}}<p class="text-muted small">A task is running; this page refreshes every 5 seconds.</p>{{end}}
+{{if .AnyRunning}}<p class="text-muted small">Tasks are currently running. Page will refresh in 5 seconds.</p>{{end}}
 <section class="card shadow-sm mb-4">
   <div class="card-body">
     <div class="table-responsive">

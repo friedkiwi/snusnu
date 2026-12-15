@@ -50,7 +50,7 @@ func TestTelnetPasswordWebFlow(t *testing.T) {
 		return v
 	}
 	page := uiGet(t, a, "/settings", cookie).Body.String()
-	for _, want := range []string{`id="telnet-password"`, "Not set.", `action="/settings/telnet-password"`, "port 5251 (TLS)", "Set Telnet password"} {
+	for _, want := range []string{`id="telnet-password"`, "Not set.", `action="/settings/telnet-password"`, "<strong>Port 5251</strong> for TLS", "Set Telnet password"} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("settings page lacks %q", want)
 		}

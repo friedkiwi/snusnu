@@ -1,6 +1,6 @@
 {{define "content"}}
 <h1>Global directory</h1>
-<p>Live CP and LU exports from all connected routers. LU types are publisher-declared capabilities; Unknown means the publisher did not declare one. Status comes from the concentrator's probes: an LLC TEST to each control point every few minutes, and an hourly APING to each LU 6.2, which also reports the system type.</p>
+<p>Live Control Point (CP) and Logical Unit (LU) exports from all connected routers in the network. LU types are declared by the publisher's capabilities; Unknown means the publisher did not declare any. Status comes from the concentrator's probes: an LLC TEST to each control point every few minutes, and an hourly APING to each LU 6.2, which also reports the system type.</p>
 <div class="mb-3" id="directory-tools" hidden>
   <label class="visually-hidden" for="directory-filter">Filter the directory</label>
   <input class="form-control" type="search" id="directory-filter" placeholder="Filter by name, status, system type, LU type, router, owner, description or guest sign-on" aria-controls="directory-table">
@@ -52,7 +52,7 @@
       </tr>
     {{else}}
       <tr>
-        <td colspan="7">No live advertised nodes yet.</td>
+        <td colspan="7">There are currently no live nodes being advertised.</td>
       </tr>
     {{end}}
   </tbody>

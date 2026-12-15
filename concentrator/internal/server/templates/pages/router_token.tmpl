@@ -2,7 +2,7 @@
 <div class="col-lg-8">
   <h1>{{if .Rotated}}New token for{{else}}Onboarded{{end}} {{.Router.DisplayName}}</h1>
   <div class="alert alert-warning">
-    Copy the bearer token now. Only its hash is stored; it cannot be shown again. A rotation revokes the previous token.
+    Copy or save the bearer token now, as it cannot be shown again once this page is refreshed. A rotation revokes the previous token.
   </div>
   <table class="table">
     <tr>
@@ -26,7 +26,7 @@
       <td>
         <pre class="small bg-light border rounded p-2 mb-2"><code>{{.RouterConfig}}</code></pre>
         <a class="btn btn-outline-primary btn-sm" download="snusnu-router.toml" href="{{.RouterConfigURL}}">Download snusnu-router.toml</a>
-        <div class="form-text">Fill in the values marked FILL IN. The file contains the token above.</div>
+        <div class="form-text">Fill in the values marked FILL IN.</div>
       </td>
     </tr>
   </table>

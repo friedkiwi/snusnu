@@ -2,7 +2,7 @@
 <div class="col-lg-8">
   <h1>Delete read prints</h1>
   {{if .Count}}
-    <p>Permanently delete all {{.Count}} {{if eq .Count 1}}print job{{else}}print jobs{{end}} you have opened or downloaded? Unread prints are kept. This cannot be undone.</p>
+    <p>Permanently delete all {{.Count}} {{if eq .Count 1}}print job{{else}}print jobs{{end}} you have opened or downloaded? Unread prints are kept. <strong>This cannot be undone.</strong></p>
     <form method="post" action="/prints/delete-read" class="d-flex gap-2">
       <input type="hidden" name="csrf" value="{{.CSRF}}">
       <input type="hidden" name="confirm" value="yes">

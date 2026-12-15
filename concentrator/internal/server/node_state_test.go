@@ -87,7 +87,7 @@ func TestDirectoryShowsNodeStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := uiGet(t, a, "/directory/LU/SOLNET/SNAB", cookie).Body.String()
-	for _, want := range []string{"System type", "OS/400", "Last APING", "did not run APINGD", "sense 084b6031", "answered an LLC TEST"} {
+	for _, want := range []string{"System type", "OS/400", "Last APING", "APINGD did not run", "sense 084b6031", "answered an LLC TEST"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("node page lacks %q", want)
 		}
