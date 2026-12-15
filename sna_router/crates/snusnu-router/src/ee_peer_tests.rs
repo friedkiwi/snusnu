@@ -35,7 +35,10 @@ use transport_ws::wire::{self, session_event::Event as WireEvent};
 use super::*;
 use crate::{
     config::{EeConfig, EeSessionMode},
-    ee_ldlc_endpoint::{test_support::active_pair, EeLdlcEndpoint},
+    ee_ldlc_endpoint::{
+        test_support::{active_pair, send_control_bytes},
+        EeLdlcEndpoint,
+    },
     hpr_rtp_port::{HprRtpPort, RtpIngress, RtpIngressKind, UserOutLease},
     remote::AutoWsHub,
     test_concentrator::{name, Command, FakeConcentrator, Seen, PEER_NET_LU, WAIT},
@@ -468,6 +471,17 @@ impl Harness {
                     .on_datagram(&self.router, &datagram, now_us)
                     .unwrap();
             }
+        }
+        // As the attachment loop: a runtime whose link went down or began
+        // reactivating in this poll is retired, not used.
+        if self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| !runtime.serves(&self.router))
+        {
+            self.runtime = None;
+        }
+        if let Some(runtime) = self.runtime.as_mut() {
             runtime.tick(&self.router, now_us).unwrap();
             if let Some(open) = self.hub.poll_incoming().unwrap() {
                 if runtime.can_accept_remote() {
@@ -483,8 +497,10 @@ impl Harness {
             runtime
                 .pump(&self.router, Some(&mut self.hub), now_us, None)
                 .unwrap();
-        } else {
-            self.hub.poll_incoming().unwrap();
+        } else if let Some(open) = self.hub.poll_incoming().unwrap() {
+            self.hub
+                .reject_incoming(&open, wire::OpenFailure::Busy)
+                .unwrap();
         }
         self.peer.poll();
         while let Ok(seen) = self.server.seen.try_recv() {
@@ -1820,6 +1836,47 @@ fn shutdown_refuses_a_new_cp_cp_bind() {
     assert_eq!(fid5.ru, [8, 1, 0, 0, 0x31]);
     assert!(h.runtime().cp_management.is_none());
     assert!(h.runtime().sessions_ended());
+}
+
+/// IBM i varies off its EE controller: a DISC with the SSAP response bit
+/// set (X'04 05 53', as V5R4 sends it). The link goes down, the runtime of
+/// that link generation is retired and every circuit of the attachment
+/// closes, while the concentrator connection the router's other
+/// attachments share stays up and answers the next open.
+#[test]
+fn peer_disc_ends_the_ee_attachment_only() {
+    let mut h = Harness::new(173);
+    let circuit = h.concentrator_open(vec![0xeb; 16]);
+    h.server.event(
+        &circuit,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "QRMTWSC", FIXED_OFFER)),
+    );
+    h.answer_route_setup();
+    h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&circuit));
+
+    send_control_bytes(&h.peer.link, &[4, 5, 0x53]);
+    h.wait_until("the runtime retires with its link", |h| h.runtime.is_none());
+    assert_eq!(
+        h.router.phase(),
+        router_core::hpr_ip_activation::Phase::Down
+    );
+    h.wait_closed(&circuit);
+
+    // The same concentrator connection carries the next open: refused
+    // while the EE link is down, not lost with the attachment.
+    let next = vec![0xec; 16];
+    h.server.send(Command::Open {
+        circuit: next.clone(),
+        target_lu: PEER_LU.into(),
+    });
+    let Seen::Decision { accept, .. } = h.wait_seen(
+        "open decision",
+        |seen| matches!(seen, Seen::Decision { circuit: c, .. } if *c == next),
+    ) else {
+        unreachable!()
+    };
+    assert!(!accept);
 }
 
 /// The peer's end node withdraws an LU (Delete, or the end of its CP-CP

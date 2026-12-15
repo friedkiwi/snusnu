@@ -398,19 +398,7 @@ impl EeLdlcEndpoint {
         match packet.kind {
             LdlcKind::Xid => self.xid(packet),
             LdlcKind::Test => self.test(packet, now),
-            LdlcKind::Disc => {
-                self.base_command(&packet)?;
-                self.send_control(
-                    DEFAULT_BASE_SAP,
-                    DEFAULT_BASE_SAP | 1,
-                    0x0f | (packet.payload[2] & 0x10),
-                    &[],
-                )?;
-                self.down();
-                tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
-                    generation=self.generation, "EE peer disconnected link");
-                Ok(None)
-            }
+            LdlcKind::Disc => self.disc(&packet),
             LdlcKind::Dm => {
                 if packet.port != CONTROL_PORT
                     || packet.dsap != DEFAULT_BASE_SAP
@@ -429,6 +417,35 @@ impl EeLdlcEndpoint {
         }
     }
 
+    /// LDLC has no DISC response: a DISC ends the link whatever the C/R
+    /// bit of its SSAP, and is answered with DM (SV40-1018 figure 6-14,
+    /// "DISC from LL"). OS/400 sends its DISC with the response bit set
+    /// (X'04 05 53') when its EE controller is varied off.
+    fn disc(&mut self, packet: &Datagram) -> io::Result<Option<Datagram>> {
+        if packet.port != CONTROL_PORT
+            || packet.dsap != DEFAULT_BASE_SAP
+            || packet.ssap & !1 != DEFAULT_BASE_SAP
+        {
+            return Err(invalid("wrong EE base SAP or command port"));
+        }
+        // A peer that missed the DM repeats its DISC: answer it again.
+        self.send_control(
+            DEFAULT_BASE_SAP,
+            DEFAULT_BASE_SAP | 1,
+            0x0f | (packet.payload[2] & 0x10),
+            &[],
+        )?;
+        if self.phase() == Phase::Down {
+            tracing::debug!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                generation=self.generation, "EE DISC for a link already down answered");
+            return Ok(None);
+        }
+        self.down();
+        tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+            generation=self.generation, "EE peer disconnected link");
+        Ok(None)
+    }
+
     fn base_command(&self, packet: &Datagram) -> io::Result<()> {
         if packet.port != CONTROL_PORT
             || packet.dsap != DEFAULT_BASE_SAP
@@ -440,6 +457,17 @@ impl EeLdlcEndpoint {
     }
 
     fn xid(&mut self, packet: Datagram) -> io::Result<Option<Datagram>> {
+        // This router never sends an XID command, so an XID response is
+        // discarded (SV40-1018 figure 6-15). OS/400 sends a null one after
+        // its DISC when its EE controller is varied off.
+        if packet.port == CONTROL_PORT
+            && packet.dsap == DEFAULT_BASE_SAP
+            && packet.ssap == DEFAULT_BASE_SAP | 1
+        {
+            tracing::debug!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                generation=self.generation, "EE XID response discarded");
+            return Ok(None);
+        }
         self.base_command(&packet)?;
         let information = &packet.payload[3..];
         let response = if information.is_empty() {
@@ -1282,6 +1310,70 @@ pub(crate) mod test_support {
                 );
             }
         }
+    }
+
+    /// Send raw LDLC control bytes (DSAP, SSAP, control, information)
+    /// from `endpoint` to its peer, as a scripted IBM i does.
+    pub(crate) fn send_control_bytes(endpoint: &EeLdlcEndpoint, bytes: &[u8]) {
+        endpoint
+            .sockets
+            .send(
+                endpoint.peer_ip,
+                &Datagram::decode(CONTROL_PORT, bytes.to_vec()).unwrap(),
+            )
+            .unwrap();
+    }
+
+    /// The next control datagram `endpoint` receives.
+    fn received(endpoint: &mut EeLdlcEndpoint) -> Datagram {
+        for _ in 0..1000 {
+            if let Some((_, datagram)) = endpoint.sockets.receive().unwrap() {
+                return datagram;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no EE datagram received");
+    }
+
+    /// OS/400 varies off its EE controller with a DISC whose SSAP has the
+    /// response bit set, then a null XID response (lab capture: X'04 05
+    /// 53', X'04 05 BF'). The DISC takes the link down and is answered
+    /// with DM; the XID response is discarded; a repeated DISC is answered
+    /// again without another generation; the next XID command is answered.
+    #[test]
+    fn os400_vary_off_disc_takes_the_link_down() {
+        let pid = std::process::id();
+        let local_ip = IpAddr::from([127, 0xe0, (pid >> 8) as u8, pid as u8]);
+        let peer_ip = IpAddr::from([127, 0xe1, (pid >> 8) as u8, pid as u8]);
+        let (mut router, mut peer) = active_pair(local_ip, peer_ip);
+        let generation = router.generation();
+        let send = send_control_bytes;
+        // Loopback UDP: the datagram is there well within the pause.
+        let poll = |router: &mut EeLdlcEndpoint| {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(router.poll(Instant::now()).unwrap().is_none());
+        };
+
+        send(&peer, &[4, 5, 0x53]);
+        poll(&mut router);
+        assert_eq!(router.phase(), Phase::Down);
+        assert_ne!(router.generation(), generation);
+        let dm = received(&mut peer);
+        assert_eq!(dm.payload, [4, 5, 0x1f]);
+
+        let down = router.generation();
+        send(&peer, &[4, 5, 0xbf]);
+        poll(&mut router);
+        send(&peer, &[4, 5, 0x53]);
+        poll(&mut router);
+        assert_eq!(received(&mut peer).payload, [4, 5, 0x1f]);
+        assert_eq!(router.phase(), Phase::Down);
+        assert_eq!(router.generation(), down);
+
+        // The controller varied on again: a null XID command is answered.
+        send(&peer, &[4, 4, 0xbf]);
+        poll(&mut router);
+        assert_eq!(received(&mut peer).payload, [4, 5, 0xbf]);
     }
 
     /// Returns (router, peer). Stale XID answers each endpoint sent toward

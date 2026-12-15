@@ -1199,6 +1199,14 @@ impl DirectHprRuntime {
         self.queue_rtp(messages)
     }
 
+    /// Whether `link` is still the active EE link generation this runtime
+    /// was built for. A DISC or a reactivating XID3 ends that generation:
+    /// the attachment loop then retires the runtime instead of using it.
+    pub(crate) fn serves(&self, link: &EeLdlcEndpoint) -> bool {
+        link.phase() == router_core::hpr_ip_activation::Phase::Active
+            && link.generation() == self.bootstrap.generation
+    }
+
     pub(crate) fn tick(&mut self, link: &EeLdlcEndpoint, now_us: u64) -> io::Result<()> {
         self.rtp.tick(link, now_us)
     }
@@ -3461,6 +3469,7 @@ fn run_connected(
 ) -> io::Result<()> {
     let mut ee: Option<AuthorizedEeAttachment> = None;
     let mut active: Option<DirectHprRuntime> = None;
+    let mut ee_retry_at = Instant::now();
     let mut published = (Vec::new(), Vec::new());
     local.sync_upstream(hub)?;
     publish_shared_routes(local, hub, &mut published, ee.iter())?;
@@ -3528,7 +3537,12 @@ fn run_connected(
                         hub.reject_incoming(&open, wire::OpenFailure::Unsupported)?;
                     }
                 }
-                if let Some(identity) = AuthorizedEeIdentity::resolve(hub, attachment)? {
+                let identity = if Instant::now() >= ee_retry_at {
+                    AuthorizedEeIdentity::resolve(hub, attachment)?
+                } else {
+                    None
+                };
+                if let Some(identity) = identity {
                     let authorized = AuthorizedEeAttachment::bind(attachment, identity)?;
                     tracing::info!(attachment = %attachment.id, local_ip = %attachment.local_ip,
                         peer_ip = %attachment.peer_ip, proxy_cp = %authorized.local_cp(),
@@ -3538,50 +3552,55 @@ fn run_connected(
                 thread::sleep(IDLE_POLL);
                 continue;
             }
-            let ee = ee.as_mut().unwrap();
             let now = Instant::now();
-            ee.tick(now)?;
-            if ee.is_active() {
-                if active
-                    .as_ref()
-                    .is_none_or(|runtime| runtime.bootstrap.generation != ee.link().generation())
-                {
-                    if let Some(mut previous) = active.take() {
-                        previous.release_shared_llc(local)?;
-                        shared.withdraw_ee(local, &attachment.id)?;
-                        local.withdraw_ee_records(&attachment.id)?;
+            // An EE link or session failure ends this attachment only: the
+            // concentrator connection is shared with the router's other
+            // attachments (LLC guests, their CP-CP sessions).
+            let link_step = (|| -> io::Result<()> {
+                let ee = ee.as_mut().unwrap();
+                ee.tick(now)?;
+                if ee.is_active() {
+                    if active.as_ref().is_none_or(|runtime| {
+                        runtime.bootstrap.generation != ee.link().generation()
+                    }) {
+                        if let Some(mut previous) = active.take() {
+                            previous.release_shared_llc(local)?;
+                            shared.withdraw_ee(local, &attachment.id)?;
+                            local.withdraw_ee_records(&attachment.id)?;
+                        }
+                        let bootstrap = ee
+                            .link()
+                            .control_bootstrap()?
+                            .ok_or_else(|| protocol("active EE link lacks control bootstrap"))?;
+                        let mut runtime = DirectHprRuntime::new(bootstrap);
+                        runtime.configure_peer_lus(attachment)?;
+                        runtime.relay_cp_to_concentrator();
+                        runtime.use_shared_publication();
+                        runtime.carry_llc_sessions_end_to_end();
+                        shared.configure_ee(
+                            local,
+                            config,
+                            &attachment.id,
+                            runtime.bootstrap.peer.cp.clone(),
+                        )?;
+                        let export = runtime.ee_owner_export();
+                        local.replace_ee_records(&export.owner, export.records)?;
+                        active = Some(runtime);
+                        tracing::info!(attachment = %attachment.id, generation = ee.link().generation().get(),
+                        peer_cp = ?ee.link().peer_cp(), "HPR EE link activated");
                     }
-                    let bootstrap = ee
-                        .link()
-                        .control_bootstrap()?
-                        .ok_or_else(|| protocol("active EE link lacks control bootstrap"))?;
-                    let mut runtime = DirectHprRuntime::new(bootstrap);
-                    runtime.configure_peer_lus(attachment)?;
-                    runtime.relay_cp_to_concentrator();
-                    runtime.use_shared_publication();
-                    runtime.carry_llc_sessions_end_to_end();
-                    shared.configure_ee(
-                        local,
-                        config,
-                        &attachment.id,
-                        runtime.bootstrap.peer.cp.clone(),
-                    )?;
-                    let export = runtime.ee_owner_export();
-                    local.replace_ee_records(&export.owner, export.records)?;
-                    active = Some(runtime);
-                    tracing::info!(attachment = %attachment.id, generation = ee.link().generation().get(),
-                    peer_cp = ?ee.link().peer_cp(), "HPR EE link activated");
+                } else if let Some(runtime) = active.take() {
+                    retire_ee_runtime(runtime, attachment, local, shared)?;
+                    tracing::warn!(attachment = %attachment.id, "HPR EE link deactivated; sessions withdrawn");
                 }
-            } else if let Some(mut runtime) = active.take() {
-                if let Some(peer_lus) = runtime.peer_lus.as_mut() {
-                    peer_lus.deactivate();
-                }
-                runtime.release_shared_llc(local)?;
-                shared.withdraw_ee(local, &attachment.id)?;
-                local.withdraw_ee_records(&attachment.id)?;
-                tracing::warn!(attachment = %attachment.id, "HPR EE link deactivated; sessions withdrawn");
+                Ok(())
+            })();
+            if let Err(error) = link_step {
+                reset_single_ee(attachment, &mut ee, &mut active, local, shared, &error)?;
+                ee_retry_at = now + CONNECT_BACKOFF;
+                continue;
             }
-            publish_shared_routes(local, hub, &mut published, std::iter::once(&*ee))?;
+            publish_shared_routes(local, hub, &mut published, ee.iter())?;
             if let Some(open) = hub.poll_incoming()? {
                 if drain.is_some() {
                     hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
@@ -3592,16 +3611,42 @@ fn run_connected(
                     if !ready {
                         hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
                     } else if let Some(runtime) = active.as_mut() {
-                        runtime.admit_remote_open(hub, open, ee.link(), &attachment.id)?;
+                        let link = ee.as_ref().unwrap().link();
+                        if let Err(error) =
+                            runtime.admit_remote_open(hub, open, link, &attachment.id)
+                        {
+                            reset_single_ee(
+                                attachment,
+                                &mut ee,
+                                &mut active,
+                                local,
+                                shared,
+                                &error,
+                            )?;
+                            ee_retry_at = now + CONNECT_BACKOFF;
+                            continue;
+                        }
                     }
                 }
             }
-            if let Some(datagram) = ee.poll(now)? {
-                if let Some(runtime) = active.as_mut() {
-                    runtime.on_datagram(ee.link(), &datagram, ee.elapsed().as_micros() as u64)?;
+            let session_step = (|| -> io::Result<()> {
+                let ee = ee.as_mut().unwrap();
+                if let Some(datagram) = ee.poll(now)? {
+                    if let Some(runtime) = active.as_mut() {
+                        runtime.on_datagram(
+                            ee.link(),
+                            &datagram,
+                            ee.elapsed().as_micros() as u64,
+                        )?;
+                    }
                 }
-            }
-            if let Some(runtime) = active.as_mut() {
+                // The poll may have taken the link down (DISC) or begun its
+                // reactivation (XID): the runtime of the old link generation
+                // waits for the next pass, which retires it.
+                let Some(runtime) = active.as_mut().filter(|runtime| runtime.serves(ee.link()))
+                else {
+                    return Ok(());
+                };
                 runtime.tick(ee.link(), ee.elapsed().as_micros() as u64)?;
                 let started = Instant::now();
                 let mut access = SharedLocalAccess {
@@ -3617,14 +3662,20 @@ fn run_connected(
                 runtime.sync_registered(local.registered())?;
                 let export = runtime.ee_owner_export();
                 local.replace_ee_records(&export.owner, export.records)?;
-                publish_shared_routes(local, hub, &mut published, std::iter::once(&*ee))?;
                 let elapsed = started.elapsed();
                 if elapsed > Duration::from_millis(500) {
                     tracing::warn!(attachment = %attachment.id,
                     elapsed_ms = elapsed.as_millis(),
                     "HPR router pump delayed concentrator keepalive");
                 }
+                Ok(())
+            })();
+            if let Err(error) = session_step {
+                reset_single_ee(attachment, &mut ee, &mut active, local, shared, &error)?;
+                ee_retry_at = now + CONNECT_BACKOFF;
+                continue;
             }
+            publish_shared_routes(local, hub, &mut published, ee.iter())?;
             thread::sleep(IDLE_POLL);
         }
     })();
@@ -3634,6 +3685,55 @@ fn run_connected(
     let _ = shared.withdraw_ee(local, &attachment.id);
     let _ = local.withdraw_ee_records(&attachment.id);
     result
+}
+
+/// Retire the runtime of an EE link that went down: its sessions and the
+/// peer's CP-CP relay end, and its records leave the directory.
+fn retire_ee_runtime(
+    mut runtime: DirectHprRuntime,
+    attachment: &crate::config::EeConfig,
+    local: &mut AutoLocalSessionRunner<'_>,
+    shared: &mut HprSharedLocal,
+) -> io::Result<()> {
+    if let Some(peer_lus) = runtime.peer_lus.as_mut() {
+        peer_lus.deactivate();
+    }
+    runtime.release_shared_llc(local)?;
+    shared.withdraw_ee(local, &attachment.id)?;
+    local.withdraw_ee_records(&attachment.id)?;
+    Ok(())
+}
+
+/// An EE link or session failed: end that attachment alone. Its sessions
+/// and CP-CP relay go with its runtime, the peer gets DISC so that it
+/// reactivates at once, and the listener is bound again later. The
+/// concentrator connection, which the router's other attachments share,
+/// is kept.
+fn reset_single_ee(
+    attachment: &crate::config::EeConfig,
+    ee: &mut Option<AuthorizedEeAttachment>,
+    active: &mut Option<DirectHprRuntime>,
+    local: &mut AutoLocalSessionRunner<'_>,
+    shared: &mut HprSharedLocal,
+    error: &io::Error,
+) -> io::Result<()> {
+    tracing::warn!(attachment = %attachment.id, error = %error,
+        "HPR EE link reset; concentrator connection kept");
+    if let Some(mut link) = ee.take() {
+        if let Err(error) = link.disconnect() {
+            tracing::debug!(attachment = %attachment.id, error = %error,
+                "EE DISC after a link failure not sent");
+        }
+    }
+    let retired = match active.take() {
+        Some(runtime) => retire_ee_runtime(runtime, attachment, local, shared),
+        None => Ok(()),
+    };
+    let proxy = shared.withdraw_ee(local, &attachment.id);
+    let routes = local.withdraw_ee_records(&attachment.id);
+    retired?;
+    proxy?;
+    routes.map(|_| ())
 }
 
 struct ConnectedEeSlot<'a> {
@@ -3999,7 +4099,13 @@ fn run_connected_multi<'a>(
                 let Some(link) = slot.link.as_ref() else {
                     continue;
                 };
-                let Some(runtime) = slot.active.as_mut() else {
+                // A link taken down or reactivating in this pass retires
+                // its runtime in the next.
+                let Some(runtime) = slot
+                    .active
+                    .as_mut()
+                    .filter(|runtime| runtime.serves(link.link()))
+                else {
                     continue;
                 };
                 let now_us = link.elapsed().as_micros() as u64;
@@ -4321,6 +4427,44 @@ mod tests {
 
     fn q(value: &str) -> QualifiedName {
         value.parse().unwrap()
+    }
+
+    /// An EE failure withdraws that attachment's records and returns: the
+    /// attachment loop goes on with the same concentrator connection.
+    #[test]
+    fn ee_failure_withdraws_the_attachment_and_keeps_the_connection() {
+        let config: RouterConfig = toml::from_str(
+            "[[hpr_ip]]\nid='ee'\nlocal_ip='127.0.0.1'\npeer_ip='127.0.0.2'\n\
+             [[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router'\n",
+        )
+        .unwrap();
+        let mut local = AutoLocalSessionRunner::new(&config).unwrap();
+        let mut shared = HprSharedLocal::new(&config).unwrap();
+        let guest = wire::SnaName {
+            netid: "SOLNET".into(),
+            name: "PRTGUEST".into(),
+        };
+        local
+            .replace_ee_records(
+                "ee",
+                vec![RouteRecord::from(RouteKey::ControlPoint(q(
+                    "SOLNET.PRTGUEST",
+                )))],
+            )
+            .unwrap();
+        assert!(local.ee_link_active(&guest));
+        let mut ee = None;
+        let mut active = None;
+        reset_single_ee(
+            &config.ee[0],
+            &mut ee,
+            &mut active,
+            &mut local,
+            &mut shared,
+            &protocol("HPR RTP link generation is no longer active"),
+        )
+        .unwrap();
+        assert!(!local.ee_link_active(&guest));
     }
 
     #[test]
