@@ -56,6 +56,15 @@ impl HprLocalSession {
         }
     }
 
+    /// The router is stopping: a TCP62 partner gets a cleanup UNBIND before
+    /// its association closes; other carriers just close.
+    pub(crate) fn end(&mut self) -> io::Result<()> {
+        match self {
+            Self::Mptn { session, .. } => session.end(),
+            _ => self.close(),
+        }
+    }
+
     pub(crate) fn close(&mut self) -> io::Result<()> {
         match self {
             Self::Llc(session) => session.close(),

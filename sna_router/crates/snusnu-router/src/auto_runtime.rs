@@ -3411,6 +3411,13 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 );
                 continue;
             }
+            if stopping {
+                if let Err(error) = gateway.refuse_offer(association) {
+                    tracing::debug!(gateway = gateway.id(), association, %error,
+                        "TCP62 offer could not be refused at shutdown");
+                }
+                continue;
+            }
             let source_identity = AutoMptnGateway::offer_lus(&offer)
                 .and_then(|(source, _)| source.parse().map_err(io::Error::other))
                 .and_then(|source| {
@@ -3783,12 +3790,37 @@ impl<'a> AutoLocalSessionRunner<'a> {
     /// concentrator circuit or TCP62 connection on the other side closes,
     /// and the guest gets a native UNBIND (or a negative response to a
     /// BIND not yet answered). `poll_local` carries on with them until the
-    /// guest answers. Sessions between two TCP62 partners end with their
-    /// TCP connections at `shutdown`. New guest BINDs are refused.
+    /// guest answers. The TCP62 side of a session gets a cleanup UNBIND
+    /// in a TCP62 Abort, also between two TCP62 partners. New guest BINDs
+    /// are refused, and so is every new Connect on a TCP62 listener and
+    /// every TCP62 offer still waiting for a route.
     pub(crate) fn begin_shutdown(&mut self) {
         self.stopping = true;
         for gateway in &mut self.gateways {
-            gateway.close_relay_circuits();
+            gateway.begin_shutdown();
+        }
+        let held = self
+            .pending_mptn
+            .drain(..)
+            .map(|pending| (pending.gateway_id, pending.association))
+            .chain(
+                self.unhandled_mptn
+                    .drain(..)
+                    .map(|(gateway_id, association, _)| (gateway_id, association)),
+            );
+        for (gateway_id, association) in held.collect::<Vec<_>>() {
+            if let Some(gateway) = self.gateways.iter_mut().find(|g| g.id() == gateway_id) {
+                if let Err(error) = gateway.refuse_offer(association) {
+                    tracing::debug!(gateway = %gateway_id, association, %error,
+                        "TCP62 offer could not be refused at shutdown");
+                }
+            }
+        }
+        for (id, session) in &mut self.mptn_local_sessions {
+            if let Err(error) = session.end() {
+                tracing::warn!(session = *id, error = %error,
+                    "TCP62 to TCP62 session could not end at shutdown");
+            }
         }
         for (id, upstream) in &mut self.llc_muxes {
             if let Err(error) = upstream.mux.begin_shutdown() {
@@ -3808,8 +3840,11 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     "LLC guest session to the concentrator could not end at shutdown");
             }
         }
-        for session in self.llc_local_mptn_sessions.values_mut() {
-            session.end_target();
+        for (id, session) in &mut self.llc_local_mptn_sessions {
+            if let Err(error) = session.end_target() {
+                tracing::warn!(session = *id, error = %error,
+                    "LLC guest session to TCP62 could not end at shutdown");
+            }
         }
         for (id, session) in &mut self.mptn_local_llc_sessions {
             if let Err(error) = session.end_source() {
@@ -3828,11 +3863,14 @@ impl<'a> AutoLocalSessionRunner<'a> {
     }
 
     /// Whether the cleanup UNBINDs of `begin_shutdown` are out on every
-    /// LLC link and every bridged guest session has ended.
+    /// LLC link and TCP62 listener and every bridged guest session has
+    /// ended.
     pub(crate) fn shutdown_quiesced(&self) -> bool {
-        self.llc_muxes
-            .values()
-            .all(|upstream| upstream.mux.quiesced())
+        self.gateways.iter().all(AutoMptnGateway::shutdown_quiesced)
+            && self
+                .llc_muxes
+                .values()
+                .all(|upstream| upstream.mux.quiesced())
             && self.llc_ws_sessions.is_empty()
             && self.active_llc_upstream.is_empty()
             && self.llc_local_mptn_sessions.is_empty()

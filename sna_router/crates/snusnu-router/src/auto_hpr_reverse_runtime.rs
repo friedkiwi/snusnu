@@ -720,7 +720,7 @@ impl ReverseRuntime {
         if self.source_closed {
             return Ok(());
         }
-        self.source.close()?;
+        self.source.end()?;
         self.source_ended(switch)
     }
 

@@ -6,6 +6,7 @@
 
 use crate::{
     hpr_local_llc::offer_from_bind,
+    mptn_gateway_port::cleanup_abort,
     mptn_outbound_port::{OutboundEndpoint, OutboundUdp, OutboundUdpAction},
 };
 use router_core::session::{Flow, SessionEvent, SessionIdentity, SessionUnit};
@@ -618,6 +619,23 @@ impl HprToMptnSession {
         self.tcp.take();
     }
 
+    /// The router is stopping: end the session toward the TCP62 peer. A
+    /// bound session gets a cleanup UNBIND in a TCP62 Abort, written
+    /// (best effort) before the association closes; a session not yet
+    /// bound is abandoned.
+    pub(crate) fn end(&mut self) -> io::Result<()> {
+        if matches!(self.phase, Phase::Bound) && self.pending_abort.is_none() {
+            if let Some(tcp) = self.tcp.as_mut() {
+                if let Err(error) = tcp.queue(cleanup_abort()).and_then(|()| tcp.flush()) {
+                    // The association closes anyway; the partner sees it end.
+                    tracing::debug!(%error, "TCP62 cleanup UNBIND not written");
+                }
+            }
+        }
+        self.close();
+        Ok(())
+    }
+
     fn remember_expedited(&mut self, unit: &SessionUnit) {
         if self.recent_expedited.len() == 64 {
             self.recent_expedited.pop_front();
@@ -697,6 +715,26 @@ mod tests {
             native_abort_snf: None,
             recent_expedited: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn ending_a_bound_session_sends_a_cleanup_unbind_then_closes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp, _) = listener.accept().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut local = HprLocalSession::Mptn {
+            session: Box::new(session(
+                udp,
+                Phase::Bound,
+                Some(TcpSession::new(tcp).unwrap()),
+            )),
+            gateway_id: "anynet".into(),
+        };
+        local.end().unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, [0, 0, 0, 12, 0x10, 0, 0, 0x6b, 0x80, 0, 0x32, 0x0f]);
     }
 
     #[test]

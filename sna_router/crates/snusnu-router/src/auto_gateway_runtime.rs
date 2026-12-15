@@ -15,6 +15,7 @@ use crate::{
     mptn_ws_reverse::{AutoReverseWsSession, ReverseWsConfig},
     remote::{AutoWsHub, Config as RemoteConfig, WsRoutePort},
     routing::IdentityObservation,
+    session_relay::SENSE_RESOURCE_UNAVAILABLE,
     ws_native_responder::WsNativeResponder,
 };
 
@@ -327,6 +328,41 @@ impl<'a> AutoMptnGateway<'a> {
     /// The concentrator connection is gone: relayed sessions end.
     pub(crate) fn close_relay_circuits(&mut self) {
         self.relay.close_circuits();
+    }
+
+    /// The router is stopping. From now on every Connect on TCP/397, user
+    /// or management, gets a negative response (-RSP(BIND) X'08010000'),
+    /// and concentrator opens toward the guest are refused as busy.
+    /// Relayed sessions end: a bound one with a cleanup UNBIND in a TCP62
+    /// Abort, one whose BIND is unanswered with a negative response. A
+    /// concentrator-initiated conversion closes. The listener itself
+    /// closes when the gateway is dropped.
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.listener.begin_drain(SENSE_RESOURCE_UNAVAILABLE);
+        self.relay.begin_shutdown();
+        if let Some(mut reverse) = self.reverse.take() {
+            if let Err(error) = reverse.close() {
+                tracing::debug!(gateway = %self.config.id, %error,
+                    "concentrator to TCP62 circuit close at shutdown");
+            }
+            self.clear_reverse_status();
+            self.release_udp();
+        }
+    }
+
+    /// Whether every relayed session has ended and its final TCP62 output
+    /// (Abort or negative Connect response) has been written.
+    pub(crate) fn shutdown_quiesced(&self) -> bool {
+        self.relay.quiesced() && self.relay_events.is_empty() && !self.listener.closing()
+    }
+
+    /// The router is stopping: refuse a user offer still held for routing
+    /// with a negative Connect response (-RSP(BIND) X'08010000').
+    pub(crate) fn refuse_offer(&mut self, association: u64) -> io::Result<()> {
+        tracing::info!(gateway = %self.config.id, association,
+            "TCP62 user BIND refused: the router is stopping");
+        self.listener
+            .refuse_user_for(association, SENSE_RESOURCE_UNAVAILABLE)
     }
 
     /// Poll one transport event while progressing the reverse circuit. A

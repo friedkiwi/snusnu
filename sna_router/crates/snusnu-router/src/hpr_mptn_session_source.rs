@@ -23,8 +23,9 @@ use transport_ip_sna::{
 
 use crate::{
     hpr_session_source::{SessionSource, SourceUpdate},
-    mptn_gateway_port::DetachedUserAssociation,
+    mptn_gateway_port::{cleanup_abort, negative_connect_response, DetachedUserAssociation},
     mptn_outbound_port::{OutboundEndpoint, OutboundUdp, OutboundUdpAction},
+    session_relay::SENSE_RESOURCE_UNAVAILABLE,
 };
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -558,6 +559,34 @@ impl SessionSource for MptnToHprSession {
         self.phase = Phase::Closed;
         Ok(())
     }
+
+    /// The router is stopping: end the session toward the TCP62 peer. A
+    /// bound session gets a cleanup UNBIND in a TCP62 Abort, a BIND not
+    /// yet answered a negative Connect response (-RSP(BIND) X'08010000').
+    /// The record is written before the association closes, best effort.
+    fn end(&mut self) -> io::Result<()> {
+        let output = match self.phase {
+            Phase::Bound if self.pending_abort.is_none() && self.inbound_abort.is_none() => {
+                Some(cleanup_abort())
+            }
+            Phase::InitialBind | Phase::AwaitBindResult => {
+                negative_connect_response(&self.connect, SENSE_RESOURCE_UNAVAILABLE)
+                    .and_then(TcpRecord::decode)
+                    .ok()
+            }
+            _ => None,
+        };
+        let open = !matches!(self.phase, Phase::Closed);
+        self.phase = Phase::Closed;
+        let written = output
+            .map_or(Ok(()), |record| self.tcp.queue(record))
+            .and_then(|()| if open { self.tcp.flush() } else { Ok(()) });
+        if let Err(error) = written {
+            // The association closes anyway; the partner sees it end.
+            tracing::debug!(%error, "TCP62 session end not written");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -616,6 +645,17 @@ mod tests {
         source.complete_received(true).unwrap();
         assert!(source.poll().unwrap().is_none());
         assert!(matches!(source.phase, Phase::AwaitBindResult));
+    }
+
+    #[test]
+    fn ending_a_bound_source_sends_a_cleanup_unbind_in_a_tcp62_abort() {
+        let (mut source, mut peer) = source();
+        source.phase = Phase::Bound;
+        source.end().unwrap();
+        drop(source);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut peer, &mut bytes).unwrap();
+        assert_eq!(bytes, [0, 0, 0, 12, 0x10, 0, 0, 0x6b, 0x80, 0, 0x32, 0x0f]);
     }
 
     #[test]

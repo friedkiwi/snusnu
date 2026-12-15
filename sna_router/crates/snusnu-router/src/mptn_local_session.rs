@@ -130,6 +130,16 @@ impl MptnLocalSession {
         Ok(live)
     }
 
+    /// The router is stopping: both TCP62 partners get a cleanup UNBIND in
+    /// a TCP62 Abort (the source, if its BIND is unanswered, a negative
+    /// Connect response), then the associations close.
+    pub(crate) fn end(&mut self) -> io::Result<()> {
+        let source = self.source.end();
+        let target = self.target.as_mut().map_or(Ok(()), HprToMptnSession::end);
+        self.close()?;
+        source.and(target)
+    }
+
     pub(crate) fn close(&mut self) -> io::Result<()> {
         self.source.close()?;
         if let Some(target) = self.target.as_mut() {

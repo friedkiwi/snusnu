@@ -27,4 +27,10 @@ pub(crate) trait SessionSource {
     fn send(&mut self, event: &SessionEvent) -> io::Result<bool>;
 
     fn close(&mut self) -> io::Result<()>;
+
+    /// The router is stopping: end the session toward this carrier's
+    /// partner where the carrier can say so (a cleanup UNBIND), then close.
+    fn end(&mut self) -> io::Result<()> {
+        self.close()
+    }
 }

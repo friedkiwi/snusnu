@@ -154,16 +154,17 @@ impl MptnLocalLlcSession {
         Ok(true)
     }
 
-    /// The router is stopping: close the TCP62 side. A bound guest session
-    /// then ends with a native UNBIND; `pump` returns false once the guest
-    /// answers.
+    /// The router is stopping: end the TCP62 side (a cleanup UNBIND in a
+    /// TCP62 Abort, or a negative response to its unanswered BIND). A bound
+    /// guest session then ends with a native UNBIND; `pump` returns false
+    /// once the guest answers.
     pub(crate) fn end_source(&mut self) -> io::Result<()> {
         if self.draining_since.is_some() {
             return Ok(());
         }
-        self.source.close()?;
+        let ended = self.source.end();
         self.draining_since = Some(Instant::now());
-        Ok(())
+        ended
     }
 
     pub(crate) fn into_live_adjacency(mut self) -> io::Result<NativePeerPort> {

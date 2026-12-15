@@ -246,6 +246,16 @@ impl AutoReverseWsSession {
         })
     }
 
+    /// End the conversion: the TCP62 association and the concentrator
+    /// circuit close.
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        match self.phase.take() {
+            Some(AutoReversePhase::Management { mut native, .. }) => native.close(),
+            Some(AutoReversePhase::Active { mut edge, .. }) => edge.close(),
+            None => Ok(()),
+        }
+    }
+
     /// Returns false after the circuit ends; the caller may then remove it.
     pub(crate) fn poll_once(&mut self) -> io::Result<bool> {
         let phase = self

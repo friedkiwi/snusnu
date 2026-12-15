@@ -44,7 +44,10 @@ use transport_ws::wire;
 
 use crate::{
     backoff::Backoff,
-    mptn_gateway_port::{GatewayConfig, GatewayEvent, MptnGatewayPort, UNOWNED_ASSOCIATION_ID},
+    mptn_gateway_port::{
+        cleanup_abort, negative_connect_response, GatewayConfig, GatewayEvent, MptnGatewayPort,
+        UNOWNED_ASSOCIATION_ID,
+    },
     remote::AutoWsHub,
     session_relay::{
         classify, negative_response, PartnerUnit, RelayedSession, UnitKind,
@@ -60,7 +63,6 @@ const MAX_CIRCUIT_BACKLOG: usize = 64 * 1024;
 const MAX_GUEST_QUEUE: usize = 16;
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const EXPEDITED_ACK: [u8; 5] = [0, 0, 0, 5, 0x03];
-const EMPTY_ABORT: [u8; 5] = [0, 0, 0, 5, 0x10];
 /// Sense X'0806': resource unknown.
 const SENSE_RESOURCE_UNKNOWN: [u8; 4] = [0x08, 0x06, 0, 0];
 /// A FID2 TH in front of a reduced unit, for the conversions shared with
@@ -205,6 +207,8 @@ pub(crate) struct MptnRelayMux {
     associations: HashMap<u64, u64>,
     next_session: u64,
     connect_timeout: Duration,
+    /// The router is stopping: new sessions are refused.
+    stopping: bool,
 }
 
 impl MptnRelayMux {
@@ -215,6 +219,7 @@ impl MptnRelayMux {
             associations: HashMap::new(),
             next_session: 1,
             connect_timeout: OUTBOUND_CONNECT_TIMEOUT,
+            stopping: false,
         }
     }
 
@@ -271,7 +276,7 @@ impl MptnRelayMux {
         if open.profile != wire::CircuitProfile::SessionV1 as i32 {
             return hub.reject_incoming(&open, wire::OpenFailure::Unsupported);
         }
-        if self.sessions.len() >= MAX_SESSIONS {
+        if self.stopping || self.sessions.len() >= MAX_SESSIONS {
             return hub.reject_incoming(&open, wire::OpenFailure::Busy);
         }
         let Some(port) = hub.accept_session_incoming(open)? else {
@@ -408,6 +413,11 @@ impl MptnRelayMux {
             tracing::warn!(attachment = %self.id, association = id, "TCP62 Connect without a BIND refused");
             return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNKNOWN);
         }
+        if self.stopping {
+            tracing::info!(attachment = %self.id, association = id,
+                "guest BIND refused: the router is stopping");
+            return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNAVAILABLE);
+        }
         if self.sessions.len() >= MAX_SESSIONS {
             return Self::refuse(listener, id, &connect, SENSE_RESOURCE_UNAVAILABLE);
         }
@@ -473,19 +483,8 @@ impl MptnRelayMux {
         connect: &Connect,
         sense: [u8; 4],
     ) -> io::Result<()> {
-        let bind = connect.connection_data();
-        let refused = if bind.len() >= 5 + 28 {
-            connect_response_from_native(
-                connect,
-                &with_th(bind),
-                &with_th(&negative_response(bind, sense)),
-            )
-            .and_then(|(response, _)| response.encode())
-        } else {
-            Err(invalid("TCP62 Connect lacks a BIND image"))
-        };
-        let queued =
-            refused.and_then(|bytes| listener.queue_relay_connect_response_for(id, &bytes));
+        let queued = negative_connect_response(connect, sense)
+            .and_then(|bytes| listener.queue_relay_connect_response_for(id, &bytes));
         if !matches!(queued, Ok(true)) {
             let _ = listener.close_association_for(id);
         }
@@ -544,10 +543,7 @@ impl MptnRelayMux {
                 .map_or(GuestOutput::Close, |bytes| {
                     GuestOutput::ConnectResponse(bytes, false)
                 }),
-            (Phase::Bound, _) => GuestOutput::Abort(
-                TcpRecord::decode(EMPTY_ABORT.to_vec()).expect("valid empty Abort"),
-                None,
-            ),
+            (Phase::Bound, _) => GuestOutput::Abort(cleanup_abort(), None),
             _ => GuestOutput::Close,
         };
         session.to_guest.push_back(output);
@@ -698,12 +694,26 @@ impl MptnRelayMux {
         }
     }
 
+    /// The router is stopping: every circuit closes, so the next pumps end
+    /// each guest session (a cleanup UNBIND in a TCP62 Abort, or a
+    /// negative Connect response to a BIND not yet answered). From now on
+    /// guest BINDs get a negative response (sense X'08010000') and
+    /// concentrator opens are refused as busy.
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.stopping = true;
+        self.close_circuits();
+    }
+
+    /// Every session has ended and its last TCP62 output is queued.
+    pub(crate) fn quiesced(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
     pub(crate) fn shutdown(&mut self, listener: &mut MptnGatewayPort) {
         for session in self.sessions.values_mut() {
             if let Some(id) = session.association {
                 if session.phase == Phase::Bound {
-                    let abort = TcpRecord::decode(EMPTY_ABORT.to_vec()).expect("valid empty Abort");
-                    let _ = listener.queue_tcp_abort_for(id, &abort);
+                    let _ = listener.queue_tcp_abort_for(id, &cleanup_abort());
                 }
             }
             let _ = session.relay.close();
@@ -813,6 +823,47 @@ impl MptnSessionCarrier {
         self.mux.shutdown(&mut self.listener);
         Ok(())
     }
+
+    /// The first stage of `drain`: refuse new sessions and end the
+    /// current ones on the following steps.
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.listener.begin_drain(SENSE_RESOURCE_UNAVAILABLE);
+        self.mux.begin_shutdown();
+        tracing::info!(attachment = %self.config.id, sessions = self.mux.session_count(),
+            "shutdown: ending TCP62 guest sessions");
+    }
+
+    /// Every session has ended and its final TCP62 output is written.
+    pub(crate) fn shutdown_quiesced(&self) -> bool {
+        self.mux.quiesced() && !self.listener.closing()
+    }
+
+    /// The router is stopping. New Connects on TCP/397 get a negative
+    /// response (-RSP(BIND) X'08010000'), concentrator opens are refused
+    /// as busy, and every session ends: a bound one with a cleanup UNBIND
+    /// in a TCP62 Abort. Then the concentrator connection closes. Bounded
+    /// by `shutdown::ORDERLY`.
+    pub(crate) fn drain(&mut self) -> io::Result<()> {
+        let started = Instant::now();
+        self.begin_shutdown();
+        while !self.shutdown_quiesced() && started.elapsed() < crate::shutdown::ORDERLY {
+            match self.step() {
+                Ok(true) => {}
+                Ok(false) => thread::sleep(Duration::from_micros(200)),
+                Err(error) => {
+                    tracing::debug!(%error, "TCP62 carrier step failed during shutdown");
+                    break;
+                }
+            }
+        }
+        self.mux.shutdown(&mut self.listener);
+        if let Err(error) = self.hub.close() {
+            tracing::debug!(%error, "concentrator connection close at shutdown");
+        }
+        tracing::info!(attachment = %self.config.id, elapsed_ms = started.elapsed().as_millis(),
+            "graceful shutdown complete");
+        Ok(())
+    }
 }
 
 impl MptnSession {
@@ -909,7 +960,7 @@ fn run_once(config: &MptnSessionConfig) -> io::Result<()> {
             }
         }
     }
-    carrier.shutdown()
+    carrier.drain()
 }
 
 #[cfg(test)]

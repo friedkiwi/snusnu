@@ -11,7 +11,10 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
 };
 
-use crate::local_status::{now_ms, LocalPeerStatus};
+use crate::{
+    local_status::{now_ms, LocalPeerStatus},
+    session_relay::{classify, cleanup_unbind, negative_response, UnitKind},
+};
 use router_core::session::{
     QualifiedName, SessionContract, SessionEvent, SessionIdentity, SessionUnit,
 };
@@ -171,6 +174,9 @@ pub(crate) struct MptnGatewayPort {
     /// relayed end to end, like every Connect in relay mode.
     relay_destinations: HashSet<String>,
     outbound_peer_port: u16,
+    /// The router is stopping: every new Connect is refused with a
+    /// negative BIND response (`begin_drain`).
+    draining: Option<[u8; 4]>,
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -331,6 +337,7 @@ impl MptnGatewayPort {
             relay: false,
             relay_destinations: HashSet::new(),
             outbound_peer_port: 397,
+            draining: None,
         })
     }
 
@@ -977,6 +984,11 @@ impl MptnGatewayPort {
         }
         let record = association.incoming.pop_front().unwrap();
         association.incoming_bytes -= record.bytes.len();
+        if let (Some(sense), SessionState::AwaitConnect, TcpKind::Connect) =
+            (self.draining, &association.state, record.kind)
+        {
+            return Self::refuse_connect(association, &record.bytes, sense);
+        }
         // A dynamic listener relays a Connect whose destination LU is
         // reached end to end; its own LU pair is the admitted pair.
         let dynamic_relay = if !self.relay
@@ -1215,6 +1227,76 @@ impl MptnGatewayPort {
                 Ok((Some(event), true))
             }
         }
+    }
+
+    /// The router is stopping: from now on every Connect on a new
+    /// association, user or management, gets a negative response carrying
+    /// -RSP(BIND) with `sense`, and the association closes once it is
+    /// written. Associations already past their Connect are not touched.
+    pub(crate) fn begin_drain(&mut self, sense: [u8; 4]) {
+        self.draining = Some(sense);
+    }
+
+    /// Whether an association still has a final response or Abort to
+    /// write before it closes.
+    pub(crate) fn closing(&self) -> bool {
+        self.association_ids().into_iter().any(|id| {
+            self.association(id)
+                .is_some_and(|association| association.close_after_flush)
+        })
+    }
+
+    /// Refuse the Connect request `bytes` that opened `association`.
+    fn refuse_connect(
+        association: &mut Association,
+        bytes: &[u8],
+        sense: [u8; 4],
+    ) -> io::Result<(Option<GatewayEvent>, bool)> {
+        let refused =
+            Connect::decode(bytes).and_then(|connect| negative_connect_response(&connect, sense));
+        match refused {
+            Ok(response) => {
+                tracing::info!(peer = ?association.tcp.peer_addr().ok(),
+                    "TCP62 Connect refused: the router is stopping");
+                Self::queue(association, response, Completion::Relay)?;
+                association.close_after_flush = true;
+                Ok((None, true))
+            }
+            Err(error) => {
+                tracing::debug!(%error, "TCP62 Connect closed: the router is stopping");
+                Ok((Some(GatewayEvent::Closed), false))
+            }
+        }
+    }
+
+    /// Refuse the user Connect that `id` holds unanswered (a `UserBind`
+    /// offer, relayed or not) with -RSP(BIND) `sense`; the association
+    /// closes once the response is written. An association that cannot
+    /// take the response is closed at once.
+    pub(crate) fn refuse_user_for(&mut self, id: u64, sense: [u8; 4]) -> io::Result<()> {
+        let queued = self.with_association(id, |port| {
+            let association = port
+                .active
+                .as_mut()
+                .ok_or_else(|| invalid("no TCP62 user association"))?;
+            let SessionState::UserAwaitResponse(offer) = &association.state else {
+                return Err(invalid("no pending TCP62 user BIND"));
+            };
+            let response = negative_connect_response(offer.connect(), sense)?;
+            if association.writes.len() >= MAX_WRITES || !association.tcp.has_capacity() {
+                return Ok(false);
+            }
+            if let Some(session) = association.session.as_mut() {
+                let _ = session.accept(&SessionEvent::Reset);
+            }
+            Self::queue(association, response, Completion::Relay)?;
+            association.close_after_flush = true;
+            Ok(true)
+        });
+        if !matches!(queued, Ok(true)) && self.has_association(id) {
+            self.close_association_for(id)?;
+        }
+        Ok(())
     }
 
     fn queue(
@@ -1759,6 +1841,36 @@ impl MptnGatewayPort {
             Ok(true)
         })
     }
+}
+
+/// The TCP62 Abort that ends a bound session whose other end is gone: it
+/// carries a cleanup UNBIND (type X'0F').
+pub(crate) fn cleanup_abort() -> TcpRecord {
+    let unbind = cleanup_unbind();
+    let mut bytes = ((5 + unbind.len()) as u32).to_be_bytes().to_vec();
+    bytes.push(0x10);
+    bytes.extend_from_slice(&unbind);
+    TcpRecord::decode(bytes).expect("valid cleanup Abort")
+}
+
+/// The negative Connect response to `connect`: its BIND refused with
+/// `sense`. A Connect without a BIND image has no such response.
+pub(crate) fn negative_connect_response(connect: &Connect, sense: [u8; 4]) -> io::Result<Vec<u8>> {
+    let bind = connect.connection_data();
+    if connect.direction != Direction::Request
+        || bind.len() < 5 + 28
+        || classify(bind) != UnitKind::BindRequest
+    {
+        return Err(invalid("TCP62 Connect lacks a BIND image"));
+    }
+    // A FID2 TH in front of the reduced units; only its length matters.
+    let with_th = |reduced: &[u8]| [&[0x2d, 0, 0, 0][..], reduced].concat();
+    transport_ip_sna::mptn_session_relay::connect_response_from_native(
+        connect,
+        &with_th(bind),
+        &with_th(&negative_response(bind, sense)),
+    )
+    .and_then(|(response, _)| response.encode())
 }
 
 fn fresh_token() -> io::Result<[u8; 7]> {
@@ -2529,6 +2641,90 @@ mod tests {
         assert_ne!(replacement_id, id);
         assert!(!port.has_pending_offer(id, &offer));
         assert!(port.has_pending_offer(replacement_id, &replacement_offer));
+    }
+
+    #[test]
+    fn draining_listener_refuses_held_offers_and_new_connects() {
+        use crate::session_relay::SENSE_RESOURCE_UNAVAILABLE;
+        let request = hex(concat!(
+            "000000e4800a00e02a0b010dd8c1c1d3c9c3c54be2d5c1c1010b010bd8c1c2d6c24be2d5c1c201",
+            "09b023f6611b4500000f00008005000000760000007620000508000601010a02008b00006b80003100",
+            "1307b0b0513303838c8c8303060200000000000000944300000ad8c1c2d6c24be2d5c1c22c0009",
+            "02404040404040404009030123f661184500000b04d8c1c2d6c24be2d5c1c20a1300b023f66118",
+            "450000000cd8c1c1d3c9c3c54be2d5c1c16013e8e772dd240702490ad8c1c2d6c24be2d5c1c2",
+            "2c0a01087bc3d6d5d5c5c3e31800000501190a000a0020010310831a00000584"
+        ));
+        let mut port = MptnGatewayPort::bind_dynamic(GatewayConfig {
+            local: "127.0.0.1:0".parse().unwrap(),
+            peer_ip: Ipv4Addr::new(127, 0, 0, 2).into(),
+            source_lu: String::new(),
+            destination_lu: String::new(),
+            available_compensations: CompensationSet::from_codes(&[0, 1, 3, 0x10, 0x20, 0x83])
+                .unwrap(),
+            options: V5Options {
+                son_handler: false,
+                keepalive_handler: false,
+            },
+            cnos_mode: String::new(),
+            cnos_limit: 8,
+            allow_resumed_user: true,
+        })
+        .unwrap();
+        let connect = Connect::decode(&request).unwrap();
+        // The refusal: -RSP(BIND) X'08010000' in a negative Connect response.
+        let expect_refusal = |peer: &mut TcpStream, port: &mut MptnGatewayPort| {
+            peer.set_read_timeout(Some(Duration::from_millis(1)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 512];
+            let mut eof = false;
+            for _ in 0..2000 {
+                let _ = port.poll_association_once(true).unwrap();
+                match peer.read(&mut chunk) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                    Err(_) => {}
+                }
+            }
+            assert!(eof, "association not closed after the refusal");
+            let response = Connect::decode(&bytes).unwrap();
+            assert_eq!(response.direction, Direction::NegativeResponse);
+            assert!(connect.matches_response(&response));
+            let snf = &connect.connection_data()[..2];
+            assert_eq!(
+                response.connection_data(),
+                &[snf[0], snf[1], 0xef, 0x90, 0, 8, 1, 0, 0, 0x31][..]
+            );
+        };
+        let mut held = peer_socket(port.listener.local_addr().unwrap());
+        held.write_all(&request).unwrap();
+        let id = (0..1000)
+            .find_map(|_| {
+                let event = port.poll_association_once(true).unwrap();
+                if event.is_none() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                match event {
+                    Some((id, GatewayEvent::UserBind(_))) => Some(id),
+                    Some((_, GatewayEvent::Rejected(reason))) => panic!("rejected: {reason}"),
+                    _ => None,
+                }
+            })
+            .expect("dynamic user offer");
+        port.begin_drain(SENSE_RESOURCE_UNAVAILABLE);
+        port.refuse_user_for(id, SENSE_RESOURCE_UNAVAILABLE)
+            .unwrap();
+        assert!(port.closing());
+        expect_refusal(&mut held, &mut port);
+        assert!(!port.closing());
+
+        let mut late = peer_socket(port.listener.local_addr().unwrap());
+        late.write_all(&request).unwrap();
+        expect_refusal(&mut late, &mut port);
+        assert!(port.association_ids().is_empty());
     }
 
     #[test]

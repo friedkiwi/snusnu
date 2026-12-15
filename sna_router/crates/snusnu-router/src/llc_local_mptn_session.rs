@@ -45,12 +45,13 @@ impl LlcLocalMptnSession {
         }
     }
 
-    /// The router is stopping: close the TCP62 side. A bound guest session
-    /// then ends with a native UNBIND, an unanswered BIND with a negative
-    /// response; `pump` returns false when done.
-    pub(crate) fn end_target(&mut self) {
+    /// The router is stopping: end the TCP62 side (a bound session gets a
+    /// cleanup UNBIND in a TCP62 Abort). A bound guest session then ends
+    /// with a native UNBIND, an unanswered BIND with a negative response;
+    /// `pump` returns false when done.
+    pub(crate) fn end_target(&mut self) -> io::Result<()> {
         self.stopping = true;
-        self.target.close();
+        self.target.end()
     }
 
     pub(crate) fn gateway_id(&self) -> &str {

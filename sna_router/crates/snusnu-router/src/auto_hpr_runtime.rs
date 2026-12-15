@@ -543,8 +543,9 @@ impl<'a> DirectHprRuntime<'a> {
                         session.local_attachment_id.clone().unwrap_or_default(),
                         *local,
                     )),
+                    // A TCP62 partner gets a cleanup UNBIND first.
                     Some(mut local) => {
-                        local.close()?;
+                        local.end()?;
                         session.local = Some(local);
                     }
                     None => {}

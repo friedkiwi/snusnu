@@ -246,6 +246,20 @@ impl Carrier {
         }
     }
 
+    fn begin_shutdown(&mut self) {
+        match self {
+            Self::Explicit(carrier) => carrier.begin_shutdown(),
+            Self::Automatic(carrier) => carrier.gateway.begin_shutdown(),
+        }
+    }
+
+    fn shutdown_quiesced(&self) -> bool {
+        match self {
+            Self::Explicit(carrier) => carrier.shutdown_quiesced(),
+            Self::Automatic(carrier) => carrier.gateway.shutdown_quiesced(),
+        }
+    }
+
     fn listener(&self) -> &MptnGatewayPort {
         match self {
             Self::Explicit(carrier) => carrier.listener(),
@@ -714,7 +728,7 @@ fn reset_mid_file_aborts_the_association_and_guest_loss_closes_the_circuit() {
     h.server.event(&device_circuit, information(false, unit));
     h.guest_record(&mut device);
     h.server.send(Command::Reset(device_circuit));
-    assert_eq!(h.guest_record(&mut device), [0, 0, 0, 5, 0x10]);
+    assert_eq!(h.guest_record(&mut device), cleanup_abort().bytes);
     h.wait_eof(&mut device);
 
     drop(management);
@@ -823,4 +837,121 @@ fn automatic_listener_leaves_other_destinations_to_the_local_path() {
         .backlog
         .iter()
         .all(|seen| !matches!(seen, Seen::Opened { .. })));
+}
+
+/// The router stops with a bound guest session, a bound concentrator
+/// session and a guest BIND not yet answered: each guest gets a cleanup
+/// UNBIND in a TCP62 Abort (or a negative Connect response), each circuit
+/// closes, and new Connects and concentrator opens are refused.
+fn shutdown_ends_sessions_and_refuses_new_ones(mut h: Harness) {
+    let (mut device, _, device_circuit) = h.guest_session(DEVICE_BIND_RU, DEVICE_RSP_RU, 0x31);
+    let mut controller = h.concentrator_session(vec![3; 16]);
+    let mut pending = Guest::connect(h.address);
+    let pending_connect = guest_connect(MGMT_BIND_RU, 0x32);
+    pending.send(&pending_connect.encode().unwrap());
+    let Seen::Opened {
+        circuit: pending_circuit,
+        ..
+    } = h.wait_seen("pending circuit", |seen| {
+        matches!(seen, Seen::Opened { .. })
+    })
+    else {
+        unreachable!()
+    };
+    h.wait_event(&pending_circuit);
+
+    h.carrier.begin_shutdown();
+    let cleanup = tcp_record(0x10, &[0, 0, 0x6b, 0x80, 0, 0x32, 0x0f]);
+    assert_eq!(h.guest_record(&mut device), cleanup);
+    h.wait_eof(&mut device);
+    assert_eq!(h.guest_record(&mut controller), cleanup);
+    h.wait_eof(&mut controller);
+    let response = Connect::decode(&h.guest_record(&mut pending)).unwrap();
+    assert_eq!(response.direction, Direction::NegativeResponse);
+    assert!(pending_connect.matches_response(&response));
+    assert_eq!(response.connection_data(), &hex("0000ef90000801000031")[..]);
+    h.wait_eof(&mut pending);
+    for circuit in [device_circuit, vec![3; 16], pending_circuit] {
+        h.wait_closed(&circuit);
+    }
+    h.wait_until("shutdown quiesced", |h| h.carrier.shutdown_quiesced());
+    assert_eq!(h.carrier.session_count(), 0);
+
+    // A new Connect, user or SNASVCMG, gets -RSP(BIND) X'08010000'.
+    for (ru, correlator) in [(DEVICE_BIND_RU, 0x33), (MGMT_BIND_RU, 0x34)] {
+        let mut late = Guest::connect(h.address);
+        let connect = guest_connect(ru, correlator);
+        late.send(&connect.encode().unwrap());
+        let response = Connect::decode(&h.guest_record(&mut late)).unwrap();
+        assert_eq!(response.direction, Direction::NegativeResponse);
+        assert!(connect.matches_response(&response));
+        assert_eq!(response.connection_data(), &hex("0000ef90000801000031")[..]);
+        h.wait_eof(&mut late);
+    }
+    // A concentrator session toward the guest is refused.
+    h.server.send(Command::Open {
+        circuit: vec![4; 16],
+        target_lu: GUEST_LU.into(),
+    });
+    let Seen::Decision { accept, .. } = h.wait_seen(
+        "open decision",
+        |seen| matches!(seen, Seen::Decision { circuit, .. } if *circuit == [4; 16]),
+    ) else {
+        unreachable!()
+    };
+    assert!(!accept, "concentrator session accepted while stopping");
+    h.settle();
+    assert_eq!(h.carrier.session_count(), 0);
+    assert!(h
+        .backlog
+        .iter()
+        .all(|seen| !matches!(seen, Seen::Opened { .. })));
+}
+
+#[test]
+fn explicit_carrier_shutdown_ends_sessions_and_refuses_new_ones() {
+    shutdown_ends_sessions_and_refuses_new_ones(Harness::new());
+}
+
+#[test]
+fn automatic_listener_shutdown_ends_sessions_and_refuses_new_ones() {
+    shutdown_ends_sessions_and_refuses_new_ones(Harness::automatic(&[]));
+}
+
+#[test]
+fn explicit_carrier_drain_finishes_within_the_orderly_bound() {
+    let mut h = Harness::new();
+    let (mut device, _, device_circuit) = h.guest_session(DEVICE_BIND_RU, DEVICE_RSP_RU, 0x41);
+    let Carrier::Explicit(carrier) = &mut h.carrier else {
+        unreachable!()
+    };
+    let started = Instant::now();
+    carrier.drain().unwrap();
+    assert!(started.elapsed() < crate::shutdown::ORDERLY);
+    let deadline = Instant::now() + WAIT;
+    let record = loop {
+        if let Some(record) = device.try_record() {
+            break record;
+        }
+        assert!(Instant::now() < deadline, "guest received no record");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(record, tcp_record(0x10, &[0, 0, 0x6b, 0x80, 0, 0x32, 0x0f]));
+    while !device.eof {
+        assert!(device.try_record().is_none());
+        assert!(Instant::now() < deadline, "guest association not closed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let deadline = Instant::now() + WAIT;
+    let closed = loop {
+        match h.server.seen.try_recv() {
+            Ok(Seen::Closed { circuit, .. }) if circuit == device_circuit => break true,
+            Ok(_) => {}
+            Err(_) => {
+                assert!(Instant::now() < deadline, "circuit not closed");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    };
+    assert!(closed);
 }

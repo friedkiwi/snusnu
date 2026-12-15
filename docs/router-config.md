@@ -131,9 +131,10 @@ The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the env
 
 `SIGTERM` (`systemctl stop` or `restart`) or `SIGINT` (Ctrl-C) stops the router cleanly within 5 seconds, with or without a concentrator:
 
-1. Every session ends. Each guest with a bound session gets a cleanup UNBIND (type X'0F'), and each concentrator circuit or local TCP62 connection on the other side closes. This includes the CP-CP sessions with an EE peer. New BINDs get a negative response (sense `08010000`), and new circuits are refused.
-2. On EE links, the RTP connections end. The router deactivates the ones it set up in the orderly way and answers the peer's requests for its own. After 3 seconds it forces down the ones left, which OS/400 keeps while idle.
-3. The links go down: LDLC DISC on EE links, which also ends their Route Setup connections, and DISC on LLC links. The concentrator connection gets a WebSocket close.
+1. Every session ends. Each guest with a bound session gets a cleanup UNBIND (type X'0F'), and each concentrator circuit on the other side closes. This includes the CP-CP sessions with an EE peer. New BINDs get a negative response (sense `08010000`), and new circuits are refused.
+2. On TCP62 (AnyNet) listeners, a bound session gets its cleanup UNBIND in a TCP62 Abort, and an unanswered BIND a negative Connect response (sense `08010000`). Every new Connect, SNASVCMG included, gets the same negative response, and then its connection closes. The listener closes with the router.
+3. On EE links, the RTP connections end. The router deactivates the ones it set up in the orderly way and answers the peer's requests for its own. After 3 seconds it forces down the ones left, which OS/400 keeps while idle.
+4. The links go down: LDLC DISC on EE links, which also ends their Route Setup connections, and DISC on LLC links. The concentrator connection gets a WebSocket close.
 
 A second `SIGTERM` or `SIGINT` exits at once. `SIGHUP` also stops the router cleanly and never hurries a stop, so Ctrl-C on `sudo snusnu-router ... | tee router.log` still ends the sessions. The default systemd stop timeout (90 seconds) is enough.
 
@@ -670,7 +671,7 @@ The guest's AnyNet controller must resolve `SNUSNU.SVC` to `10.99.4.11`. The gue
 - A guest MPTN_Connect opens a circuit from `source_lu` to the concentrator `target_lu`. The BIND image in the Connect is the circuit's first unit, and the concentrator's BIND response becomes the Connect response. SNASVCMG is relayed like any other session.
 - A concentrator session toward `source_lu` becomes an outbound TCP62 association from `local_ip` to `peer_ip:397`, its Connect carrying the concentrator's BIND.
 - TCP62 and UDP X'83' expedited data cross as expedited units; the X'03' acknowledgement follows once the unit is queued to the circuit.
-- A TCP62 Abort carrying an UNBIND, by TCP or UDP X'83', is relayed; the concentrator's UNBIND response closes the association. A concentrator UNBIND becomes a TCP62 Abort and the router answers it toward the concentrator. An association that ends without UNBIND loses its circuit, and a circuit lost while bound sends the guest an empty Abort.
+- A TCP62 Abort carrying an UNBIND, by TCP or UDP X'83', is relayed; the concentrator's UNBIND response closes the association. A concentrator UNBIND becomes a TCP62 Abort and the router answers it toward the concentrator. An association that ends without UNBIND loses its circuit, and a circuit lost while bound sends the guest a TCP62 Abort carrying a cleanup UNBIND (type X'0F').
 - TCP62 has no session pacing: a concentrator unit carrying the pacing indicator loses it on TCP62 and is credited back to the circuit at once. Guest units cross as sent, normally without the indicator, so the concentrator owes them no pacing response.
 
 Configuration: the relay's above with `converter = "session_v1"`.
