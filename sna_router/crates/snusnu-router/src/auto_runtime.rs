@@ -23,6 +23,7 @@ use crate::{
     mptn_local_llc_session::MptnLocalLlcSession,
     mptn_local_session::MptnLocalSession,
     native_peer_port::NativePeerPort,
+    registered_lus::{with_registered, RegisteredLus},
     remote::AutoWsHub,
     routing::{AutomaticFabric, IdentityObservation, PortId, RouteAddress, RoutePort, SessionSide},
     STOP,
@@ -655,13 +656,14 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
         if let Some(connected) = hub.as_ref() {
             runner.sync_upstream(connected)?;
         }
+        let registered_changed = runner.take_registered_changed();
         let result = runner.poll_local(hub.as_mut())?;
         if result.hub_lost {
             runner.on_hub_lost()?;
             hub = None;
             backoff.reset();
             next_connect = Instant::now() + backoff.next_delay(RetryClass::Transient);
-        } else if result.exports_changed {
+        } else if result.exports_changed || registered_changed {
             if let Some(connected) = hub.as_mut() {
                 let (cps, lus) = runner.exports(connected.allowed_netid());
                 connected.publish_local(&cps, &lus)?;
@@ -709,6 +711,12 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     mptn_management: Vec<MptnManagementHandoff>,
     mptn_discovery: Vec<(String, crate::mptn_discovery::MptnDiscoverySnapshot)>,
     ee_snapshots: HashMap<String, Vec<RouteRecord>>,
+    /// Each EE attachment's own proof, before registered LUs are added.
+    ee_proofs: HashMap<String, Vec<RouteRecord>>,
+    /// LUs end nodes registered with SNUSNU.SVC, and the hub's key for them.
+    registered: RegisteredLus,
+    registered_key: (Vec<u8>, u64),
+    registered_changed: bool,
     ee_llc_targets: HashMap<[u8; 6], (String, QualifiedName)>,
     ee_llc_handoffs: Vec<ReadyLocalLlc>,
     on_demand: OnDemandGuests,
@@ -874,6 +882,10 @@ impl<'a> AutoLocalSessionRunner<'a> {
             mptn_management: Vec::new(),
             mptn_discovery: Vec::new(),
             ee_snapshots: HashMap::new(),
+            ee_proofs: HashMap::new(),
+            registered: RegisteredLus::new(),
+            registered_key: (Vec::new(), 0),
+            registered_changed: false,
             ee_llc_targets: HashMap::new(),
             ee_llc_handoffs: Vec::new(),
             on_demand,
@@ -887,7 +899,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
     pub(crate) fn replace_ee_records(
         &mut self,
         id: &str,
-        mut records: Vec<RouteRecord>,
+        records: Vec<RouteRecord>,
     ) -> io::Result<bool> {
         if !self.config.ee.iter().any(|attachment| attachment.id == id) {
             return Err(io::Error::new(
@@ -895,6 +907,13 @@ impl<'a> AutoLocalSessionRunner<'a> {
                 "EE attachment is absent",
             ));
         }
+        self.ee_proofs.insert(id.to_owned(), records.clone());
+        self.apply_ee_records(id, records)
+    }
+
+    /// Install one EE attachment's proof with the registered LUs of its CP.
+    fn apply_ee_records(&mut self, id: &str, records: Vec<RouteRecord>) -> io::Result<bool> {
+        let mut records = with_registered(records, &self.registered);
         records.sort_by_key(|record| format!("{:?}", record.key));
         if self.ee_snapshots.get(id) == Some(&records) {
             return Ok(false);
@@ -912,7 +931,48 @@ impl<'a> AutoLocalSessionRunner<'a> {
         }
         self.fabric.directory_mut().withdraw(&PortId::new(id))?;
         self.ee_snapshots.remove(id);
+        self.ee_proofs.remove(id);
         Ok(true)
+    }
+
+    /// Take the LUs end nodes registered with SNUSNU.SVC from the hub: they
+    /// join the records of the LLC or EE attachment that verifies their CP.
+    fn sync_registered(&mut self, connected: &AutoWsHub) -> io::Result<()> {
+        let (key, registered) = connected.registered_lus();
+        if key == self.registered_key {
+            return Ok(());
+        }
+        self.registered_key = key;
+        self.apply_registered(registered)
+    }
+
+    fn apply_registered(&mut self, registered: RegisteredLus) -> io::Result<()> {
+        if registered == self.registered {
+            return Ok(());
+        }
+        self.registered = registered;
+        self.bridge.set_registered(&self.registered);
+        refresh_local_addresses(&mut self.fabric, &self.bridge, self.config, &self.proxies)?;
+        let proofs = self
+            .ee_proofs
+            .iter()
+            .map(|(id, records)| (id.clone(), records.clone()))
+            .collect::<Vec<_>>();
+        for (id, records) in proofs {
+            self.apply_ee_records(&id, records)?;
+        }
+        self.registered_changed = true;
+        tracing::info!(
+            control_points = self.registered.len(),
+            lus = self.registered.values().map(|lus| lus.len()).sum::<usize>(),
+            "registered end node LUs applied to local attachments"
+        );
+        Ok(())
+    }
+
+    /// Whether registered LUs changed the local records since the last call.
+    pub(crate) fn take_registered_changed(&mut self) -> bool {
+        std::mem::take(&mut self.registered_changed)
     }
 
     /// Includes EE proofs, with duplicate identities withheld by the registry.
@@ -1223,6 +1283,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
     }
 
     pub(crate) fn sync_upstream(&mut self, connected: &AutoWsHub) -> io::Result<()> {
+        self.sync_registered(connected)?;
         let addresses = connected.advertised_addresses();
         let next_macs = connected.managed_macs().into_iter().collect::<HashSet<_>>();
         for mac in self.remote_macs.difference(&next_macs) {
@@ -1547,6 +1608,9 @@ impl<'a> AutoLocalSessionRunner<'a> {
     }
 
     pub(crate) fn on_hub_lost(&mut self) -> io::Result<()> {
+        // Registrations belong to CP-CP sessions on the lost connection.
+        self.registered_key = (Vec::new(), 0);
+        self.apply_registered(RegisteredLus::new())?;
         // AnyNet guests keep their listener; their relayed sessions end.
         for gateway in &mut self.gateways {
             gateway.set_relay_destinations(HashSet::new());
@@ -4605,6 +4669,64 @@ mod session_profile_tests {
                 .unwrap(),
             PortId::new("mptn-a")
         );
+    }
+
+    #[test]
+    fn registered_lus_join_the_ee_attachment_that_proves_their_cp() {
+        let config: RouterConfig = toml::from_str(
+            "[[hpr_ip]]\nid='ee'\nlocal_ip='127.0.0.1'\npeer_ip='127.0.0.2'\n\
+             [[concentrator]]\nid='upstream'\nurl='ws://127.0.0.1:8081/router'\n",
+        )
+        .unwrap();
+        let mut runner = AutoLocalSessionRunner::new(&config).unwrap();
+        let ee_cp = QualifiedName::new("NETA", "EECP").unwrap();
+        let app1 = RouteKey::LogicalUnit {
+            lu: QualifiedName::new("NETA", "APP1").unwrap(),
+            hosting_cp: ee_cp.clone(),
+        };
+        let exported = |runner: &AutoLocalSessionRunner| {
+            runner
+                .local_exports("NETA")
+                .iter()
+                .any(|entry| entry.key == app1)
+        };
+        let mut registered = RegisteredLus::new();
+        registered.insert(
+            ("NETA".into(), "EECP".into()),
+            [("NETA".into(), "APP1".into())].into(),
+        );
+        // Registered before the EE link is up: nothing to add it to.
+        runner.apply_registered(registered.clone()).unwrap();
+        assert!(runner.take_registered_changed());
+        assert!(!exported(&runner));
+        // The link's proof of its CP brings the LU in, as LU 6.2.
+        runner
+            .replace_ee_records(
+                "ee",
+                vec![RouteRecord::from(RouteKey::ControlPoint(ee_cp.clone()))],
+            )
+            .unwrap();
+        assert!(exported(&runner));
+        let (_, lus) = runner.exports("NETA");
+        assert!(lus.iter().any(|lu| lu.lu
+            == Some(wire::SnaName {
+                netid: "NETA".into(),
+                name: "APP1".into()
+            })
+            && lu.supported_types == vec![wire::LuType::LuType62 as i32]));
+        // A withdrawn registration, or the lost concentrator, removes it.
+        runner.apply_registered(RegisteredLus::new()).unwrap();
+        assert!(runner.take_registered_changed());
+        assert!(!exported(&runner));
+        runner.apply_registered(registered).unwrap();
+        assert!(exported(&runner));
+        runner.on_hub_lost().unwrap();
+        assert!(!exported(&runner));
+        // The EE proof itself stays.
+        assert!(runner.ee_link_active(&wire::SnaName {
+            netid: "NETA".into(),
+            name: "EECP".into()
+        }));
     }
 
     #[test]

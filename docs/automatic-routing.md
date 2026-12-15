@@ -49,10 +49,14 @@ An LLC guest that dials the managed MAC of a concentrator CP gets one LLC2 assoc
 An end node with `NETSERVER((SNUSNU SVC) ...)` takes `SNUSNU.SVC` as its network node server over its link to `SNUSNU.SVC`. The router presents that association's XID3 as a network node with CP services and CP-CP sessions (byte 9 bits X'70'). The concentrator does the rest:
 
 1. CP-CP sessions in mode `CPSVCMG`, one bound by each side, and CP capabilities both ways. `SNUSNU.SVC` asks for no topology or management services.
-2. Register and Delete for the end node's LUs, acknowledged.
+2. Register and Delete for the end node's LUs, acknowledged. The registered LUs join the directory as LUs of the end node's CP (see [Registered LUs](websocket-protocol.md#registered-lus)):
+   - only on a CP-CP session whose BIND names the CP the router verified, and only for LUs in that CP's NETID;
+   - the end node's router publishes them while it verifies that CP; other routers see them as ordinary LU routes;
+   - a Delete, or the end of the CP-CP session, withdraws them.
 3. Locate searches, answered from the directory that the end node's owner may reach:
    - a concentrator LU is found at `SNUSNU.SVC`, one hop;
-   - an LU 6.2 route of another router is found at its hosting CP, two hops. The route's second TG is numbered 1, the TG the router's XID3 offers that end node;
+   - an LU 6.2 route of another router, registered LUs included, is found at its hosting CP, two hops. The route's second TG is numbered 1, the TG the router's XID3 offers that end node;
+   - an LU registered by an end node on a native circuit to `SNUSNU.SVC` is found at that end node's CP, and its BIND goes on that circuit;
    - anything else is not found (sense X'08400007').
 4. The end node then binds the session to `SNUSNU.SVC` with that route (RSCV X'2B'). The concentrator advances the current hop count and relays the BIND on a circuit to the destination LU as the origin's owner. It then relays every unit unchanged in both directions, pacing and UNBIND included. An unknown LU gets -RSP(BIND) X'0806'; an unreachable one gets X'0801'.
 

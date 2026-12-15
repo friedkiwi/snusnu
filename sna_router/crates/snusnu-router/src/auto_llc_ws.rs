@@ -6,6 +6,7 @@
 
 use crate::{
     config::{parse_cp, ConfiguredLuType},
+    registered_lus::{with_registered, RegisteredLus},
     remote::{AutoWsHub, WsRoutePort},
     routing::PortId,
 };
@@ -39,6 +40,9 @@ struct LocalLlcIdentity {
 #[derive(Default)]
 pub(crate) struct AutoLlcWsBridge {
     local: HashMap<PortId, LocalLlcIdentity>,
+    /// LUs end nodes registered with SNUSNU.SVC, by hosting CP. They count
+    /// on the attachment whose observed CP hosts them.
+    registered: RegisteredLus,
 }
 
 #[derive(Clone, Debug)]
@@ -79,7 +83,25 @@ impl AutoLlcWsBridge {
                     .collect::<io::Result<Vec<_>>>()?,
             });
         }
-        Ok(records)
+        Ok(with_registered(records, &self.registered))
+    }
+
+    /// Replace the LUs end nodes registered with SNUSNU.SVC. Returns whether
+    /// they changed.
+    pub(crate) fn set_registered(&mut self, registered: &RegisteredLus) -> bool {
+        if self.registered == *registered {
+            return false;
+        }
+        self.registered = registered.clone();
+        true
+    }
+
+    fn registered_at(&self, local: &LocalLlcIdentity, lu: &wire::SnaName) -> bool {
+        local.cp.as_ref().is_some_and(|cp| {
+            self.registered
+                .get(&(cp.netid.clone(), cp.name.clone()))
+                .is_some_and(|lus| lus.contains(&(lu.netid.clone(), lu.name.clone())))
+        })
     }
 
     /// Local directory entries remain available even when their NETID is not
@@ -477,7 +499,10 @@ impl AutoLlcWsBridge {
 
     pub(crate) fn select_lu(&self, lu: &wire::SnaName) -> io::Result<PortId> {
         self.select(
-            |local| local.lus.contains_key(&(lu.netid.clone(), lu.name.clone())),
+            |local| {
+                local.lus.contains_key(&(lu.netid.clone(), lu.name.clone()))
+                    || self.registered_at(local, lu)
+            },
             &format_name(lu),
         )
     }
@@ -798,5 +823,45 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn registered_lus_follow_their_observed_cp() {
+        let mut bridge = AutoLlcWsBridge::default();
+        let alice = PortId::new("alice");
+        bridge
+            .register(alice.clone(), "tap0".into(), [2, 0, 0, 0, 0, 1])
+            .unwrap();
+        let mut registered = RegisteredLus::new();
+        registered.insert(
+            ("NETA".into(), "CPA".into()),
+            [("NETA".into(), "APP1".into())].into(),
+        );
+        assert!(bridge.set_registered(&registered));
+        assert!(!bridge.set_registered(&registered));
+        let app1 = parse_cp("NETA.APP1").unwrap();
+        // Not before the attachment's CP is observed.
+        assert!(bridge.route_records(&alice).unwrap().is_empty());
+        assert!(bridge.select_lu(&app1).is_err());
+        bridge.observe_cp(&alice, "NETA.CPA").unwrap();
+        let records = bridge.route_records(&alice).unwrap();
+        assert!(records.iter().any(|record| record.key
+            == RouteKey::LogicalUnit {
+                lu: "NETA.APP1".parse().unwrap(),
+                hosting_cp: "NETA.CPA".parse().unwrap(),
+            }
+            && record.supported_types == vec![LuType::Lu62]));
+        let resource = wire::route_export::Resource::LogicalUnit(wire::LuReachability {
+            lu: Some(app1.clone()),
+            hosting_cp: Some(parse_cp("NETA.CPA").unwrap()),
+            supported_types: vec![wire::LuType::LuType62 as i32],
+        });
+        assert_eq!(bridge.select_local_resource(&resource).unwrap(), alice);
+        // A changed CP, or a withdrawn registration, removes it.
+        bridge.observe_cp(&alice, "NETA.CPB").unwrap();
+        assert!(bridge.select_lu(&app1).is_err());
+        bridge.observe_cp(&alice, "NETA.CPA").unwrap();
+        assert!(bridge.set_registered(&RegisteredLus::new()));
+        assert!(bridge.select_lu(&app1).is_err());
     }
 }

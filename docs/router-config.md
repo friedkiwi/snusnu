@@ -354,7 +354,7 @@ HPR/IP↔HPR/IP relays EE datagrams. The loader rejects LLC↔HPR/IP routes and 
 
 ### Answer-only peers (`peer_lus`)
 
-On a router that terminates an EE link, `peer_lus` is an optional list of qualified LU names hosted by an answer-only peer. It lets the router advertise those destinations before the peer starts a session. Leave it out when the peer dials out: a validated BIND identifies its LU. Before publishing, the router checks each configured LU's NETID against the peer CP learned from the live XID3 exchange. XID3 identifies the CP but does not list its LUs.
+On a router that terminates an EE link, `peer_lus` is an optional list of qualified LU names hosted by an answer-only peer. It lets the router advertise those destinations before the peer starts a session. Leave it out when the peer dials out: a validated BIND identifies its LU. Leave it out too when the peer uses `SNUSNU.SVC` as its network node server: the LUs it registers there are published without configuration. Before publishing, the router checks each configured LU's NETID against the peer CP learned from the live XID3 exchange. XID3 identifies the CP but does not list its LUs.
 
 ```toml
 [[hpr_ip]]
@@ -373,7 +373,7 @@ peer_lus = ["SOLNET.SNAB", "SOLNET.APP1"]
 - The local proxy MAC for each LLC attachment is generated from its ID. When the LLC guest also dials out, configure it as the EE peer's remote adapter address on that guest. The local web UI shows the generated MAC.
 - **LLC to EE:** an LLC-originated session can reach a verified EE LU through the same router; the router checks the incoming CP through XID3 before opening the EE route.
 - Verified local LLC and MPTN LUs are published to the concentrator only when their NETID matches its assigned NETID; with another NETID they stay usable for local routes. Losing the live peer proof withdraws the upstream route.
-- **Automatic LLC hints:** `local_cp` and `lus` can provide answer-only LU destinations. They enter the upstream directory only after that LLC attachment's live XID3 identifies the exact configured CP; a different CP withdraws them. Each hinted LU must share the CP's NETID.
+- **Automatic LLC hints:** `local_cp` and `lus` can provide answer-only LU destinations. A guest with `NETSERVER((SNUSNU SVC))` needs no `lus`: the LUs it registers with `SNUSNU.SVC` are published under its verified CP. They enter the upstream directory only after that LLC attachment's live XID3 identifies the exact configured CP; a different CP withdraws them. Each hinted LU must share the CP's NETID.
 - The automatic SessionV1 adapter treats a hinted LU with no `lu_types` declaration as LU 6.2. An explicit declaration overrides that, so `lu_4` is not offered as LU 6.2. LUs learned from generic session observations stay untyped.
 - On an incoming LU 6.2 session, the router reserves the entire LLC attachment and repeats XID3 and native management using the authenticated source CP before forwarding the BIND.
 - **EE to MPTN:** an EE-originated session can target a local MPTN gateway. TCP62 management confirms the peer LU and NETID but does not identify a separate hosting CP. Set the gateway's `peer_cp` as an explicit operator assertion and `destination_lu` to the exact peer LU. The router advertises the route only after live management confirms the LU in the asserted CP's NETID; with `peer_cp` omitted, the route stays unavailable. The gateway lends its UDP/397 socket to the selected user session for expedited data and UNBIND.

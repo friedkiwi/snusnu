@@ -3,6 +3,7 @@
 
 use crate::{
     local_status::{self, CircuitStatus, ConcentratorStatus},
+    registered_lus::RegisteredLus,
     routing::{FailureScope, RouteAddress, RoutePort, RoutedUnit, RouterEvent},
 };
 use router_core::packet_log::{decode_llc_pdu, decode_sna_information, hex_dump};
@@ -483,6 +484,11 @@ impl SharedWs {
                             rtt_micros: 0,
                         })))
                         .map_err(io_error)?;
+                }
+            }
+            Body::RegisteredLus(snapshot) => {
+                if let Some(directory) = &self.auto_directory {
+                    directory.borrow_mut().replace_registered(snapshot);
                 }
             }
             Body::IdentityUpdate(_) => {
@@ -2520,6 +2526,8 @@ pub(crate) fn automatic_route_snapshot(
 pub(crate) struct AutoDirectory {
     origins: HashMap<Vec<u8>, (Vec<u8>, u64, Vec<wire::RouteExport>)>,
     managed: HashMap<[u8; 6], (wire::SnaName, Vec<wire::RouteReference>)>,
+    /// The latest registered LU snapshot: recipient epoch, revision, LUs.
+    registered: Option<(Vec<u8>, u64, RegisteredLus)>,
 }
 
 impl AutoDirectory {
@@ -2595,6 +2603,44 @@ impl AutoDirectory {
             self.origins.remove(&withdraw.router_id);
         }
         Ok(())
+    }
+
+    /// Keep a registered LU snapshot with a newer revision. An invalid one
+    /// is ignored: registered LUs are an addition, never a reason to drop
+    /// the connection.
+    pub(crate) fn replace_registered(&mut self, snapshot: &wire::RegisteredLuSnapshot) {
+        if snapshot.revision == 0
+            || self
+                .registered
+                .as_ref()
+                .is_some_and(|(epoch, revision, _)| {
+                    *epoch == snapshot.recipient_epoch && *revision >= snapshot.revision
+                })
+        {
+            debug_limited!(
+                revision = snapshot.revision,
+                "ignoring stale registered LU snapshot"
+            );
+            return;
+        }
+        match crate::registered_lus::parse(snapshot) {
+            Ok(lus) => {
+                info!(
+                    revision = snapshot.revision,
+                    control_points = lus.len(),
+                    lus = lus.values().map(|set| set.len()).sum::<usize>(),
+                    "end node LUs registered with the network node server"
+                );
+                self.registered = Some((snapshot.recipient_epoch.clone(), snapshot.revision, lus));
+            }
+            Err(reason) => {
+                warn_limited!(
+                    revision = snapshot.revision,
+                    reason,
+                    "ignoring invalid registered LU snapshot"
+                );
+            }
+        }
     }
 
     pub(crate) fn replace_managed(
@@ -3025,6 +3071,18 @@ impl AutoWsHub {
 
     pub(crate) fn managed_macs(&self) -> Vec<[u8; 6]> {
         self.directory.borrow().managed_macs()
+    }
+
+    /// The LUs end nodes behind this router registered with SNUSNU.SVC, on
+    /// this connection, and a key that changes whenever they may have.
+    pub(crate) fn registered_lus(&self) -> ((Vec<u8>, u64), RegisteredLus) {
+        let epoch = self.welcome.connection_epoch.clone();
+        match &self.directory.borrow().registered {
+            Some((recipient, revision, lus)) if *recipient == epoch => {
+                ((epoch, *revision), lus.clone())
+            }
+            _ => ((epoch, 0), RegisteredLus::new()),
+        }
     }
 
     // Used by the automatic LLC bridge when an upstream CP initiates a circuit.
@@ -3551,6 +3609,46 @@ mod tests {
             .unwrap()
             .routes
             .is_empty());
+    }
+
+    #[test]
+    fn registered_lu_snapshots_need_a_newer_revision_and_valid_names() {
+        let snapshot = |epoch: u8, revision: u64, lu: &str| wire::RegisteredLuSnapshot {
+            recipient_epoch: vec![epoch; 16],
+            revision,
+            control_points: vec![wire::RegisteredLus {
+                hosting_cp: Some(name("NETA", "CPA")),
+                lus: vec![name("NETA", lu)],
+            }],
+        };
+        let lus = |directory: &AutoDirectory| {
+            directory.registered.as_ref().map(|(_, revision, lus)| {
+                (
+                    *revision,
+                    lus.values().flatten().cloned().collect::<Vec<_>>(),
+                )
+            })
+        };
+        let mut directory = AutoDirectory::default();
+        directory.replace_registered(&snapshot(1, 2, "APP1"));
+        assert_eq!(
+            lus(&directory),
+            Some((2, vec![("NETA".into(), "APP1".into())]))
+        );
+        // Stale, zero and invalid snapshots are ignored.
+        directory.replace_registered(&snapshot(1, 2, "APP2"));
+        directory.replace_registered(&snapshot(1, 0, "APP2"));
+        directory.replace_registered(&snapshot(1, 3, "1BAD"));
+        assert_eq!(
+            lus(&directory),
+            Some((2, vec![("NETA".into(), "APP1".into())]))
+        );
+        // A new connection starts its own revisions.
+        directory.replace_registered(&snapshot(2, 1, "APP2"));
+        assert_eq!(
+            lus(&directory),
+            Some((1, vec![("NETA".into(), "APP2".into())]))
+        );
     }
 
     #[test]

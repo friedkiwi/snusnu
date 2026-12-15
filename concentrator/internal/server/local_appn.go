@@ -216,11 +216,17 @@ type appnService struct {
 	owners   map[*appnOwner]struct{}
 	circuits map[string]*appnOwner
 	opens    map[uint64]*appnOwner
+
+	// The LUs end nodes registered (local_appn_registry.go).
+	regMu         sync.Mutex
+	registrations map[*appnOwner]*appnRegistration
+	regSent       map[string]registeredSent // by router ID
 }
 
 func newAPPNService(h *routerHub) *appnService {
 	return &appnService{hub: h, servers: make(map[string]*appnOwner), owners: make(map[*appnOwner]struct{}),
-		circuits: make(map[string]*appnOwner), opens: make(map[uint64]*appnOwner)}
+		circuits: make(map[string]*appnOwner), opens: make(map[uint64]*appnOwner),
+		registrations: make(map[*appnOwner]*appnRegistration), regSent: make(map[string]registeredSent)}
 }
 
 func (s *appnService) newOwner(m sessionMachine, label, key string) (*appnOwner, error) {
@@ -286,6 +292,9 @@ func (s *appnService) settle(o *appnOwner) {
 		delete(s.servers, o.key)
 	}
 	s.mu.Unlock()
+	if o.key != "" {
+		s.forgetRegistrations(o)
+	}
 }
 
 // adopt hands an accepted circuit and its BIND event to a new owner.
@@ -387,7 +396,7 @@ func (s *appnService) newCPServer(guest LocalPeer, route *wire.RouteReference, b
 		s.settle(old)
 		old.mu.Unlock()
 	}
-	cp := &cpServer{svc: s, guest: guest, guestCP: b.PLU, registered: map[string]bool{}}
+	cp := &cpServer{svc: s, guest: guest, guestCP: b.PLU}
 	if route != nil {
 		cp.guestRoute = proto.Clone(route).(*wire.RouteReference)
 	}
@@ -464,10 +473,14 @@ type appnDestination struct {
 	ownerCP string // empty for an LU of the concentrator
 	ref     *wire.RouteReference
 	peer    LocalPeer
+	// native: an LU its end node registered, reached only on the end
+	// node's native link to SVC (ref is nil).
+	native bool
 }
 
-// lookup finds lu for userID: a concentrator LU, or an LU 6.2 route of a
-// live router that the user may reach.
+// lookup finds lu for userID: a concentrator LU, an LU 6.2 route of a live
+// router that the user may reach, or an LU registered by an end node on a
+// native link to SVC.
 func (s *appnService) lookup(userID, lu string) (appnDestination, bool) {
 	if strings.HasPrefix(lu, "SNUSNU.") {
 		name := strings.TrimPrefix(lu, "SNUSNU.")
@@ -502,6 +515,9 @@ func (s *appnService) lookup(userID, lu string) (appnDestination, bool) {
 		}
 		rs.mu.Unlock()
 	}
+	if !ok {
+		return s.registeredOnLink(userID, lu)
+	}
 	return found, ok
 }
 
@@ -531,8 +547,6 @@ type cpServer struct {
 	capsDone bool
 	queue    [][][]byte // GDS records of Locate replies awaiting SVC's session
 	unbound  bool
-
-	registered map[string]bool
 }
 
 var cpSessionForm = lu62.ConversationForm{BISReply: true, Tolerant: true}
@@ -620,6 +634,7 @@ func (c *cpServer) inbound(u lu62.Unit) error {
 		case lu62.EventUnbound:
 			c.logf("end node ended its CP-CP session")
 			c.unbound = true
+			c.svc.forgetRegistrations(c.owner)
 			if c.outHS != nil && !c.outHS.Closed() {
 				c.outHS.Unbind()
 			}
@@ -668,10 +683,8 @@ func (c *cpServer) message() error {
 			if err != nil {
 				return err
 			}
-			for _, res := range r.Resources {
-				c.registered[res.Name] = !r.Delete
-			}
 			c.logf("end node registration: delete=%t %v", r.Delete, r.Resources)
+			c.svc.registration(c, r)
 		}
 		return nil
 	case string(appn.TPLocate):
@@ -902,7 +915,7 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 	}
 	sp.a = session
 	dest, ok := sp.svc.lookup(sp.origin.OwnerID, sp.slu)
-	if !ok || dest.ref == nil {
+	if !ok || (dest.ref == nil && !dest.native) {
 		log.Printf("%s: refused: %s is not in the directory", sp.label, sp.slu)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
 	}

@@ -12,6 +12,7 @@
 - **Loss:** connection loss or credential revocation withdraws that router's routes and resets its circuits. A reconnect receives a new epoch; live circuits are not replayed.
 - **Session pacing:** SessionV1 pacing is end to end between the partner and the concentrator endpoint. Units keep the partner's pacing indicator, and a `pacing_credit` counts pacing responses, one per event. Carriers translate it to their own pacing ([contract](../proto/snusnu_ws_v1.proto), `SessionPacingCredit`; [shared vectors](test-vectors/README.md)).
 - **Node probes:** `NodeProbe` asks a router about the node behind one of its own CP routes; it answers `NodeProbeResult` with a connected link, a TEST answer, no answer, or unspecified. An unanswered probe means unknown, never down ([details](websocket-protocol.md#node-probes)).
+- **Registered LUs:** `RegisteredLuSnapshot` gives a router the LUs its APPN end nodes registered with `SNUSNU.SVC` on CP-CP sessions that name their verified CP. The router publishes them under that CP while it verifies it; an older router ignores the message ([details](websocket-protocol.md#registered-lus)).
 - **Relay:** Go relays remote PIUs without interpreting them. Its concentrator-owned APING service is an explicit local endpoint and terminates XID3, FID2, LU 6.2, and APING through the reusable Go [`sna`](../sna/README.md) module.
 
 ## Scope and evidence

@@ -161,6 +161,8 @@ mod native_type1;
 #[allow(dead_code)] // Wired into the one-hub runtime when EE joins the shared session loop.
 mod publication;
 #[cfg(target_os = "linux")]
+mod registered_lus;
+#[cfg(target_os = "linux")]
 mod remote;
 #[cfg(target_os = "linux")]
 mod routing;

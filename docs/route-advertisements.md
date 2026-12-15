@@ -43,6 +43,7 @@ What may be published:
 - An empty type list means unknown. The concentrator ignores type values it does not know. A declaration is directory and compatibility metadata, not a type verified by a successful BIND.
 - A CP and an LU can have the same qualified spelling, as in the V4R4 lab, and remain distinct resource kinds. Multiple LUs under one CP can have separate exports.
 - The advertisement does not say whether the origin reaches a resource by LLC, AnyNet, Enterprise Extender or another encapsulation.
+- LUs an end node registered with `SNUSNU.SVC` arrive from Go in `RegisteredLuSnapshot` and are published as LU 6.2 exports of the attachment that verifies their CP. Go vouches for them; the router adds no LU whose CP it does not verify. See [Registered LUs](websocket-protocol.md#registered-lus).
 
 Local discovery and mapping:
 

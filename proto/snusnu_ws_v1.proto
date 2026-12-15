@@ -28,7 +28,27 @@ message WsEnvelope {
     ManagedCpBindingSnapshot managed_cp_bindings = 15; // Go -> authorized Rust.
     NodeProbe node_probe = 16;               // Go -> Rust.
     NodeProbeResult node_probe_result = 17;  // Rust -> Go.
+    RegisteredLuSnapshot registered_lus = 18; // Go -> Rust.
   }
+}
+
+// The LUs that APPN end nodes behind the recipient registered with
+// SNUSNU.SVC. A registration counts only on a CP-CP session whose BIND named
+// the end node's verified CP, and only for LUs in that CP's NETID. Each
+// snapshot replaces the previous one; an empty list withdraws all. The
+// router publishes each LU as an LU 6.2 route hosted by its CP while it still
+// verifies that CP on a local attachment, and accepts opens for those routes.
+// A router that does not know the message ignores it; the LUs then stay out
+// of the directory unless the end node reaches SNUSNU.SVC on a native link.
+message RegisteredLuSnapshot {
+  bytes recipient_epoch = 1; // Current recipient RouterWelcome epoch.
+  uint64 revision = 2;       // Increases within the recipient's connection.
+  repeated RegisteredLus control_points = 3;
+}
+
+message RegisteredLus {
+  SnaName hosting_cp = 1; // The end node's verified CP.
+  repeated SnaName lus = 2; // In hosting_cp's NETID.
 }
 
 message RouterIdentityUpdate {

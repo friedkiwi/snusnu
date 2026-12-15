@@ -221,6 +221,11 @@ type sessionCarrier struct {
 	refused     int
 	// pending holds events read early, by circuit ID.
 	pending map[string][]*wire.SessionEvent
+	// targets are routes besides the router's LU route that the
+	// concentrator may open circuits to.
+	targets []*wire.RouteReference
+	// registered collects the registered LU snapshots the router got.
+	registered []*wire.RegisteredLuSnapshot
 }
 
 func newSessionCarrier(t *testing.T, a *App, r *testLURouter) *sessionCarrier {
@@ -277,7 +282,11 @@ func (c *sessionCarrier) handle(envelope *wire.WsEnvelope) {
 	switch {
 	case envelope.GetIncomingOpen() != nil:
 		open := envelope.GetIncomingOpen()
-		if open.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 || !proto.Equal(open.Target, c.r.route) {
+		target := proto.Equal(open.Target, c.r.route)
+		for _, route := range c.targets {
+			target = target || proto.Equal(open.Target, route)
+		}
+		if open.Profile != wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1 || !target {
 			c.t.Fatalf("concentrator open: %+v", open)
 		}
 		if c.refuseOpens > 0 {
@@ -303,6 +312,8 @@ func (c *sessionCarrier) handle(envelope *wire.WsEnvelope) {
 	case envelope.GetCircuitEvent().GetSessionEvent() != nil:
 		id, _ := uuidString(envelope.GetCircuitEvent().CircuitId)
 		c.pending[id] = append(c.pending[id], envelope.GetCircuitEvent().GetSessionEvent())
+	case envelope.GetRegisteredLus() != nil:
+		c.registered = append(c.registered, envelope.GetRegisteredLus())
 	}
 }
 

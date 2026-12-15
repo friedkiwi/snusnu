@@ -62,6 +62,31 @@ func (e *testEndNode) flush() {
 	}
 }
 
+// register sends a Register or Delete conversation with confirmation and
+// waits for SVC's positive answer.
+func (e *testEndNode) register(records [][]byte) {
+	e.t.Helper()
+	_ = e.conv.AttachBracket(appn.Attach(appn.TPRegister, true))
+	for _, r := range records {
+		_ = e.conv.Send(r)
+	}
+	_ = e.conv.Flush(lu62.FlushEnd, true)
+	e.flush()
+	for {
+		u := unitFromEvent(e.t, e.c.nextOn(e.session))
+		if _, err := e.conv.Receive(u); err != nil {
+			e.t.Fatal(err)
+		}
+		e.flush()
+		if !u.IsRequest() && !u.IsPacingResponse() {
+			if u.Negative() {
+				e.t.Fatalf("registration refused: %v", u)
+			}
+			return
+		}
+	}
+}
+
 // receive feeds the concentrator's units to the conversation until done
 // reports the events seen so far as enough.
 func (e *testEndNode) receive(done func([]lu62.ConversationEvent) bool) []lu62.ConversationEvent {
@@ -109,16 +134,11 @@ func eventRecords(events []lu62.ConversationEvent) []byte {
 	return out
 }
 
-// An end node in NETID CYBER takes SNUSNU.SVC as its network node server:
-// CP-CP sessions, CP capabilities both ways, registration, a search for an
-// LU behind another member's router in NETID SNAWORLD, and the LU-LU
-// session SVC splices to that router, with the route advanced one hop.
-func TestAPPNServerCPSessionsSearchAndSplice(t *testing.T) {
-	a, url, _ := startSessionPrinter(t)
-	enb := connectTestLURouter(t, a, url, "CYBER", "ENB", "ENB")
-	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
-	ce, cc := newSessionCarrier(t, a, enb), newSessionCarrier(t, a, enc)
-
+// startCPSessions brings up the CP-CP sessions of the end node CYBER.ENB
+// behind ce with SVC, sessions 1 (the end node's) and 2 (SVC's), and
+// exchanges CP capabilities on both.
+func startCPSessions(t *testing.T, ce *sessionCarrier) (in, out *testEndNode) {
+	t.Helper()
 	// The end node's CPSVCMG session.
 	bind := appnVector(t, "a2_enb_cpsvcmg_bind")
 	ce.open(1, "SVC")
@@ -132,7 +152,7 @@ func TestAPPNServerCPSessionsSearchAndSplice(t *testing.T) {
 		t.Fatal(err)
 	}
 	hsIn.SetForm(localManagementForm)
-	in := &testEndNode{t: t, c: ce, session: 1, hs: hsIn, conv: lu62.NewConversation(hsIn)}
+	in = &testEndNode{t: t, c: ce, session: 1, hs: hsIn, conv: lu62.NewConversation(hsIn)}
 	in.conv.SetForm(lu62.ConversationForm{Tolerant: true})
 	if err := in.conv.Attach(appn.Attach(appn.TPCPCapabilities, false)); err != nil {
 		t.Fatal(err)
@@ -165,7 +185,7 @@ func TestAPPNServerCPSessionsSearchAndSplice(t *testing.T) {
 		t.Fatal(err)
 	}
 	hsOut.SetForm(localManagementForm)
-	out := &testEndNode{t: t, c: ce, session: 2, hs: hsOut, conv: lu62.NewConversation(hsOut)}
+	out = &testEndNode{t: t, c: ce, session: 2, hs: hsOut, conv: lu62.NewConversation(hsOut)}
 	out.conv.SetForm(lu62.ConversationForm{Tolerant: true})
 	nnCaps := out.receive(hasEvent(lu62.EventTurn))
 	if gs, err := appn.ParseGDS(eventRecords(nnCaps)); err != nil || len(gs) != 1 {
@@ -178,27 +198,23 @@ func TestAPPNServerCPSessionsSearchAndSplice(t *testing.T) {
 	}
 	_ = out.conv.Flush(lu62.FlushEnd, false)
 	out.flush()
+	return in, out
+}
+
+// An end node in NETID CYBER takes SNUSNU.SVC as its network node server:
+// CP-CP sessions, CP capabilities both ways, registration, a search for an
+// LU behind another member's router in NETID SNAWORLD, and the LU-LU
+// session SVC splices to that router, with the route advanced one hop.
+func TestAPPNServerCPSessionsSearchAndSplice(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	enb := connectTestLURouter(t, a, url, "CYBER", "ENB", "ENB")
+	enc := connectTestLURouter(t, a, url, "SNAWORLD", "ENC", "ENC")
+	ce, cc := newSessionCarrier(t, a, enb), newSessionCarrier(t, a, enc)
+
+	in, out := startCPSessions(t, ce)
 
 	// Registration, confirmed.
-	_ = in.conv.AttachBracket(appn.Attach(appn.TPRegister, true))
-	for _, r := range appnRecords(t, "a2_enb_register") {
-		_ = in.conv.Send(r)
-	}
-	_ = in.conv.Flush(lu62.FlushEnd, true)
-	in.flush()
-	for {
-		u := unitFromEvent(t, ce.nextOn(1))
-		if _, err := in.conv.Receive(u); err != nil {
-			t.Fatal(err)
-		}
-		in.flush()
-		if !u.IsRequest() && !u.IsPacingResponse() {
-			if u.Negative() {
-				t.Fatalf("registration refused: %v", u)
-			}
-			break
-		}
-	}
+	in.register(appnRecords(t, "a2_enb_register"))
 
 	// A search for SNAWORLD.ENC: found behind its router's CP, two hops.
 	_ = in.conv.AttachBracket(appn.Attach(appn.TPLocate, false))

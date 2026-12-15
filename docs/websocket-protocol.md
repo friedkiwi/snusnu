@@ -56,6 +56,19 @@ Go's `node-reachability` task asks each router whether the node behind each of i
 - A router that predates `NodeProbe` ignores it. Go waits 15 seconds, then records nothing: no answer means unknown, never down.
 - Go matches results to its own outstanding probes and ignores late or unknown ones.
 
+### Registered LUs
+
+An APPN end node registers its LUs with `SNUSNU.SVC` on its CP-CP session. Go passes them to the end node's router, which publishes them.
+
+1. Go accepts a registration only on a CP-CP session whose BIND names the guest's verified CP, and only for LUs in that CP's NETID. At most 256 LUs per CP and 2048 per router.
+2. Go sends the router `RegisteredLuSnapshot(recipient_epoch, revision, control_points)`: for each CP, its registered LUs. Each snapshot is a full replacement with an increasing revision; an empty one withdraws all. Go sends a new one after each Register, Delete or end of a CP-CP session.
+3. The router adds each LU as an LU 6.2 route hosted by its CP, on the attachment where it verifies that CP now, and publishes it in its next `RouteSnapshot`. A CP it does not verify adds nothing.
+4. The router accepts an open for such a route like one for an LU it learned from a BIND.
+
+- A router drops its registered LUs when the connection ends; the CP-CP sessions ended with it.
+- The router ignores an invalid snapshot (bad name, LU outside its CP's NETID, over 4096 LUs) and keeps the previous one.
+- A router that predates `RegisteredLuSnapshot` ignores it. Its end nodes' registered LUs then stay out of the directory, so no search finds an LU its router would refuse. The exception is an end node on a native circuit to `SNUSNU.SVC`: Go binds its registered LUs on that circuit, with no route.
+
 ### Framing
 
 - One `WsEnvelope` protobuf is one **binary WebSocket message**. There is no second length prefix, no text message and no per-event sequence number.
