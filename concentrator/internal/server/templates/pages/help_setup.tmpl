@@ -31,6 +31,7 @@ WantedBy=multi-user.target</code></pre>
   <p><strong>Updating.</strong> My gateways marks a router that runs an old release with an orange <em>Out of date</em> pill. Download the new binary from the gateway page, then:</p>
   <pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
 sudo systemctl restart snusnu-router</code></pre>
+  <p>A stop or restart ends the sessions through the router cleanly within 5 seconds. Start them again once the gateway shows <strong>Connected</strong>.</p>
   <h2 class="h4 mt-4">4. Configure OS/400</h2>
   <p>Replace <code>ETHLINE</code> with your Ethernet line description.</p>
   <p><strong>Accept calls from other systems.</strong> Without this, nobody else can start a session with you:</p>

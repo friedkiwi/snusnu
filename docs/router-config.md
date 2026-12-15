@@ -127,6 +127,18 @@ The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the env
 - Configuration errors, such as an invalid URL or a remote `ws://` URL, stop the router.
 - When the concentrator closes the WebSocket, the router logs its close code and reason.
 
+### Stopping and restarting
+
+`SIGTERM` (`systemctl stop` or `restart`) or `SIGINT` (Ctrl-C) stops the router cleanly within 5 seconds:
+
+1. Every session ends. Each guest with a bound session gets a cleanup UNBIND (type X'0F'), and each concentrator circuit closes. New BINDs and circuits are refused.
+2. On EE links, the RTP connections end. The router deactivates the ones it set up in the orderly way and answers the peer's requests for its own. After 3 seconds it forces down the ones left, which OS/400 keeps while idle.
+3. The links go down: LDLC DISC on EE links, which also ends their Route Setup connections, and DISC on LLC links. The concentrator connection gets a WebSocket close.
+
+A second `SIGTERM` or `SIGINT` exits at once. `SIGHUP` also stops the router cleanly. The default systemd stop timeout (90 seconds) is enough.
+
+After a clean stop, OS/400 holds no RTP connection to the old router, so new sessions start as soon as the link is back. After a crash or `kill -9`, OS/400 keeps path-switching its old connections and queues new BINDs on them for about 3.5 minutes, so they time out.
+
 ### Published identity and the managed MAC
 
 - All `[[concentrator]]` entries share one WebSocket connection and publish one snapshot of CPs and LUs derived from their attached local peers.
@@ -342,7 +354,8 @@ This is a test setting for release 0.3.9. Leave it off unless you are testing ne
   ```
   The concentrator's help page *OS/400 over Enterprise Extender* (`/help/ee`) gives the full OS/400 steps.
 - The router is the RTP endpoint for every route the peer sets up through `SNUSNU.SVC`, including routes that continue past it to another member's CP. It refuses a RouteSetup it cannot serve with a negative reply and never resets the link for it. A BIND whose concentrator circuit is refused gets a negative response (sense `08010000`).
-- The router closes idle RTP connections it set up with the HPR orderly close, and answers the peer's close requests.
+- The router closes idle RTP connections it set up with the HPR orderly close, and answers the peer's close requests. When it stops, it ends the peer's sessions and RTP connections first (see [Stopping and restarting](#stopping-and-restarting)).
+- A concentrator circuit that ends while the peer holds a bound session gives the peer a cleanup UNBIND.
 - Malformed datagrams, datagrams from another address, and datagrams that match no current link or RTP connection state are discarded and counted, with rate-limited warnings. They never end a link or session. A link or session ends only through its protocol's own events, such as LDLC DISC, an RTP connection or path failure, or UNBIND.
 
 To relay two links, configure two distinct local addresses and route the two IDs together:

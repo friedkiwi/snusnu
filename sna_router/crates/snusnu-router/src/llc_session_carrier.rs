@@ -1145,6 +1145,18 @@ impl<L: LlcLink> LlcSessionMux<L> {
         Ok(())
     }
 
+    /// After `close_circuits` at shutdown: every session has ended or
+    /// awaits only the guest's answer to its cleanup UNBIND, and the link
+    /// has sent everything queued, so a DISC (`shutdown`) loses nothing.
+    pub(crate) fn quiesced(&self) -> bool {
+        !self.link_up
+            || self.link.queued_information() == 0
+                && self
+                    .sessions
+                    .values()
+                    .all(|session| session.cleanup_since.is_some() && session.held.is_empty())
+    }
+
     pub(crate) fn shutdown(&mut self) -> io::Result<()> {
         for session in self.sessions.values_mut() {
             session.relay.close()?;

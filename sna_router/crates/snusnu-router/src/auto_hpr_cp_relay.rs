@@ -304,6 +304,29 @@ impl CpRelay {
         Ok(())
     }
 
+    /// The router is stopping: both CP-CP sessions end with a cleanup
+    /// UNBIND to the peer, and their circuits to SVC close.
+    pub(crate) fn begin_shutdown(&mut self) -> io::Result<()> {
+        if let Some(mut start) = self.svc_start.take() {
+            start.source.close()?;
+        }
+        for leg in [&mut self.peer_leg, &mut self.svc_leg]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(source) = leg.source.as_mut() {
+                source.close()?;
+            }
+            leg.end_circuit()?;
+        }
+        Ok(())
+    }
+
+    /// No CP-CP session is left.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.peer_leg.is_none() && self.svc_leg.is_none() && self.svc_start.is_none()
+    }
+
     /// The peer replaced or lost its CP-CP connection: end both circuits.
     pub(crate) fn reset(&mut self) -> io::Result<()> {
         let sources = [
@@ -331,6 +354,30 @@ impl CpLeg {
         }
     }
 
+    /// The circuit ended: the peer gets a cleanup UNBIND unless the
+    /// session is already ending.
+    fn end_circuit(&mut self) -> io::Result<()> {
+        if self.circuit_closed {
+            return Ok(());
+        }
+        self.circuit_closed = true;
+        self.to_ws.clear();
+        if !matches!(
+            self.adapter.phase(),
+            HprSessionPhase::Closed | HprSessionPhase::AwaitUnbindResult
+        ) {
+            let unbind = SessionUnit::from_reduced(&CLEANUP_UNBIND)
+                .map_err(|error| invalid(format!("cleanup UNBIND: {error:?}")))?;
+            if let Ok((adapter, Some(egress))) =
+                self.adapter.preview_egress(SessionEvent::Unbind(unbind))
+            {
+                self.adapter = adapter;
+                self.to_rtp.push_back(egress.message);
+            }
+        }
+        Ok(())
+    }
+
     fn take_ingress(&mut self, event: Option<SessionEvent>, credit: Option<SessionEvent>) {
         self.to_ws.extend(event);
         self.to_ws.extend(credit);
@@ -348,7 +395,11 @@ impl CpLeg {
             .preview_ingress(observation, message)
             .map_err(|error| invalid(format!("CP-CP unit from the peer: {error:?}")))?;
         self.adapter = adapter;
-        self.take_ingress(ingress.event, ingress.extra_credit);
+        // With the circuit gone, the peer's answer to our cleanup UNBIND
+        // only ends the session here.
+        if !self.circuit_closed {
+            self.take_ingress(ingress.event, ingress.extra_credit);
+        }
         Ok(())
     }
 
@@ -359,6 +410,7 @@ impl CpLeg {
         rtp: &mut HprRtpPort,
         now_us: u64,
     ) -> io::Result<bool> {
+        let mut ended = false;
         if let Some(source) = self.source.as_mut() {
             while let Some(event) = self.to_ws.front() {
                 if !source.send(event)? {
@@ -379,24 +431,15 @@ impl CpLeg {
                         source.complete_received(charge)?;
                     }
                     Some(SourceUpdate::Closed) => {
-                        self.circuit_closed = true;
-                        if !matches!(
-                            self.adapter.phase(),
-                            HprSessionPhase::Closed | HprSessionPhase::AwaitUnbindResult
-                        ) {
-                            let unbind = SessionUnit::from_reduced(&CLEANUP_UNBIND)
-                                .map_err(|error| invalid(format!("cleanup UNBIND: {error:?}")))?;
-                            if let Ok((adapter, Some(egress))) =
-                                self.adapter.preview_egress(SessionEvent::Unbind(unbind))
-                            {
-                                self.adapter = adapter;
-                                self.to_rtp.push_back(egress.message);
-                            }
-                        }
+                        ended = true;
+                        break;
                     }
                     None => break,
                 }
             }
+        }
+        if ended {
+            self.end_circuit()?;
         }
         let mut candidate = self.adapter.clone();
         if let Some(reply) = candidate

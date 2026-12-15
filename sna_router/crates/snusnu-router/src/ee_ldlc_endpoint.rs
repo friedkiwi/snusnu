@@ -370,8 +370,8 @@ impl EeLdlcEndpoint {
                 {
                     return Err(invalid("invalid EE DM response"));
                 }
-                // DM acknowledges a DISC command. This endpoint never sends
-                // DISC, so no received DM can complete a local disconnect.
+                // DM acknowledges a DISC command. This endpoint sends DISC
+                // only as the router stops, and is down by then.
                 tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
                     generation=self.generation, "unsolicited EE DM response discarded");
                 Ok(None)
@@ -569,6 +569,21 @@ impl EeLdlcEndpoint {
                 .map_err(|_| invalid("local EE TEST reply rejected"))?;
         }
         Ok(None)
+    }
+
+    /// Take an active link down from this side with an LDLC DISC command
+    /// (RFC 2353), when the router stops: the peer ends the link, and the
+    /// Route Setup RTP connections that end only with it (SV40-1018
+    /// 1.10.2.9.1), at once instead of after its liveness timer.
+    pub(crate) fn disconnect(&mut self) -> io::Result<()> {
+        if self.phase() != Phase::Active {
+            return Ok(());
+        }
+        self.send_control(DEFAULT_BASE_SAP, DEFAULT_BASE_SAP, 0x53, &[])?;
+        tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+            generation=self.generation, "EE link disconnected by this router");
+        self.down();
+        Ok(())
     }
 
     /// RFC 2353 defaults: 10-second successful liveness period, three

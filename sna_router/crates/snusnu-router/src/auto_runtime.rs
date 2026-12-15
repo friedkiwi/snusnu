@@ -679,7 +679,34 @@ fn run_attachments(config: &RouterConfig) -> io::Result<()> {
             thread::sleep(IDLE_POLL);
         }
     }
-    runner.shutdown()
+    drain_local(&mut runner, hub.as_mut())
+}
+
+/// Graceful shutdown of the local attachments alone: bound guest sessions
+/// get a cleanup UNBIND, then the LLC links get DISC and the concentrator
+/// connection, if any, a WebSocket close. Bounded by `shutdown::ORDERLY`.
+pub(crate) fn drain_local(
+    runner: &mut AutoLocalSessionRunner<'_>,
+    mut hub: Option<&mut AutoWsHub>,
+) -> io::Result<()> {
+    let started = Instant::now();
+    runner.begin_shutdown();
+    while !runner.shutdown_quiesced() && started.elapsed() < crate::shutdown::ORDERLY {
+        if !runner.poll_local(hub.as_deref_mut())?.active {
+            thread::sleep(IDLE_POLL);
+        }
+    }
+    let result = runner.shutdown();
+    if let Some(hub) = hub {
+        if let Err(error) = hub.close() {
+            tracing::debug!(error = %error, "concentrator connection close at shutdown");
+        }
+    }
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "graceful shutdown complete"
+    );
+    result
 }
 
 /// Owns local attachment sockets and proofs across concentrator and EE generations.
@@ -3723,6 +3750,33 @@ impl<'a> AutoLocalSessionRunner<'a> {
             exports_changed,
             hub_lost: false,
         })
+    }
+
+    /// The router is stopping: every session circuit closes, so each
+    /// guest with a bound session gets a cleanup UNBIND (as on concentrator
+    /// loss), while the links stay up until `shutdown` sends DISC.
+    pub(crate) fn begin_shutdown(&mut self) {
+        for gateway in &mut self.gateways {
+            gateway.close_relay_circuits();
+        }
+        for (id, upstream) in &mut self.llc_muxes {
+            if let Err(error) = upstream.mux.close_circuits() {
+                tracing::warn!(session = *id, error = %error,
+                    "LLC session circuits could not close at shutdown");
+            }
+        }
+        tracing::info!(
+            llc_associations = self.llc_muxes.len(),
+            "shutdown: ending local guest sessions"
+        );
+    }
+
+    /// Whether the cleanup UNBINDs of `begin_shutdown` are out on every
+    /// LLC link.
+    pub(crate) fn shutdown_quiesced(&self) -> bool {
+        self.llc_muxes
+            .values()
+            .all(|upstream| upstream.mux.quiesced())
     }
 
     pub(crate) fn shutdown(&mut self) -> io::Result<()> {

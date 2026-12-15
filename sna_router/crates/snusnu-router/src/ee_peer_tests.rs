@@ -1543,3 +1543,109 @@ fn restarted_router_answers_route_setup_as_a_new_nce_instance() {
     assert_eq!(after.0, before.0);
     assert_ne!(after.1, before.1);
 }
+
+/// Graceful shutdown (SV40-1018 1.8.2.3): with a session the peer started
+/// and one the concentrator started on the link, the router UNBINDs both
+/// (cleanup, type X'0F') and closes their circuits; the peer answers; the
+/// user RTP connections then end in the orderly way, each set up by one
+/// side and deactivated by that side, and what is left is forced down,
+/// all within the shutdown bound. The EE link goes last, by DISC.
+#[test]
+fn shutdown_unbinds_sessions_and_ends_rtp_connections_within_the_bound() {
+    use crate::shutdown::{Drain, Stage, FORCED, ORDERLY};
+
+    let mut h = Harness::new(167);
+    let peer_session = h.peer_bind(bind(PEER_LU, PEER_NET_LU, "QPCSUPP", FIXED_OFFER));
+    let peer_circuit = h.opened_circuit();
+    assert!(matches!(
+        h.wait_event(&peer_circuit),
+        WireEvent::BindRequest(_)
+    ));
+    h.server.event(
+        &peer_circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(peer_session),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+    let reverse = h.concentrator_open(vec![0xeb; 16]);
+    h.server.event(
+        &reverse,
+        wire_bind(&bind(SERVICE_LU, PEER_LU, "QRMTWSC", FIXED_OFFER)),
+    );
+    h.answer_route_setup();
+    let (reverse_session, _) = h.accept_router_bind(FIXED_REPLY);
+    bind_result(h.wait_event(&reverse));
+    assert_eq!(h.runtime().sessions.len(), 1);
+    assert_eq!(h.reverse_count(), 1);
+    assert_eq!(h.user_out_count(), 1);
+    assert_eq!(h.runtime().rtp.active_user_scopes().len(), 1);
+
+    let drain = Drain::start();
+    h.runtime.as_mut().unwrap().begin_shutdown().unwrap();
+
+    // Both sessions get a cleanup UNBIND; the peer answers each, and, its
+    // last session on the connection it set up gone, requests deactivation
+    // of that connection as the responsible endpoint.
+    for index in [peer_session, reverse_session] {
+        let SessionEvent::Unbind(cleanup) = h.peer_event(index) else {
+            panic!("peer session {index} expected a cleanup UNBIND");
+        };
+        assert_eq!(cleanup.ru()[..2], [0x32, 0x0f]);
+        h.peer.send_session(
+            index,
+            SessionEvent::Unbind(unit(&[0, 0, 0xeb, 0x80, 0, 0x32])),
+        );
+    }
+    let PeerPath::Outbound(id) = h.peer.sessions[peer_session].path else {
+        panic!("the peer's session rides its own connection");
+    };
+    let local_sa = h.peer.sessions[peer_session].local_sa;
+    h.peer.rtp.release_user_out(id, local_sa);
+    let mut closed = [h.wait_closed(&peer_circuit), h.wait_closed(&reverse)];
+    closed.sort();
+    assert_eq!(closed.len(), 2);
+
+    // The coordinator's shutdown loop: orderly first, then forced.
+    let mut left_at_orderly_end = None;
+    loop {
+        let stage = drain.stage(Instant::now());
+        assert_ne!(stage, Stage::Done, "shutdown overran its bound");
+        if stage == Stage::Forced && left_at_orderly_end.is_none() {
+            left_at_orderly_end = Some(h.runtime().rtp.open_connections());
+        }
+        if h.runtime
+            .as_mut()
+            .unwrap()
+            .advance_shutdown(stage != Stage::Orderly)
+        {
+            break;
+        }
+        h.step();
+    }
+    let elapsed = drain.elapsed();
+    assert!(elapsed < FORCED, "took {elapsed:?}");
+    let runtime = h.runtime();
+    assert!(runtime.sessions.is_empty() && runtime.reverses.is_empty());
+    assert_eq!(runtime.rtp.open_connections(), 0);
+    // Both user connections ended in the orderly way: only the two CP-CP
+    // connections, which this peer keeps (it rejects their deactivation
+    // and never requests it), were left for the forced stage.
+    assert!(elapsed >= ORDERLY);
+    assert_eq!(left_at_orderly_end, Some(2));
+
+    // Last, the link: the peer sees DISC and answers DM. The router
+    // stops with it, as the coordinator returns.
+    h.runtime = None;
+    h.router.disconnect().unwrap();
+    let deadline = Instant::now() + WAIT;
+    while h.peer.link.phase() == router_core::hpr_ip_activation::Phase::Active {
+        assert!(Instant::now() < deadline, "peer link stayed up");
+        let _ = h.peer.link.poll(Instant::now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+}

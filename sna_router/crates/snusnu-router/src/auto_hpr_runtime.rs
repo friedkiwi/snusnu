@@ -49,6 +49,7 @@ use crate::{
         ee_bridge as ee_session_bridge, SessionSwitch, SwitchError, HPR_ADAPTER, LOCAL_ADAPTER,
         WS_ADAPTER,
     },
+    shutdown::{Drain, Stage},
     STOP,
 };
 use router_core::{
@@ -434,6 +435,9 @@ pub(crate) struct DirectHprRuntime<'a> {
         router_core::hpr_session_address::RtpAssociationScope,
         Vec<u8>,
     )>,
+    /// The router is stopping: sessions are being ended, and new BINDs
+    /// and circuits are refused.
+    shutting_down: bool,
 }
 
 impl<'a> DirectHprRuntime<'a> {
@@ -484,7 +488,97 @@ impl<'a> DirectHprRuntime<'a> {
             relay_sessions: true,
             llc_end_to_end: false,
             bind_refusals: VecDeque::new(),
+            shutting_down: false,
         }
+    }
+
+    /// The router is stopping. Every session on this attachment ends: the
+    /// EE peer gets a cleanup UNBIND, or a negative response to a BIND not
+    /// yet answered, and the other half (a concentrator circuit or a local
+    /// guest) is closed, which ends the session there. CP-CP sessions
+    /// relayed to SVC end the same way. Once no session is left, the RTP
+    /// connections are deactivated (`advance_shutdown`).
+    pub(crate) fn begin_shutdown(&mut self) -> io::Result<()> {
+        if self.shutting_down {
+            return Ok(());
+        }
+        self.shutting_down = true;
+        self.rtp.begin_shutdown();
+        for mut pending in self.pending_opens.drain(..) {
+            pending.source.close()?;
+        }
+        if let Some(relay) = self.cp_relay.as_mut() {
+            relay.begin_shutdown()?;
+        }
+        for slot in self.reverses.values_mut() {
+            slot.runtime.end_source(&mut self.switch)?;
+        }
+        let mut unopened = Vec::new();
+        for session in self.sessions.values_mut() {
+            if session.ws_closed {
+                continue;
+            }
+            let adapter = if session.egress == WS_ADAPTER {
+                let Some(ws) = session.ws.as_mut() else {
+                    // Its circuit is still being opened: refuse the BIND.
+                    unopened.push(session.handle);
+                    continue;
+                };
+                ws.close()?;
+                session.pending_ws = None;
+                WS_ADAPTER
+            } else {
+                if let Some(local) = session.local.as_mut() {
+                    local.close()?;
+                }
+                LOCAL_ADAPTER
+            };
+            let event = circuit_closed_event(
+                &session.adapter,
+                &session.identity,
+                &session.bind_request,
+                SENSE_RESOURCE_UNAVAILABLE,
+            )?;
+            self.switch
+                .submit(adapter, session.handle, event)
+                .map_err(|error| protocol(format!("HPR shutdown close: {error:?}")))?;
+            session.ws_closed = true;
+        }
+        for handle in unopened {
+            let session = self.sessions.remove(&handle).unwrap();
+            let _ = self.switch.discard_unopened(HPR_ADAPTER, handle);
+            let fid5 = Fid5WholeBiu::parse_complete(&session.bind_message)
+                .map_err(|error| protocol(format!("invalid HPR BIND BIU: {error:?}")))?;
+            self.bind_refusals.push_back((
+                session.rtp_scope,
+                bind_refusal(fid5, SENSE_RESOURCE_UNAVAILABLE)?,
+            ));
+        }
+        tracing::info!(peer_cp = %self.bootstrap.peer.cp,
+            sessions = self.sessions.len(), reverse_sessions = self.reverses.len(),
+            "HPR shutdown: ending sessions on the EE link");
+        Ok(())
+    }
+
+    /// Whether every session on this attachment has ended.
+    pub(crate) fn sessions_ended(&self) -> bool {
+        self.sessions.is_empty()
+            && self.reverses.is_empty()
+            && self.bind_refusals.is_empty()
+            && self.cp_relay.as_ref().is_none_or(CpRelay::is_idle)
+    }
+
+    /// One shutdown step after `begin_shutdown`. With the sessions ended,
+    /// the connections this router set up are deactivated in the orderly
+    /// way (the peer deactivates its own); with `force`, every connection
+    /// left is forced down. True once no user or CP-CP connection is left.
+    pub(crate) fn advance_shutdown(&mut self, force: bool) -> bool {
+        if force {
+            self.rtp.force_deactivation();
+        } else if self.sessions_ended() {
+            self.rtp.deactivate_idle_outbound();
+        }
+        self.sessions_ended() && self.rtp.open_connections() == 0
     }
 
     /// Select relayed (default) or hop-local sessions toward the
@@ -525,6 +619,9 @@ impl<'a> DirectHprRuntime<'a> {
     }
 
     fn reverse_admissible(&self, relayed: bool) -> bool {
+        if self.shutting_down {
+            return false;
+        }
         if self.cp_relay.is_some() {
             // SVC's own CP-CP session is one of these circuits, so admission
             // cannot wait for CP-CP sessions; the BIND sorts them out.
@@ -2277,6 +2374,13 @@ impl<'a> DirectHprRuntime<'a> {
         if external {
             return Ok(());
         }
+        if bind.is_some() && self.shutting_down {
+            tracing::info!(
+                user_tcid = format_args!("{:016x}", message.observation.tcid),
+                "HPR BIND refused: the router is stopping"
+            );
+            return self.refuse_bind(message, SENSE_RESOURCE_UNAVAILABLE);
+        }
         if bind.is_some() {
             let peer_sa = u64::from_be_bytes(fid5.session_address);
             if let Some(session) = self
@@ -3216,6 +3320,18 @@ impl<'a> DirectHprRuntime<'a> {
                 }
             }
             let _ = ws.take_completed_send_count();
+        } else if session.ws_closed {
+            // Closed at shutdown: what is left for the local side is dropped.
+            if self
+                .switch
+                .next_delivery(LOCAL_ADAPTER, session.handle)
+                .map_err(|error| protocol(format!("HPR local delivery: {error:?}")))?
+                .is_some()
+            {
+                self.switch
+                    .mark_sent(LOCAL_ADAPTER, session.handle)
+                    .map_err(|error| protocol(format!("HPR local completion: {error:?}")))?;
+            }
         } else {
             let local = session
                 .local
@@ -3284,6 +3400,20 @@ impl<'a> DirectHprRuntime<'a> {
             .next_delivery(HPR_ADAPTER, session.handle)
             .map_err(|error| protocol(format!("HPR egress delivery: {error:?}")))?
         {
+            // The other half is gone while the peer holds a bound session:
+            // the peer gets a cleanup UNBIND, not silence, as the RTP
+            // connection may carry other sessions. Its response arrives
+            // after the session is forgotten and is dropped.
+            let event = if matches!(event, SessionEvent::Reset)
+                && session.adapter.phase() == HprSessionPhase::Open
+            {
+                SessionEvent::Unbind(
+                    SessionUnit::from_reduced(&crate::session_relay::cleanup_unbind())
+                        .map_err(|error| protocol(format!("cleanup UNBIND: {error:?}")))?,
+                )
+            } else {
+                event
+            };
             let (mut candidate, egress) = session
                 .adapter
                 .preview_egress(event.clone())
@@ -3429,6 +3559,8 @@ pub(crate) fn run_hpr(config: &RouterConfig) -> io::Result<()> {
                                 connected_at,
                             );
                     }
+                    // A stop ends the connected loop after its own drain.
+                    Ok(()) if STOP.load(Ordering::Relaxed) => return Ok(()),
                     Ok(()) => next_connect = Instant::now(),
                 }
             }
@@ -3443,7 +3575,33 @@ pub(crate) fn run_hpr(config: &RouterConfig) -> io::Result<()> {
             }
         }
     }
-    Ok(())
+    crate::auto_runtime::drain_local(&mut local, None)
+}
+
+/// End a graceful shutdown: take the EE links down (their Route Setup
+/// RTP connections end with them, SV40-1018 1.10.2.9.1), send DISC on
+/// the LLC links, and close the concentrator connection.
+fn finish_shutdown<'x>(
+    links: impl IntoIterator<Item = &'x mut AuthorizedEeAttachment>,
+    local: &mut AutoLocalSessionRunner<'_>,
+    hub: &mut AutoWsHub,
+    drain: Drain,
+) {
+    for link in links {
+        if let Err(error) = link.disconnect() {
+            tracing::warn!(error = %error, "EE link could not be disconnected at shutdown");
+        }
+    }
+    if let Err(error) = local.shutdown() {
+        tracing::warn!(error = %error, "local links could not be disconnected at shutdown");
+    }
+    if let Err(error) = hub.close() {
+        tracing::debug!(error = %error, "concentrator connection close at shutdown");
+    }
+    tracing::info!(
+        elapsed_ms = drain.elapsed().as_millis(),
+        "graceful shutdown complete"
+    );
 }
 
 fn publish_shared_routes(
@@ -3500,8 +3658,26 @@ fn run_connected(
     let mut published = (Vec::new(), Vec::new());
     local.sync_upstream(hub)?;
     publish_shared_routes(local, hub, &mut published)?;
+    let mut drain: Option<Drain> = None;
     let result = (|| -> io::Result<()> {
-        while !STOP.load(Ordering::Relaxed) {
+        loop {
+            if STOP.load(Ordering::Relaxed) && drain.is_none() {
+                drain = Some(Drain::start());
+                if let Some(runtime) = active.as_mut() {
+                    runtime.begin_shutdown()?;
+                }
+                local.begin_shutdown();
+            }
+            if let Some(started) = drain {
+                let stage = started.stage(Instant::now());
+                let ee_done = active
+                    .as_mut()
+                    .is_none_or(|runtime| runtime.advance_shutdown(stage != Stage::Orderly));
+                if stage == Stage::Done || ee_done && local.shutdown_quiesced() {
+                    finish_shutdown(ee.as_mut(), local, hub, started);
+                    return Ok(());
+                }
+            }
             local.sync_upstream(hub)?;
             let local_poll = local.poll_local(Some(hub))?;
             if local_poll.hub_lost {
@@ -3538,7 +3714,11 @@ fn run_connected(
             publish_shared_routes(local, hub, &mut published)?;
             if ee.is_none() {
                 if let Some(open) = hub.poll_incoming()? {
-                    if let OpenDisposition::Unhandled(open) = local.accept_upstream(hub, open)? {
+                    if drain.is_some() {
+                        hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
+                    } else if let OpenDisposition::Unhandled(open) =
+                        local.accept_upstream(hub, open)?
+                    {
                         hub.reject_incoming(&open, wire::OpenFailure::Unsupported)?;
                     }
                 }
@@ -3599,7 +3779,9 @@ fn run_connected(
             }
             publish_shared_routes(local, hub, &mut published)?;
             if let Some(open) = hub.poll_incoming()? {
-                if let OpenDisposition::Unhandled(open) = local.accept_upstream(hub, open)? {
+                if drain.is_some() {
+                    hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
+                } else if let OpenDisposition::Unhandled(open) = local.accept_upstream(hub, open)? {
                     let ready = active
                         .as_ref()
                         .is_some_and(DirectHprRuntime::can_accept_remote);
@@ -3641,7 +3823,6 @@ fn run_connected(
             }
             thread::sleep(IDLE_POLL);
         }
-        Ok(())
     })();
     if let Some(mut runtime) = active.take() {
         let _ = runtime.release_shared_llc(local);
@@ -3752,8 +3933,28 @@ fn run_connected_multi<'a>(
     let mut published = (Vec::new(), Vec::new());
     local.sync_upstream(hub)?;
     publish_shared_routes(local, hub, &mut published)?;
+    let mut drain: Option<Drain> = None;
     let result = (|| -> io::Result<()> {
-        while !STOP.load(Ordering::Relaxed) {
+        loop {
+            if STOP.load(Ordering::Relaxed) && drain.is_none() {
+                drain = Some(Drain::start());
+                for runtime in slots.values_mut().filter_map(|slot| slot.active.as_mut()) {
+                    runtime.begin_shutdown()?;
+                }
+                local.begin_shutdown();
+            }
+            if let Some(started) = drain {
+                let stage = started.stage(Instant::now());
+                let mut ee_done = true;
+                for runtime in slots.values_mut().filter_map(|slot| slot.active.as_mut()) {
+                    ee_done &= runtime.advance_shutdown(stage != Stage::Orderly);
+                }
+                if stage == Stage::Done || ee_done && local.shutdown_quiesced() {
+                    let links = slots.values_mut().filter_map(|slot| slot.link.as_mut());
+                    finish_shutdown(links, local, hub, started);
+                    return Ok(());
+                }
+            }
             local.sync_upstream(hub)?;
             if local.poll_local(Some(hub))?.hub_lost {
                 return Err(io::Error::new(
@@ -3962,7 +4163,9 @@ fn run_connected_multi<'a>(
             }
             publish_shared_routes(local, hub, &mut published)?;
             if let Some(open) = hub.poll_incoming()? {
-                if let OpenDisposition::Unhandled(open) = local.accept_upstream(hub, open)? {
+                if drain.is_some() {
+                    hub.reject_incoming(&open, wire::OpenFailure::Busy)?;
+                } else if let OpenDisposition::Unhandled(open) = local.accept_upstream(hub, open)? {
                     if let Some(target) = connected_ee_target(hub, local, &open, &slots) {
                         if let Some(slot) = slots.get_mut(&target) {
                             if let Err(error) = admit_connected_ee_open(slot, hub, open) {
@@ -4030,7 +4233,6 @@ fn run_connected_multi<'a>(
             publish_shared_routes(local, hub, &mut published)?;
             thread::sleep(IDLE_POLL);
         }
-        Ok(())
     })();
     for slot in slots.values_mut() {
         let _ = retire_connected_slot(slot, local, shared);

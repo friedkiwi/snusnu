@@ -773,6 +773,22 @@ impl RtpInboundEndpoint {
         last_message: bool,
         now_us: u64,
     ) -> Result<Vec<u8>, EndpointError> {
+        self.prepare_control(Some(bits), last_message, now_us)
+    }
+
+    /// A forced deactivation (SV40-1018 1.8.2.3.3): a last message with
+    /// no Client Out-of-Band Bits, sent whoever is responsible for the
+    /// connection. The partner acknowledges it and fails its sessions.
+    pub fn prepare_forced_deactivation(&mut self, now_us: u64) -> Result<Vec<u8>, EndpointError> {
+        self.prepare_control(None, true, now_us)
+    }
+
+    fn prepare_control(
+        &mut self,
+        bits: Option<u16>,
+        last_message: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError> {
         if self.phase != EndpointPhase::Active
             || self.pending_data.is_some()
             || self.last_message_sent
@@ -1034,7 +1050,7 @@ pub(crate) fn encode_nlp(
     message: &[u8],
     measurement_us: u32,
     cie_tcid: Option<u64>,
-    control: Option<(u16, bool)>,
+    control: Option<(Option<u16>, bool)>,
 ) -> Result<Vec<u8>, EndpointError> {
     if message.len() > u32::MAX as usize {
         return Err(EndpointError::TooLarge);
@@ -1049,7 +1065,9 @@ pub(crate) fn encode_nlp(
     // indefinitely.
     let last_message = control.is_some_and(|(_, last)| last);
     nlp.extend_from_slice(&[flags, 4 | if last_message { 0x80 } else { 0 }]);
-    let words = 8u16 + if cie_tcid.is_some() { 3 } else { 0 } + u16::from(control.is_some());
+    let words = 8u16
+        + if cie_tcid.is_some() { 3 } else { 0 }
+        + u16::from(control.is_some_and(|(bits, _)| bits.is_some()));
     nlp.extend_from_slice(&words.to_be_bytes());
     nlp.extend_from_slice(&(message.len() as u32).to_be_bytes());
     nlp.extend_from_slice(&bsn.to_be_bytes());
@@ -1060,7 +1078,7 @@ pub(crate) fn encode_nlp(
     nlp.extend_from_slice(&[3, 0x22, 0x80, 0]);
     nlp.extend_from_slice(&measurement_us.to_be_bytes());
     nlp.extend_from_slice(&0u32.to_be_bytes());
-    if let Some((bits, _)) = control {
+    if let Some((Some(bits), _)) = control {
         nlp.extend_from_slice(&[1, 0x0f]);
         nlp.extend_from_slice(&bits.to_be_bytes());
     }

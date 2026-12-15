@@ -137,6 +137,9 @@ impl UserOutLease {
 enum Closing {
     /// Send these Client Out-of-Band Bits, with LMI when the flag is set.
     Send { bits: u16, last_message: bool },
+    /// Send a forced deactivation: LM without Client Out-of-Band Bits
+    /// (SV40-1018 1.8.2.3.3).
+    Force,
     /// Our request is out; the partner replies OK with LMI, or rejects.
     AwaitReply { since_us: u64 },
     /// Our last message is out; forget the connection once it is acked.
@@ -154,6 +157,7 @@ trait DeactivatingEndpoint {
         last_message: bool,
         now_us: u64,
     ) -> Result<Vec<u8>, EndpointError>;
+    fn prepare_forced(&mut self, now_us: u64) -> Result<Vec<u8>, EndpointError>;
     fn confirm_message_sent(&mut self, nlp: &[u8], now_us: u64) -> Result<(), EndpointError>;
     fn cancel_unsent_message(&mut self, nlp: &[u8]) -> Result<(), EndpointError>;
     fn last_message_acknowledged(&self) -> bool;
@@ -172,6 +176,9 @@ macro_rules! deactivating_endpoint {
                 now_us: u64,
             ) -> Result<Vec<u8>, EndpointError> {
                 <$endpoint>::prepare_client_bits(self, bits, last_message, now_us)
+            }
+            fn prepare_forced(&mut self, now_us: u64) -> Result<Vec<u8>, EndpointError> {
+                <$endpoint>::prepare_forced_deactivation(self, now_us)
             }
             fn confirm_message_sent(
                 &mut self,
@@ -202,8 +209,16 @@ fn advance_closing(
     now_us: u64,
 ) -> io::Result<Result<Option<Closing>, ()>> {
     match state {
-        Closing::Send { bits, last_message } => {
-            let packet = match endpoint.prepare_client_bits(bits, last_message, now_us) {
+        Closing::Send { .. } | Closing::Force => {
+            let (bits, last_message) = match state {
+                Closing::Send { bits, last_message } => (Some(bits), last_message),
+                _ => (None, true),
+            };
+            let prepared = match bits {
+                Some(bits) => endpoint.prepare_client_bits(bits, last_message, now_us),
+                None => endpoint.prepare_forced(now_us),
+            };
+            let packet = match prepared {
                 Ok(packet) => packet,
                 // Session data or the send rate holds it for a later tick.
                 Err(error) if send_deferred(&error) || error == EndpointError::WrongPhase => {
@@ -225,7 +240,7 @@ fn advance_closing(
             }
             Ok(Ok(if last_message {
                 Some(Closing::AwaitLastAck { since_us: now_us })
-            } else if bits == REQUEST_DEACTIVATION {
+            } else if bits == Some(REQUEST_DEACTIVATION) {
                 Some(Closing::AwaitReply { since_us: now_us })
             } else {
                 None
@@ -270,6 +285,11 @@ pub(crate) struct HprRtpPort {
     /// outbound ones by origin TCID (0 for the single CP and RouteSetup
     /// connections), each with its kind.
     closing: HashMap<(RtpIngressKind, u64), Closing>,
+    /// The router is stopping: CP-CP connections are deactivated too.
+    shutting_down: bool,
+    /// Connections whose deactivation was requested at shutdown: each is
+    /// requested once; a rejected one is left to the partner, or forced.
+    shutdown_requests: std::collections::HashSet<(RtpIngressKind, u64)>,
 }
 
 impl HprRtpPort {
@@ -286,7 +306,130 @@ impl HprRtpPort {
             authorized_user_routes: Vec::new(),
             user_targets: HashMap::new(),
             closing: HashMap::new(),
+            shutting_down: false,
+            shutdown_requests: std::collections::HashSet::new(),
         }
+    }
+
+    /// The router is stopping (SV40-1018 1.8.2.3): from now on the
+    /// partner's requests to deactivate a CP-CP connection are accepted,
+    /// and connections end on the partner's last message.
+    pub(crate) fn begin_shutdown(&mut self) {
+        self.shutting_down = true;
+    }
+
+    /// Once no session uses them, request deactivation of the user and
+    /// CP-CP connections this router set up: it is the responsible
+    /// endpoint (SV40-1018 1.8.2.3.2). RouteSetup connections end with the
+    /// link (1.10.2.9.1).
+    pub(crate) fn deactivate_idle_outbound(&mut self) {
+        let mut idle = self
+            .user_out
+            .iter()
+            .filter(|entry| {
+                entry.sessions.is_empty() && entry.endpoint.phase() == OutboundPhase::Active
+            })
+            .map(|entry| (RtpIngressKind::UserOut, entry.endpoint.origin_tcid()))
+            .collect::<Vec<_>>();
+        if self
+            .cp_svc_mg_out
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.phase() == OutboundPhase::Active)
+        {
+            idle.push((RtpIngressKind::CpSvcMgOut, 0));
+        }
+        for key in idle {
+            if !self.shutdown_requests.insert(key) {
+                continue;
+            }
+            self.closing.entry(key).or_insert(Closing::Send {
+                bits: REQUEST_DEACTIVATION,
+                last_message: false,
+            });
+        }
+    }
+
+    /// Force down every user and CP-CP connection that is not already
+    /// ending with a last message (SV40-1018 1.8.2.3.3). Used when an
+    /// orderly deactivation does not finish within the shutdown bound.
+    pub(crate) fn force_deactivation(&mut self) {
+        let mut open = self
+            .user
+            .iter()
+            .chain(&self.previous_users)
+            .filter_map(RtpInboundEndpoint::assigned_tcid)
+            .map(|id| (RtpIngressKind::User, id))
+            .collect::<Vec<_>>();
+        open.extend(
+            self.cp_svc_mg
+                .as_ref()
+                .and_then(RtpInboundEndpoint::assigned_tcid)
+                .map(|id| (RtpIngressKind::CpSvcMg, id)),
+        );
+        open.extend(
+            self.user_out
+                .iter()
+                .filter(|entry| entry.endpoint.phase() == OutboundPhase::Active)
+                .map(|entry| (RtpIngressKind::UserOut, entry.endpoint.origin_tcid())),
+        );
+        if self
+            .cp_svc_mg_out
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.phase() == OutboundPhase::Active)
+        {
+            open.push((RtpIngressKind::CpSvcMgOut, 0));
+        }
+        for key in open {
+            let ending = matches!(
+                self.closing.get(&key),
+                Some(
+                    Closing::AwaitLastAck { .. }
+                        | Closing::Dally { .. }
+                        | Closing::Send {
+                            last_message: true,
+                            ..
+                        }
+                )
+            );
+            if !ending {
+                self.closing.insert(key, Closing::Force);
+            }
+        }
+    }
+
+    /// User and CP-CP connections still open from this side: neither
+    /// ended by the partner's last message nor by our acknowledged one.
+    /// RouteSetup connections are not counted; they end with the link.
+    pub(crate) fn open_connections(&self) -> usize {
+        let dallying = |key: (RtpIngressKind, u64)| {
+            matches!(self.closing.get(&key), Some(Closing::Dally { .. }))
+        };
+        let inbound = self
+            .user
+            .iter()
+            .chain(&self.previous_users)
+            .filter_map(RtpInboundEndpoint::assigned_tcid)
+            .map(|id| (RtpIngressKind::User, id))
+            .chain(
+                self.cp_svc_mg
+                    .as_ref()
+                    .and_then(RtpInboundEndpoint::assigned_tcid)
+                    .map(|id| (RtpIngressKind::CpSvcMg, id)),
+            )
+            .filter(|key| !dallying(*key))
+            .count();
+        let outbound = self
+            .user_out
+            .iter()
+            .map(|entry| (RtpIngressKind::UserOut, entry.endpoint.origin_tcid()))
+            .chain(
+                self.cp_svc_mg_out
+                    .as_ref()
+                    .map(|_| (RtpIngressKind::CpSvcMgOut, 0)),
+            )
+            .filter(|key| !dallying(*key))
+            .count();
+        inbound + outbound
     }
 
     /// Call only after the positive RouteSetup reply has reached the EE
@@ -479,11 +622,32 @@ impl HprRtpPort {
             });
     }
 
-    /// Drop a connection and its deactivation state. Only user connections
-    /// are dropped; the CP and RouteSetup ones end with the EE link.
+    /// Drop a connection and its deactivation state. User connections,
+    /// and CP-CP ones deactivated at shutdown, are dropped; RouteSetup
+    /// connections end with the EE link.
     fn forget(&mut self, kind: RtpIngressKind, id: u64) {
         self.closing.remove(&(kind, id));
         match kind {
+            RtpIngressKind::CpSvcMg => {
+                if self
+                    .cp_svc_mg
+                    .as_ref()
+                    .is_some_and(|endpoint| endpoint.assigned_tcid() == Some(id))
+                {
+                    self.cp_svc_mg = None;
+                    tracing::debug!(
+                        generation = self.bootstrap.generation.get(),
+                        "HPR CP-CP RTP connection deactivated"
+                    );
+                }
+            }
+            RtpIngressKind::CpSvcMgOut => {
+                self.cp_svc_mg_out = None;
+                tracing::debug!(
+                    generation = self.bootstrap.generation.get(),
+                    "HPR outbound CP-CP RTP connection deactivated"
+                );
+            }
             RtpIngressKind::UserOut => {
                 self.user_out
                     .retain(|entry| entry.endpoint.origin_tcid() != id);
@@ -581,6 +745,11 @@ impl HprRtpPort {
         now_us: u64,
     ) {
         let user = matches!(kind, RtpIngressKind::User | RtpIngressKind::UserOut);
+        // At shutdown the CP-CP sessions are ended first, so their
+        // connections go as the user ones do.
+        let user = user
+            || self.shutting_down
+                && matches!(kind, RtpIngressKind::CpSvcMg | RtpIngressKind::CpSvcMgOut);
         if last_message {
             // A reply OK, or a forced deactivation: the STATUS sent for this
             // packet acknowledges it; dally for a retransmission. The CP

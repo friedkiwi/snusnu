@@ -613,6 +613,22 @@ impl RtpOutboundEndpoint {
         last_message: bool,
         now_us: u64,
     ) -> Result<Vec<u8>, EndpointError> {
+        self.prepare_control(Some(bits), last_message, now_us)
+    }
+
+    /// A forced deactivation (SV40-1018 1.8.2.3.3): a last message with
+    /// no Client Out-of-Band Bits, sent whoever is responsible for the
+    /// connection. The partner acknowledges it and fails its sessions.
+    pub fn prepare_forced_deactivation(&mut self, now_us: u64) -> Result<Vec<u8>, EndpointError> {
+        self.prepare_control(None, true, now_us)
+    }
+
+    fn prepare_control(
+        &mut self,
+        bits: Option<u16>,
+        last_message: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError> {
         if self.phase != OutboundPhase::Active
             || self.pending_data.is_some()
             || self.last_message_sent
@@ -1265,6 +1281,25 @@ mod tests {
             .receive(&peer_client_bits(0x8000, true, 0))
             .unwrap();
         assert_eq!((again.client_bits, again.last_message), (None, false));
+    }
+
+    #[test]
+    fn forced_deactivation_is_a_last_message_without_client_bits() {
+        // SV40-1018 figure 8-13: either side sends LM; the partner's
+        // acknowledgement ends the connection.
+        let mut endpoint = active_fixture();
+        let forced = endpoint.prepare_forced_deactivation(20_000).unwrap();
+        let packet = RtpPacket::parse(&forced).unwrap();
+        assert!(packet.last_message() && packet.data.is_empty());
+        assert_eq!(packet.client_out_of_band_bits(), None);
+        endpoint.confirm_message_sent(&forced, 20_000).unwrap();
+        assert!(!endpoint.last_message_acknowledged());
+        assert_eq!(
+            endpoint.prepare_forced_deactivation(30_000),
+            Err(EndpointError::WrongPhase)
+        );
+        endpoint.receive(&peer_ack(&endpoint, 0, 1, 1)).unwrap();
+        assert!(endpoint.last_message_acknowledged());
     }
 
     #[test]

@@ -173,6 +173,7 @@ mod session_relay;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // Some switch operations are reserved for adapter withdrawal.
 mod session_switch;
+mod shutdown;
 #[cfg(test)]
 mod test_concentrator;
 mod virtual_native_cp;
@@ -196,10 +197,6 @@ static LOCAL_STATUS: OnceLock<local_status::LocalStatus> = OnceLock::new();
 #[cfg(target_os = "linux")]
 fn status() -> Option<&'static local_status::LocalStatus> {
     LOCAL_STATUS.get()
-}
-
-extern "C" fn handle_signal(_: i32) {
-    STOP.store(true, Ordering::Relaxed);
 }
 
 fn main() {
@@ -593,17 +590,7 @@ fn parse_cp_name(input: &str) -> io::Result<transport_ws::wire::SnaName> {
 }
 
 fn install_signals() {
-    #[cfg(unix)]
-    {
-        use std::os::raw::c_int;
-        unsafe extern "C" {
-            fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
-        }
-        unsafe {
-            signal(2, handle_signal);
-            signal(15, handle_signal);
-        }
-    }
+    shutdown::install();
 }
 
 #[cfg(test)]

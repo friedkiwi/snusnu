@@ -2933,6 +2933,12 @@ impl AutoWsHub {
         &self.welcome.allowed_netid
     }
 
+    /// End the concentrator connection with a WebSocket close, as the
+    /// router stops: the concentrator sees a clean close, not a lost peer.
+    pub(crate) fn close(&mut self) -> io::Result<()> {
+        self.shared.borrow_mut().client.close().map_err(io_error)
+    }
+
     /// Server-owned router UUID from the authenticated welcome. This is
     /// read-only; local configuration cannot select or change it.
     #[allow(dead_code)]

@@ -56,6 +56,11 @@ impl AuthorizedEeAttachment {
         self.link.poll(now)
     }
 
+    /// Take the EE link down (LDLC DISC) as the router stops.
+    pub(crate) fn disconnect(&mut self) -> io::Result<()> {
+        self.link.disconnect()
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.link.phase() == Phase::Active
     }

@@ -642,25 +642,7 @@ impl ReverseRuntime {
         };
         let event = match update {
             SourceUpdate::Event(event) => event,
-            SourceUpdate::Closed => {
-                self.source_closed = true;
-                match self.phase {
-                    Phase::AwaitBind => self.phase = Phase::Done,
-                    Phase::Active => {
-                        switch
-                            .submit(self.source_adapter, self.handle, SessionEvent::Reset)
-                            .map_err(|error| switch_error("reverse HPR source close", error))?;
-                    }
-                    Phase::Done => {}
-                    _ => {
-                        switch
-                            .discard_unopened(self.source_adapter, self.handle)
-                            .map_err(|error| switch_error("reverse HPR source close", error))?;
-                        self.phase = Phase::Done;
-                    }
-                }
-                return Ok(());
-            }
+            SourceUpdate::Closed => return self.source_ended(switch),
         };
         let charge = !matches!(event, SessionEvent::Credit { .. });
         if self.phase == Phase::AwaitBind {
@@ -727,6 +709,37 @@ impl ReverseRuntime {
             }
             Err(SwitchError::Fabric(router_core::session_fabric::FabricError::Capacity)) => {}
             Err(error) => return Err(switch_error("reverse HPR source event", error)),
+        }
+        Ok(())
+    }
+
+    /// The router is stopping: close the session's source. A bound
+    /// session then ends with a cleanup UNBIND to the EE peer, an
+    /// unanswered one is abandoned, as when the source closes itself.
+    pub(crate) fn end_source(&mut self, switch: &mut SessionSwitch) -> io::Result<()> {
+        if self.source_closed {
+            return Ok(());
+        }
+        self.source.close()?;
+        self.source_ended(switch)
+    }
+
+    fn source_ended(&mut self, switch: &mut SessionSwitch) -> io::Result<()> {
+        self.source_closed = true;
+        match self.phase {
+            Phase::AwaitBind => self.phase = Phase::Done,
+            Phase::Active => {
+                switch
+                    .submit(self.source_adapter, self.handle, SessionEvent::Reset)
+                    .map_err(|error| switch_error("reverse HPR source close", error))?;
+            }
+            Phase::Done => {}
+            _ => {
+                switch
+                    .discard_unopened(self.source_adapter, self.handle)
+                    .map_err(|error| switch_error("reverse HPR source close", error))?;
+                self.phase = Phase::Done;
+            }
         }
         Ok(())
     }
