@@ -179,6 +179,11 @@ pub(crate) struct EeLdlcEndpoint {
     next_live: Option<Instant>,
     retry_at: Option<Instant>,
     retries: u8,
+    /// `[appn] network_node_guests`: a peer whose negotiation XID3 says
+    /// network node gets SVC's end node image.
+    end_node_image_allowed: bool,
+    /// SVC is presented as an end node on this link; kept for its life.
+    end_node_image: bool,
 }
 
 type XidResolver = Box<dyn Fn(&Xid3) -> io::Result<LocalEeXids> + Send + Sync>;
@@ -227,7 +232,48 @@ impl EeLdlcEndpoint {
             next_live: None,
             retry_at: None,
             retries: 0,
+            end_node_image_allowed: false,
+            end_node_image: false,
         })
+    }
+
+    /// Present SVC as an end node to a peer that says it is a network node,
+    /// as an OS/400 peripheral border node does toward a nonnative network
+    /// node: it then serves SVC instead of treating it as a border.
+    pub(crate) fn allow_end_node_image(&mut self) {
+        self.end_node_image_allowed = true;
+    }
+
+    /// Whether the active link presents SVC as the peer's end node.
+    pub(crate) fn presents_end_node_image(&self) -> bool {
+        self.end_node_image && self.phase() == Phase::Active
+    }
+
+    /// Switch the negotiation XID3 to the end node image once the peer's
+    /// negotiation XID3 says network node. The prenegotiation XID3 already
+    /// sent said network node; an OS/400 network node accepts the change,
+    /// as on LLC.
+    fn choose_image(&mut self, peer: &Xid3) -> io::Result<()> {
+        if !self.end_node_image_allowed
+            || self.end_node_image
+            || peer.exchange_state() != ExchangeState::NegotiationProceeding
+            || !peer.sender_network_node()
+        {
+            return Ok(());
+        }
+        let Some(xids) = self.xids.as_mut() else {
+            return Ok(());
+        };
+        let mut np = Xid3::decode(&xids.negotiation)
+            .map_err(|_| invalid("invalid local EE negotiation XID"))?;
+        np.set_end_node_image();
+        xids.negotiation = np
+            .encode()
+            .map_err(|_| invalid("invalid local EE XID encoding"))?;
+        self.end_node_image = true;
+        tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+            peer_cp=?peer.cp_name().ok(), "EE peer is a network node: SVC presented as its end node");
+        Ok(())
     }
 
     pub(crate) fn phase(&self) -> Phase {
@@ -407,6 +453,7 @@ impl EeLdlcEndpoint {
                     .ok_or_else(|| invalid("EE local profile unavailable"))?;
                 self.xids = Some(resolver(&xid)?);
             }
+            self.choose_image(&xid)?;
             let profile = self
                 .xids
                 .as_ref()
@@ -1128,6 +1175,69 @@ pub(crate) mod test_support {
             .unwrap();
         endpoint.next_live = Some(now + LIVE_INTERVAL);
         assert_eq!(endpoint.phase(), Phase::Active);
+    }
+
+    /// With network node guests allowed, a peer whose negotiation XID3
+    /// says network node gets SVC's end node image in the router's
+    /// negotiation XID3 (byte 9 X'B4', as an OS/400 end node sends), and
+    /// keeps it; an end node peer, or a router that does not allow it,
+    /// keeps the network node image.
+    #[test]
+    fn network_node_peer_gets_end_node_image() {
+        let pid = std::process::id();
+        let local: QualifiedName = "SNUSNU.SVC".parse().unwrap();
+        let peer: QualifiedName = "SOLNET.NN".parse().unwrap();
+        for (allowed, peer_nn, image) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let octet = 0xd0 + u8::from(allowed) * 2 + u8::from(peer_nn);
+            let local_ip = IpAddr::from([127, octet, (pid >> 8) as u8, pid as u8]);
+            let peer_ip = IpAddr::from([127, octet.wrapping_add(8), (pid >> 8) as u8, pid as u8]);
+            let xids = LocalEeXids::build(
+                &local,
+                &peer,
+                [0xff, 0xf1, 0x23, 0x45],
+                1,
+                [0x80, 2],
+                &router_tower(),
+                true,
+            )
+            .unwrap();
+            let mut router = EeLdlcEndpoint::bind(local_ip, peer_ip, xids).unwrap();
+            if allowed {
+                router.allow_end_node_image();
+            }
+            let mut np = peer_xid_for(&peer, true);
+            if peer_nn {
+                np[9] |= 0x70;
+            }
+            activate_secondary(
+                &mut router,
+                &peer_xid_for(&peer, false),
+                &np,
+                Instant::now(),
+            );
+            assert_eq!(
+                router.presents_end_node_image(),
+                image,
+                "allowed={allowed} nn={peer_nn}"
+            );
+            let sent = router.xids.as_ref().unwrap().negotiation[9];
+            assert_eq!(
+                sent,
+                if image { 0xb4 } else { 0xf4 },
+                "allowed={allowed} nn={peer_nn}"
+            );
+            if image {
+                let bootstrap = router.control_bootstrap().unwrap();
+                assert!(
+                    bootstrap.is_some(),
+                    "control bootstrap with the end node image"
+                );
+            }
+        }
     }
 
     /// Returns (router, peer). Stale XID answers each endpoint sent toward

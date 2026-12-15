@@ -26,9 +26,12 @@ pub(crate) struct AuthorizedEeAttachment {
 impl AuthorizedEeAttachment {
     pub(crate) fn bind(config: &EeConfig, identity: AuthorizedEeIdentity) -> io::Result<Self> {
         let peer_identity = identity.clone();
-        let link = EeLdlcEndpoint::bind_dynamic(config.local_ip, config.peer_ip, move |xid| {
+        let mut link = EeLdlcEndpoint::bind_dynamic(config.local_ip, config.peer_ip, move |xid| {
             peer_identity.build_xids(xid, true)
         })?;
+        if crate::network_node_guests() {
+            link.allow_end_node_image();
+        }
         Ok(Self {
             identity,
             link,

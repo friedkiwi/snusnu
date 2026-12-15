@@ -336,7 +336,7 @@ By default the router shows `SNUSNU.SVC` to every LLC guest as an APPN network n
 network_node_guests = true
 ```
 
-- `network_node_guests`: a guest whose XID3 says it is a network node sees `SNUSNU.SVC` as an end node, and the concentrator becomes that network node's end node client. The network node then searches `SNUSNU.SVC` for LUs in any NETID. Default: `false`.
+- `network_node_guests`: a guest whose XID3 says it is a network node sees `SNUSNU.SVC` as an end node, on LLC and on Enterprise Extender links. The concentrator becomes that network node's end node client. The network node then searches `SNUSNU.SVC` for LUs in other NETIDs, and `SNUSNU.SVC` searches the network node for LUs behind it in the guest's NETID. Default: `false`.
 
 This is a test setting for release 0.3.9. Leave it off unless you are testing network node guests.
 
