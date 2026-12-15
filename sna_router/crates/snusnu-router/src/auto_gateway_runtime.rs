@@ -14,7 +14,6 @@ use crate::{
     mptn_session_carrier::{GuestAdmission, MptnRelayMux},
     mptn_ws_reverse::{AutoReverseWsSession, ReverseWsConfig},
     remote::{AutoWsHub, Config as RemoteConfig, WsRoutePort},
-    routing::IdentityObservation,
     session_relay::SENSE_RESOURCE_UNAVAILABLE,
     ws_native_responder::WsNativeResponder,
 };
@@ -120,8 +119,6 @@ pub(crate) struct AutoMptnGateway<'a> {
     reverse_status_id: Option<String>,
     udp_leased: bool,
     transport_healthy: bool,
-    identity_observations: Vec<(u64, String, IdentityObservation)>,
-    closed_local_attachments: Vec<(u64, String)>,
     management_lus: Vec<(String, String, String)>,
     discovery: MptnDiscovery,
     /// Sessions with concentrator LUs, each relayed end to end on its own
@@ -173,8 +170,6 @@ impl<'a> AutoMptnGateway<'a> {
             reverse_status_id: None,
             udp_leased: false,
             transport_healthy: true,
-            identity_observations: Vec::new(),
-            closed_local_attachments: Vec::new(),
             management_lus: Vec::new(),
             discovery: MptnDiscovery::new(DISCOVERY_LEASE)?,
             relay: MptnRelayMux::new(config.id.clone()),
@@ -212,14 +207,6 @@ impl<'a> AutoMptnGateway<'a> {
             local_ip: self.config.local_ip,
             peer_ip: self.config.peer_ip,
         }
-    }
-
-    pub(crate) fn take_identity_observations(&mut self) -> Vec<(u64, String, IdentityObservation)> {
-        std::mem::take(&mut self.identity_observations)
-    }
-
-    pub(crate) fn take_closed_local_attachments(&mut self) -> Vec<(u64, String)> {
-        std::mem::take(&mut self.closed_local_attachments)
     }
 
     /// Validated management Connect names make a cold local MPTN peer's LU

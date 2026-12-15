@@ -790,7 +790,6 @@ pub(crate) enum OpenDisposition {
     Unhandled(wire::IncomingOpen),
 }
 
-#[allow(dead_code)] // HPR coordinator consumes the attachment handoff API.
 impl<'a> AutoLocalSessionRunner<'a> {
     pub(crate) fn new(config: &'a RouterConfig) -> io::Result<Self> {
         let proxies = AutoProxyMacs::from_ids(
@@ -1013,6 +1012,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
     }
 
     /// Includes EE proofs, with duplicate identities withheld by the registry.
+    #[cfg(test)]
     pub(crate) fn local_exports(&self, netid: &str) -> Vec<RouteSelection> {
         self.fabric.directory().local_exports(netid)
     }
@@ -1294,10 +1294,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
     pub(crate) fn withdraw_llc_proxy_mac(&mut self, id: &str, mac: [u8; 6]) -> io::Result<()> {
         self.llc_listener(id)?.withdraw_proxy_mac(mac);
         Ok(())
-    }
-
-    pub(crate) fn reserve_llc(&mut self, id: &str, mac: [u8; 6]) -> io::Result<bool> {
-        self.llc_listener(id)?.reserve(mac)
     }
 
     pub(crate) fn release_llc(&mut self, id: &str, mac: [u8; 6]) -> io::Result<()> {
@@ -3346,27 +3342,6 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     )? {
                         exports_changed = true;
                     }
-                }
-            }
-            let gateway_origin = format!("gateway:{}", gateway.id());
-            for (association_id, attachment, identity) in gateway.take_identity_observations() {
-                let id = PortId::new(attachment);
-                observe_proof(
-                    proofs,
-                    &id,
-                    association(&gateway_origin, association_id),
-                    identity,
-                )?;
-                changed_proofs.insert(id);
-            }
-            for (association_id, attachment) in gateway.take_closed_local_attachments() {
-                if let Some(index) = config.llc.iter().position(|peer| peer.id == attachment) {
-                    listeners[index]
-                        .release(proxies.get(gateway.id()).expect("gateway proxy allocated"));
-                }
-                let id = PortId::new(attachment);
-                if proofs.withdraw(&id, &association(&gateway_origin, association_id)) {
-                    changed_proofs.insert(id);
                 }
             }
             if reconcile_proofs(proofs, bridge, changed_proofs.drain())? {
