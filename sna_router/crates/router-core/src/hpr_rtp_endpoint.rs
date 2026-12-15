@@ -223,6 +223,24 @@ pub struct EndpointReceive {
     pub retransmit_nlps: Vec<Vec<u8>>,
     /// Whether a fresh STATUS should be sent after this packet.
     pub status_due: bool,
+    /// Client Out-of-Band Bits delivered in sequence with this packet.
+    pub client_bits: Option<u16>,
+    /// The partner's in-sequence last message: the connection is ending.
+    pub last_message: bool,
+}
+
+/// The deactivation signals among in-sequence fragments.
+pub(crate) fn deactivation_signals(delivered: &ReceiveResult) -> (Option<u16>, bool) {
+    match delivered {
+        ReceiveResult::Delivered(fragments) => (
+            fragments
+                .iter()
+                .rev()
+                .find_map(|fragment| fragment.client_bits),
+            fragments.iter().any(|fragment| fragment.last_message),
+        ),
+        ReceiveResult::Buffered | ReceiveResult::Duplicate => (None, false),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +271,8 @@ pub struct RtpInboundEndpoint {
     last_peer_sync: u16,
     arb: Option<BaseArb>,
     last_retransmit_us: Option<u64>,
+    /// A sent NLP carried LMI: nothing more may be sent.
+    last_message_sent: bool,
 }
 
 impl RtpInboundEndpoint {
@@ -311,6 +331,7 @@ impl RtpInboundEndpoint {
             last_peer_sync: 0,
             arb: None,
             last_retransmit_us: None,
+            last_message_sent: false,
         })
     }
 
@@ -410,6 +431,7 @@ impl RtpInboundEndpoint {
                 data: packet.data.to_vec(),
                 start_of_message: packet.start_of_message,
                 end_of_message: packet.end_of_message,
+                ..Default::default()
             }])
             .map_err(EndpointError::Assembly)?;
         let first_rseq = packet.next_byte_sequence_number();
@@ -530,7 +552,7 @@ impl RtpInboundEndpoint {
             .map_err(EndpointError::InvalidRtp)?;
         if segments
             .iter()
-            .any(|s| !matches!(s.key, 0x0e | 0x14 | 0x22))
+            .any(|s| !matches!(s.key, 0x0e | 0x0f | 0x14 | 0x22))
         {
             return Err(EndpointError::UnsupportedSegment);
         }
@@ -591,6 +613,7 @@ impl RtpInboundEndpoint {
         let delivered = receive
             .observe(self.config.generation, packet)
             .map_err(EndpointError::Receive)?;
+        let (client_bits, last_message) = deactivation_signals(&delivered);
         let status_due = ((idle_status || switching_status) && status.is_some())
             || packet.status_requested()
             || match &delivered {
@@ -652,6 +675,8 @@ impl RtpInboundEndpoint {
                 messages,
                 retransmit_nlps: status.retransmit_nlps.clone(),
                 status_due,
+                client_bits,
+                last_message,
             });
         }
         Ok(EndpointReceive {
@@ -660,6 +685,8 @@ impl RtpInboundEndpoint {
             messages,
             retransmit_nlps: Vec::new(),
             status_due,
+            client_bits,
+            last_message,
         })
     }
 
@@ -737,6 +764,56 @@ impl RtpInboundEndpoint {
         self.prepare_segment(message, true, now_us)
     }
 
+    /// Prepare a reliable message of Client Out-of-Band Bits alone (RTP
+    /// connection deactivation), with LMI when `last_message`. Send and
+    /// confirm (or cancel) it like a `prepare_message` result.
+    pub fn prepare_client_bits(
+        &mut self,
+        bits: u16,
+        last_message: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError> {
+        if self.phase != EndpointPhase::Active
+            || self.pending_data.is_some()
+            || self.last_message_sent
+        {
+            return Err(EndpointError::WrongPhase);
+        }
+        if self.send_tail.is_some() {
+            return Err(EndpointError::RateLimited);
+        }
+        self.arb.unwrap().check_send_time(now_us)?;
+        let nlp = encode_nlp(
+            self.origin_tcid.unwrap() & !ASSIGNOR,
+            &self.config.path,
+            self.send.as_ref().unwrap().next_bsn(),
+            data_flags(true, true),
+            &[],
+            self.arb.unwrap().measurement_us(now_us),
+            None,
+            Some((bits, last_message)),
+        )?;
+        let mut preview = self.send.as_ref().unwrap().clone();
+        preview
+            .record_transmitted(
+                self.config.generation,
+                RtpPacket::parse(&nlp).map_err(EndpointError::InvalidRtp)?,
+            )
+            .map_err(EndpointError::Send)?;
+        self.pending_data = Some(nlp.clone());
+        self.pending_tail = None;
+        Ok(nlp)
+    }
+
+    /// Our last message has been sent and the partner acknowledged it.
+    pub fn last_message_acknowledged(&self) -> bool {
+        self.last_message_sent
+            && self
+                .send
+                .as_ref()
+                .is_some_and(|send| send.oldest_retained_nlp().is_none())
+    }
+
     /// The next segment of a message larger than one NLP, if any is left.
     /// Send and confirm (or cancel) it like a `prepare_message` result.
     pub fn prepare_continuation(&mut self, now_us: u64) -> Result<Option<Vec<u8>>, EndpointError> {
@@ -760,6 +837,9 @@ impl RtpInboundEndpoint {
         now_us: u64,
     ) -> Result<Vec<u8>, EndpointError> {
         self.arb.unwrap().check_send_time(now_us)?;
+        if self.last_message_sent {
+            return Err(EndpointError::WrongPhase);
+        }
         let include_cie = self.phase == EndpointPhase::AwaitPeerStatus;
         let room = self
             .config
@@ -818,6 +898,7 @@ impl RtpInboundEndpoint {
         self.arb.as_mut().unwrap().sent(now_us, nlp.len())?;
         self.pending_data = None;
         self.send_tail = self.pending_tail.take();
+        self.last_message_sent |= RtpPacket::parse(nlp).is_ok_and(|packet| packet.last_message());
         Ok(())
     }
 
@@ -930,6 +1011,31 @@ pub(crate) fn encode_data_nlp(
     measurement_us: u32,
     cie_tcid: Option<u64>,
 ) -> Result<Vec<u8>, EndpointError> {
+    encode_nlp(
+        tcid,
+        path,
+        bsn,
+        flags,
+        message,
+        measurement_us,
+        cie_tcid,
+        None,
+    )
+}
+
+/// `control`: Client Out-of-Band Bits (X'0F' segment, last in the THDR)
+/// and whether to set LMI (THDR byte 9, X'80').
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_nlp(
+    tcid: u64,
+    path: &EndpointPath,
+    bsn: u32,
+    flags: u8,
+    message: &[u8],
+    measurement_us: u32,
+    cie_tcid: Option<u64>,
+    control: Option<(u16, bool)>,
+) -> Result<Vec<u8>, EndpointError> {
     if message.len() > u32::MAX as usize {
         return Err(EndpointError::TooLarge);
     }
@@ -941,8 +1047,10 @@ pub(crate) fn encode_data_nlp(
     // peer otherwise returns only an ARB Rate Reply, which does not
     // acknowledge our send window; a second CP response then retransmits
     // indefinitely.
-    nlp.extend_from_slice(&[flags, 4]);
-    nlp.extend_from_slice(&(8u16 + if cie_tcid.is_some() { 3 } else { 0 }).to_be_bytes());
+    let last_message = control.is_some_and(|(_, last)| last);
+    nlp.extend_from_slice(&[flags, 4 | if last_message { 0x80 } else { 0 }]);
+    let words = 8u16 + if cie_tcid.is_some() { 3 } else { 0 } + u16::from(control.is_some());
+    nlp.extend_from_slice(&words.to_be_bytes());
     nlp.extend_from_slice(&(message.len() as u32).to_be_bytes());
     nlp.extend_from_slice(&bsn.to_be_bytes());
     if let Some(tcid) = cie_tcid {
@@ -952,6 +1060,10 @@ pub(crate) fn encode_data_nlp(
     nlp.extend_from_slice(&[3, 0x22, 0x80, 0]);
     nlp.extend_from_slice(&measurement_us.to_be_bytes());
     nlp.extend_from_slice(&0u32.to_be_bytes());
+    if let Some((bits, _)) = control {
+        nlp.extend_from_slice(&[1, 0x0f]);
+        nlp.extend_from_slice(&bits.to_be_bytes());
+    }
     nlp.extend_from_slice(message);
     RtpPacket::parse(&nlp).map_err(EndpointError::InvalidRtp)?;
     Ok(nlp)

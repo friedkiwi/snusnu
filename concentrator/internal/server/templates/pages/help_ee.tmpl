@@ -1,0 +1,35 @@
+{{define "content"}}
+<div class="col-lg-9">
+  <h1>OS/400 over Enterprise Extender</h1>
+  <p>Use Enterprise Extender (EE, HPR over IP) when your system has no LAN link for APPC, for example IBM i 7.6. The router then reaches OS/400 over UDP instead of Ethernet frames, and can run on any Linux machine your system reaches by IP.</p>
+  <h2 class="h4 mt-4">1. Register and install the router</h2>
+  <p>Follow steps 1 to 3 of the <a href="/help/setup">initial setup</a>. Then replace the <code>[[llc]]</code> section of the configuration with:</p>
+  <pre class="bg-light border rounded p-2"><code>[[hpr_ip]]
+id = "ibmi"
+local_ip = "<var>router-address</var>"
+peer_ip = "<var>ibmi-address</var>"</code></pre>
+  <ul>
+    <li><code>local_ip</code>: an address of the Linux machine that OS/400 can reach.</li>
+    <li><code>peer_ip</code>: the OS/400 interface address the router hears from.</li>
+  </ul>
+  <p>Allow UDP ports 12000 to 12004 in both directions between the two addresses. Restart the router.</p>
+  <h2 class="h4 mt-4">2. Configure OS/400</h2>
+  <p>Vary off all APPC controllers first. Then allow HPR and make <code>SNUSNU.SVC</code> your network node server:</p>
+  <pre class="bg-light border rounded p-2"><code>CHGNETA ALWHPRTWR(*YES) NETSERVER((SNUSNU SVC))</code></pre>
+  <p>Create the EE controller. <code>RMTINTNETA</code> is the router's <code>local_ip</code>, <code>LCLINTNETA</code> the router's <code>peer_ip</code>:</p>
+  <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*HPRIP)
+           RMTINTNETA('<var>router-address</var>') LCLINTNETA('<var>ibmi-address</var>')
+           RMTNETID(SNUSNU) RMTCPNAME(SVC)
+VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
+  <p>Vary your other controllers back on. You need no remote location entries: <code>SNUSNU.SVC</code> finds every system for you.</p>
+  <h2 class="h4 mt-4">3. Test the connection</h2>
+  <pre class="bg-light border rounded p-2"><code>VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
+  <p>Then reach another system as in <a href="/help/setup">step 6 of the initial setup</a>.</p>
+  <h2 class="h4 mt-4">If it does not connect</h2>
+  <ul>
+    <li><code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUSVC)</code> must show <em>Active</em>. If it stays <em>Vary on pending</em>, check the two addresses and the UDP ports.</li>
+    <li>The router log shows <code>EE XID3 agreement reached</code> when the link is up.</li>
+    <li>After a router restart, OS/400 may need up to three minutes before new sessions start.</li>
+  </ul>
+</div>
+{{end}}

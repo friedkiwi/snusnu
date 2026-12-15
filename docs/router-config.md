@@ -327,6 +327,9 @@ When the file cannot be read or written, the router logs a warning and keeps the
   ```text
   CHGNETA ALWHPRTWR(*YES) NETSERVER((SNUSNU SVC))
   ```
+  The concentrator's help page *OS/400 over Enterprise Extender* (`/help/ee`) gives the full OS/400 steps.
+- The router is the RTP endpoint for every route the peer sets up through `SNUSNU.SVC`, including routes that continue past it to another member's CP. It refuses a RouteSetup it cannot serve with a negative reply and never resets the link for it. A BIND whose concentrator circuit is refused gets a negative response (sense `08010000`).
+- The router closes idle RTP connections it set up with the HPR orderly close, and answers the peer's close requests.
 - Malformed datagrams, datagrams from another address, and datagrams that match no current link or RTP connection state are discarded and counted, with rate-limited warnings. They never end a link or session. A link or session ends only through its protocol's own events, such as LDLC DISC, an RTP connection or path failure, or UNBIND.
 
 To relay two links, configure two distinct local addresses and route the two IDs together:

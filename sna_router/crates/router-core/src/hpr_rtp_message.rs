@@ -88,6 +88,7 @@ mod tests {
             data: data.to_vec(),
             start_of_message: start,
             end_of_message: end,
+            ..Default::default()
         }
     }
 

@@ -113,6 +113,23 @@ impl<'a> RtpPacket<'a> {
         self.thdr[8] & 0x08 != 0
     }
 
+    /// LMI (THDR byte 9, X'80'): the sender's last message on this
+    /// connection. It ends an orderly or forced RTP deactivation.
+    pub fn last_message(self) -> bool {
+        self.thdr[9] & 0x80 != 0
+    }
+
+    /// The Client Out-of-Band Bits (X'0F') segment: X'0001' requests
+    /// deactivation, X'8000' replies OK, X'8004' rejects. It rides a packet
+    /// with EOM, so it is delivered after the data sent before it.
+    pub fn client_out_of_band_bits(self) -> Option<u16> {
+        self.optional_segments()
+            .ok()?
+            .iter()
+            .find(|segment| segment.key == 0x0f)
+            .and_then(|segment| Some(u16::from_be_bytes(segment.data.get(..2)?.try_into().ok()?)))
+    }
+
     /// Each data byte consumes one BSN; EOM consumes one more even for an
     /// empty data field. This is only the next expected position, not an ACK.
     pub fn next_byte_sequence_number(self) -> u32 {

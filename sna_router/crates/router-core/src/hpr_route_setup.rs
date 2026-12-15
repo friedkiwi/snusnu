@@ -40,6 +40,18 @@ pub struct RouteSetupVector<'a> {
     pub wire: &'a [u8],
 }
 
+/// One TG descriptor (X'46') of a Route Selection (X'2B') CV.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteHop<'a> {
+    pub tg_number: u8,
+    /// The TG's partner CP name as carried: EBCDIC, qualified or not.
+    pub partner_cp: &'a [u8],
+    /// The byte after the name: X'21' is an HPR TG with RTP support.
+    pub flags: Option<u8>,
+    /// The whole X'80' TG identifier subfield.
+    pub identifier: &'a [u8],
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteSetupGds<'a> {
     pub kind: RouteSetupKind,
@@ -161,6 +173,58 @@ impl<'a> RouteSetupGds<'a> {
             destination_cp_name,
             vectors,
         })
+    }
+}
+
+impl RouteSetupGds<'_> {
+    /// The hops of the request's unique Route Selection CV, after its
+    /// maximum hop count and current hop index.
+    pub fn route_hops(&self) -> Result<(u8, u8, Vec<RouteHop<'_>>), RouteSetupError> {
+        let mut routes = self.vectors.iter().filter(|cv| cv.key == 0x2b);
+        let route = routes
+            .next()
+            .ok_or(RouteSetupError::MissingRequiredVector)?
+            .wire;
+        if routes.next().is_some() || route.len() < 4 {
+            return Err(RouteSetupError::InvalidVector);
+        }
+        let mut hops = Vec::new();
+        let mut cursor = 4;
+        while cursor < route.len() {
+            let length = usize::from(route[cursor]);
+            if length < 2 || length > route.len() - cursor || route[cursor + 1] != 0x46 {
+                return Err(RouteSetupError::InvalidVector);
+            }
+            let descriptor = &route[cursor..cursor + length];
+            let identifier_length = usize::from(*descriptor.get(2).unwrap_or(&0));
+            let identifier = descriptor
+                .get(2..2 + identifier_length)
+                .filter(|identifier| identifier.len() >= 5 && identifier[1] == 0x80)
+                .ok_or(RouteSetupError::InvalidVector)?;
+            let name_length = usize::from(identifier[3]);
+            let partner_cp = identifier
+                .get(4..4 + name_length)
+                .filter(|name| !name.is_empty())
+                .ok_or(RouteSetupError::InvalidVector)?;
+            hops.push(RouteHop {
+                tg_number: identifier[2],
+                partner_cp,
+                flags: identifier.get(4 + name_length).copied(),
+                identifier,
+            });
+            cursor += length;
+        }
+        if hops.is_empty() || usize::from(route[2]) != hops.len() {
+            return Err(RouteSetupError::InvalidVector);
+        }
+        Ok((route[2], route[3], hops))
+    }
+
+    /// The qualified partner CP of the route's final hop.
+    pub fn final_hop_cp(&self) -> Option<String> {
+        let (_, _, hops) = self.route_hops().ok()?;
+        let name = decode_qualified_name(hops.last()?.partner_cp).ok()?;
+        name.contains('.').then_some(name)
     }
 }
 

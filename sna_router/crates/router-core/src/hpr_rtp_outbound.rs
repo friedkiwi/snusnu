@@ -5,8 +5,8 @@ use crate::{
     hpr_control_bootstrap::HprControlBootstrap,
     hpr_rtp::{RtpOptionalSegment, RtpPacket},
     hpr_rtp_endpoint::{
-        data_flags, encode_data_nlp, encode_status_nlp, BaseArb, EndpointError, EndpointPath,
-        EndpointReceive, DATA_NLP_OVERHEAD,
+        data_flags, deactivation_signals, encode_data_nlp, encode_nlp, encode_status_nlp, BaseArb,
+        EndpointError, EndpointPath, EndpointReceive, DATA_NLP_OVERHEAD,
     },
     hpr_rtp_message::OrderedMessageAssembler,
     hpr_rtp_outbound_setup::{
@@ -63,6 +63,8 @@ pub struct RtpOutboundEndpoint {
     next_sync: u16,
     last_peer_sync: u16,
     last_retransmit_us: Option<u64>,
+    /// A sent NLP carried LMI: nothing more may be sent.
+    last_message_sent: bool,
 }
 
 impl RtpOutboundEndpoint {
@@ -121,6 +123,7 @@ impl RtpOutboundEndpoint {
             next_sync: 1,
             last_peer_sync: 0,
             last_retransmit_us: None,
+            last_message_sent: false,
         })
     }
 
@@ -466,7 +469,7 @@ impl RtpOutboundEndpoint {
             .map_err(EndpointError::InvalidRtp)?;
         if segments
             .iter()
-            .any(|s| !matches!(s.key, 0x0e | 0x10 | 0x14 | 0x22))
+            .any(|s| !matches!(s.key, 0x0e | 0x0f | 0x10 | 0x14 | 0x22))
             || !self.switching_replay_valid(&segments)
             || packet
                 .connection_identifier_exchange()
@@ -504,6 +507,7 @@ impl RtpOutboundEndpoint {
         let delivered = receive
             .observe(self.bootstrap.generation, packet)
             .map_err(EndpointError::Receive)?;
+        let (client_bits, last_message) = deactivation_signals(&delivered);
         let status_due = match &delivered {
             ReceiveResult::Buffered => true,
             ReceiveResult::Delivered(fragments) => fragments
@@ -513,12 +517,15 @@ impl RtpOutboundEndpoint {
         } || (status.is_some() && switching_replay)
             || packet.status_requested();
         let mut assembly = self.assembly.clone();
-        let messages = match delivered {
+        let mut messages = match delivered {
             ReceiveResult::Delivered(fragments) => assembly
                 .observe(&fragments)
                 .map_err(EndpointError::Assembly)?,
             ReceiveResult::Buffered | ReceiveResult::Duplicate => Vec::new(),
         };
+        // SOM/EOM with no payload (Client Out-of-Band Bits alone) carries no
+        // SNA BIU for the upper layer.
+        messages.retain(|message| !message.is_empty());
         let peer_sync = has_status
             .then(|| parse_peer_status(packet).map_err(EndpointError::Send))
             .transpose()?
@@ -541,6 +548,8 @@ impl RtpOutboundEndpoint {
             messages,
             retransmit_nlps: status.map_or_else(Vec::new, |effect| effect.retransmit_nlps),
             status_due,
+            client_bits,
+            last_message,
         })
     }
 
@@ -595,6 +604,66 @@ impl RtpOutboundEndpoint {
         self.send_tail.is_some()
     }
 
+    /// Prepare a reliable message of Client Out-of-Band Bits alone (RTP
+    /// connection deactivation), with LMI when `last_message`. Send and
+    /// confirm (or cancel) it like a `prepare_message` result.
+    pub fn prepare_client_bits(
+        &mut self,
+        bits: u16,
+        last_message: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError> {
+        if self.phase != OutboundPhase::Active
+            || self.pending_data.is_some()
+            || self.last_message_sent
+        {
+            return Err(EndpointError::WrongPhase);
+        }
+        if self.send_tail.is_some() {
+            return Err(EndpointError::RateLimited);
+        }
+        self.arb.unwrap().check_send_time(now_us)?;
+        let nlp = encode_nlp(
+            self.peer_tcid.unwrap(),
+            &self.path,
+            self.send.as_ref().unwrap().next_bsn(),
+            data_flags(true, true),
+            &[],
+            self.arb.unwrap().measurement_us(now_us),
+            None,
+            Some((bits, last_message)),
+        )?;
+        let mut preview = self.send.as_ref().unwrap().clone();
+        preview
+            .record_transmitted(
+                self.bootstrap.generation,
+                RtpPacket::parse(&nlp).map_err(EndpointError::InvalidRtp)?,
+            )
+            .map_err(EndpointError::Send)?;
+        self.pending_data = Some(nlp.clone());
+        self.pending_tail = None;
+        Ok(nlp)
+    }
+
+    /// Our last message has been sent and the partner acknowledged it.
+    pub fn last_message_acknowledged(&self) -> bool {
+        self.last_message_sent
+            && self
+                .send
+                .as_ref()
+                .is_some_and(|send| send.oldest_retained_nlp().is_none())
+    }
+
+    /// Nothing we sent waits for the partner's acknowledgement.
+    pub fn all_sent_acknowledged(&self) -> bool {
+        self.pending_data.is_none()
+            && self.send_tail.is_none()
+            && self
+                .send
+                .as_ref()
+                .is_some_and(|send| send.oldest_retained_nlp().is_none())
+    }
+
     fn prepare_segment(
         &mut self,
         remaining: &[u8],
@@ -602,6 +671,9 @@ impl RtpOutboundEndpoint {
         now_us: u64,
     ) -> Result<Vec<u8>, EndpointError> {
         self.arb.unwrap().check_send_time(now_us)?;
+        if self.last_message_sent {
+            return Err(EndpointError::WrongPhase);
+        }
         let room = self
             .max_nlp_bytes
             .checked_sub(DATA_NLP_OVERHEAD)
@@ -657,6 +729,7 @@ impl RtpOutboundEndpoint {
         self.arb.as_mut().unwrap().sent(now_us, nlp.len())?;
         self.send_tail = self.pending_tail.take();
         self.pending_data = None;
+        self.last_message_sent |= RtpPacket::parse(nlp).is_ok_and(|packet| packet.last_message());
         Ok(())
     }
 
@@ -1124,6 +1197,100 @@ mod tests {
             .unwrap()
             .iter()
             .all(|segment| segment.key != 0x22));
+    }
+
+    fn peer_ack(endpoint: &RtpOutboundEndpoint, sync: u16, echo: u16, bsn: u32) -> Vec<u8> {
+        encode_status_nlp(
+            ORIGIN & !ASSIGNOR,
+            &EndpointPath {
+                peer_anr_label: vec![0xa4, 0x80],
+                priority: 3,
+            },
+            sync,
+            echo,
+            bsn,
+            &crate::hpr_rtp_receive::ReceiveStatus {
+                rseq: endpoint.send.as_ref().unwrap().next_bsn(),
+                spans: Vec::new(),
+            },
+            false,
+        )
+        .unwrap()
+    }
+
+    /// A peer message of Client Out-of-Band Bits alone at `bsn`.
+    fn peer_client_bits(bits: u16, last_message: bool, bsn: u32) -> Vec<u8> {
+        let mut nlp = vec![0xc6, 8, 0xa4, 0x80, 0xff, 0];
+        nlp.extend_from_slice(&(ORIGIN & !ASSIGNOR).to_be_bytes());
+        nlp.extend_from_slice(&[0x3c, if last_message { 0x84 } else { 4 }, 0, 6, 0, 0, 0, 0]);
+        nlp.extend_from_slice(&bsn.to_be_bytes());
+        nlp.extend_from_slice(&[1, 0x0f]);
+        nlp.extend_from_slice(&bits.to_be_bytes());
+        nlp
+    }
+
+    fn active_fixture() -> RtpOutboundEndpoint {
+        let (mut endpoint, bind) = fixture();
+        let setup = endpoint.prepare_setup(&bind).unwrap();
+        endpoint.confirm_setup_sent(&setup, 10_000).unwrap();
+        let status = endpoint
+            .prepare_reply_status(&peer_reply(endpoint.setup_next_bsn))
+            .unwrap();
+        endpoint.confirm_status_sent(&status).unwrap();
+        endpoint
+    }
+
+    #[test]
+    fn orderly_deactivation_as_the_responsible_endpoint() {
+        // SV40-1018 figure 8-9: the setup sender requests deactivation; the
+        // partner replies OK with LMI; the requester acknowledges.
+        let mut endpoint = active_fixture();
+        let request = endpoint.prepare_client_bits(0x0001, false, 20_000).unwrap();
+        let packet = RtpPacket::parse(&request).unwrap();
+        assert!(packet.start_of_message && packet.end_of_message);
+        assert!(packet.data.is_empty() && !packet.last_message());
+        assert_eq!(packet.client_out_of_band_bits(), Some(0x0001));
+        endpoint.confirm_message_sent(&request, 20_000).unwrap();
+        assert!(!endpoint.all_sent_acknowledged());
+        endpoint.receive(&peer_ack(&endpoint, 0, 1, 0)).unwrap();
+        assert!(endpoint.all_sent_acknowledged());
+
+        let reply = endpoint
+            .receive(&peer_client_bits(0x8000, true, 0))
+            .unwrap();
+        assert_eq!(reply.client_bits, Some(0x8000));
+        assert!(reply.last_message && reply.status_due && reply.messages.is_empty());
+        // A retransmitted reply is a duplicate, not a second signal.
+        let again = endpoint
+            .receive(&peer_client_bits(0x8000, true, 0))
+            .unwrap();
+        assert_eq!((again.client_bits, again.last_message), (None, false));
+    }
+
+    #[test]
+    fn orderly_deactivation_as_the_partner() {
+        // The peer requests; with no sessions we reply OK with LMI, and the
+        // connection ends once the peer acknowledges that last message.
+        let mut endpoint = active_fixture();
+        let request = endpoint
+            .receive(&peer_client_bits(0x0001, false, 0))
+            .unwrap();
+        assert_eq!(
+            (request.client_bits, request.last_message),
+            (Some(0x0001), false)
+        );
+        let reply = endpoint.prepare_client_bits(0x8000, true, 20_000).unwrap();
+        let packet = RtpPacket::parse(&reply).unwrap();
+        assert!(packet.last_message());
+        assert_eq!(packet.client_out_of_band_bits(), Some(0x8000));
+        endpoint.confirm_message_sent(&reply, 20_000).unwrap();
+        assert!(!endpoint.last_message_acknowledged());
+        assert_eq!(
+            endpoint.prepare_message(b"LATE", 2_000_000),
+            Err(EndpointError::WrongPhase)
+        );
+        endpoint.receive(&peer_ack(&endpoint, 0, 1, 1)).unwrap();
+        assert!(endpoint.last_message_acknowledged());
     }
 
     #[test]

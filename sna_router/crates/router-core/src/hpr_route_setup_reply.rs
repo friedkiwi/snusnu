@@ -98,6 +98,19 @@ impl DirectReplyTarget<'_> {
         if !valid_lu_scope {
             return Err(DirectReplyError::WrongDestination);
         }
+        let route = unique_vector(request, 0x2b).ok_or(DirectReplyError::InvalidRoute)?;
+        let beyond = validate_route(request, route, self.bootstrap, self.tg_number)?;
+        if !beyond.is_empty() {
+            // The route continues past us over TGs without RTP: this RTP
+            // connection ends here (destination hop 1) and the sessions go
+            // on to the final hop's CP, which local discovery verified.
+            let cp = verified_target_cp.ok_or(DirectReplyError::WrongDestination)?;
+            if request.destination_hop_index != 1
+                || beyond.last() != Some(&encode_qualified_name(cp))
+            {
+                return Err(DirectReplyError::InvalidRoute);
+            }
+        }
         if path_switch {
             let nce = unique_vector(request, 0x26).ok_or(DirectReplyError::InvalidPathSwitch)?;
             if request.destination_lu_name.is_some()
@@ -109,10 +122,15 @@ impl DirectReplyTarget<'_> {
                 return Err(DirectReplyError::InvalidPathSwitch);
             }
         } else if request.destination_lu_name.as_deref() != Some(&self.local_lu.to_string()) {
-            return Err(DirectReplyError::WrongDestination);
+            // A route to a CP beyond us names no LU; the service then
+            // stands for that CP and admits the LUs it owns at BIND time.
+            let cp_route = request.destination_lu_name.is_none()
+                && !beyond.is_empty()
+                && verified_target_cp == Some(self.local_lu);
+            if !cp_route {
+                return Err(DirectReplyError::WrongDestination);
+            }
         }
-        let route = unique_vector(request, 0x2b).ok_or(DirectReplyError::InvalidRoute)?;
-        validate_direct_route(route, self.bootstrap, self.tg_number)?;
         let fqpcid = unique_vector(request, 0x60).ok_or(DirectReplyError::InvalidRoute)?;
         let cos = unique_vector(request, 0x2c).ok_or(DirectReplyError::InvalidRoute)?;
         let forward = unique_vector(request, 0x80).ok_or(DirectReplyError::InvalidRoute)?;
@@ -176,13 +194,45 @@ fn unique_vector<'a>(request: &'a RouteSetupGds<'_>, key: u8) -> Option<&'a [u8]
     matching.next().is_none().then_some(one.wire)
 }
 
+/// The route's first hop must be the EE TG to us, with RTP. Returns the
+/// partner CP names (EBCDIC, qualified) of any hops beyond us.
+fn validate_route(
+    request: &RouteSetupGds<'_>,
+    route: &[u8],
+    bootstrap: &HprControlBootstrap,
+    tg_number: u8,
+) -> Result<Vec<Vec<u8>>, DirectReplyError> {
+    let (_, current, hops) = request
+        .route_hops()
+        .map_err(|_| DirectReplyError::InvalidRoute)?;
+    if current != 1 || hops.len() > 1 && route[4] as usize >= route.len() - 4 {
+        return Err(DirectReplyError::InvalidRoute);
+    }
+    let first_length = route[4] as usize;
+    validate_direct_route(
+        &[&route[..4], &route[4..4 + first_length]].concat(),
+        bootstrap,
+        tg_number,
+    )?;
+    hops[1..]
+        .iter()
+        .map(|hop| {
+            if hop.partner_cp.contains(&0x4b) {
+                Ok(hop.partner_cp.to_vec())
+            } else {
+                Err(DirectReplyError::InvalidRoute)
+            }
+        })
+        .collect()
+}
+
 fn validate_direct_route(
     route: &[u8],
     bootstrap: &HprControlBootstrap,
     tg_number: u8,
 ) -> Result<(), DirectReplyError> {
+    // Only the first hop is checked here: `validate_route` passes it alone.
     if route.len() < 11
-        || route[2] != 1
         || route[3] != 1
         || tg_number == 0
         || route[4] as usize != route.len() - 4
@@ -230,7 +280,7 @@ pub fn encode_stale_path_switch_negative(
         return Err(DirectReplyError::WrongOrigin);
     }
     let route = unique_vector(&request, 0x2b).ok_or(DirectReplyError::InvalidRoute)?;
-    validate_direct_route(route, bootstrap, tg_number)?;
+    validate_route(&request, route, bootstrap, tg_number)?;
     let forward = unique_vector(&request, 0x80).ok_or(DirectReplyError::InvalidRoute)?;
     validate_forward_route_information(forward, &bootstrap.peer.link_label)?;
     let nce = unique_vector(&request, 0x26).ok_or(DirectReplyError::InvalidPathSwitch)?;
@@ -242,7 +292,28 @@ pub fn encode_stale_path_switch_negative(
     {
         return Err(DirectReplyError::InvalidPathSwitch);
     }
-    let fqpcid = unique_vector(&request, 0x60).ok_or(DirectReplyError::InvalidRoute)?;
+    encode_negative(&request)
+}
+
+/// Refuse a Route Setup request we cannot serve (an unknown or unreachable
+/// destination, an unsupported route) without touching the EE link. The
+/// request must come from the EE peer; the reply grants nothing.
+pub fn encode_route_setup_negative(
+    bootstrap: &HprControlBootstrap,
+    message: &[u8],
+) -> Result<Vec<u8>, DirectReplyError> {
+    let request = RouteSetupGds::parse(message).map_err(|_| DirectReplyError::InvalidRoute)?;
+    if request.kind != RouteSetupKind::Request {
+        return Err(DirectReplyError::NotRequest);
+    }
+    if request.origin_cp_name != bootstrap.peer.cp.to_string() {
+        return Err(DirectReplyError::WrongOrigin);
+    }
+    encode_negative(&request)
+}
+
+fn encode_negative(request: &RouteSetupGds<'_>) -> Result<Vec<u8>, DirectReplyError> {
+    let fqpcid = unique_vector(request, 0x60).ok_or(DirectReplyError::InvalidRoute)?;
     let mut reply = vec![0, 0, 0x12, 0xce, 0x80, request.destination_hop_index];
     reply.extend_from_slice(&[0; 10]);
     // GA27-3136-20 pp. 10-37–10-38: 08550000 is Route Setup failure with
@@ -402,6 +473,75 @@ mod tests {
                 liveness_seconds: 0,
             },
         }
+    }
+
+    /// V5R4 Route Setup for SOLNET.S1044444 found by Locate through
+    /// SNUSNU.SVC (lab, 2026-12-15): two hops, the second without RTP
+    /// (flags X'00'), destination hop 1, and no destination LU name.
+    fn past_svc_request() -> Vec<u8> {
+        let hex = "007b12ce0001000000000000000000002b2b020111460f80010ae2d5e4e2d5e44be2e5c32116461480010fe2d6d3d5c5e34be2f1f0f4f4f4f4f4001a60d35b3e4ae1963a8d0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e30c2c01087bc3d6d5d5c5c3e31a800000000005b500000114000010cc00000000066704008004";
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn svc_bootstrap() -> HprControlBootstrap {
+        let mut local = advertisement("SNUSNU.SVC", &[0x80, 1]);
+        local.node_id = [0, 0, 0, 1];
+        HprControlBootstrap::new(
+            ConnectionGeneration::new(1).unwrap(),
+            local,
+            advertisement("SOLNET.PRTGUEST", &[0x80, 4]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn route_past_us_ends_its_rtp_here_and_names_the_final_cp() {
+        let bootstrap = svc_bootstrap();
+        let wire = past_svc_request();
+        let request = RouteSetupGds::parse(&wire).unwrap();
+        assert_eq!(request.destination_lu_name, None);
+        assert!(!request.path_switch);
+        assert_eq!(request.final_hop_cp().as_deref(), Some("SOLNET.S1044444"));
+        let (_, current, hops) = request.route_hops().unwrap();
+        assert_eq!((current, hops.len()), (1, 2));
+        assert_eq!((hops[0].flags, hops[1].flags), (Some(0x21), Some(0)));
+
+        let cp: QualifiedName = "SOLNET.S1044444".parse().unwrap();
+        let reply = setup(&bootstrap, &cp)
+            .encode_positive_for_external(&request, &cp)
+            .unwrap();
+        let parsed = RouteSetupGds::parse(&reply).unwrap();
+        assert_eq!(parsed.kind, RouteSetupKind::PositiveReply);
+        // We are the RTP endpoint: our CP, one reverse hop to the guest.
+        assert_eq!(parsed.destination_cp_name.as_deref(), Some("SNUSNU.SVC"));
+        assert_eq!(parsed.destination_hop_index, 1);
+        assert_eq!(parsed.route_hops().unwrap().2.len(), 1);
+
+        // Only for the route's own final CP, and only one verified for it.
+        let other: QualifiedName = "SOLNET.S1055555".parse().unwrap();
+        assert_eq!(
+            setup(&bootstrap, &other).encode_positive_for_external(&request, &other),
+            Err(DirectReplyError::InvalidRoute)
+        );
+        assert_eq!(
+            setup(&bootstrap, &cp).encode_positive(&request),
+            Err(DirectReplyError::WrongDestination)
+        );
+    }
+
+    #[test]
+    fn unserved_route_setup_gets_a_negative_reply() {
+        let bootstrap = svc_bootstrap();
+        let reply = encode_route_setup_negative(&bootstrap, &past_svc_request()).unwrap();
+        let parsed = RouteSetupGds::parse(&reply).unwrap();
+        assert_eq!(parsed.kind, RouteSetupKind::NegativeReply);
+        assert_eq!(
+            parsed.pcid,
+            [0xd3, 0x5b, 0x3e, 0x4a, 0xe1, 0x96, 0x3a, 0x8d]
+        );
     }
 
     fn request() -> Vec<u8> {

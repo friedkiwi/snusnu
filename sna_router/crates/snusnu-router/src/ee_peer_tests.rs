@@ -303,6 +303,8 @@ struct Harness {
     router: EeLdlcEndpoint,
     runtime: Option<DirectHprRuntime<'static>>,
     started: Instant,
+    /// Added to the router's RTP clock, to pass long timers (dally).
+    skew_us: u64,
     peer: Peer,
     backlog: VecDeque<Seen>,
 }
@@ -372,6 +374,7 @@ impl Harness {
             router,
             runtime: Some(runtime),
             started: Instant::now(),
+            skew_us: 0,
             peer,
             backlog: VecDeque::new(),
         };
@@ -385,7 +388,7 @@ impl Harness {
 
     fn step(&mut self) {
         let now = Instant::now();
-        let now_us = self.started.elapsed().as_micros() as u64;
+        let now_us = self.started.elapsed().as_micros() as u64 + self.skew_us;
         self.router.tick(now).unwrap();
         if let Some(runtime) = self.runtime.as_mut() {
             for _ in 0..64 {
@@ -958,11 +961,19 @@ fn concentrator_sessions_share_one_rtp_connection_and_end_independently() {
     assert!(matches!(h.peer_event(peer_device), SessionEvent::Unbind(_)));
     h.server.send(Command::Close(device.clone()));
     h.wait_until("last session end", |h| h.reverse_count() == 0);
+    // We set the connection up, so we deactivate it (SV40-1018 figure 8-9):
+    // request; the peer, with no session left, replies OK with its last
+    // message and forgets the connection once we acknowledge that.
+    h.wait_until("peer ends the idle connection", |h| {
+        h.peer.rtp.active_user_scopes().is_empty()
+    });
     assert_eq!(
         h.user_out_count(),
-        0,
-        "the last session releases the connection"
+        1,
+        "we dally after the peer's last message"
     );
+    h.skew_us += 25_000_000;
+    h.wait_until("dally expiry", |h| h.user_out_count() == 0);
 
     // A later session opens a fresh connection with its BIND in the setup,
     // after a RouteSetup of its own.
@@ -1152,4 +1163,38 @@ fn peer_loss_closes_every_circuit() {
     let mut closed = [h.wait_closed(&first), h.wait_closed(&second)];
     closed.sort();
     assert_eq!(closed.len(), 2);
+}
+
+#[test]
+fn peer_deactivates_its_idle_connection_and_we_reply_ok() {
+    let mut h = Harness::new(149);
+    let host_mgmt = bind(PEER_LU, PEER_NET_LU, "SNASVCMG", FIXED_OFFER);
+    let peer_mgmt = h.peer_bind(host_mgmt);
+    let circuit = h.opened_circuit();
+    assert!(matches!(h.wait_event(&circuit), WireEvent::BindRequest(_)));
+    h.server.event(
+        &circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(FIXED_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(peer_mgmt),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+    assert_eq!(h.runtime().rtp.active_user_scopes().len(), 1);
+
+    // The host set the connection up; its last session gone, it requests
+    // deactivation. We hold no session of our own on a host's connection,
+    // so we reply OK with our last message, and forget the connection once
+    // the host acknowledges it (SV40-1018 figure 8-9, node B).
+    let PeerPath::Outbound(id) = h.peer.sessions[peer_mgmt].path else {
+        panic!("the host's session rides its own connection");
+    };
+    let local_sa = h.peer.sessions[peer_mgmt].local_sa;
+    h.peer.rtp.release_user_out(id, local_sa);
+    h.wait_until("our side of the connection ends", |h| {
+        h.runtime().rtp.active_user_scopes().is_empty()
+    });
 }

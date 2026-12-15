@@ -40,6 +40,17 @@ const MAX_OUTBOUND_USER_RTP: usize = 8;
 /// LU-LU sessions sharing one locally originated user RTP connection.
 const MAX_SESSIONS_PER_USER_RTP: usize = 64;
 const RETRANSMIT_TIMEOUT_US: u64 = 250_000;
+/// Client Out-of-Band Bits (SNA Formats, X'0F' segment).
+const REQUEST_DEACTIVATION: u16 = 0x0001;
+const REPLY_OK: u16 = 0x8000;
+const REPLY_REJECT: u16 = 0x8004;
+/// After the partner's last message, keep the connection long enough to
+/// acknowledge a retransmission of it: K x 4 x SHORT_REQ, with K = 6 and the
+/// initial one-second round-trip estimate (SV40-1018 1.8.2.5.4).
+const DALLY_US: u64 = 24_000_000;
+/// The longest wait for a deactivation reply, or for the acknowledgement
+/// of our last message, before the connection is dropped anyway.
+const DEACTIVATION_TIMEOUT_US: u64 = 60_000_000;
 static NEXT_TCID: AtomicU64 = AtomicU64::new(1);
 
 fn invalid(reason: impl Into<String>) -> io::Error {
@@ -50,7 +61,7 @@ fn endpoint_error(error: EndpointError) -> io::Error {
     invalid(format!("invalid HPR RTP endpoint state: {error:?}"))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum RtpIngressKind {
     RouteSetup,
     RouteSetupOut,
@@ -121,6 +132,129 @@ impl UserOutLease {
     }
 }
 
+/// Where an RTP connection is in its deactivation (SV40-1018 1.8.2.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Closing {
+    /// Send these Client Out-of-Band Bits, with LMI when the flag is set.
+    Send { bits: u16, last_message: bool },
+    /// Our request is out; the partner replies OK with LMI, or rejects.
+    AwaitReply { since_us: u64 },
+    /// Our last message is out; forget the connection once it is acked.
+    AwaitLastAck { since_us: u64 },
+    /// The partner's last message arrived and was acknowledged.
+    Dally { until_us: u64 },
+}
+
+/// The send side shared by both endpoint types, for deactivation.
+trait DeactivatingEndpoint {
+    fn priority(&self) -> u8;
+    fn prepare_client_bits(
+        &mut self,
+        bits: u16,
+        last_message: bool,
+        now_us: u64,
+    ) -> Result<Vec<u8>, EndpointError>;
+    fn confirm_message_sent(&mut self, nlp: &[u8], now_us: u64) -> Result<(), EndpointError>;
+    fn cancel_unsent_message(&mut self, nlp: &[u8]) -> Result<(), EndpointError>;
+    fn last_message_acknowledged(&self) -> bool;
+}
+
+macro_rules! deactivating_endpoint {
+    ($endpoint:ty) => {
+        impl DeactivatingEndpoint for $endpoint {
+            fn priority(&self) -> u8 {
+                <$endpoint>::priority(self)
+            }
+            fn prepare_client_bits(
+                &mut self,
+                bits: u16,
+                last_message: bool,
+                now_us: u64,
+            ) -> Result<Vec<u8>, EndpointError> {
+                <$endpoint>::prepare_client_bits(self, bits, last_message, now_us)
+            }
+            fn confirm_message_sent(
+                &mut self,
+                nlp: &[u8],
+                now_us: u64,
+            ) -> Result<(), EndpointError> {
+                <$endpoint>::confirm_message_sent(self, nlp, now_us)
+            }
+            fn cancel_unsent_message(&mut self, nlp: &[u8]) -> Result<(), EndpointError> {
+                <$endpoint>::cancel_unsent_message(self, nlp)
+            }
+            fn last_message_acknowledged(&self) -> bool {
+                <$endpoint>::last_message_acknowledged(self)
+            }
+        }
+    };
+}
+deactivating_endpoint!(RtpInboundEndpoint);
+deactivating_endpoint!(RtpOutboundEndpoint);
+
+/// One deactivation step on `endpoint`. Returns the next state; `None`
+/// ends the deactivation with the connection kept, and `Err(())` means the
+/// connection is to be forgotten now.
+fn advance_closing(
+    ee: &EeLdlcEndpoint,
+    endpoint: &mut dyn DeactivatingEndpoint,
+    state: Closing,
+    now_us: u64,
+) -> io::Result<Result<Option<Closing>, ()>> {
+    match state {
+        Closing::Send { bits, last_message } => {
+            let packet = match endpoint.prepare_client_bits(bits, last_message, now_us) {
+                Ok(packet) => packet,
+                // Session data or the send rate holds it for a later tick.
+                Err(error) if send_deferred(&error) || error == EndpointError::WrongPhase => {
+                    return Ok(Ok(Some(state)))
+                }
+                Err(_) => return Ok(Err(())),
+            };
+            match ee.send_nlp(12004 - u16::from(endpoint.priority()), &packet) {
+                Ok(()) => endpoint
+                    .confirm_message_sent(&packet, now_us)
+                    .map_err(endpoint_error)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    endpoint
+                        .cancel_unsent_message(&packet)
+                        .map_err(endpoint_error)?;
+                    return Ok(Ok(Some(state)));
+                }
+                Err(error) => return Err(error),
+            }
+            Ok(Ok(if last_message {
+                Some(Closing::AwaitLastAck { since_us: now_us })
+            } else if bits == REQUEST_DEACTIVATION {
+                Some(Closing::AwaitReply { since_us: now_us })
+            } else {
+                None
+            }))
+        }
+        Closing::AwaitLastAck { since_us } => Ok(
+            if endpoint.last_message_acknowledged()
+                || now_us.saturating_sub(since_us) >= DEACTIVATION_TIMEOUT_US
+            {
+                Err(())
+            } else {
+                Ok(Some(state))
+            },
+        ),
+        Closing::AwaitReply { since_us } => Ok(
+            if now_us.saturating_sub(since_us) >= DEACTIVATION_TIMEOUT_US {
+                Err(())
+            } else {
+                Ok(Some(state))
+            },
+        ),
+        Closing::Dally { until_us } => Ok(if now_us >= until_us {
+            Err(())
+        } else {
+            Ok(Some(state))
+        }),
+    }
+}
+
 pub(crate) struct HprRtpPort {
     bootstrap: HprControlBootstrap,
     route_setup: Option<RtpInboundEndpoint>,
@@ -132,6 +266,10 @@ pub(crate) struct HprRtpPort {
     user_out: Vec<OutboundUserRtp>,
     authorized_user_routes: Vec<AuthorizedUserRoute>,
     user_targets: HashMap<u64, QualifiedName>,
+    /// Connections being deactivated: inbound ones by our assigned TCID,
+    /// outbound ones by origin TCID (0 for the single CP and RouteSetup
+    /// connections), each with its kind.
+    closing: HashMap<(RtpIngressKind, u64), Closing>,
 }
 
 impl HprRtpPort {
@@ -147,6 +285,7 @@ impl HprRtpPort {
             user_out: Vec::new(),
             authorized_user_routes: Vec::new(),
             user_targets: HashMap::new(),
+            closing: HashMap::new(),
         }
     }
 
@@ -296,12 +435,18 @@ impl HprRtpPort {
                 entry.shared
                     && entry.sessions.len() < MAX_SESSIONS_PER_USER_RTP
                     && key.as_ref().is_none_or(|key| &entry.key == key)
+                    && !self
+                        .closing
+                        .contains_key(&(RtpIngressKind::UserOut, entry.endpoint.origin_tcid()))
             })
             .map(|entry| entry.endpoint.origin_tcid())
     }
 
     /// Hold an existing shared connection for `handle`.
     pub(crate) fn join_user_out(&mut self, id: u64, handle: u64) -> io::Result<UserOutLease> {
+        if self.closing.contains_key(&(RtpIngressKind::UserOut, id)) {
+            return Err(invalid("outbound HPR user RTP is being deactivated"));
+        }
         let entry = self
             .user_out_entry_mut(id)
             .filter(|entry| entry.shared && entry.sessions.len() < MAX_SESSIONS_PER_USER_RTP)
@@ -310,15 +455,168 @@ impl HprRtpPort {
         Ok(UserOutLease::Joined(id))
     }
 
-    /// End `handle`'s hold on a connection; the last session releases it.
+    /// End `handle`'s hold on a connection. When the last session leaves,
+    /// we set the connection up, so we deactivate it: request, then await
+    /// the peer's OK with its last message (SV40-1018 figure 8-9). A setup
+    /// that never completed is simply forgotten.
     pub(crate) fn release_user_out(&mut self, id: u64, handle: u64) {
         let Some(entry) = self.user_out_entry_mut(id) else {
             return;
         };
         entry.sessions.remove(&handle);
-        if entry.sessions.is_empty() {
-            self.user_out
-                .retain(|entry| entry.endpoint.origin_tcid() != id);
+        if !entry.sessions.is_empty() {
+            return;
+        }
+        if entry.endpoint.phase() != OutboundPhase::Active {
+            self.forget(RtpIngressKind::UserOut, id);
+            return;
+        }
+        self.closing
+            .entry((RtpIngressKind::UserOut, id))
+            .or_insert(Closing::Send {
+                bits: REQUEST_DEACTIVATION,
+                last_message: false,
+            });
+    }
+
+    /// Drop a connection and its deactivation state. Only user connections
+    /// are dropped; the CP and RouteSetup ones end with the EE link.
+    fn forget(&mut self, kind: RtpIngressKind, id: u64) {
+        self.closing.remove(&(kind, id));
+        match kind {
+            RtpIngressKind::UserOut => {
+                self.user_out
+                    .retain(|entry| entry.endpoint.origin_tcid() != id);
+            }
+            RtpIngressKind::User => {
+                let origin = if self
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.assigned_tcid() == Some(id))
+                {
+                    self.user.take().and_then(|user| user.origin_tcid())
+                } else {
+                    let index = self
+                        .previous_users
+                        .iter()
+                        .position(|user| user.assigned_tcid() == Some(id));
+                    index.and_then(|index| self.previous_users.remove(index).origin_tcid())
+                };
+                if let Some(origin) = origin {
+                    self.user_targets.remove(&origin);
+                    tracing::debug!(
+                        generation = self.bootstrap.generation.get(),
+                        origin_tcid = origin,
+                        "HPR user RTP connection deactivated"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn inbound_by_assigned_mut(
+        &mut self,
+        kind: RtpIngressKind,
+        id: u64,
+    ) -> Option<&mut RtpInboundEndpoint> {
+        match kind {
+            RtpIngressKind::User => self
+                .user
+                .iter_mut()
+                .chain(&mut self.previous_users)
+                .find(|endpoint| endpoint.assigned_tcid() == Some(id)),
+            RtpIngressKind::RouteSetup | RtpIngressKind::CpSvcMg => self
+                .slot_mut(kind)
+                .as_mut()
+                .filter(|endpoint| endpoint.assigned_tcid() == Some(id)),
+            _ => None,
+        }
+    }
+
+    /// Advance every deactivation by one step.
+    fn tick_closing(&mut self, ee: &EeLdlcEndpoint, now_us: u64) -> io::Result<()> {
+        let mut states = self
+            .closing
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect::<Vec<_>>();
+        states.sort_by_key(|((_, id), _)| *id);
+        for ((kind, id), state) in states {
+            let endpoint: Option<&mut dyn DeactivatingEndpoint> = match kind {
+                RtpIngressKind::User | RtpIngressKind::RouteSetup | RtpIngressKind::CpSvcMg => self
+                    .inbound_by_assigned_mut(kind, id)
+                    .map(|endpoint| endpoint as &mut dyn DeactivatingEndpoint),
+                _ => self
+                    .outbound_endpoint_mut(kind, id)
+                    .map(|endpoint| endpoint as &mut dyn DeactivatingEndpoint),
+            };
+            let Some(endpoint) = endpoint else {
+                self.closing.remove(&(kind, id));
+                continue;
+            };
+            match advance_closing(ee, endpoint, state, now_us)? {
+                Ok(Some(next)) => {
+                    self.closing.insert((kind, id), next);
+                }
+                Ok(None) => {
+                    self.closing.remove(&(kind, id));
+                }
+                Err(()) => self.forget(kind, id),
+            }
+        }
+        Ok(())
+    }
+
+    /// React to the partner's deactivation signals on one connection.
+    /// `idle`: we hold no session on it (always so for a connection the
+    /// peer set up: our sessions ride connections we set up).
+    fn on_deactivation_signals(
+        &mut self,
+        kind: RtpIngressKind,
+        id: u64,
+        client_bits: Option<u16>,
+        last_message: bool,
+        idle: bool,
+        now_us: u64,
+    ) {
+        let user = matches!(kind, RtpIngressKind::User | RtpIngressKind::UserOut);
+        if last_message {
+            // A reply OK, or a forced deactivation: the STATUS sent for this
+            // packet acknowledges it; dally for a retransmission. The CP
+            // and RouteSetup connections end with the link or a new setup.
+            if user {
+                self.closing.insert(
+                    (kind, id),
+                    Closing::Dally {
+                        until_us: now_us + DALLY_US,
+                    },
+                );
+            }
+            tracing::info!(kind = ?kind, generation = self.bootstrap.generation.get(),
+                client_bits, "HPR RTP partner sent its last message");
+            return;
+        }
+        match client_bits {
+            Some(REQUEST_DEACTIVATION) => {
+                let ok = user && idle;
+                tracing::info!(kind = ?kind, generation = self.bootstrap.generation.get(),
+                    reply_ok = ok, "HPR RTP partner requested deactivation");
+                self.closing.insert(
+                    (kind, id),
+                    Closing::Send {
+                        bits: if ok { REPLY_OK } else { REPLY_REJECT },
+                        last_message: ok,
+                    },
+                );
+            }
+            // The partner keeps the connection and now owns deactivating it.
+            Some(REPLY_REJECT) => {
+                tracing::info!(kind = ?kind, generation = self.bootstrap.generation.get(),
+                    "HPR RTP partner rejected deactivation; it ends the connection later");
+                self.closing.remove(&(kind, id));
+            }
+            Some(_) | None => {}
         }
     }
 
@@ -573,7 +871,7 @@ impl HprRtpPort {
         &mut self,
         ee: &EeLdlcEndpoint,
         datagram: &Datagram,
-        _now_us: u64,
+        now_us: u64,
         can_replace: F,
     ) -> io::Result<Vec<RtpIngress>>
     where
@@ -594,20 +892,27 @@ impl HprRtpPort {
             .as_ref()
             .is_some_and(|endpoint| endpoint.origin_tcid() & !ASSIGNOR == packet.tcid)
         {
-            return self.on_outbound(ee, datagram, packet, RtpIngressKind::CpSvcMgOut, 0);
+            return self.on_outbound(ee, datagram, packet, RtpIngressKind::CpSvcMgOut, 0, now_us);
         }
         if self
             .route_setup_out
             .as_ref()
             .is_some_and(|endpoint| endpoint.origin_tcid() & !ASSIGNOR == packet.tcid)
         {
-            return self.on_outbound(ee, datagram, packet, RtpIngressKind::RouteSetupOut, 0);
+            return self.on_outbound(
+                ee,
+                datagram,
+                packet,
+                RtpIngressKind::RouteSetupOut,
+                0,
+                now_us,
+            );
         }
         if self.user_out_entry(packet.tcid | ASSIGNOR).is_some() {
             let id = packet.tcid | ASSIGNOR;
-            return self.on_outbound(ee, datagram, packet, RtpIngressKind::UserOut, id);
+            return self.on_outbound(ee, datagram, packet, RtpIngressKind::UserOut, id, now_us);
         }
-        self.on_established_packet(ee, datagram, packet)
+        self.on_established_packet(ee, datagram, packet, now_us)
     }
 
     pub(crate) fn send(
@@ -767,7 +1072,7 @@ impl HprRtpPort {
         for id in users {
             self.tick_outbound(ee, RtpIngressKind::UserOut, id, now_us)?;
         }
-        Ok(())
+        self.tick_closing(ee, now_us)
     }
 
     fn tick_inbound_endpoint(
@@ -869,6 +1174,7 @@ impl HprRtpPort {
         packet: RtpPacket<'_>,
         kind: RtpIngressKind,
         user: u64,
+        now_us: u64,
     ) -> io::Result<Vec<RtpIngress>> {
         let endpoint = self
             .outbound_endpoint_mut(kind, user)
@@ -937,6 +1243,17 @@ impl HprRtpPort {
                 Err(error) => return Err(error),
             }
         }
+        if received.client_bits.is_some() || received.last_message {
+            let idle = kind != RtpIngressKind::UserOut || self.user_out_sessions(user) == 0;
+            self.on_deactivation_signals(
+                kind,
+                user,
+                received.client_bits,
+                received.last_message,
+                idle,
+                now_us,
+            );
+        }
         Ok(received
             .messages
             .into_iter()
@@ -985,7 +1302,9 @@ impl HprRtpPort {
                 "conflicting HPR RTP setup reuses a live origin TCID",
             ));
         }
-        let preserve_previous_user = kind == RtpIngressKind::User && !can_replace(kind);
+        // The peer set its user connections up, so it deactivates them
+        // (SV40-1018 1.8.2.3.2): keep each one until it does, however idle.
+        let preserve_previous_user = kind == RtpIngressKind::User;
         if let Some(existing) = self.endpoint(kind) {
             if let Some(reply) = existing.reply_to_duplicate_setup(&datagram.payload[3..]) {
                 if datagram.port != 12004 - u16::from(existing.priority()) {
@@ -1086,10 +1405,6 @@ impl HprRtpPort {
                 if let Some(previous) = self.user.take() {
                     self.previous_users.push(previous);
                 }
-            } else if kind == RtpIngressKind::User {
-                if let Some(old_origin) = self.user.as_ref().and_then(|user| user.origin_tcid()) {
-                    self.user_targets.remove(&old_origin);
-                }
             }
         }
         *self.slot_mut(kind) = Some(endpoint);
@@ -1103,6 +1418,7 @@ impl HprRtpPort {
         ee: &EeLdlcEndpoint,
         datagram: &Datagram,
         packet: RtpPacket<'_>,
+        now_us: u64,
     ) -> io::Result<Vec<RtpIngress>> {
         let current_kind = [
             RtpIngressKind::RouteSetup,
@@ -1147,6 +1463,16 @@ impl HprRtpPort {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
             }
+        }
+        if result.client_bits.is_some() || result.last_message {
+            self.on_deactivation_signals(
+                kind,
+                packet.tcid,
+                result.client_bits,
+                result.last_message,
+                true,
+                now_us,
+            );
         }
         // Fast retransmit candidates are retained by the bounded send window;
         // the pacing timer handles them without allowing a peer STATUS to
@@ -1627,7 +1953,8 @@ mod tests {
                 &wrong_port,
                 packet,
                 RtpIngressKind::UserOut,
-                ASSIGNOR | 8
+                ASSIGNOR | 8,
+                0,
             )
             .is_err());
         assert_eq!(port.user_out[0].endpoint.phase(), OutboundPhase::Idle);

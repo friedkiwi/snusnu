@@ -27,11 +27,16 @@ pub enum ReceiveError {
     SequenceAmbiguous,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReceivedFragment {
     pub data: Vec<u8>,
     pub start_of_message: bool,
     pub end_of_message: bool,
+    /// Client Out-of-Band Bits (X'0F' segment) riding this packet's EOM.
+    /// They reach the user in sequence, after the data sent before them.
+    pub client_bits: Option<u16>,
+    /// THDR LMI: the partner's last message on this connection.
+    pub last_message: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,6 +144,8 @@ impl ReliableReceiveWindow {
             data: packet.data.to_vec(),
             start_of_message: packet.start_of_message,
             end_of_message: packet.end_of_message,
+            client_bits: packet.client_out_of_band_bits(),
+            last_message: packet.last_message(),
         };
         if start == self.cursor {
             if self.buffered.iter().any(|(&other_start, other)| {

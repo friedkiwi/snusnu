@@ -42,6 +42,7 @@ use crate::{
     native_peer_port::NativePeerPort,
     publication::EeOwnerExport,
     remote::{AutoWsHub, SessionWsPort, SessionWsUpdate},
+    session_relay::{negative_response, SENSE_RESOURCE_UNAVAILABLE},
     session_switch::{
         ee_bridge as ee_session_bridge, SessionSwitch, SwitchError, HPR_ADAPTER, LOCAL_ADAPTER,
         WS_ADAPTER,
@@ -55,9 +56,13 @@ use router_core::{
     hpr_cp_management::CpManagementResponder,
     hpr_fid5::Fid5WholeBiu,
     hpr_route_setup::{RouteSetupGds, RouteSetupKind},
-    hpr_route_setup_reply::{encode_stale_path_switch_negative, ReverseLinkMetrics},
+    hpr_route_setup_reply::{
+        encode_route_setup_negative, encode_stale_path_switch_negative, ReverseLinkMetrics,
+    },
     hpr_route_setup_service::{DirectRouteSetupService, PreparedRouteSetupReply},
-    hpr_session_adapter::{negotiated_fixed_windows, HprSessionAdapter, HprSessionRole},
+    hpr_session_adapter::{
+        negotiated_fixed_windows, HprSessionAdapter, HprSessionPhase, HprSessionRole,
+    },
     route_registry::{LuType, RouteKey, RouteOrigin, RouteRecord, RouteSelection},
     session::{Flow, QualifiedName, SessionEvent, SessionIdentity, SessionUnit},
     session_fabric::{AdapterId, FabricError, FabricSessionId, Reachability},
@@ -1832,8 +1837,47 @@ impl<'a> DirectHprRuntime<'a> {
                 "route reply pending",
             ));
         }
-        let Some(target_name) = request.destination_lu_name.as_deref() else {
-            if request.path_switch && self.try_live_path_switch(hub, &request, message)? {
+        // A request we cannot serve is refused on its own RouteSetup RTP;
+        // it never resets the EE link and the sessions on it.
+        match self.serve_route_request(link, hub, &request, message) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let reply = encode_route_setup_negative(&self.bootstrap, &message.bytes)
+                    .map_err(|_| protocol(format!("unanswerable HPR RouteSetup: {error}")))?;
+                tracing::warn!(pcid = ?request.pcid, destination_lu = ?request.destination_lu_name,
+                    final_cp = ?request.final_hop_cp(), error = %error,
+                    "refusing HPR RouteSetup");
+                self.negative_route_reply = Some((reply, message.kind));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn serve_route_request(
+        &mut self,
+        link: &EeLdlcEndpoint,
+        hub: Option<&AutoWsHub>,
+        request: &RouteSetupGds<'_>,
+        message: &RtpIngress,
+    ) -> io::Result<()> {
+        // A route that continues past us over TGs without RTP names no LU:
+        // our RTP endpoint serves every LU of the final hop's CP.
+        let target_name = match request.destination_lu_name.clone() {
+            Some(name) => Some(name),
+            None if !request.path_switch => Some(
+                request
+                    .final_hop_cp()
+                    .filter(|_| {
+                        request
+                            .route_hops()
+                            .is_ok_and(|(_, _, hops)| hops.len() > 1)
+                    })
+                    .ok_or_else(|| protocol("HPR RouteSetup names no destination"))?,
+            ),
+            None => None,
+        };
+        let Some(target_name) = target_name.as_deref() else {
+            if request.path_switch && self.try_live_path_switch(hub, request, message)? {
                 return Ok(());
             }
             let tg = link
@@ -1870,7 +1914,9 @@ impl<'a> DirectHprRuntime<'a> {
         {
             return Err(protocol("HPR target route changed on active TG"));
         }
-        if !self.route_setup.contains_key(&target) {
+        let mut new_service = if self.route_setup.contains_key(&target) {
+            None
+        } else {
             let tg = link
                 .tg_number()
                 .ok_or_else(|| protocol("HPR route has no active TG"))?;
@@ -1921,17 +1967,19 @@ impl<'a> DirectHprRuntime<'a> {
                 }
             }
             .map_err(|error| protocol(format!("HPR RouteSetup service: {error:?}")))?;
+            Some(service)
+        };
+        let service = match new_service {
+            Some(ref mut service) => service,
+            None => self.route_setup.get_mut(&target).unwrap(),
+        };
+        let reply = service
+            .prepare_reply(self.bootstrap.generation, &message.bytes)
+            .map_err(|error| protocol(format!("HPR RouteSetup rejected: {error:?}")))?;
+        if let Some(service) = new_service {
             self.route_setup.insert(target.clone(), service);
         }
-        self.route_reply = Some((
-            target.clone(),
-            self.route_setup
-                .get_mut(&target)
-                .unwrap()
-                .prepare_reply(self.bootstrap.generation, &message.bytes)
-                .map_err(|error| protocol(format!("HPR RouteSetup rejected: {error:?}")))?,
-            message.kind,
-        ));
+        self.route_reply = Some((target.clone(), reply, message.kind));
         self.route_targets.insert(target, destination);
         Ok(())
     }
@@ -2001,7 +2049,7 @@ impl<'a> DirectHprRuntime<'a> {
                 self.negative_route_reply = None;
                 tracing::info!(
                     generation = self.bootstrap.generation.get(),
-                    "HPR stale path-switch negative RouteSetup reply transmitted"
+                    "HPR negative RouteSetup reply transmitted"
                 );
             }
             return Ok(());
@@ -2357,6 +2405,36 @@ impl<'a> DirectHprRuntime<'a> {
         )
     }
 
+    /// Where a BIND on this user RTP connection may go. The connection's
+    /// RouteSetup named either this LU, or a CP past us (no LU named): then
+    /// any LU that CP owns, by the current directory, is admitted.
+    fn authorized_bind_destination(
+        &self,
+        hub: Option<&AutoWsHub>,
+        observation: &router_core::hpr_session_address::RtpObservation,
+        lu: &router_core::session::QualifiedName,
+    ) -> io::Result<Option<Destination>> {
+        let Some(target) = self.rtp.user_target_for(observation) else {
+            return Ok(None);
+        };
+        if !self.route_setup.contains_key(target) {
+            return Ok(None);
+        }
+        if target == lu {
+            return Ok(self.route_targets.get(lu).cloned());
+        }
+        let Some(route) = self.route_targets.get(target) else {
+            return Ok(None);
+        };
+        if route.hosting_cp() != target {
+            return Ok(None);
+        }
+        Ok(self
+            .resolve_target(hub, lu)
+            .ok()
+            .filter(|destination| destination.hosting_cp() == target))
+    }
+
     fn start_user_session(
         &mut self,
         mut hub: Option<&mut AutoWsHub>,
@@ -2380,9 +2458,7 @@ impl<'a> DirectHprRuntime<'a> {
             .parse()
             .map_err(|_| protocol("HPR BIND target LU is not qualified"))?;
         let destination = self
-            .route_targets
-            .get(&selected_lu)
-            .cloned()
+            .authorized_bind_destination(hub.as_deref(), &message.observation, &selected_lu)?
             .ok_or_else(|| protocol("HPR BIND target has no authorized RouteSetup"))?;
         if matches!(destination, Destination::Ws { .. })
             && hub
@@ -2457,8 +2533,7 @@ impl<'a> DirectHprRuntime<'a> {
             .unwrap_or(&self.bootstrap.peer.cp.netid);
         if identity.source_lu.netid != allowed_netid
             || identity.source_cp.as_ref() != Some(&self.bootstrap.peer.cp)
-            || !self.route_setup.contains_key(&identity.target_lu)
-            || self.rtp.user_target_for(&message.observation) != Some(&identity.target_lu)
+            || identity.target_lu != selected_lu
         {
             return Err(protocol(
                 "HPR BIND identity conflicts with authenticated route",
@@ -2818,8 +2893,28 @@ impl<'a> DirectHprRuntime<'a> {
                         session.pending_ws = Some((event, charge));
                     }
                     Some(SessionWsUpdate::Closed) => {
+                        // A circuit refused or lost before the BIND result
+                        // still owes the guest a BIND response, or its BIND
+                        // (and its CNOS) waits until the guest gives up.
+                        let event = if session.adapter.phase() == HprSessionPhase::AwaitBindResult {
+                            tracing::warn!(source_lu = %session.identity.source_lu,
+                                target_lu = %session.identity.target_lu,
+                                "concentrator session circuit refused; rejecting the guest BIND");
+                            SessionEvent::BindResult {
+                                accepted: false,
+                                unit: SessionUnit::from_reduced(&negative_response(
+                                    session.bind_request.as_reduced(),
+                                    SENSE_RESOURCE_UNAVAILABLE,
+                                ))
+                                .map_err(|error| {
+                                    protocol(format!("HPR BIND refusal: {error:?}"))
+                                })?,
+                            }
+                        } else {
+                            SessionEvent::Reset
+                        };
                         self.switch
-                            .submit(WS_ADAPTER, session.handle, SessionEvent::Reset)
+                            .submit(WS_ADAPTER, session.handle, event)
                             .map_err(|error| protocol(format!("HPR WS close: {error:?}")))?;
                         session.ws_closed = true;
                     }

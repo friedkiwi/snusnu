@@ -190,6 +190,7 @@ func (a *App) Handler() http.Handler {
 	m.HandleFunc("GET /", a.home)
 	m.HandleFunc("GET /help", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/help/setup", 303) })
 	m.HandleFunc("GET /help/setup", a.helpPage("help_setup"))
+	m.HandleFunc("GET /help/ee", a.helpPage("help_ee"))
 	m.HandleFunc("GET /help/printing", a.helpPage("help_printing"))
 	m.HandleFunc("GET /help/tn5250", a.helpPage("help_tn5250"))
 	m.HandleFunc("GET /help/faq", a.helpPage("help_faq"))
