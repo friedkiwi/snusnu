@@ -1418,3 +1418,56 @@ fn server_relayed_guest_bind_reaches_the_peer_and_a_bad_one_is_refused() {
     h.server.event(&guest, wire_info(&cnos, false));
     assert_eq!(peer_information(h.peer_event(peer_guest)), cnos);
 }
+
+#[path = "ee_cross_router_tests.rs"]
+mod cross_router;
+
+#[test]
+fn partner_unbind_ends_a_peer_session_and_the_link_stays() {
+    let mut h = Harness::new(159);
+    let host = bind(PEER_LU, PEER_NET_LU, "QPCSUPP", ADAPTIVE_OFFER);
+    let peer = h.peer_bind(host);
+    let circuit = h.opened_circuit();
+    assert!(matches!(h.wait_event(&circuit), WireEvent::BindRequest(_)));
+    h.server.event(
+        &circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(ADAPTIVE_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(peer),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+    // The partner, not the peer, ends the peer's session (a pass-through
+    // target signing off). The peer's UNBIND response is the session's
+    // last unit, delivered to the circuit; it used to end the EE runtime.
+    h.server.event(
+        &circuit,
+        WireEvent::Unbind(unit(&[0, 0, 0x6b, 0x80, 0, 0x32, 1]).as_reduced().to_vec()),
+    );
+    assert!(matches!(h.peer_event(peer), SessionEvent::Unbind(_)));
+    h.peer.send_session(
+        peer,
+        SessionEvent::Unbind(unit(&[0, 0, 0xeb, 0x80, 0, 0x32])),
+    );
+    assert!(matches!(h.wait_event(&circuit), WireEvent::Unbind(_)));
+    h.wait_until("session forgotten", |h| h.runtime().sessions.is_empty());
+
+    // The link still carries a new session on the same connection.
+    let again = h.peer_bind(bind(PEER_LU, PEER_NET_LU, "QPCSUPP", ADAPTIVE_OFFER));
+    let circuit = h.opened_circuit();
+    assert!(matches!(h.wait_event(&circuit), WireEvent::BindRequest(_)));
+    h.server.event(
+        &circuit,
+        WireEvent::BindResult(wire::SessionBindResult {
+            accepted: true,
+            reduced_unit: bind_response(ADAPTIVE_REPLY).as_reduced().to_vec(),
+        }),
+    );
+    assert!(matches!(
+        h.peer_event(again),
+        SessionEvent::BindResult { accepted: true, .. }
+    ));
+}

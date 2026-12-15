@@ -1027,7 +1027,7 @@ pub(crate) mod test_support {
         xid3::{ControlVector, Xid3},
     };
 
-    fn peer_xid(negotiation: bool) -> Vec<u8> {
+    fn peer_xid_for(cp: &QualifiedName, negotiation: bool) -> Vec<u8> {
         let mut fixed = [0u8; 29];
         fixed[2..6].copy_from_slice(&[0xff, 0xf0, 0, 2]);
         fixed[9] = if negotiation { 0x04 } else { 0x08 };
@@ -1039,9 +1039,15 @@ pub(crate) mod test_support {
         let mut vectors = vec![
             ControlVector {
                 key: 0x0e,
-                data: vec![
-                    0xf4, 0xe2, 0xd6, 0xd3, 0xd5, 0xc5, 0xe3, 0x4b, 0xe2, 0xd5, 0xc1, 0xc2,
-                ],
+                data: [
+                    vec![0xf4],
+                    router_core::hpr_control_bootstrap::encode_network_name_component(&cp.netid)
+                        .unwrap(),
+                    vec![0x4b],
+                    router_core::hpr_control_bootstrap::encode_network_name_component(&cp.name)
+                        .unwrap(),
+                ]
+                .concat(),
             },
             local_ee_tg_descriptor(1),
         ];
@@ -1115,8 +1121,19 @@ pub(crate) mod test_support {
         local_ip: IpAddr,
         peer_ip: IpAddr,
     ) -> (EeLdlcEndpoint, EeLdlcEndpoint) {
-        let local: QualifiedName = "SOLNET.SNAA".parse().unwrap();
-        let peer: QualifiedName = "SOLNET.SNAB".parse().unwrap();
+        active_pair_named(local_ip, peer_ip, "SOLNET.SNAA", "SOLNET.SNAB")
+    }
+
+    /// As `active_pair`, with the router presenting `local` (a network
+    /// node, as for SNUSNU.SVC) to the end node `peer`.
+    pub(crate) fn active_pair_named(
+        local_ip: IpAddr,
+        peer_ip: IpAddr,
+        local: &str,
+        peer: &str,
+    ) -> (EeLdlcEndpoint, EeLdlcEndpoint) {
+        let local: QualifiedName = local.parse().unwrap();
+        let peer: QualifiedName = peer.parse().unwrap();
         let router_xids = LocalEeXids::build(
             &local,
             &peer,
@@ -1128,8 +1145,8 @@ pub(crate) mod test_support {
         )
         .unwrap();
         let peer_xids = LocalEeXids {
-            prenegotiation: peer_xid(false),
-            negotiation: peer_xid(true),
+            prenegotiation: peer_xid_for(&peer, false),
+            negotiation: peer_xid_for(&peer, true),
             expected_peer_cp: None,
         };
         let (router_pre, router_np) = (
@@ -1139,9 +1156,9 @@ pub(crate) mod test_support {
         let now = Instant::now();
         let mut router = EeLdlcEndpoint::bind(local_ip, peer_ip, router_xids).unwrap();
         let mut scripted = EeLdlcEndpoint::bind(peer_ip, local_ip, peer_xids).unwrap();
-        let mut peer_pre = peer_xid(false);
+        let mut peer_pre = peer_xid_for(&peer, false);
         peer_pre[2..6].fill(0); // V5R4 assigns its node ID in a later NP XID.
-        activate_secondary(&mut router, &peer_pre, &peer_xid(true), now);
+        activate_secondary(&mut router, &peer_pre, &peer_xid_for(&peer, true), now);
         activate_primary(&mut scripted, &router_pre, &router_np, now);
         for endpoint in [&mut router, &mut scripted] {
             for _ in 0..64 {

@@ -3177,6 +3177,12 @@ impl<'a> DirectHprRuntime<'a> {
                 }
             }
         }
+        // The partner's UNBIND response, just delivered to it, closed the
+        // session: nothing is left for the peer, and the sweep after this
+        // pass forgets the session.
+        if !self.switch.has_handle(HPR_ADAPTER, handle) {
+            return Ok(());
+        }
         let mut candidate = session.adapter.clone();
         if let Some(reply) = candidate
             .take_pacing_reply()

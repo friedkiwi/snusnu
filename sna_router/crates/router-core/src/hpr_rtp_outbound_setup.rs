@@ -36,12 +36,19 @@ pub fn encode_route_setup_setup(
     request: &[u8],
 ) -> Result<Vec<u8>, OutboundSetupError> {
     let gds = RouteSetupGds::parse(request).map_err(|_| OutboundSetupError::InvalidRouteSetup)?;
+    // A route that continues past the peer over TGs without RTP names no
+    // LU: the RTP connection ends at the peer (V5R4 end node to a CP its
+    // network node server found, lab 2026-12-15).
+    let destination = match gds.destination_lu_name.as_ref() {
+        Some(name) => {
+            name.split_once('.').map(|(netid, _)| netid) == Some(bootstrap.peer.cp.netid.as_str())
+        }
+        None => gds.route_hops().is_ok_and(|(_, _, hops)| hops.len() > 1),
+    };
     if gds.kind != RouteSetupKind::Request
         || gds.path_switch
         || gds.origin_cp_name != bootstrap.local.cp.to_string()
-        || gds.destination_lu_name.as_ref().is_none_or(|name| {
-            name.split_once('.').map(|(netid, _)| netid) != Some(bootstrap.peer.cp.netid.as_str())
-        })
+        || !destination
     {
         return Err(OutboundSetupError::InvalidRouteSetup);
     }
@@ -177,10 +184,11 @@ pub fn encode_user_setup(
         &identity.class,
         BindClass::Management { mode } if mode == "SNASVCMG"
     );
+    // The SLU is the RouteSetup's target. It may be past the peer, in
+    // another NETID: an end node's session through its network node server
+    // (SNUSNU.SVC) to an LU the server found elsewhere.
     if (matches!(identity.class, BindClass::Management { .. }) && !lu_management)
         || identity.slu != config.target_lu
-        || identity.slu.split_once('.').map(|(netid, _)| netid)
-            != Some(bootstrap.peer.cp.netid.as_str())
     {
         return Err(OutboundSetupError::InvalidBind);
     }
@@ -465,6 +473,37 @@ mod tests {
         );
     }
 
+    /// V5R4's RouteSetup for a CP its network node server found past it
+    /// (lab, 2026-12-15): two hops, no destination LU name. It sets up a
+    /// RouteSetup RTP connection to the server like any other.
+    #[test]
+    fn route_setup_past_the_peer_names_no_lu() {
+        let hex = "007b12ce0001000000000000000000002b2b020111460f80010ae2d5e4e2d5e44be2e5c32116461480010fe2d6d3d5c5e34be2f1f0f4f4f4f4f4001a60d35b3e4ae1963a8d0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e30c2c01087bc3d6d5d5c5c3e31a800000000005b500000114000010cc00000000066704008004";
+        let request = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect::<Vec<_>>();
+        let guest = advertisement("SOLNET.PRTGUEST", 4, &[0x80, 4], &[0xa4, 4], [0, 0, 0, 4]);
+        let server = advertisement("SNUSNU.SVC", 1, &[0x80, 1], &[0xa4, 1], [0, 0, 0, 1]);
+        let generation = ConnectionGeneration::new(1).unwrap();
+        let bootstrap = HprControlBootstrap::new(generation, guest, server).unwrap();
+        let nlp = encode_route_setup_setup(&bootstrap, 1, ASSIGNOR | 0x1234, &request).unwrap();
+        assert_eq!(RtpPacket::parse(&nlp).unwrap().data, request);
+        // One hop and no LU names no destination at all.
+        let mut one_hop = request.clone();
+        one_hop.drain(16 + 21..16 + 43);
+        one_hop[16] = 21;
+        one_hop[18] = 1;
+        let length = one_hop.len() as u16;
+        one_hop[..2].copy_from_slice(&length.to_be_bytes());
+        let parsed = RouteSetupGds::parse(&one_hop).unwrap();
+        assert_eq!(parsed.route_hops().unwrap().2.len(), 1);
+        assert_eq!(
+            encode_route_setup_setup(&bootstrap, 1, ASSIGNOR | 0x1235, &one_hop),
+            Err(OutboundSetupError::InvalidRouteSetup)
+        );
+    }
+
     #[test]
     fn outbound_user_setup_is_valid_from_peer_perspective() {
         let local = advertisement(
@@ -513,6 +552,16 @@ mod tests {
             RtpSetupTopic::User {
                 cos_tpf: cos_tpf.clone()
             }
+        );
+        // An end node's session past its server: the route's target LU, in
+        // another NETID, is the SLU.
+        let past = bind_with_mode("SOLNET.SNAB", "QABOB.EEB", None);
+        let mut beyond = config.clone();
+        beyond.target_lu = "QABOB.EEB".into();
+        assert!(encode_user_setup(&bootstrap, 1, ASSIGNOR | 0x1237, &past, &beyond).is_ok());
+        assert_eq!(
+            encode_user_setup(&bootstrap, 1, ASSIGNOR | 0x1238, &past, &config),
+            Err(OutboundSetupError::InvalidBind)
         );
         let management = bind_with_mode("QAALICE.SNAA", "SOLNET.SNAB", Some("SNASVCMG"));
         assert!(encode_user_setup(&bootstrap, 1, ASSIGNOR | 0x1235, &management, &config).is_ok());
