@@ -2,17 +2,17 @@
 <div class="col-lg-9">
   <h1>FAQ</h1>
   <h2 class="h5 mt-4">Nobody can start a session with my system</h2>
-  <p>Look at the gateway log on your gateway's page. If it says <em>XID3 dial: no answer in NullXid</em>, your system ignored the call. Each partner calls from its own LLC address, and OS/400 only answers addresses it has a controller for. Set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> so OS/400 creates controllers for new callers. See <a href="/help/setup">setup step 4</a>.</p>
+  <p>Run <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. With <code>SNUSNU.SVC</code> as network node server (<a href="/help/setup">setup step 4</a>), it must show <em>Started</em>; sessions then reach you over the <code>SNUSVC</code> link.</p>
+  <p>Without a network node server, each partner calls from its own LLC address. If the gateway log says <em>XID3 dial: no answer in NullXid</em>, OS/400 ignored the call: set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> (see <a href="/help/setup">Other setups</a>).</p>
   <h2 class="h5 mt-4">My system is not in the global directory</h2>
   <ul>
     <li>The gateway must show <strong>Connected</strong> on <a href="/dashboard">My gateways</a>.</li>
-    <li>Your system must have connected at least once. Vary on the <code>SNUSVC</code> controller from setup step 4.</li>
+    <li>Your system must have connected at least once. Vary on the <code>SNUSVC</code> controller from setup step 4.3.</li>
     <li>The OS/400 system's local network ID must be your account's NETID. Systems with any other NETID are not published.</li>
     <li><code>guest_mac</code> in the router configuration must be the OS/400 system's adapter address, not the Linux machine's.</li>
   </ul>
   <h2 class="h5 mt-4">The link drops when idle</h2>
-  <p>This is normal. OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session. That only works with <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
-  <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
+  <p>With <code>SNUSNU.SVC</code> as network node server, the CP-CP sessions keep the link up; if it drops, check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. Without a server, OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session; that needs <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>  <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
   <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
   <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
   <p>If you use <code>SNUSNU.SVC</code> as network node server, or as end node of your network node (<a href="/help/setup">setup step 4</a>):</p>

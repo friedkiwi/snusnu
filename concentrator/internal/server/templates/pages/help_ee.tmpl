@@ -22,7 +22,7 @@ peer_ip = "<var>ibmi-address</var>"</code></pre>
            RMTNETID(SNUSNU) RMTCPNAME(SVC)
 VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
   <p>Vary your other controllers back on. You need no remote location entries: <code>SNUSNU.SVC</code> finds every system for you.</p>
-  <p>A <code>*NETNODE</code> system ignores <code>NETSERVER</code>. Set <code>network_node_guests</code> as in <a href="/help/setup">setup step 4</a>; <code>SNUSNU.SVC</code> then acts as its end node.</p>
+  <p>A <code>*NETNODE</code> system ignores <code>NETSERVER</code>. Set <code>network_node_guests</code> as in <a href="/help/setup#netnode">Network node</a>; <code>SNUSNU.SVC</code> then acts as its end node.</p>
   <h2 class="h4 mt-4">3. Test the connection</h2>
   <pre class="bg-light border rounded p-2"><code>VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
   <p>Then reach another system as in <a href="/help/setup">step 6 of the initial setup</a>.</p>
