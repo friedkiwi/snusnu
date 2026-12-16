@@ -162,11 +162,41 @@ func TestTargetCNOSRefusesOtherLimits(t *testing.T) {
 	if _, err := x.receive(cnos); !errors.Is(err, ErrTargetCNOS) || x.target.Phase() != TargetFailed {
 		t.Fatalf("raised: %v %s", err, x.target.Phase())
 	}
-	// A BIS before the CNOS reply is out of order.
+	// A BIS inside the CNOS conversation, before its turn, is out of order.
 	x, _ = newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Form: targetForm, Conversation: targetConversation})
-	bis, _ := hex.DecodeString("2e00010200014b910070")
+	attached := append([]byte(nil), cnos...)
+	attached[8] = 0 // no change direction: the CNOS conversation stays open
+	if _, err := x.receive(attached); err != nil {
+		t.Fatal(err)
+	}
+	bis, _ := hex.DecodeString("2e00010200024b910070")
 	if _, err := x.receive(bis); !errors.Is(err, ErrTargetCNOS) {
-		t.Fatalf("early BIS: %v", err)
+		t.Fatalf("BIS inside the CNOS conversation: %v", err)
+	}
+}
+
+// IBM i as a network node, given RSP(BIND) with lowered profile bytes,
+// ends the SNASVCMG session it bound without a CNOS: LUSTAT X'0006' with
+// CEB, then BIS (QABOB.PRTGUEST to SNUSNU.SVC over EE, 2026-12-16). The
+// target answers BIS and agrees to the UNBIND, with no limits.
+func TestTargetCNOSEndsWithoutCNOS(t *testing.T) {
+	bind, _ := hex.DecodeString("2f00010200006b850031001307b0b05133078786868707060200000000000000944340000be2d6d3d5c5e34be2d5c1c12d000902e2d5c1e2e5c3d4c7090301000000000000000c04e2d6d3d5c5e34be2d5c1c10a13000000000000000000000be2d6d3d5c5e34be2d5c1c2601411111111111111110b11111111111111111111112c0a00000000000000000000")
+	x, _ := newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.SNAA", LocalLU: "SOLNET.SNAB", Accept: CNOSLimit("QRMTWSC", 57), Form: targetForm, Conversation: targetConversation})
+	lustat, _ := hex.DecodeString("2e00010200014b91010400060000")
+	ipr := []byte{0x2f, 0, 2, 1, 0, 0, 0x83, 1, 0}
+	x.expect(lustat, ipr)
+	if x.target.Phase() != TargetAwaitCNOS {
+		t.Fatalf("after LUSTAT: %s", x.target.Phase())
+	}
+	bis, _ := hex.DecodeString("2e00010200024b910070")
+	x.expect(bis, ipr, []byte{0x2e, 0, 2, 1, 0, 1, 0x4b, 0xb1, 0, 0x70})
+	if x.target.Phase() != TargetAwaitUnbind || x.target.Answered() || x.target.Refused() != nil {
+		t.Fatalf("after BIS: %s answered=%t refused=%v", x.target.Phase(), x.target.Answered(), x.target.Refused())
+	}
+	unbind := append([]byte{0x2f, 0, 1, 2, 0, 0, 0x6b, 0x80, 0, 0x32, 1, 0, 0, 0, 0}, x.target.FQPCID()...)
+	x.expect(unbind, []byte{0x2f, 0, 2, 1, 0, 0, 0xeb, 0x80, 0, 0x32})
+	if x.target.Phase() != TargetDone || x.target.Answered() {
+		t.Fatalf("after UNBIND: %s", x.target.Phase())
 	}
 }
 

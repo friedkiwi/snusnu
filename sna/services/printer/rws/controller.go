@@ -541,10 +541,13 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 		return nil
 	}
 	reset, refused := c.management.Reset(), c.management.Refused() != nil
+	answered = c.management.Answered()
 	c.management = nil
 	// A CNOS for another mode (a blank-mode APPC request for this LU) was
-	// answered "mode name not recognized": QRMTWSC is still to start.
-	if reset || refused || c.phase != AwaitHostManagement {
+	// answered "mode name not recognized": QRMTWSC is still to start. A
+	// session IBM i ended with no CNOS (as a network node does from its
+	// CP's LU) starts nothing either.
+	if reset || refused || !answered || c.phase != AwaitHostManagement {
 		return nil
 	}
 	return c.beginSource()

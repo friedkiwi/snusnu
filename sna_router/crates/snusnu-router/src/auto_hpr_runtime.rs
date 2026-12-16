@@ -2255,7 +2255,15 @@ impl DirectHprRuntime {
         else {
             return Ok(false);
         };
-        let Some(active) = self.rtp.active_authorized_route_for_nce(nce_label) else {
+        let Some(cos_tpf) = request
+            .vectors
+            .iter()
+            .find(|vector| vector.key == 0x2c)
+            .map(|vector| vector.wire)
+        else {
+            return Ok(false);
+        };
+        let Some(active) = self.rtp.active_authorized_route_for_nce(nce_label, cos_tpf) else {
             return Ok(false);
         };
         let target = active.target_lu.clone();

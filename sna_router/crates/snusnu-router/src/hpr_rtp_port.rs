@@ -438,6 +438,10 @@ impl HprRtpPort {
     /// Call only after the positive RouteSetup reply has reached the EE
     /// socket. Each target LU has a distinct local NCE allocation on this
     /// link generation, so a user setup can be pinned to one authorized LU.
+    /// One LU may be reached with several classes of service (an IBM i
+    /// network node sets up one route for SNASVCMG, another for the mode
+    /// it then starts): each COS/TPF is its own authorization, on the LU's
+    /// one NCE, and a user RTP setup matches the one with its COS/TPF.
     pub(crate) fn authorize_user_route(&mut self, route: AuthorizedUserRoute) -> io::Result<()> {
         if route.generation != self.bootstrap.generation
             || !route.target_netid_authorized(&self.bootstrap.local.cp)
@@ -447,10 +451,12 @@ impl HprRtpPort {
         {
             return Err(invalid("invalid HPR user route authorization"));
         }
+        let same_lu = |existing: &&AuthorizedUserRoute| existing.target_lu == route.target_lu;
         if let Some(existing) = self
             .authorized_user_routes
             .iter()
-            .find(|existing| existing.target_lu == route.target_lu)
+            .filter(same_lu)
+            .find(|existing| existing.cos_tpf == route.cos_tpf)
         {
             return if existing == &route {
                 Ok(())
@@ -458,10 +464,24 @@ impl HprRtpPort {
                 Err(invalid("conflicting HPR user route authorization"))
             };
         }
+        if self
+            .authorized_user_routes
+            .iter()
+            .filter(same_lu)
+            .any(|existing| {
+                AuthorizedUserRoute {
+                    cos_tpf: route.cos_tpf.clone(),
+                    ..existing.clone()
+                } != route
+            })
+        {
+            return Err(invalid("conflicting HPR user route authorization"));
+        }
         if self.authorized_user_routes.len() >= MAX_INBOUND_USER_RTP
             || self.authorized_user_routes.iter().any(|existing| {
-                existing.local_nce_label == route.local_nce_label
-                    || existing.local_nce_instance == route.local_nce_instance
+                existing.target_lu != route.target_lu
+                    && (existing.local_nce_label == route.local_nce_label
+                        || existing.local_nce_instance == route.local_nce_instance)
             })
         {
             return Err(invalid(
@@ -505,14 +525,17 @@ impl HprRtpPort {
     }
 
     /// A path-switch request can omit the LU. Resolve its destination only
-    /// through a previously authorized NCE whose user RTP is still live.
+    /// through a previously authorized NCE whose user RTP is still live,
+    /// and the authorization of the request's COS/TPF on it.
     pub(crate) fn active_authorized_route_for_nce(
         &self,
         nce_label: &[u8],
+        cos_tpf: &[u8],
     ) -> Option<AuthorizedUserRoute> {
         let scopes = self.active_user_scopes();
         let mut matches = self.authorized_user_routes.iter().filter(|route| {
             route.local_nce_label == nce_label
+                && route.cos_tpf == cos_tpf
                 && scopes.iter().any(|scope| {
                     self.user_targets.get(&scope.initial_plu_tcid) == Some(&route.target_lu)
                 })
@@ -2016,6 +2039,53 @@ mod tests {
         assert!(port.authorize_user_route(external.clone()).is_err());
         external.verified_external_cp = Some("QABOB.REMOTE".parse().unwrap());
         port.authorize_user_route(external).unwrap();
+    }
+
+    #[test]
+    fn one_target_keeps_one_authorization_per_class_of_service() {
+        // An IBM i network node sets up a route to SNUSNU.SVC for its
+        // SNASVCMG session, then another for STRMOD's mode: the second
+        // RouteSetup must not reset the link (lab 2026-12-16).
+        let mut port = HprRtpPort::new(bootstrap());
+        let snasvcmg = AuthorizedUserRoute {
+            generation: ConnectionGeneration::new(1).unwrap(),
+            target_lu: "SNUSNU.SVC".parse().unwrap(),
+            verified_external_cp: None,
+            served_by_local_cp: false,
+            local_nce_label: vec![0xb0, 1],
+            local_nce_instance: [0, 0, 0, 9],
+            cos_tpf: vec![4, 0x2c, 1, 0],
+            tg_number: 1,
+            return_link_label: vec![0x80, 1],
+            maximum_packet_size: 1461,
+        };
+        let mut connect = snasvcmg.clone();
+        connect.cos_tpf = vec![4, 0x2c, 2, 0];
+        port.authorize_user_route(snasvcmg.clone()).unwrap();
+        port.authorize_user_route(connect.clone()).unwrap();
+        port.authorize_user_route(snasvcmg.clone()).unwrap();
+        assert_eq!(port.authorized_user_routes.len(), 2);
+        for route in [&snasvcmg, &connect] {
+            assert_eq!(
+                port.config_for(RtpIngressKind::User, &path(), Some(route))
+                    .unwrap()
+                    .local_target
+                    .nce_instance,
+                [0, 0, 0, 9]
+            );
+        }
+        // The LU keeps its one NCE: another allocation for it, under
+        // either class of service, still conflicts.
+        let mut moved = connect.clone();
+        moved.local_nce_label = vec![0xb0, 2];
+        moved.local_nce_instance = [0, 0, 0, 10];
+        assert!(port.authorize_user_route(moved.clone()).is_err());
+        moved.cos_tpf = vec![4, 0x2c, 3, 0];
+        assert!(port.authorize_user_route(moved).is_err());
+        // Another LU may not take the NCE.
+        let mut other = connect;
+        other.target_lu = "SNUSNU.OTHER".parse().unwrap();
+        assert!(port.authorize_user_route(other).is_err());
     }
 
     #[test]

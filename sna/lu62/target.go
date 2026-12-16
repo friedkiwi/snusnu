@@ -19,11 +19,13 @@ var ErrCNOSModeNotRecognized = errors.New("CNOS mode name not recognized")
 type TargetCNOSPhase uint8
 
 const (
-	// TargetAwaitCNOS: bound; the partner's CNOS Attach is next.
+	// TargetAwaitCNOS: bound; the partner's CNOS Attach is next, or its
+	// BIS if it ends the session without one.
 	TargetAwaitCNOS TargetCNOSPhase = iota
 	// TargetAwaitBIS: CNOS answered; the partner ends with BIS.
 	TargetAwaitBIS
 	// TargetAwaitUnbind: BIS exchanged; the partner's UNBIND is next.
+	// Answered tells whether a CNOS came first.
 	TargetAwaitUnbind
 	// TargetDone: the partner unbound the session.
 	TargetDone
@@ -191,7 +193,11 @@ func (t *TargetCNOS) Receive(u Unit) error {
 		case EventConfirm:
 			t.conv.Confirmed(e.Request)
 		case EventBIS:
-			if t.phase != TargetAwaitBIS {
+			// BIS may come between brackets in either phase: after the
+			// CNOS reply, or with no CNOS at all. IBM i as an APPN network
+			// node binds SNASVCMG from its CP's LU and ends it so, with
+			// LUSTAT X'0006' (CEB), then BIS.
+			if (t.phase != TargetAwaitBIS && t.phase != TargetAwaitCNOS) || t.attached {
 				return t.fail(fmt.Errorf("%w: BIS in %s", ErrTargetCNOS, t.phase))
 			}
 			if !t.bisReply {

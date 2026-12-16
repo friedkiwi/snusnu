@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -751,5 +752,58 @@ func TestPrinterSessionOwnersIsolated(t *testing.T) {
 	}
 	if jobs := waitPrintJobs(t, a, bob.owner, 2); len(jobs) != 1 {
 		t.Fatalf("bob's jobs after alice printed: %d", len(jobs))
+	}
+}
+
+// IBM i as an APPN network node (QABOB.PRTGUEST over EE, 2026-12-16) binds
+// SNASVCMG from its CP's LU to SVC and ends the session with no CNOS:
+// LUSTAT X'0006' with CEB, then BIS, then UNBIND. The controller answers
+// BIS and the UNBIND and stays up; it failed with "BIS in await-cnos".
+func TestPrinterSessionNetworkNodeManagementBind(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	r := connectTestLURouter(t, a, url, "QABOB", "PRTGUEST", "PRTGUEST")
+	carrier := newSessionCarrier(t, a, r)
+	reduced, _ := hex.DecodeString("00006b800031001307b0b05133078786868707060200000000000000944340000ed8c1c2d6c24bd7d9e3c7e4c5e2e330000902e2d5c1e2e5c3d4c70903015bedf10ba580000f04d8c1c2d6c24bd7d9e3c7e4c5e2e30a1300b05bedf10ba58000000ae2d5e4e2d5e44be2e5c36017e7ab8a56d47392200ed8c1c2d6c24bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e32b13010111460f80010ae2d5e4e2d5e44be2e5c321")
+	carrier.open(0, "SVC")
+	carrier.send(0, &wire.SessionEvent{Event: &wire.SessionEvent_BindRequest{BindRequest: reduced}})
+	rsp := unitFromEvent(t, carrier.nextOn(0))
+	if !rsp.IsBindResponse() || rsp.Negative() {
+		t.Fatalf("RSP(BIND) %v", rsp)
+	}
+	info := func(hexUnit string) {
+		u, _ := hex.DecodeString(hexUnit)
+		carrier.send(0, &wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: u}}})
+	}
+	info("00014b91010400060000") // LUSTAT X'0006', CEB
+	if event := carrier.nextOn(0); event.GetPacingCredit() == nil {
+		t.Fatalf("after LUSTAT: %v", event)
+	}
+	info("00024b910070") // BIS
+	for {
+		event := carrier.nextOn(0)
+		if event.GetPacingCredit() != nil {
+			continue
+		}
+		if u := unitFromEvent(t, event); !u.IsRequest() || len(u.RU) != 1 || u.RU[0] != 0x70 {
+			t.Fatalf("after BIS: %v", u)
+		}
+		break
+	}
+	ctl := a.printerControllerFor(r.owner)
+	if ctl == nil {
+		t.Fatal("no controller")
+	}
+	unbind, _ := hex.DecodeString("00006b80003201000000006017e7ab8a56d47392200ed8c1c2d6c24bd7d9e3c7e4c5e2e3")
+	carrier.send(0, &wire.SessionEvent{Event: &wire.SessionEvent_Unbind{Unbind: unbind}})
+	if u := unitFromEvent(t, carrier.nextOn(0)); !u.IsUnbindResponse() {
+		t.Fatalf("after UNBIND: %v", u)
+	}
+	ctl.mu.Lock()
+	phase := ctl.controller.Phase()
+	ended := ctl.ended
+	ctl.mu.Unlock()
+	// No CNOS came, so the controller starts nothing of its own.
+	if phase != rws.AwaitHostManagement || ended {
+		t.Fatalf("controller %s ended=%t", phase, ended)
 	}
 }
