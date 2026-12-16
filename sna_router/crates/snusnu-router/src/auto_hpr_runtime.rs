@@ -844,7 +844,8 @@ impl DirectHprRuntime {
                 liveness_seconds: 10,
             },
         )
-        .relayed(self.relay_sessions);
+        .relayed(self.relay_sessions)
+        .network_node_peer(link.presents_end_node_image());
         self.insert_reverse(None, None, runtime);
         Ok(())
     }
@@ -1151,6 +1152,34 @@ impl DirectHprRuntime {
             Some(route) => Ok(Some(route)),
             None => unique_cold_llc_route(target, &self.cold_llc_candidates),
         }
+    }
+
+    /// A network node peer's RouteSetup whose route ends at SNUSNU.SVC for
+    /// an LU that nobody publishes: SVC answered the peer's search as the
+    /// LU's end node, for an LU behind another member's network node
+    /// (concentrator `cpClient.answer`). The RTP connection ends here and
+    /// the BIND goes to SVC, which routes the session on. Only an LU of
+    /// another NETID: SVC never claims one of the peer's own.
+    fn served_by_svc(
+        &self,
+        end_node_image: bool,
+        hub: Option<&AutoWsHub>,
+        final_cp: Option<&str>,
+        target: &QualifiedName,
+    ) -> io::Result<bool> {
+        let local = self.bootstrap.local.cp.to_string();
+        if local != crate::llc_session_carrier::NETWORK_NODE_SERVER
+            || !end_node_image
+            || final_cp != Some(local.as_str())
+            || target.netid == self.bootstrap.peer.cp.netid
+            || self.current_local_destination(target)?.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(hub) = hub else {
+            return Ok(false);
+        };
+        Ok(hub.resolve_lu(&as_wire_name(target))?.is_none())
     }
 
     fn resolve_route_setup_target(
@@ -2093,7 +2122,25 @@ impl DirectHprRuntime {
                 .cloned()
                 .ok_or_else(|| protocol("active local HPR session lost its route"))?
         } else {
-            self.resolve_route_setup_target(hub, &target)?
+            match self.resolve_route_setup_target(hub, &target) {
+                Ok(destination) => destination,
+                Err(_)
+                    if self.served_by_svc(
+                        link.presents_end_node_image(),
+                        hub,
+                        request.final_hop_cp().as_deref(),
+                        &target,
+                    )? =>
+                {
+                    tracing::info!(target_lu = %target, peer_cp = %self.bootstrap.peer.cp,
+                        "HPR RouteSetup to SVC for an LU it owns for a network node peer");
+                    Destination::Ws {
+                        hosting_cp: self.bootstrap.local.cp.clone(),
+                        attachment_id: "concentrator".into(),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         };
         if self
             .route_targets
@@ -2128,6 +2175,22 @@ impl DirectHprRuntime {
                 liveness_seconds: 10,
             };
             let service = match &destination {
+                // An LU of another NETID that SVC owns for a network node
+                // peer (`served_by_svc`).
+                Destination::Ws { hosting_cp, .. }
+                    if *hosting_cp == self.bootstrap.local.cp
+                        && target.netid != hosting_cp.netid =>
+                {
+                    DirectRouteSetupService::new_served(
+                        self.bootstrap.clone(),
+                        target.clone(),
+                        user_label,
+                        instance,
+                        tg,
+                        metrics,
+                        16,
+                    )
+                }
                 Destination::Ws { hosting_cp, .. } if *hosting_cp == self.bootstrap.local.cp => {
                     DirectRouteSetupService::new(
                         self.bootstrap.clone(),
@@ -2759,6 +2822,16 @@ impl DirectHprRuntime {
         let (destination, behind) = self
             .authorized_bind_destination(hub.as_deref(), &message.observation, &selected_lu)?
             .ok_or_else(|| protocol("HPR BIND target has no authorized RouteSetup"))?;
+        // An LU SVC owns for a network node peer (`served_by_svc`).
+        let behind = behind
+            || (matches!(&destination, Destination::Ws { hosting_cp, .. }
+                    if *hosting_cp == self.bootstrap.local.cp
+                        && hosting_cp.to_string() == crate::llc_session_carrier::NETWORK_NODE_SERVER)
+                && hub
+                    .as_deref()
+                    .map(|hub| hub.resolve_lu(&as_wire_name(&selected_lu)))
+                    .transpose()?
+                    .is_some_and(|route| route.is_none()));
         if behind {
             tracing::info!(target_lu = %selected_lu, route_cp = %destination.hosting_cp(),
                 "HPR BIND for an unpublished LU sent to SVC, past the route's CP");
@@ -2805,11 +2878,16 @@ impl DirectHprRuntime {
         } else {
             HprSessionAdapter::new
         };
+        // An LU of another NETID that SVC owns for a network node peer
+        // (`served_by_svc`) has no CP of its own NETID on this hop: SVC
+        // routes the session on.
+        let target_cp =
+            Some(destination.hosting_cp().clone()).filter(|cp| cp.netid == selected_lu.netid);
         let adapter = constructor(
             HprSessionRole::PeerPlu,
             scope,
             local_sa,
-            Some(destination.hosting_cp().clone()),
+            target_cp,
             Some(self.bootstrap.peer.cp.clone()),
         )
         .map_err(|error| protocol(format!("HPR session address: {error:?}")))?;
@@ -5157,6 +5235,58 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn svc_serves_an_unpublished_lu_of_another_netid_to_a_network_node_peer() {
+        use crate::test_concentrator::{name, FakeConcentrator};
+
+        let server = FakeConcentrator::start("QABOB");
+        let mut hub = AutoWsHub::connect(&server.url, "", &[name("QABOB.PRTGUEST")], &[]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while hub
+            .resolve_lu(&name(crate::test_concentrator::PEER_NET_LU))
+            .unwrap()
+            .is_none()
+        {
+            hub.poll_incoming().unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "service routes not received"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let bootstrap = HprControlBootstrap::new(
+            ConnectionGeneration::new(1).unwrap(),
+            advertisement("SNUSNU.SVC", 1),
+            advertisement("QABOB.PRTGUEST", 2),
+        )
+        .unwrap();
+        let runtime = DirectHprRuntime::new(bootstrap);
+        let far = q("SOLNET.S1044LU2");
+        let svc = Some("SNUSNU.SVC");
+        // SVC answered the network node peer's search for an LU behind
+        // another member's network node: its RouteSetup ends at SVC.
+        assert!(runtime.served_by_svc(true, Some(&hub), svc, &far).unwrap());
+        // Not toward an end node peer, not on a route that ends elsewhere,
+        // never for an LU of the peer's own NETID, and not for an LU that
+        // a route publishes.
+        assert!(!runtime.served_by_svc(false, Some(&hub), svc, &far).unwrap());
+        assert!(!runtime
+            .served_by_svc(true, Some(&hub), Some("SOLNET.S1044444"), &far)
+            .unwrap());
+        assert!(!runtime
+            .served_by_svc(true, Some(&hub), svc, &q("QABOB.S1054LU2"))
+            .unwrap());
+        assert!(!runtime
+            .served_by_svc(
+                true,
+                Some(&hub),
+                svc,
+                &q(crate::test_concentrator::PEER_NET_LU)
+            )
+            .unwrap());
+        assert!(!runtime.served_by_svc(true, None, svc, &far).unwrap());
     }
 
     #[test]

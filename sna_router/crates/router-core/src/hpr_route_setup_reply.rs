@@ -51,7 +51,19 @@ impl DirectReplyTarget<'_> {
         &self,
         request: &RouteSetupGds<'_>,
     ) -> Result<Vec<u8>, DirectReplyError> {
-        self.encode_positive_with_route(request, None, false)
+        self.encode_positive_with_route(request, None, false, false)
+    }
+
+    /// The local CP answers for an LU of another NETID that it owns for the
+    /// adjacent network node: the network node server's end node image
+    /// toward a network node, which found the LU at the server. The caller
+    /// must have checked that the request's route ends here and that the
+    /// server owns the LU for this peer.
+    pub(crate) fn encode_positive_served(
+        &self,
+        request: &RouteSetupGds<'_>,
+    ) -> Result<Vec<u8>, DirectReplyError> {
+        self.encode_positive_with_route(request, None, false, true)
     }
 
     /// A route service may answer for an LU behind a separately verified
@@ -62,18 +74,21 @@ impl DirectReplyTarget<'_> {
         request: &RouteSetupGds<'_>,
         verified_target_cp: &QualifiedName,
     ) -> Result<Vec<u8>, DirectReplyError> {
-        self.encode_positive_with_route(request, Some(verified_target_cp), false)
+        self.encode_positive_with_route(request, Some(verified_target_cp), false, false)
     }
 
     /// A path switch names the previously allocated LU NCE instead of its
     /// LU name. The caller must independently prove that this exact NCE is
     /// still bound to a live authorized RTP route on this link generation.
+    /// `served`: the service answers for an LU it owns for a network node
+    /// peer (`encode_positive_served`).
     pub(crate) fn encode_positive_path_switch(
         &self,
         request: &RouteSetupGds<'_>,
         verified_target_cp: Option<&QualifiedName>,
+        served: bool,
     ) -> Result<Vec<u8>, DirectReplyError> {
-        self.encode_positive_with_route(request, verified_target_cp, true)
+        self.encode_positive_with_route(request, verified_target_cp, true, served)
     }
 
     fn encode_positive_with_route(
@@ -81,6 +96,7 @@ impl DirectReplyTarget<'_> {
         request: &RouteSetupGds<'_>,
         verified_target_cp: Option<&QualifiedName>,
         path_switch: bool,
+        served: bool,
     ) -> Result<Vec<u8>, DirectReplyError> {
         if request.kind != RouteSetupKind::Request {
             return Err(DirectReplyError::NotRequest);
@@ -92,7 +108,7 @@ impl DirectReplyTarget<'_> {
             return Err(DirectReplyError::WrongOrigin);
         }
         let valid_lu_scope = match verified_target_cp {
-            None => self.local_lu.netid == self.bootstrap.local.cp.netid,
+            None => served || self.local_lu.netid == self.bootstrap.local.cp.netid,
             Some(cp) => cp.netid == self.local_lu.netid,
         };
         if !valid_lu_scope {

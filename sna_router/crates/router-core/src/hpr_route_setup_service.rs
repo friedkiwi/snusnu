@@ -64,6 +64,9 @@ pub struct DirectRouteSetupService {
     /// Present only when a caller has independently verified the adjacent
     /// CP and its ownership of this LU through local route discovery.
     verified_external_cp: Option<QualifiedName>,
+    /// The local CP answers for an LU of another NETID that it owns for a
+    /// network node peer (`new_served`).
+    served: bool,
     lu_nce_label: Vec<u8>,
     lu_nce_instance: [u8; 4],
     tg_number: u8,
@@ -123,6 +126,7 @@ impl DirectRouteSetupService {
             bootstrap,
             local_lu,
             verified_external_cp,
+            served: false,
             lu_nce_label,
             lu_nce_instance,
             tg_number,
@@ -130,6 +134,35 @@ impl DirectRouteSetupService {
             limit: max_cached_replies,
             replies: VecDeque::new(),
         })
+    }
+
+    /// Authorize a route to an LU of any NETID that the local CP owns for
+    /// a network node peer: as that peer's end node (SNUSNU.SVC's end node
+    /// image), the local CP answered the peer's search for the LU. The
+    /// caller must have checked that the LU is published nowhere else, and
+    /// that the peer is a network node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_served(
+        bootstrap: HprControlBootstrap,
+        target_lu: QualifiedName,
+        lu_nce_label: Vec<u8>,
+        lu_nce_instance: [u8; 4],
+        tg_number: u8,
+        reverse_metrics: ReverseLinkMetrics,
+        max_cached_replies: usize,
+    ) -> Result<Self, ServiceError> {
+        let mut service = Self::new_scoped(
+            bootstrap,
+            target_lu,
+            None,
+            lu_nce_label,
+            lu_nce_instance,
+            tg_number,
+            reverse_metrics,
+            max_cached_replies,
+        )?;
+        service.served = true;
+        Ok(service)
     }
 
     /// Authorize a route to an LU behind a verified adjacent CP. The caller
@@ -213,6 +246,7 @@ impl DirectRouteSetupService {
         };
         let reply = match &self.verified_external_cp {
             Some(cp) => target.encode_positive_for_external(&request, cp),
+            None if self.served => target.encode_positive_served(&request),
             None => target.encode_positive(&request),
         }
         .map_err(ServiceError::Reply)?;
@@ -305,7 +339,7 @@ impl DirectRouteSetupService {
             reverse_metrics: self.reverse_metrics,
         };
         let reply = target
-            .encode_positive_path_switch(&request, self.verified_external_cp.as_ref())
+            .encode_positive_path_switch(&request, self.verified_external_cp.as_ref(), self.served)
             .map_err(ServiceError::Reply)?;
         if self.replies.len() == self.limit {
             self.replies.pop_front();
@@ -368,6 +402,7 @@ impl DirectRouteSetupService {
             generation,
             target_lu: self.local_lu.clone(),
             verified_external_cp: self.verified_external_cp.clone(),
+            served_by_local_cp: self.served,
             local_nce_label: self.lu_nce_label.clone(),
             local_nce_instance: self.lu_nce_instance,
             cos_tpf: cached.cos_tpf.clone(),
@@ -392,7 +427,7 @@ impl DirectRouteSetupService {
             .verified_external_cp
             .as_ref()
             .map_or(&bootstrap.local.cp.netid, |cp| &cp.netid);
-        if expected_netid != &self.local_lu.netid {
+        if !self.served && expected_netid != &self.local_lu.netid {
             return Err(ServiceError::InvalidLocalLu);
         }
         if bootstrap.local.cp != self.bootstrap.local.cp
@@ -816,6 +851,64 @@ mod tests {
         wrong_request[pcid_offset] ^= 1;
         assert_eq!(
             service.prepare_reply(bootstrap.generation, &wrong_request),
+            Err(ServiceError::Reply(DirectReplyError::WrongDestination)),
+        );
+    }
+
+    /// SNUSNU.SVC, as a network node peer's end node, found an LU of the
+    /// peer's search behind another member's network node: it answers the
+    /// RouteSetup for that LU of another NETID itself, and the route it
+    /// authorizes admits the user RTP connection. Only `new_served` does.
+    #[test]
+    fn served_lu_of_another_netid_is_answered_and_authorized() {
+        let bootstrap = HprControlBootstrap::new(
+            ConnectionGeneration::new(1).unwrap(),
+            advertisement("SNUSNU.SVC", 2),
+            advertisement("SOLNET.SNAB", 1),
+        )
+        .unwrap();
+        let metrics = ReverseLinkMetrics {
+            transmission_time_us: 276,
+            capacity_kbps: 4300,
+            liveness_seconds: 0,
+        };
+        let far: QualifiedName = "QABOB.FARLU".parse().unwrap();
+        let request = cross_netid_request("QABOB.FARLU");
+        let mut service = DirectRouteSetupService::new_served(
+            bootstrap.clone(),
+            far.clone(),
+            vec![0xa4, 0],
+            [0, 0, 0, 4],
+            1,
+            metrics,
+            2,
+        )
+        .unwrap();
+        let prepared = service
+            .prepare_reply(bootstrap.generation, &request)
+            .unwrap();
+        let reply = RouteSetupGds::parse(&prepared.gds).unwrap();
+        assert_eq!(reply.destination_cp_name.as_deref(), Some("SNUSNU.SVC"));
+        let authorized = service
+            .confirm_reply_sent(bootstrap.generation, prepared.pcid, &prepared.gds)
+            .unwrap();
+        assert_eq!(authorized.target_lu, far);
+        assert!(authorized.served_by_local_cp);
+        assert!(authorized.target_netid_authorized(&bootstrap.local.cp));
+        // The same LU without the served scope stays refused.
+        let mut plain = authorized.clone();
+        plain.served_by_local_cp = false;
+        assert!(!plain.target_netid_authorized(&bootstrap.local.cp));
+        // A served route still answers only for its own LU.
+        let mut other = cross_netid_request("QABOB.OTHER");
+        let pcid_offset = other
+            .windows(2)
+            .position(|part| part[1] == 0x60 && (14..=28).contains(&part[0]))
+            .unwrap()
+            + 4;
+        other[pcid_offset] ^= 1;
+        assert_eq!(
+            service.prepare_reply(bootstrap.generation, &other),
             Err(ServiceError::Reply(DirectReplyError::WrongDestination)),
         );
     }

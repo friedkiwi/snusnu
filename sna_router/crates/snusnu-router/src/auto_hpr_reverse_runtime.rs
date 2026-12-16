@@ -151,6 +151,9 @@ pub(crate) struct ReverseRuntime {
     /// Carry the session whole (`ReverseHprUser::with_mode`): no CP
     /// management is generated toward the peer.
     relayed: bool,
+    /// The peer is a network node: SVC may relay sessions to LUs it owns
+    /// that nobody publishes, on its CP route.
+    network_node_peer: bool,
 }
 
 impl ReverseRuntime {
@@ -191,6 +194,7 @@ impl ReverseRuntime {
             management_lease: None,
             route_opener: false,
             relayed: false,
+            network_node_peer: false,
         }
     }
 
@@ -198,6 +202,12 @@ impl ReverseRuntime {
     /// CNOS, so none is generated here, and pacing runs end to end.
     pub(crate) fn relayed(mut self, relayed: bool) -> Self {
         self.relayed = relayed;
+        self
+    }
+
+    /// The peer is a network node (the link presents the end node image).
+    pub(crate) fn network_node_peer(mut self, network_node: bool) -> Self {
+        self.network_node_peer = network_node;
         self
     }
 
@@ -606,6 +616,18 @@ impl ReverseRuntime {
         self.identity.source_cp = Some(origin);
     }
 
+    /// See [`server_relayed_slu`].
+    fn adopt_server_relayed_slu(&mut self, bind: &SessionUnit) {
+        let Some(slu) =
+            server_relayed_slu(&self.identity, self.relayed && self.network_node_peer, bind)
+        else {
+            return;
+        };
+        tracing::info!(handle = self.handle, cp = %self.identity.target_lu, slu = %slu,
+            "reverse HPR BIND for an LU of the network node peer");
+        self.identity.target_lu = slu;
+    }
+
     /// Refuse the circuit's BIND with a negative response (sense X'0801');
     /// the EE link and the peer's other sessions are unaffected.
     fn refuse_bind(
@@ -650,6 +672,7 @@ impl ReverseRuntime {
                 return Err(invalid("reverse HPR circuit must start with BIND"));
             };
             let local_sa = (1u64 << 63) | self.handle;
+            self.adopt_server_relayed_slu(&bind);
             self.adopt_server_relayed_plu(&bind);
             let reverse = match ReverseHprUser::with_mode(
                 self.bootstrap.clone(),
@@ -932,4 +955,32 @@ impl ReverseRuntime {
             self.phase = Phase::Done;
         }
     }
+}
+
+/// The network node server (SNUSNU.SVC) also relays sessions to LUs that a
+/// network node peer owns but nobody publishes, on that peer's CP route:
+/// SVC found the LU with a Locate to the peer, and the BIND's route
+/// continues at the peer. Such a session's target is the BIND's SLU, in
+/// the peer's NETID, while its RTP connection still ends at the peer,
+/// which routes on by the BIND's RSCV. `network_node_relay`: the session
+/// is relayed whole and the peer is a network node. Anything else keeps
+/// the circuit's target, and a BIND for another SLU is refused.
+pub(crate) fn server_relayed_slu(
+    identity: &SessionIdentity,
+    network_node_relay: bool,
+    bind: &SessionUnit,
+) -> Option<QualifiedName> {
+    let server = QualifiedName::new("SNUSNU", "SVC").ok()?;
+    if !network_node_relay
+        || identity.source_cp.as_ref() != Some(&server)
+        || identity.source_lu != server
+        || identity.target_cp.as_ref() != Some(&identity.target_lu)
+    {
+        return None;
+    }
+    let rh = <[u8; 3]>::try_from(bind.rh()).ok()?;
+    let parsed = classify_reduced_bind(&rh, bind.ru()).ok()??;
+    let (netid, name) = parsed.slu.split_once('.')?;
+    let slu = QualifiedName::new(netid, name).ok()?;
+    (slu != identity.target_lu && slu.netid == identity.target_lu.netid).then_some(slu)
 }

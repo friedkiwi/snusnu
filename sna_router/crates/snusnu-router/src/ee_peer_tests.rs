@@ -1674,6 +1674,46 @@ fn server_relayed_guest_bind_reaches_the_peer_and_a_bad_one_is_refused() {
     assert_eq!(peer_information(h.peer_event(peer_guest)), cnos);
 }
 
+/// SNUSNU.SVC relays a network node member's session to an LU that the
+/// network node peer owns but nobody publishes (lab 2026-12-16:
+/// SOLNET.S1044444 to QABOB.S1054LU2, a second local location of the
+/// QABOB network node). The circuit targets the peer's CP route; the
+/// session's target becomes the BIND's SLU when the peer is a network node
+/// and the SLU is in its NETID. Other circuits keep their target, so a BIND
+/// for another SLU is still refused.
+#[test]
+fn server_relayed_bind_for_an_lu_of_a_network_node_peer_targets_its_slu() {
+    use crate::auto_hpr_reverse_runtime::server_relayed_slu;
+    let svc = || {
+        SessionIdentity::new(q(SERVICE_LU), q(PEER_CP))
+            .with_control_points(Some(q(SERVICE_LU)), Some(q(PEER_CP)))
+            .unwrap()
+    };
+    let to_lu2 = bind("SOLNET.ORIGIN", "SOLNET.SNABLU2", "QPCSUPP", FIXED_OFFER);
+    assert_eq!(
+        server_relayed_slu(&svc(), true, &to_lu2),
+        Some(q("SOLNET.SNABLU2"))
+    );
+    // Not a network node peer, or not relayed whole.
+    assert_eq!(server_relayed_slu(&svc(), false, &to_lu2), None);
+    // Another NETID.
+    let elsewhere = bind("SOLNET.ORIGIN", "OTHERNET.LU", "QPCSUPP", FIXED_OFFER);
+    assert_eq!(server_relayed_slu(&svc(), true, &elsewhere), None);
+    // The peer's own LU: nothing to adopt.
+    let own = bind("SOLNET.ORIGIN", PEER_LU, "QPCSUPP", FIXED_OFFER);
+    assert_eq!(server_relayed_slu(&svc(), true, &own), None);
+    // A circuit from a member's router, not from SVC.
+    let member = SessionIdentity::new(q("SOLNET.GUEST"), q(PEER_CP))
+        .with_control_points(Some(q("SOLNET.GUEST")), Some(q(PEER_CP)))
+        .unwrap();
+    assert_eq!(server_relayed_slu(&member, true, &to_lu2), None);
+    // A circuit for a published LU of the peer, not its CP route.
+    let published = SessionIdentity::new(q(SERVICE_LU), q("SOLNET.PUBLU"))
+        .with_control_points(Some(q(SERVICE_LU)), Some(q(PEER_CP)))
+        .unwrap();
+    assert_eq!(server_relayed_slu(&published, true, &to_lu2), None);
+}
+
 /// The router's CPSVCMG BIND carries its random CP-CP session token in the
 /// user data, before the FQPCID. A token holding X'6014' (the FQPCID key and
 /// length) once in about 5000 links must not make the peer answer with the

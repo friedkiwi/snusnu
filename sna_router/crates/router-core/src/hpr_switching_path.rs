@@ -38,6 +38,10 @@ pub struct AuthorizedUserRoute {
     /// Present only for a RouteSetup service whose local egress verified the
     /// adjacent hosting CP and its binding to this target LU.
     pub verified_external_cp: Option<QualifiedName>,
+    /// The local CP owns this LU of another NETID for a network node peer:
+    /// it answered the peer's search as the LU's end node
+    /// (`DirectRouteSetupService::new_served`).
+    pub served_by_local_cp: bool,
     pub local_nce_label: Vec<u8>,
     pub local_nce_instance: [u8; 4],
     pub cos_tpf: Vec<u8>,
@@ -49,7 +53,7 @@ pub struct AuthorizedUserRoute {
 impl AuthorizedUserRoute {
     pub fn target_netid_authorized(&self, local_cp: &QualifiedName) -> bool {
         match &self.verified_external_cp {
-            None => self.target_lu.netid == local_cp.netid,
+            None => self.served_by_local_cp || self.target_lu.netid == local_cp.netid,
             Some(cp) => cp != local_cp && self.target_lu.netid == cp.netid,
         }
     }
@@ -415,6 +419,7 @@ mod tests {
             generation: bootstrap.generation,
             target_lu: "SNUSNU.PING".parse().unwrap(),
             verified_external_cp: None,
+            served_by_local_cp: false,
             local_nce_label: vec![0xa4, 0x81],
             local_nce_instance: [0xff, 0xf2, 0xc4, 0x80],
             cos_tpf: nlp("0c2c01087bc3d6d5d5c5c3e3"),
@@ -481,6 +486,7 @@ mod tests {
             generation: bootstrap.generation,
             target_lu: "SNUSNU.PING".parse().unwrap(),
             verified_external_cp: None,
+            served_by_local_cp: false,
             local_nce_label: vec![0xa4, 0x81],
             local_nce_instance: [0xff, 0xf2, 0xc4, 0x80],
             cos_tpf: nlp("0c2c01087bc3d6d5d5c5c3e3"),
@@ -522,6 +528,7 @@ mod tests {
                     generation: ConnectionGeneration::new(1).unwrap(),
                     target_lu: "SOLNET.SNAB".parse().unwrap(),
                     verified_external_cp: None,
+                    served_by_local_cp: false,
                     local_nce_label: vec![0xa4, 0],
                     local_nce_instance: [0, 0, 0, 4],
                     cos_tpf: vec![
