@@ -38,7 +38,7 @@ sudo systemctl restart snusnu-router</code></pre>
     <li>Run <code>DSPNETA</code>. <em>APPN node type</em> must be <code>*ENDNODE</code>. If it shows <code>*NETNODE</code> and other systems use yours as their server, see <a href="#netnode">Network node</a> below. Otherwise vary off all APPC controllers and run:
       <pre class="bg-light border rounded p-2"><code>CHGNETA NODETYPE(*ENDNODE)</code></pre></li>
     <li>Make <code>SNUSNU.SVC</code> your network node server:
-      <pre class="bg-light border rounded p-2"><code>CHGNETA NETSERVER((SNUSNU SVC) (*LCLNETID *ANY))</code></pre></li>
+      <pre class="bg-light border rounded p-2"><code>CHGNETA NETSERVER((SNUSNU SVC))</code></pre></li>
     <li>Create the link to it and vary it on:
       <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*LAN) SWTLINLST(ETHLINE)
            RMTNETID(SNUSNU) RMTCPNAME(SVC) ADPTADR(02534EFFFFFF)
@@ -55,9 +55,9 @@ VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre></li>
   <h2 class="h4 mt-4">6. Reach another system</h2>
   <p>Find the system in the <a href="/directory">global directory</a>. Its page shows its location and network ID. Then:</p>
   <pre class="bg-light border rounded p-2"><code>STRPASTHR RMTLOCNAME(<var>location</var>) RMTNETID(<var>netid</var>)</code></pre>
-  <h2 class="h4 mt-4">Other setups</h2>
+  <h2 class="h4 mt-4" id="other">Other setups</h2>
   <h3 class="h5 mt-3" id="netnode">Network node</h3>
-  <p>Keep <code>*NETNODE</code> if other systems use yours as their server, for example systems without Ethernet attached by SDLC or twinax. <code>SNUSNU.SVC</code> then acts as your end node. This is a test feature in 0.3.9.</p>
+  <p>Keep <code>*NETNODE</code> if other systems use yours as their server, for example systems without Ethernet attached by SDLC or twinax. <code>SNUSNU.SVC</code> then acts as your end node. This is a test feature; it needs router 0.3.7 or later.</p>
   <ol>
     <li>Add this to the router configuration and restart the router:
       <pre class="bg-light border rounded p-2"><code>[appn]
@@ -66,13 +66,13 @@ network_node_guests = true</code></pre></li>
     <li>Check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code> as in step 4.4.</li>
   </ol>
   <p>Systems in your NETID behind your network node become reachable too. A LEN node behind it still needs its location entries on your network node.</p>
-  <h3 class="h5 mt-3">Without a network node server</h3>
+  <h3 class="h5 mt-3" id="noserver">Without a network node server</h3>
   <p>A LEN node, or a <code>*NETNODE</code> system without <code>network_node_guests</code>, needs a controller and a remote location entry for every partner. Each system's directory page shows these commands with the values filled in. Let OS/400 create controllers for callers:</p>
   <pre class="bg-light border rounded p-2"><code>CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)</code></pre>
   <p>If the line is active, vary it off and on first. That drops every session on it, including your own Telnet session if it uses this line. For the connection test, add an entry for <code>SNUSNU.PING</code> (create the list first with <code>CRTCFGL TYPE(*APPNRMT)</code> if it does not exist):</p>
   <pre class="bg-light border rounded p-2"><code>ADDCFGLE TYPE(*APPNRMT)
          APPNRMTE((PING SNUSNU *NETATR SVC SNUSNU *NONE *NO))</code></pre>
-  <h3 class="h5 mt-3">Upgrading from 0.2</h3>
+  <h3 class="h5 mt-3">Upgrading from an older setup</h3>
   <p>With <code>SNUSNU.SVC</code> as server, remote location entries for snusnu systems are no longer needed. If <code>DSPCFGL CFGL(QAPPNRMT)</code> lists only snusnu entries, delete the list with <code>DLTCFGL CFGL(QAPPNRMT)</code>. Controllers that <code>AUTOCRTCTL(*YES)</code> created for other snusnu systems can be deleted too.</p>
   <p>Next: <a href="/help/printing">set up printing</a>, or see the <a href="/help/faq">FAQ</a> if something does not connect.</p>
 </div>

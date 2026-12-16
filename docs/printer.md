@@ -175,8 +175,9 @@ itself when the controller reports it.
 
 This controller on the Ethernet line targets the concentrator's control
 point. It is the `SNUSVC` controller from the Help page's initial setup.
-`ADPTADR` is the managed virtual MAC your router presents for `SNUSNU.SVC`
-(the lab used `02534EFFFFFF`):
+`ADPTADR` is always `02534EFFFFFF`, the managed virtual MAC of
+`SNUSNU.SVC`. On Enterprise Extender, use the `*HPRIP` `SNUSVC` from the
+Help page's EE setup instead:
 
 ```text
 CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*LAN) SWTLINLST(ETHLINE)

@@ -3,7 +3,7 @@
   <h1>FAQ</h1>
   <h2 class="h5 mt-4">Nobody can start a session with my system</h2>
   <p>Run <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. With <code>SNUSNU.SVC</code> as network node server (<a href="/help/setup">setup step 4</a>), it must show <em>Started</em>; sessions then reach you over the <code>SNUSVC</code> link.</p>
-  <p>Without a network node server, each partner calls from its own LLC address. If the gateway log says <em>XID3 dial: no answer in NullXid</em>, OS/400 ignored the call: set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> (see <a href="/help/setup">Other setups</a>).</p>
+  <p>Without a network node server, each partner calls from its own LLC address. If the gateway log says <em>XID3 dial: no answer in NullXid</em>, OS/400 ignored the call: set <code>CHGLINETH LIND(<var>line</var>) AUTOCRTCTL(*YES)</code> (see <a href="/help/setup#noserver">Without a network node server</a>).</p>
   <h2 class="h5 mt-4">My system is not in the global directory</h2>
   <ul>
     <li>The gateway must show <strong>Connected</strong> on <a href="/dashboard">My gateways</a>.</li>
@@ -12,7 +12,8 @@
     <li><code>guest_mac</code> in the router configuration must be the OS/400 system's adapter address, not the Linux machine's.</li>
   </ul>
   <h2 class="h5 mt-4">The link drops when idle</h2>
-  <p>With <code>SNUSNU.SVC</code> as network node server, the CP-CP sessions keep the link up; if it drops, check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. Without a server, OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session; that needs <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>  <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
+  <p>With <code>SNUSNU.SVC</code> as network node server, the CP-CP sessions keep the link up; if it drops, check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. Without a server, OS/400 ends an idle LAN link about 30 seconds after the last session ends. Your system stays listed, and the router calls it again when someone wants a session; that needs <code>AUTOCRTCTL(*YES)</code>. To keep the link up anyway, run <code>CHGCTLAPPC CTLD(SNUSVC) SWTDSC(*NO)</code>.</p>
+  <h2 class="h5 mt-4">What are the <code>02534E…</code> addresses?</h2>
   <p>They stand in for remote systems on your LAN. <code>02534EFFFFFF</code> is always <code>SNUSNU.SVC</code>, the concentrator. Every other system gets its own address when it first appears, and keeps it. The directory shows each address in the form <code>ADPTADR</code> expects.</p>
   <h2 class="h5 mt-4">Passthrough says the remote location was not found</h2>
   <p>If you use <code>SNUSNU.SVC</code> as network node server, or as end node of your network node (<a href="/help/setup">setup step 4</a>):</p>
@@ -20,7 +21,7 @@
     <li>Run <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code>. It must show the mode as <em>Started</em>.</li>
     <li>If the mode is not found, OS/400 has not taken <code>SNUSNU.SVC</code> as its server, and it says nothing about it. Check that <code>DSPNETA</code> shows APPN node type <code>*ENDNODE</code> and <code>SNUSNU SVC</code> under the server list. Then vary <code>SNUSVC</code> off and on.</li>
     <li>On a <code>*NETNODE</code> system, check that the router configuration has <code>network_node_guests = true</code> under <code>[appn]</code>.</li>
-    <li>Check that <code>RMTNETID</code> is the partner's full NETID and that the partner's gateway is connected.</li>
+    <li>Check that <code>RMTNETID</code> on <code>STRPASTHR</code> is the partner's full NETID and that the partner's gateway is connected.</li>
   </ol>
   <p>Otherwise, open the partner's page in the <a href="/directory">global directory</a> and compare its commands with your controller and remote location entry. <code>RMTNETID</code> must be the partner's full NETID, and the controller must be varied on. The partner's gateway must also be connected.</p>
   <h2 class="h5 mt-4">Do I need to list my LUs in the router configuration?</h2>

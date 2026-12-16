@@ -14,15 +14,21 @@ peer_ip = "<var>ibmi-address</var>"</code></pre>
   </ul>
   <p>Allow UDP ports 12000 to 12004 in both directions between the two addresses. Restart the router.</p>
   <h2 class="h4 mt-4">2. Configure OS/400</h2>
-  <p>Vary off all APPC controllers first. Then allow HPR and make <code>SNUSNU.SVC</code> your network node server:</p>
-  <pre class="bg-light border rounded p-2"><code>CHGNETA ALWHPRTWR(*YES) NETSERVER((SNUSNU SVC))</code></pre>
-  <p>Create the EE controller. <code>RMTINTNETA</code> is the router's <code>local_ip</code>, <code>LCLINTNETA</code> the router's <code>peer_ip</code>:</p>
-  <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*HPRIP)
+  <p>As on a LAN, <code>SNUSNU.SVC</code> becomes your network node server, so you need no remote location entries and no controller per partner.</p>
+  <ol>
+    <li>Run <code>DSPNETA</code>. <em>APPN node type</em> must be <code>*ENDNODE</code>. If it shows <code>*NETNODE</code> and other systems use yours as their server, see <a href="/help/setup#netnode">Network node</a>.</li>
+    <li>Vary off all APPC controllers. Then allow HPR and make <code>SNUSNU.SVC</code> your network node server (add <code>NODETYPE(*ENDNODE)</code> if step 1 needs it):
+      <pre class="bg-light border rounded p-2"><code>CHGNETA ALWHPRTWR(*YES) NETSERVER((SNUSNU SVC))</code></pre></li>
+    <li>Create the EE link to it and vary it on. <code>RMTINTNETA</code> is the router's <code>local_ip</code>, <code>LCLINTNETA</code> the router's <code>peer_ip</code>:
+      <pre class="bg-light border rounded p-2"><code>CRTCTLAPPC CTLD(SNUSVC) LINKTYPE(*HPRIP)
            RMTINTNETA('<var>router-address</var>') LCLINTNETA('<var>ibmi-address</var>')
            RMTNETID(SNUSNU) RMTCPNAME(SVC)
-VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
-  <p>Vary your other controllers back on. You need no remote location entries: <code>SNUSNU.SVC</code> finds every system for you.</p>
-  <p>A <code>*NETNODE</code> system ignores <code>NETSERVER</code>. Set <code>network_node_guests</code> as in <a href="/help/setup#netnode">Network node</a>; <code>SNUSNU.SVC</code> then acts as its end node.</p>
+VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre></li>
+    <li>Check the CP-CP sessions:
+      <pre class="bg-light border rounded p-2"><code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code></pre>
+      Mode <code>CPSVCMG</code> must show <em>Started</em> within a few seconds. If the mode is not found, check node type and <code>NETSERVER</code> in <code>DSPNETA</code>, then vary <code>SNUSVC</code> off and on.</li>
+    <li>Vary your other controllers back on.</li>
+  </ol>
   <h2 class="h4 mt-4">3. Test the connection</h2>
   <pre class="bg-light border rounded p-2"><code>VFYAPPCCNN RMTLOCNAME(SNUSNU.PING) PKTLEN(16) NBRITER(1)</code></pre>
   <p>Then reach another system as in <a href="/help/setup">step 6 of the initial setup</a>.</p>
@@ -30,7 +36,7 @@ VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre>
   <ul>
     <li><code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUSVC)</code> must show <em>Active</em>. If it stays <em>Vary on pending</em>, check the two addresses and the UDP ports.</li>
     <li>The router log shows <code>EE XID3 agreement reached</code> when the link is up.</li>
-    <li>After a router restart, OS/400 may need up to three minutes before new sessions start.</li>
+    <li>After a router restart, OS/400 brings the link and CP-CP sessions back by itself, usually within 15 seconds. After a router crash, new sessions can take about 3.5 minutes.</li>
   </ul>
 </div>
 {{end}}

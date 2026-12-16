@@ -1,7 +1,7 @@
 {{define "content"}}
 <div class="col-lg-9">
   <h1>Printing from OS/400</h1>
-  <p>The concentrator acts as a 5494 remote workstation controller with one 3812 printer. Anything your OS/400 system prints to it appears under <a href="/prints">Prints</a>, with a preview and a PDF download. Finish the <a href="/help/setup">initial setup</a> first. You need the <code>SNUSVC</code> controller from step 4.</p>
+  <p>The concentrator acts as a 5494 remote workstation controller with one 3812 printer. Anything your OS/400 system prints to it appears under <a href="/prints">Prints</a>, with a preview and a PDF download. Finish the <a href="/help/setup">initial setup</a> first. You need the <code>SNUSVC</code> controller from setup step 4, or from step 2 of <a href="/help/ee">OS/400 over EE</a>.</p>
   <h2 class="h4 mt-4">1. Allow automatic device creation</h2>
   <p><code>WRKSYSVAL QAUTOCFG</code> must be <code>1</code>, so that OS/400 creates the printer device itself.</p>
   <h2 class="h4 mt-4">2. Create the 5494 controller</h2>

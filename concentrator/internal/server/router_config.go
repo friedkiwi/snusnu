@@ -20,7 +20,7 @@ func routerConfigTemplate(displayName, token, wsURL string) string {
 	b.WriteString(`[[llc]]
 id = "ibmi"
 interface = "eth0"               # FILL IN: Ethernet interface on the OS/400 LAN
-guest_mac = "00:00:00:00:00:00"  # FILL IN: the line's ADPTADR (DSPLIND)
+guest_mac = "00:00:00:00:00:00"  # FILL IN: the line's local adapter address (DSPLIND), with colons
 
 [[concentrator]]
 id = "upstream"

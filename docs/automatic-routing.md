@@ -46,7 +46,7 @@ An LLC guest that dials the managed MAC of a concentrator CP gets one LLC2 assoc
 
 ### SNUSNU.SVC as network node server
 
-An end node with `NETSERVER((SNUSNU SVC) ...)` takes `SNUSNU.SVC` as its network node server over its link to `SNUSNU.SVC`. The router presents that association's XID3 as a network node with CP services and CP-CP sessions (byte 9 bits X'70'). The concentrator does the rest:
+An end node with `NETSERVER((SNUSNU SVC))` takes `SNUSNU.SVC` as its network node server over its link to `SNUSNU.SVC`. The router presents that association's XID3 as a network node with CP services and CP-CP sessions (byte 9 bits X'70'). The concentrator does the rest:
 
 1. CP-CP sessions in mode `CPSVCMG`, one bound by each side, and CP capabilities both ways. `SNUSNU.SVC` asks for no topology or management services.
 2. Register and Delete for the end node's LUs, acknowledged. The registered LUs join the directory as LUs of the end node's CP (see [Registered LUs](websocket-protocol.md#registered-lus)):
@@ -119,7 +119,9 @@ When the dial fails (no answer, a refused or different XID3, or no link within 3
 
 ### IBM i settings for an idle guest
 
-To stay reachable while idle, an IBM i guest needs one of:
+An end node with `SNUSNU.SVC` as network node server needs nothing: its CP-CP sessions keep the link up, and the router dials it when the router starts.
+
+Without a network node server, to stay reachable while idle, an IBM i guest needs one of:
 
 - **Keep the link up.** The router then never has to dial. On the APPC controller whose `ADPTADR` is the concentrator CP's managed MAC:
 
