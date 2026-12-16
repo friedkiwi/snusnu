@@ -145,6 +145,18 @@ func ParseSearch(gs []GDS) (*Search, error) {
 	return &s, nil
 }
 
+// FQPCID returns the data of the search's Fully-Qualified PCID (X'60')
+// vector: the PCID and the network-qualified name of the CP that assigned
+// it. The origin's BIND for the session carries the same FQPCID
+// (SV40-0128 2.1.3), so it keys what a server keeps from the search for
+// the BIND.
+func (s *Search) FQPCID() []byte {
+	if v, ok := find(s.locate, 0x60); ok {
+		return append([]byte(nil), v.Data...)
+	}
+	return nil
+}
+
 // cdInitVectors returns the control vectors of CD-Initiate data: after
 // bytes 4-9, the mode name and two retired bytes (GA27-3136-20 13.3.2.5).
 func cdInitVectors(data []byte) ([]Vector, error) {
@@ -217,6 +229,64 @@ func RouteSelection(hops ...TG) (Vector, error) {
 		data = append(data, v.Encode()...)
 	}
 	return Vector{Key: 0x2b, Data: data}, nil
+}
+
+// RSCV Descriptor (X'80') route characteristics (GA27-3136-20 9.3.2.46).
+const (
+	// RSCVBorderNode: the origin CP the descriptor names is a border node.
+	RSCVBorderNode byte = 0x20
+)
+
+// PartialRouteSelection is the Route Selection (X'2B') vector of a route
+// over hops that a node other than the PLU's computed and that does not
+// describe the whole session path: after the last TG Descriptor comes an
+// RSCV Descriptor (X'80') with the route characteristics and the
+// network-qualified name of the CP at the route's origin (GA27-3136-20
+// 9.3.2.46). The current hop count is zero.
+func PartialRouteSelection(characteristics byte, origin string, hops ...TG) (Vector, error) {
+	route, err := RouteSelection(hops...)
+	if err != nil {
+		return Vector{}, err
+	}
+	if !strings.Contains(origin, ".") {
+		return Vector{}, fmt.Errorf("%w: RSCV origin %q is not network-qualified", ErrFormat, origin)
+	}
+	name, err := EncodeName(origin)
+	if err != nil {
+		return Vector{}, err
+	}
+	desc := Vector{Key: 0x80, Data: append([]byte{characteristics, byte(len(name))}, name...)}
+	route.Data = append(route.Data, desc.Encode()...)
+	if len(route.Data) > 253 {
+		return Vector{}, fmt.Errorf("%w: route selection too long", ErrFormat)
+	}
+	return route, nil
+}
+
+// RouteDescriptor returns the RSCV Descriptor (X'80') of Route Selection
+// vector data: the route characteristics and the origin CP it names;
+// ok is false when there is none.
+func RouteDescriptor(data []byte) (characteristics byte, origin string, ok bool, err error) {
+	if len(data) < 2 {
+		return 0, "", false, fmt.Errorf("%w: route selection", ErrFormat)
+	}
+	vs, err := ParseVectors(data[2:])
+	if err != nil {
+		return 0, "", false, err
+	}
+	v, found := find(vs, 0x80)
+	if !found {
+		return 0, "", false, nil
+	}
+	if len(v.Data) < 2 || len(v.Data) < 2+int(v.Data[1]) {
+		return 0, "", false, fmt.Errorf("%w: RSCV descriptor", ErrFormat)
+	}
+	if v.Data[1] != 0 {
+		if origin, err = DecodeName(v.Data[2 : 2+int(v.Data[1])]); err != nil {
+			return 0, "", false, err
+		}
+	}
+	return v.Data[0], origin, true, nil
 }
 
 // OriginTG returns the TG the search's origin end node reported to server

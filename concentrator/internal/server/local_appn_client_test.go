@@ -41,9 +41,24 @@ func (e *testEndNode) sendBracket(tp []byte, records [][]byte) {
 // network node's (in), with CP capabilities both ways.
 func startNetworkNodeClient(t *testing.T, svc *appnService, cn *sessionCarrier) (in, out *testEndNode) {
 	t.Helper()
-	guests := svc.networkNodeGuests()
-	if len(guests) != 1 || guests[0].peer.NetID+"."+guests[0].peer.CP != "SOLNET.NN" {
+	if guests := svc.networkNodeGuests(); len(guests) != 1 {
 		t.Fatalf("network node guests %+v", guests)
+	}
+	return startNetworkNodeClientFor(t, svc, cn, "SOLNET.NN")
+}
+
+// startNetworkNodeClientFor is startNetworkNodeClient for the network
+// node nnCP, one of several.
+func startNetworkNodeClientFor(t *testing.T, svc *appnService, cn *sessionCarrier, nnCP string) (in, out *testEndNode) {
+	t.Helper()
+	var guests []cpGuest
+	for _, g := range svc.networkNodeGuests() {
+		if g.peer.NetID+"."+g.peer.CP == nnCP {
+			guests = append(guests, g)
+		}
+	}
+	if len(guests) != 1 {
+		t.Fatalf("network node guests %+v", svc.networkNodeGuests())
 	}
 	cn.pendingOpens = append(cn.pendingOpens, 1)
 	svc.startClient(guests[0].peer, guests[0].ref, guests[0].hpr, nil)
@@ -53,10 +68,10 @@ func startNetworkNodeClient(t *testing.T, svc *appnService, cn *sessionCarrier) 
 	awaitOpen(cn, 1)
 	svcBind := unitFromEvent(t, cn.nextOn(1))
 	b, err := lu62.ParseBind(appnPIU(svcBind))
-	if err != nil || b.PLU != "SNUSNU.SVC" || b.SLU != "SOLNET.NN" || b.Mode != "CPSVCMG" {
+	if err != nil || b.PLU != "SNUSNU.SVC" || b.SLU != nnCP || b.Mode != "CPSVCMG" {
 		t.Fatalf("SVC's BIND %+v %v", b, err)
 	}
-	svcRsp, err := lu62.CPSessionResponse(svcBind, "SOLNET.NN")
+	svcRsp, err := lu62.CPSessionResponse(svcBind, nnCP)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +98,7 @@ func startNetworkNodeClient(t *testing.T, svc *appnService, cn *sessionCarrier) 
 	out.flush()
 
 	// The network node's CPSVCMG session and CP capabilities.
-	nnBind, _, err := lu62.BuildBind(lu62.BindParams{Profile: lu62.ProfileCPSVCMG, PLU: "SOLNET.NN", SLU: "SNUSNU.SVC", Mode: "CPSVCMG",
+	nnBind, _, err := lu62.BuildBind(lu62.BindParams{Profile: lu62.ProfileCPSVCMG, PLU: nnCP, SLU: "SNUSNU.SVC", Mode: "CPSVCMG",
 		Instance: &[7]byte{1}, PCID: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, COS: "CPSVCMG", TPF: 4})
 	if err != nil {
 		t.Fatal(err)

@@ -99,6 +99,34 @@ func ReplaceRSCV(bind Unit, data []byte) (Unit, error) {
 	return out, nil
 }
 
+// RestoreResponseRSCV returns a copy of a positive RSP(BIND) whose Route
+// Selection (X'2B') control vector carries data instead. A node that
+// routed a session on with a route of its own puts back the route the
+// session's origin sent, so the origin gets the information it expects
+// (SV40-0128 3.2.8.2.1: the border node restores the origin's RSCV in
+// RSP(BIND)). A response without the vector, or a negative one, is
+// returned unchanged with changed false.
+func RestoreResponseRSCV(rsp Unit, data []byte) (Unit, bool, error) {
+	if !rsp.IsBindResponse() || rsp.Negative() || len(rsp.RU) == 0 || rsp.RU[0] != 0x31 {
+		return rsp, false, nil
+	}
+	at, err := bindVector(rsp.RU, 0x2b)
+	if err != nil {
+		return Unit{}, false, err
+	}
+	if at < 0 {
+		return rsp, false, nil
+	}
+	if len(data) < 2 || len(data) > 255 {
+		return Unit{}, false, ErrCPSession
+	}
+	out := rsp.Clone()
+	end := at + 2 + int(out.RU[at+1])
+	vector := append([]byte{0x2b, byte(len(data))}, data...)
+	out.RU = append(append(append([]byte(nil), out.RU[:at]...), vector...), out.RU[end:]...)
+	return out, true, nil
+}
+
 // RSCV returns the data of a BIND request's Route Selection (X'2B')
 // control vector: the hop counts and the TG Descriptors; nil without one.
 func RSCV(bind Unit) ([]byte, error) {

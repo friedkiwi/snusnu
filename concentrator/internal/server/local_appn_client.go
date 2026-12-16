@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
@@ -453,11 +454,61 @@ func (c *cpClient) answer(gs []appn.GDS) error {
 			return err
 		}
 		c.logf("search for %s: found at %s", s.Target.Name, map[bool]string{true: appnServerCP, false: dest.ownerCP}[dest.ownerCP == ""])
+	} else if nn, ok := c.farNetworkNode(s); ok {
+		go c.svc.locateBehind(nn, s.Target.Name, searchOriginLU(s), func(r *appn.Reply, err error) {
+			c.svc.answerFar(c.owner, s, nn, r, err)
+		})
+		return nil
 	} else {
 		c.logf("search for %s: not found", s.Target.Name)
 		reply = s.NotFound(appn.SenseNotFound, appnServerCP)
 	}
 	return c.enqueue(reply)
+}
+
+// farNetworkNode finds the network node guest of another member that
+// answers for the LU the network node searches for (SV40-0128 3.2.8.2.1:
+// SVC searches on in the LU's own network). The network node's own NETID
+// is its own business (lookup).
+func (c *cpClient) farNetworkNode(s *appn.Search) (appnDestination, bool) {
+	if s.Target.Type != appn.ResourceLU || strings.HasPrefix(s.Target.Name, c.guest.NetID+".") {
+		return appnDestination{}, false
+	}
+	nn, ok := c.svc.networkNodeFor(c.guest.OwnerID, s.Target.Name)
+	if !ok || nn.ownerCP == c.nnCP {
+		return appnDestination{}, false
+	}
+	return nn, true
+}
+
+// answerFar answers the network node's search for an LU behind another
+// member's network node nn from nn's reply. SVC answers as the LU's end
+// node, as for a directory LU (SVC's TG is the tail vector), and keeps
+// the route on through nn for the session's BIND under the search's
+// FQPCID (local_appn_routes.go).
+func (s *appnService) answerFar(origin *appnOwner, search *appn.Search, nn appnDestination, r *appn.Reply, err error) {
+	origin.mu.Lock()
+	defer origin.mu.Unlock()
+	c, _ := origin.k.machine.(*cpClient)
+	if c == nil || origin.k.ended {
+		return
+	}
+	var reply []byte
+	if err == nil && r != nil && r.Found && len(r.Route) != 0 {
+		reply, err = search.EndNodeFound(c.nnCP, appnServerCP, c.tg(), nil)
+		if err == nil {
+			s.putSessionRoute(search.FQPCID(), sessionRoute{ownerID: c.guest.OwnerID, originCP: c.nnCP, lu: search.Target.Name,
+				dest: nn, via: append([]appn.TG(nil), r.Route...)})
+			c.logf("search for %s: found at %s behind network node %s, route %v", search.Target.Name, appnServerCP, nn.ownerCP, r.Route)
+		}
+	}
+	if reply == nil {
+		c.logf("search for %s: not found behind network node %s", search.Target.Name, nn.ownerCP)
+		reply = search.NotFound(appn.SenseNotFound, appnServerCP)
+	}
+	err = c.enqueue(reply)
+	origin.k.deliver(c.take(), err)
+	s.settle(origin)
 }
 
 // tg is SVC's TG to the network node, as SVC describes it in its TG
@@ -625,34 +676,44 @@ func (c *cpClient) Tick() ([]lu62.Output, error) {
 // network node guest that SVC serves as an end node computed its route to
 // an LU that SVC owns for it (SVC's Found), so the BIND's route selection
 // stops at SVC. SVC routes the session on as for an end node's BIND: the
-// route becomes the network node's TG into SVC, then SVC's TG to the
-// LU's owner, with both hops taken. Other origins get no extension.
-func (s *appnService) extendRoute(origin LocalPeer, bind lu62.Unit, dest appnDestination) (lu62.Unit, bool) {
-	if dest.ownerCP == "" || s.client(origin.OwnerID, origin.NetID+"."+origin.CP) == nil {
-		return lu62.Unit{}, false
+// route becomes the network node's TG into SVC, then via (SVC's TG to the
+// LU's owner when via is nil), with the first two hops taken. The route
+// ends with an RSCV Descriptor naming SVC, a border node, as its origin:
+// it is SVC's route, not the whole session path (GA27-3136-20 9.3.2.46).
+// It also returns the origin's route selection, which the origin gets back
+// in RSP(BIND). Other origins get no extension.
+func (s *appnService) extendRoute(origin LocalPeer, bind lu62.Unit, dest appnDestination, via []appn.TG) (lu62.Unit, []byte, bool) {
+	if s.client(origin.OwnerID, origin.NetID+"."+origin.CP) == nil {
+		return lu62.Unit{}, nil, false
+	}
+	if via == nil {
+		if dest.ownerCP == "" {
+			return lu62.Unit{}, nil, false
+		}
+		via = []appn.TG{{Number: appnOwnerTG, Partner: dest.ownerCP}}
 	}
 	data, err := lu62.RSCV(bind)
 	if err != nil || data == nil {
-		return lu62.Unit{}, false
+		return lu62.Unit{}, nil, false
 	}
 	hops, err := appn.ParseRoute(data)
 	if err != nil || len(hops) == 0 {
-		return lu62.Unit{}, false
+		return lu62.Unit{}, nil, false
 	}
 	last := hops[len(hops)-1]
 	if last.Partner != appnServerCP && "SNUSNU."+last.Partner != appnServerCP {
-		return lu62.Unit{}, false
+		return lu62.Unit{}, nil, false
 	}
-	route, err := appn.RouteSelection(last, appn.TG{Number: appnOwnerTG, Partner: dest.ownerCP})
+	route, err := appn.PartialRouteSelection(appn.RSCVBorderNode, appnServerCP, append([]appn.TG{last}, via...)...)
 	if err != nil {
-		return lu62.Unit{}, false
+		return lu62.Unit{}, nil, false
 	}
 	route.Data[1] = 2
 	forward, err := lu62.ReplaceRSCV(bind, route.Data)
 	if err != nil {
-		return lu62.Unit{}, false
+		return lu62.Unit{}, nil, false
 	}
-	return forward, true
+	return forward, data, true
 }
 
 // vouchesFor reports whether a name is one the network node may answer
@@ -713,19 +774,38 @@ func (s *appnService) networkNodeFor(userID, lu string) (appnDestination, bool) 
 // searchBehind answers an end node's search that the directory missed by
 // searching the network node guest for it (nn, from networkNodeFor). The
 // end node gets a route on through the network node: SVC's TG to it, then
-// the hops the network node returned. It runs on its own goroutine, so
-// that no owner lock is held while another is taken.
+// the hops the network node returned.
 func (s *appnService) searchBehind(server *appnOwner, search *appn.Search, nn appnDestination) {
-	o := s.client(nn.peer.OwnerID, nn.ownerCP)
-	if o == nil {
-		s.answerBehind(server, search, nil, errors.New("network node client gone"))
-		return
-	}
+	s.locateBehind(nn, search.Target.Name, searchOriginLU(search), func(r *appn.Reply, err error) {
+		s.answerBehind(server, search, r, err)
+	})
+}
+
+// searchOriginLU is the origin LU a search names, or SVC.
+func searchOriginLU(search *appn.Search) string {
 	origin := ""
 	for _, r := range search.Origin {
 		if r.Type == appn.ResourceLU {
 			origin = r.Name
 		}
+	}
+	if origin == "" {
+		origin = appnServerCP
+	}
+	return origin
+}
+
+// locateBehind searches the network node guest nn (from networkNodeFor)
+// for lu on behalf of originLU. done gets the reply, or the error, once,
+// with no owner lock held: it may take any owner's lock. Call it on its
+// own goroutine, so that no owner lock is held while nn's is taken.
+func (s *appnService) locateBehind(nn appnDestination, lu, originLU string, done func(*appn.Reply, error)) {
+	var once sync.Once
+	finish := func(r *appn.Reply, err error) { once.Do(func() { done(r, err) }) }
+	o := s.client(nn.peer.OwnerID, nn.ownerCP)
+	if o == nil {
+		finish(nil, errors.New("network node client gone"))
+		return
 	}
 	o.mu.Lock()
 	c, _ := o.k.machine.(*cpClient)
@@ -733,18 +813,15 @@ func (s *appnService) searchBehind(server *appnOwner, search *appn.Search, nn ap
 	if c == nil || o.k.ended {
 		err = errors.New("network node client ended")
 	} else {
-		if origin == "" {
-			origin = appnServerCP
-		}
-		err = c.locate(search.Target.Name, origin, func(r *appn.Reply, err error) {
-			go s.answerBehind(server, search, r, err)
+		err = c.locate(lu, originLU, func(r *appn.Reply, err error) {
+			go finish(r, err)
 		})
 		o.k.deliver(c.take(), err)
 		s.settle(o)
 	}
 	o.mu.Unlock()
 	if err != nil {
-		s.answerBehind(server, search, nil, err)
+		finish(nil, err)
 	}
 }
 

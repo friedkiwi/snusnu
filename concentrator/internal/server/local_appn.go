@@ -227,6 +227,10 @@ type appnService struct {
 	// clientStarts is when each network node guest's CP-CP client last
 	// started (local_appn_client.go).
 	clientStarts map[string]time.Time
+
+	// sessionRoutes are the routes SVC found for network node guests'
+	// searches, by FQPCID, until their BINDs (local_appn_routes.go).
+	sessionRoutes map[string]sessionRoute
 }
 
 func newAPPNService(h *routerHub) *appnService {
@@ -970,6 +974,13 @@ type appnSplice struct {
 	a, b           lu62.Session
 	originBind     lu62.Unit // the origin's BIND, until the destination answers
 	dest           appnDestination
+	// originRSCV is the route selection of the origin's BIND when SVC
+	// routed the session on with a route of its own; the origin gets it
+	// back in RSP(BIND).
+	originRSCV []byte
+	// searching: SVC is searching for the destination before it routes
+	// the origin's BIND on.
+	searching bool
 }
 
 func (sp *appnSplice) openCircuit(o lu62.Output) (uint64, error) {
@@ -1002,6 +1013,15 @@ func (sp *appnSplice) Receive(session lu62.Session, u lu62.Unit) ([]lu62.Output,
 		} else {
 			log.Printf("%s: bound to %s", sp.label, sp.dest.ownerCP)
 		}
+		if sp.originRSCV != nil {
+			restored, changed, err := lu62.RestoreResponseRSCV(u, sp.originRSCV)
+			if err != nil {
+				return nil, fmt.Errorf("BIND response: %w", err)
+			}
+			if changed {
+				u = restored
+			}
+		}
 	}
 	return []lu62.Output{{Session: to, Unit: u}}, nil
 }
@@ -1011,10 +1031,31 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnavailable)}}
 	}
 	sp.a = session
+	var via []appn.TG
 	dest, ok := sp.svc.lookup(sp.origin.OwnerID, sp.slu)
 	if !ok {
 		dest, ok = sp.svc.behindNetworkNode(sp.origin.OwnerID, sp.slu, u)
 	}
+	if !ok {
+		if r, hit := sp.svc.routeForBind(sp.origin, sp.slu, u); hit {
+			dest, via, ok = r.dest, r.via, true
+		} else if nn, again := sp.svc.searchAgainFor(sp.origin, sp.slu, u); again {
+			// No route kept for this BIND: search again before refusing
+			// it (SV40-0128 3.2.8.2.1, a BIND with no cached RSCV).
+			log.Printf("%s: no route kept for the BIND; searching network node %s again", sp.label, nn.ownerCP)
+			sp.searching, sp.originBind = true, u.Clone()
+			bind := u.Clone()
+			go sp.svc.locateBehind(nn, sp.slu, sp.plu, func(r *appn.Reply, err error) { sp.searched(bind, nn, r, err) })
+			return nil
+		}
+	}
+	return sp.forward(u, dest, via, ok)
+}
+
+// forward routes the origin's BIND on to dest, on via past SVC when the
+// origin's route ends at SVC, or refuses it.
+func (sp *appnSplice) forward(u lu62.Unit, dest appnDestination, via []appn.TG, ok bool) []lu62.Output {
+	session := sp.a
 	if !ok || (dest.ref == nil && !dest.native) {
 		log.Printf("%s: refused: %s is not in the directory", sp.label, sp.slu)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
@@ -1024,16 +1065,38 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
 	}
 	forward, ok, err := lu62.AdvanceRSCV(u)
+	var originRSCV []byte
 	if err == nil && !ok {
-		forward, ok = sp.svc.extendRoute(sp.origin, u, dest)
+		forward, originRSCV, ok = sp.svc.extendRoute(sp.origin, u, dest, via)
 	}
 	if err != nil || !ok {
 		log.Printf("%s: refused: route selection vector has no hop past SVC", sp.label)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseRouteSelection)}}
 	}
-	sp.dest, sp.originBind = dest, u.Clone()
+	sp.dest, sp.originBind, sp.originRSCV = dest, u.Clone(), originRSCV
 	sp.b = lu62.Session{Initiator: lu62.LocalInitiated, Number: 1}
 	return []lu62.Output{{Session: sp.b, Open: &lu62.Open{LocalLU: sp.plu, PartnerLU: sp.slu, Mode: sp.mode}, Unit: forward}}
+}
+
+// searched continues the origin's BIND after SVC searched network node nn
+// for the destination again: on the route nn found, or refused.
+func (sp *appnSplice) searched(u lu62.Unit, nn appnDestination, r *appn.Reply, err error) {
+	sp.owner.mu.Lock()
+	defer sp.owner.mu.Unlock()
+	if sp.owner.k.ended || !sp.searching {
+		return
+	}
+	sp.searching = false
+	var outs []lu62.Output
+	if err != nil || r == nil || !r.Found || len(r.Route) == 0 {
+		log.Printf("%s: refused: search again for %s at %s failed", sp.label, sp.slu, nn.ownerCP)
+		sp.originBind = lu62.Unit{}
+		outs = []lu62.Output{{Session: sp.a, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
+	} else {
+		outs = sp.forward(u, nn, r.Route, true)
+	}
+	sp.owner.k.deliver(outs, nil)
+	sp.svc.settle(sp.owner)
 }
 
 // SessionEnded ends the splice when either half is lost: resetting the
