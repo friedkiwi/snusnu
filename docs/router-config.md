@@ -127,6 +127,16 @@ The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the env
 - Configuration errors, such as an invalid URL or a remote `ws://` URL, stop the router.
 - When the concentrator closes the WebSocket, the router logs its close code and reason.
 
+When the concentrator connection drops, guest links stay up:
+
+1. Sessions through the concentrator end. Each guest LU-LU session gets a cleanup UNBIND (type X'0F').
+2. CP-CP sessions with `SNUSNU.SVC` get UNBIND type X'FE', sense `80020000`. OS/400 treats this as a recoverable outage.
+3. Sessions between guests on the same router are not affected.
+4. After the reconnect, `SNUSNU.SVC` binds its CP-CP session first, and the guest binds its own straight after. CP-CP is back within a few seconds; no vary is needed.
+5. On EE links, the concentrator must confirm the same peer CP within 30 seconds of the reconnect. Otherwise the router ends the link with LDLC DISC.
+
+The fast CP-CP return needs router 0.3.7 or later. With an older router, the link drops and OS/400 retries CP-CP on its own after 5 minutes.
+
 ### Stopping and restarting
 
 `SIGTERM` (`systemctl stop` or `restart`) or `SIGINT` (Ctrl-C) stops the router cleanly within 5 seconds, with or without a concentrator:
@@ -137,6 +147,11 @@ The older `--remote-link` command still reads `SNUSNU_ROUTER_TOKEN` from the env
 4. The links go down: LDLC DISC on EE links, which also ends their Route Setup connections, and DISC on LLC links. The concentrator connection gets a WebSocket close.
 
 A second `SIGTERM` or `SIGINT` exits at once. `SIGHUP` also stops the router cleanly and never hurries a stop, so Ctrl-C on `sudo snusnu-router ... | tee router.log` still ends the sessions. The default systemd stop timeout (90 seconds) is enough.
+
+After a restart:
+
+- The router dials each `[[llc]]` guest from the managed MAC of `SNUSNU.SVC`, so an LLC guest left at `VARY ON PENDING` comes back without a vary.
+- An EE guest sends a new XID by itself, usually within 15 seconds, and starts CP-CP again.
 
 After a clean stop, OS/400 holds no RTP connection to the old router, so new sessions start as soon as the link is back. After a crash or `kill -9`, OS/400 keeps path-switching its old connections and queues new BINDs on them for about 3.5 minutes, so they time out.
 
@@ -315,7 +330,7 @@ Without the converter the route keeps the native DLC circuit.
 
 ### On-demand LLC guests
 
-In automatic mode with a concentrator, an `[[llc]]` guest stays advertised after its link drops and is dialled when a concentrator session needs it (see [automatic routing](automatic-routing.md#idle-guests-on-demand-state-and-dialling)). The optional `[on_demand]` table sets how long and where the state is kept:
+In automatic mode with a concentrator, an `[[llc]]` guest is dialled once when the router starts, stays advertised after its link drops, and is dialled when a concentrator session needs it (see [automatic routing](automatic-routing.md#idle-guests-on-demand-state-and-dialling)). The optional `[on_demand]` table sets how long and where the state is kept:
 
 ```toml
 [on_demand]
