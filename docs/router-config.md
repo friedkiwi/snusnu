@@ -135,7 +135,7 @@ When the concentrator connection drops, guest links stay up:
 4. After the reconnect, `SNUSNU.SVC` binds its CP-CP session first, and the guest binds its own straight after. CP-CP is back within a few seconds; no vary is needed.
 5. On EE links, the concentrator must confirm the same peer CP within 30 seconds of the reconnect. Otherwise the router ends the link with LDLC DISC.
 
-The fast CP-CP return needs router 0.3.7 or later. With an older router, the link drops and OS/400 retries CP-CP on its own after 5 minutes.
+The fast CP-CP return needs router 0.4.0 or later. With an older router, the link drops and OS/400 retries CP-CP on its own after 5 minutes.
 
 ### Stopping and restarting
 
@@ -354,7 +354,7 @@ network_node_guests = true
 
 - `network_node_guests`: a guest whose XID3 says it is a network node sees `SNUSNU.SVC` as an end node, on LLC and on Enterprise Extender links. The concentrator becomes that network node's end node client. The network node then searches `SNUSNU.SVC` for LUs in other NETIDs, and `SNUSNU.SVC` searches the network node for LUs behind it in the guest's NETID. Default: `false`.
 
-This is a test setting; it needs router 0.3.7 or later. Leave it off unless you are testing network node guests.
+This is a test setting; it needs router 0.4.0 or later. Leave it off unless you are testing network node guests.
 
 ## HPR/IP support for Enterprise Extender peers
 
