@@ -301,11 +301,8 @@ IBM i; a file that was arriving is printed again from the start.
   within 5 minutes posts inquiry `CPA58D1` (*Controller failed*, reply
   C G R), and IBM i refuses the controller until it is answered. Reply `G`:
   it restarts the count. Reply `R` allows one more attempt only, so the next
-  lost conversation, however long after, posts `CPA58D1` again. After two
-  losses within 5 minutes the concentrator holds its attempts until those
-  5 minutes have passed, and logs *lost twice within 5m0s*. The count is
-  kept in memory only. With the recommended `CMNRCYLMT(1 0)` (step 3) IBM i
-  never asks.
+  lost conversation, however long after, posts `CPA58D1` again. With the
+  recommended `CMNRCYLMT(1 0)` (step 3) IBM i never asks.
 - **What stops it.** Only `ENDMOD ... MODE(QRMTWSC)` (a CNOS reset) means
   "stop": the controller is forgotten until IBM i starts it again with
   `STRMOD`. A controller not active for 7 days is forgotten too, and so are an

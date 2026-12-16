@@ -296,19 +296,8 @@ func (s *localPrinterService) recoverControllers(now time.Time) {
 		case r.next.IsZero() || now.Before(r.next):
 		case s.controllers[key] == nil && now.Sub(r.lastActive) >= printerRecoveryExpiry:
 			delete(s.recovery, key)
-			delete(s.limits, key)
 			expired = append(expired, key)
 		default:
-			if limit := s.limits[key]; limit != nil {
-				// Two lost conversations within IBM i's recovery
-				// interval: a third would post CPA58D1.
-				if until := limit.HoldUntil(now); !until.IsZero() {
-					r.next = until
-					log.Printf("printer controller %s/%s: lost twice within %s; resuming in %s, after IBM i's recovery interval (QCMNRCYLMT)",
-						key.owner, key.host, rws.RecoveryLimitInterval, until.Sub(now).Round(time.Second))
-					continue
-				}
-			}
 			r.next = time.Time{}
 			attempts = append(attempts, due{key, r})
 		}

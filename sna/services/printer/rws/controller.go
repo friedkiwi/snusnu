@@ -108,11 +108,6 @@ type Config struct {
 	// OnEvent, if set, is called synchronously, from within the call that
 	// caused it, for each Event.
 	OnEvent func(Event)
-	// RecoveryLimit counts lost controller conversations toward this
-	// host's controller description and holds retries before IBM i's
-	// recovery limit would post CPA58D1. Successive controllers for the
-	// same host should share one; nil gives this controller its own.
-	RecoveryLimit *HostRecoveryLimit
 }
 
 // Event reports a change in the controller's relation with IBM i that an
@@ -314,9 +309,6 @@ func NewSessionController(cfg Config) (*SessionController, error) {
 	}
 	if cfg.Notef == nil {
 		cfg.Notef = cfg.Logf
-	}
-	if cfg.RecoveryLimit == nil {
-		cfg.RecoveryLimit = new(HostRecoveryLimit)
 	}
 	return &SessionController{cfg: cfg}, nil
 }
@@ -783,9 +775,6 @@ func (c *SessionController) unbindController() {
 // was proven counts as a refused attempt.
 func (c *SessionController) endController(byHost bool) {
 	c.checkProven()
-	if c.phase == ControllerActive && c.psid == psidDone {
-		c.conversationLost()
-	}
 	unproven := byHost && c.phase == ControllerActive && !c.proven && !c.refusalPending
 	c.controllerBound, c.controller = false, nil
 	c.psid, c.psidProcedure, c.displayWSFBytes, c.refusalPending = psidIdle, 0, 0, false
@@ -795,16 +784,6 @@ func (c *SessionController) endController(byHost bool) {
 		c.refused(fmt.Sprintf("controller session ended by IBM i %s after the Attach", c.cfg.Now().Sub(c.attachedAt).Round(time.Second)))
 	default:
 		c.scheduleRetry()
-	}
-}
-
-// conversationLost counts the end of an established controller
-// conversation against IBM i's recovery limit (see HostRecoveryLimit).
-func (c *SessionController) conversationLost() {
-	now := c.cfg.Now()
-	if until := c.cfg.RecoveryLimit.Lost(now); !until.IsZero() {
-		c.cfg.Notef("5494 controller conversation lost %d times within %s; holding retries for %s so IBM i's recovery limit (QCMNRCYLMT) does not post inquiry CPA58D1",
-			RecoveryLimitCount, RecoveryLimitInterval, until.Sub(now).Round(time.Second))
 	}
 }
 
@@ -861,9 +840,6 @@ func (c *SessionController) resume() {
 	c.cfg.Notef("5494 controller retrying after a new host BIND")
 	c.refusals, c.retryDelay = 0, 0
 	c.phase, c.retryAt = AwaitControllerRetry, c.cfg.Now()
-	if until := c.cfg.RecoveryLimit.HoldUntil(c.retryAt); !until.IsZero() {
-		c.retryAt = until
-	}
 }
 
 // scheduleRetry schedules the next attempt after IBM i ended or refused
@@ -874,11 +850,7 @@ func (c *SessionController) scheduleRetry() {
 }
 
 func (c *SessionController) retryAfter(delay time.Duration) {
-	now := c.cfg.Now()
-	if until := c.cfg.RecoveryLimit.HoldUntil(now); now.Add(delay).Before(until) {
-		delay = until.Sub(now)
-	}
-	c.retryAt = now.Add(delay)
+	c.retryAt = c.cfg.Now().Add(delay)
 	c.phase = AwaitControllerRetry
 	c.cfg.Notef("5494 controller session retry in %s", delay)
 }

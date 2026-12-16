@@ -148,11 +148,6 @@ func (s *localPrinterService) controllerFor(key printerControllerKey, source Loc
 	name := key.owner + "/" + key.host
 	spool := &printerCircuitSpool{a: s.hub.a, source: source}
 	ctl := &printerController{}
-	limit := s.limits[key]
-	if limit == nil {
-		limit = new(rws.HostRecoveryLimit)
-		s.limits[key] = limit
-	}
 	random := s.rand
 	if s.newRand != nil {
 		random = s.newRand()
@@ -166,8 +161,7 @@ func (s *localPrinterService) controllerFor(key printerControllerKey, source Loc
 		Notef: func(format string, args ...any) {
 			log.Printf("printer controller %s: "+format, append([]any{name}, args...)...)
 		},
-		OnEvent:       func(event rws.Event) { s.controllerEvent(ctl, event) },
-		RecoveryLimit: limit,
+		OnEvent: func(event rws.Event) { s.controllerEvent(ctl, event) },
 	})
 	if err != nil {
 		return nil, wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
