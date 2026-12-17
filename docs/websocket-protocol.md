@@ -125,6 +125,15 @@ Rules:
 
 NRM and ABM use different XID exchange sequencing (SC30-3422-04, 2.9.11.1.3). Rewriting is sound only because each adapter answers the mode-setting command (SABME or SNRM) on its own link and reports `LinkReady`.
 
+#### Native-only routes
+
+`RouteExport.native_only` marks a route whose node accepts only this profile, such as an SDLC LEN node behind a client that relays its XID3 end to end.
+
+1. The publisher sets it on every route of that node: the CP route and its LU routes.
+2. Unset means the route also accepts the session profile. Every route of an earlier publisher is unset, and every route the Rust router publishes is.
+3. Go relays the field unchanged in `OriginRouteSnapshot`. A concentrator that predates the field relays it too: Go forwards the published `RouteExport` message, and protobuf keeps fields it does not know.
+4. A router that predates the field ignores it and opens the session profile, which the target refuses with `OPEN_FAILURE_UNSUPPORTED`, as before.
+
 ### Session profile
 
 `OpenRequest.profile = CIRCUIT_PROFILE_SESSION_V1` selects a carrier-neutral event profile with one LU session per circuit.

@@ -945,6 +945,7 @@ mod tests {
                     network_node: false,
                     hpr: false,
                     cp_cp_rebind: false,
+                    native_only: false,
                     id: 3,
                     generation: 7,
                     resource: Some(wire::route_export::Resource::LogicalUnit(

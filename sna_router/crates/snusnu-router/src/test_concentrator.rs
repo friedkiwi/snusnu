@@ -160,6 +160,7 @@ fn hosted_lu_route(id: u64, lu: &str, cp: &str) -> wire::RouteExport {
         network_node: false,
         hpr: false,
         cp_cp_rebind: false,
+        native_only: false,
         id,
         generation: 1,
         resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -336,6 +337,7 @@ fn serve(
                                     network_node: false,
                                     hpr: false,
                                     cp_cp_rebind: false,
+                                    native_only: false,
                                     id: SVC_CP_ROUTE,
                                     generation: 1,
                                     resource: Some(wire::route_export::Resource::ControlPoint(
@@ -347,6 +349,7 @@ fn serve(
                                     network_node: false,
                                     hpr: false,
                                     cp_cp_rebind: false,
+                                    native_only: false,
                                     id: PEER_NET_CP_ROUTE,
                                     generation: 1,
                                     resource: Some(wire::route_export::Resource::ControlPoint(

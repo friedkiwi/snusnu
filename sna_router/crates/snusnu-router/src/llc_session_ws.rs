@@ -429,6 +429,7 @@ mod tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 1,
             generation: 1,
             resource: Some(Resource::LogicalUnit(wire::LuReachability {

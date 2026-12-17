@@ -2417,6 +2417,7 @@ pub(crate) fn local_route_snapshot(
         network_node: false,
         hpr: false,
         cp_cp_rebind: false,
+        native_only: false,
         id: 1,
         generation: 1,
         resource: Some(wire::route_export::Resource::ControlPoint(
@@ -2439,6 +2440,7 @@ pub(crate) fn local_route_snapshot(
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -2474,6 +2476,7 @@ pub(crate) fn local_route_snapshot(
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
@@ -2555,6 +2558,7 @@ pub(crate) fn automatic_route_snapshot(
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -2593,6 +2597,7 @@ pub(crate) fn automatic_route_snapshot(
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
@@ -3782,6 +3787,7 @@ mod tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 30,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(cp.clone())),
@@ -3790,6 +3796,7 @@ mod tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 31,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3862,6 +3869,7 @@ mod tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 41,
             generation: 2,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -3939,6 +3947,7 @@ mod tests {
                     network_node: false,
                     hpr: false,
                     cp_cp_rebind: false,
+                    native_only: false,
                     id: 41,
                     generation: 2,
                     resource: Some(wire::route_export::Resource::ControlPoint(
@@ -4058,6 +4067,7 @@ mod tests {
                             network_node: false,
                             hpr: false,
                             cp_cp_rebind: false,
+                            native_only: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4105,6 +4115,7 @@ mod tests {
                             network_node: false,
                             hpr: false,
                             cp_cp_rebind: false,
+                            native_only: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4136,6 +4147,7 @@ mod tests {
                             network_node: false,
                             hpr: false,
                             cp_cp_rebind: false,
+                            native_only: false,
                             id: 2,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -4678,6 +4690,7 @@ mod tests {
                                         network_node: false,
                                         hpr: false,
                                         cp_cp_rebind: false,
+                                        native_only: false,
                                         id: 30,
                                         generation: 1,
                                         resource: Some(wire::route_export::Resource::ControlPoint(
@@ -4688,6 +4701,7 @@ mod tests {
                                         network_node: false,
                                         hpr: false,
                                         cp_cp_rebind: false,
+                                        native_only: false,
                                         id: 31,
                                         generation: 1,
                                         resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5344,6 +5358,7 @@ mod tests {
                             network_node: false,
                             hpr: false,
                             cp_cp_rebind: false,
+                            native_only: false,
                             id: 99,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5429,6 +5444,7 @@ mod tests {
                                 network_node: false,
                                 hpr: false,
                                 cp_cp_rebind: false,
+                                native_only: false,
                                 id: 22,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5439,6 +5455,7 @@ mod tests {
                                 network_node: false,
                                 hpr: false,
                                 cp_cp_rebind: false,
+                                native_only: false,
                                 id: 99,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5488,6 +5505,7 @@ mod tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 22,
             generation: 1,
             resource: Some(wire::route_export::Resource::ControlPoint(name(
@@ -5498,6 +5516,7 @@ mod tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 99,
             generation,
             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5691,6 +5710,7 @@ mod tests {
                             network_node: false,
                             hpr: false,
                             cp_cp_rebind: false,
+                            native_only: false,
                             id: 99,
                             generation: 1,
                             resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5836,6 +5856,7 @@ mod tests {
                                 network_node: false,
                                 hpr: false,
                                 cp_cp_rebind: false,
+                                native_only: false,
                                 id: 90 + index as u64,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(
@@ -5973,6 +5994,7 @@ mod tests {
                                 network_node: false,
                                 hpr: false,
                                 cp_cp_rebind: false,
+                                native_only: false,
                                 id: 90 + index as u64,
                                 generation: 1,
                                 resource: Some(wire::route_export::Resource::LogicalUnit(

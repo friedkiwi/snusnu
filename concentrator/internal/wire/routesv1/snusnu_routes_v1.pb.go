@@ -443,7 +443,15 @@ type RouteExport struct {
 	// node first: an end node that accepts its network node server's CP-CP
 	// session activates its own at once (SC30-3422-04 2.5.4.5, Figure 5-22).
 	// Cleared once the node binds its CP-CP session again.
-	CpCpRebind    bool `protobuf:"varint,7,opt,name=cp_cp_rebind,json=cpCpRebind,proto3" json:"cp_cp_rebind,omitempty"`
+	CpCpRebind bool `protobuf:"varint,7,opt,name=cp_cp_rebind,json=cpCpRebind,proto3" json:"cp_cp_rebind,omitempty"`
+	// Set when the route's node accepts only CIRCUIT_PROFILE_NATIVE_DLC
+	// circuits (for example an SDLC LEN node behind a client that relays its
+	// XID3 end to end). Unset means the route also accepts
+	// CIRCUIT_PROFILE_SESSION_V1, as every route of an earlier publisher
+	// does. A router then opens a native circuit to it and terminates XID3
+	// and the BINDs itself (docs/websocket-protocol.md, "Native-only
+	// routes"). The concentrator relays the field unchanged.
+	NativeOnly    bool `protobuf:"varint,8,opt,name=native_only,json=nativeOnly,proto3" json:"native_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -534,6 +542,13 @@ func (x *RouteExport) GetHpr() bool {
 func (x *RouteExport) GetCpCpRebind() bool {
 	if x != nil {
 		return x.CpCpRebind
+	}
+	return false
+}
+
+func (x *RouteExport) GetNativeOnly() bool {
+	if x != nil {
+		return x.NativeOnly
 	}
 	return false
 }
@@ -925,7 +940,7 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\bsnapshot\x18\x02 \x01(\v2 .snusnu.control.v1.RouteSnapshotR\bsnapshot\"C\n" +
 	"\x0eOriginWithdraw\x12\x1b\n" +
 	"\trouter_id\x18\x01 \x01(\fR\brouterId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\xab\x02\n" +
+	"\x05epoch\x18\x02 \x01(\fR\x05epoch\"\xcc\x02\n" +
 	"\vRouteExport\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x1e\n" +
 	"\n" +
@@ -936,7 +951,9 @@ const file_snusnu_routes_v1_proto_rawDesc = "" +
 	"\fnetwork_node\x18\x05 \x01(\bR\vnetworkNode\x12\x10\n" +
 	"\x03hpr\x18\x06 \x01(\bR\x03hpr\x12 \n" +
 	"\fcp_cp_rebind\x18\a \x01(\bR\n" +
-	"cpCpRebindB\n" +
+	"cpCpRebind\x12\x1f\n" +
+	"\vnative_only\x18\b \x01(\bR\n" +
+	"nativeOnlyB\n" +
 	"\n" +
 	"\bresource\"3\n" +
 	"\aSnaName\x12\x14\n" +

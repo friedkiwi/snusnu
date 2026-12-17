@@ -11,6 +11,7 @@ import (
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/gorilla/websocket"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -231,11 +232,24 @@ func TestRouterWebSocketTwoPeerCircuit(t *testing.T) {
 		return &wire.RouteSnapshot{Epoch: epoch, Revision: 1, Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: cp(netid, name)}}}}
 	}
 	sendTestEnvelope(t, ca, &wire.WsEnvelope_PublishRoutes{PublishRoutes: snapshot(wa.ConnectionEpoch, "NETA", "SNAA")})
-	sendTestEnvelope(t, cb, &wire.WsEnvelope_PublishRoutes{PublishRoutes: snapshot(wb.ConnectionEpoch, "NETB", "SNAB")})
+	// A native-only route, and a field this concentrator does not know
+	// (as a newer router could send), both reach the other router unchanged.
+	published := snapshot(wb.ConnectionEpoch, "NETB", "SNAB")
+	published.Routes[0].NativeOnly = true
+	unknown := protowire.AppendTag(nil, 99, protowire.VarintType)
+	unknown = protowire.AppendVarint(unknown, 1)
+	published.Routes[0].ProtoReflect().SetUnknown(unknown)
+	sendTestEnvelope(t, cb, &wire.WsEnvelope_PublishRoutes{PublishRoutes: published})
 	ra := expectTestBody(t, ca, "routes").GetOriginRoutes()
 	rb := expectTestBody(t, cb, "routes").GetOriginRoutes()
 	if string(ra.RouterId) != string(wb.RouterId) || string(rb.RouterId) != string(wa.RouterId) {
 		t.Fatal("origin identities not server-stamped")
+	}
+	if route := ra.GetSnapshot().GetRoutes()[0]; !route.GetNativeOnly() || string(route.ProtoReflect().GetUnknown()) != string(unknown) {
+		t.Fatalf("route fields not relayed unchanged: %+v", route)
+	}
+	if rb.GetSnapshot().GetRoutes()[0].GetNativeOnly() {
+		t.Fatal("native_only set on a route that did not declare it")
 	}
 	ref := &wire.RouteReference{RouterId: wb.RouterId, Epoch: wb.ConnectionEpoch, RouteId: 1, RouteGeneration: 1}
 	sendTestEnvelope(t, ca, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: ref, ReceiveAllowanceBytes: 2000}})

@@ -5481,6 +5481,7 @@ mod session_profile_tests {
             network_node: false,
             hpr: false,
             cp_cp_rebind: false,
+            native_only: false,
             id: 1,
             generation: 1,
             resource: Some(wire::route_export::Resource::LogicalUnit(lu.clone())),
