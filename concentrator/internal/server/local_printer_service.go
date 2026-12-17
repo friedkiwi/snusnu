@@ -199,7 +199,8 @@ func (s *localPrinterService) handle(envelope *wire.WsEnvelope, source LocalPeer
 			switch want := c.source.NetID + "." + c.source.CP; {
 			case !c.xid.Ready():
 				err = fmt.Errorf("link ready before XID3 activation with %s", want)
-			case c.xid.PeerName() != want:
+			case c.xid.PeerName() != "" && c.xid.PeerName() != want:
+				// A back-level LEN node names no CP; its route names it.
 				err = fmt.Errorf("XID3 named CP %s, but the printer is configured for %s: check the system's network attributes (DSPNETA LCLNETID, LCLCPNAME)", c.xid.PeerName(), want)
 			default:
 				c.link.up.Store(true)

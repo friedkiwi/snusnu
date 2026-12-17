@@ -1,0 +1,307 @@
+package lu62
+
+import (
+	"bytes"
+	"strings"
+)
+
+// This file checks a partner's negotiable LU 6.2 BIND against the
+// architecture, not against one product's form of it, and builds the
+// secondary's RSP(BIND) (SNA Formats GA27-3136-20, 6.3.20 BIND and 6.5.7
+// RSP(BIND); LU 6.2 Reference: Peer Protocols SC31-6808-02, 3.5.11).
+//
+// Two forms of BIND are valid. A current-level T2.1 node sends an extended
+// BIND, which carries the Fully Qualified PCID (X'60') control vector and
+// network-qualified names. A back-level node (a LEN end node such as a
+// System/36) may send a nonextended BIND: no X'60', and LU names without a
+// network ID (6.3.20, PLU and SLU Name fields; SC31-6808-02 3.5.11.1: "A
+// BIND that does not include the FQPCID control vector is considered to
+// have come from a back-level node ... and is called a nonextended BIND").
+// "Nodes sending unextended BINDs must receive unextended RSP(BIND)s"
+// (APPN Architecture Reference SC30-3422-04, 3.11.3.1.2), so the response
+// takes the request's form.
+
+// negotiableBind is a parsed negotiable LU 6.2 BIND request PIU.
+type negotiableBind struct {
+	*Bind
+	request []byte // the whole PIU: TH, RH and RU
+	ru      []byte
+	plu     []byte // the PLU name field as sent
+	user    []byte // the user data, without its length
+	urc     []byte // the user request correlation field, without its length
+	slu     []byte // the SLU name field as sent; nil when absent
+	fqpcid  []byte // the X'60' control vector, header included; nil when absent
+	tail    []byte // the control vectors after the SLU name
+}
+
+// extended reports a BIND that carries the X'60' FQPCID control vector.
+func (b *negotiableBind) extended() bool { return b.fqpcid != nil }
+
+// parseNegotiableBind parses request, a whole BIND PIU, and checks its
+// fixed part with validLU62Fixed. It does not check the names or the mode.
+func parseNegotiableBind(request []byte) (*negotiableBind, bool) {
+	b, err := ParseBind(request)
+	if err != nil || b == nil || len(request) < 9+28 {
+		return nil, false
+	}
+	ru := request[9:]
+	if !validLU62Fixed(ru) {
+		return nil, false
+	}
+	nb := &negotiableBind{Bind: b, request: request, ru: ru}
+	fields := make([][]byte, 0, 4)
+	o := 27
+	for len(fields) < 4 && o < len(ru) {
+		n := int(ru[o])
+		if o+1+n > len(ru) {
+			return nil, false
+		}
+		fields = append(fields, ru[o+1:o+1+n])
+		o += 1 + n
+	}
+	if len(fields) < 2 {
+		return nil, false
+	}
+	nb.plu, nb.user = fields[0], fields[1]
+	if len(fields) > 2 {
+		nb.urc = fields[2]
+	}
+	if len(fields) > 3 && len(fields[3]) > 0 {
+		nb.slu = fields[3]
+	}
+	nb.tail = ru[o:]
+	if len(nb.tail) > 0 {
+		at, err := bindVector(ru, 0x60)
+		if err != nil {
+			return nil, false
+		}
+		if at >= 0 {
+			fq := ru[at : at+2+int(ru[at+1])]
+			if int(fq[1]) < 12 || int(fq[1]) > 26 || int(fq[10])+9 != int(fq[1]) {
+				return nil, false
+			}
+			nb.fqpcid = fq
+		}
+		if _, ok := bindTrailingVectors(nb.tail); !ok {
+			return nil, false
+		}
+	}
+	return nb, true
+}
+
+// validLU62Fixed checks the fixed part (bytes 0-26) of a negotiable LU 6.2
+// BIND RU for the values SNA Formats 6.3.20 defines for LU 6.2. Fields a
+// partner chooses (pacing, RU sizes, security, limited resource,
+// compression) are negotiated by the response, not matched here.
+func validLU62Fixed(ru []byte) bool {
+	if len(ru) < 27 {
+		return false
+	}
+	switch {
+	case ru[0] != 0x31 || ru[1] != 0 || ru[2] != 0x13 || ru[3] != 7:
+		// BIND, format 0 (negotiable), FM profile 19, TS profile 7.
+		return false
+	case ru[4]&0xf1 != 0xb0 || ru[5]&0xf1 != 0xb0:
+		// FM usage, each LU: multiple-RU chains, immediate request mode,
+		// definite or exception response, no EB: the only LU 6.2 values.
+		return false
+	case ru[6]&0x40 == 0:
+		// FM headers allowed: the only LU 6.2 value.
+		return false
+	case ru[7]&0xc0 != 0 && ru[7]&0xc0 != 0x80:
+		// Full-duplex or half-duplex flip-flop: the only LU 6.2 values.
+		return false
+	case ru[10]&0x80 == 0 || ru[11]&0x80 == 0 || decodeRUSize(ru[10]) < 8 || decodeRUSize(ru[11]) < 8:
+		// Maximum RU sizes: bit 0 set is the only LU 6.2 encoding.
+		return false
+	case ru[14] != 6 || ru[15] != 2:
+		// LU 6.2.
+		return false
+	case ru[24]&0x60 != 0x20 && ru[24]&0x60 != 0x40:
+		// Synchronization level: confirm, or confirm, sync point and
+		// backout.
+		return false
+	case ru[24]&0x02 != 0 && ru[24]&0x01 == 0:
+		// CNOS support is "set to 1 if byte 24, bit 6 = 1" (parallel
+		// sessions).
+		return false
+	case ru[26] != 0:
+		// No cryptography: the concentrator offers none.
+		return false
+	}
+	return true
+}
+
+// negotiatedFixed builds the fixed part of the secondary's RSP(BIND) for
+// a request RU. Fields marked fixed for LU 6.2 are echoed. The secondary
+// sets its own one-stage pacing windows (sendWindow from it, receiveWindow
+// to it), without adaptive pacing, and lowers the RU sizes to maxRU. Unless
+// keepProfile, it declares no security support and no extended security
+// (bytes 22-23), confirm as the synchronization level (Peer Protocols:
+// the SLU may negotiate sync point down to confirm), keeps the request's
+// session-reinitiation, parallel-session and CNOS bits and its
+// limited-resource indicator, and declines compression (byte 25 bits
+// 6-7). Reserved bytes 16-21 are zero (6.5.7 note 2).
+func negotiatedFixed(ru []byte, sendWindow, receiveWindow, maxRU byte, keepProfile bool) []byte {
+	f := append([]byte(nil), ru[:27]...)
+	f[8], f[9], f[12], f[13] = sendWindow, receiveWindow, 0x80|receiveWindow, sendWindow
+	negotiateRUSizes(f, ru, maxRU)
+	for i := 16; i <= 21; i++ {
+		f[i] = 0
+	}
+	if !keepProfile {
+		f[22], f[23] = 0, 0
+		f[24] = ru[24]&0x0f | 0x20
+		f[25] = ru[25] & 0x40
+	}
+	return f
+}
+
+// responseUserData builds the RSP(BIND) user data: the mode name, the
+// session instance identifier, and the network-qualified SLU name.
+//
+// A session instance identifier in format X'01' is answered with format
+// X'02' (the SLU supports extended BINDs). One in the retired format X'00'
+// comes from a back-level node, and its value is echoed with format X'F0'
+// when the PLU's network-qualified name is greater than the SLU's, else
+// X'00' (SC31-6808-02, 3.5.11.2; GA27-3136-20, 8.2.4).
+//
+// The X'05' SLU name, which a response may omit, is sent only in answer to
+// an extended BIND: a back-level node names LUs without network IDs.
+func responseUserData(b *negotiableBind, mode string, plu, slu string) ([]byte, error) {
+	out := []byte{0, 9, 2}
+	m := []byte{0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40}
+	if mode != "" {
+		encoded, err := encodeName(mode)
+		if err != nil || len(encoded) > 8 {
+			return nil, ErrUserBind
+		}
+		copy(m, encoded)
+	}
+	out = append(out, m...)
+	if instance := userSubfield(b.user, 3); instance != nil {
+		switch instance[2] {
+		case 1:
+			out = append(out, 2, 3, 2)
+		case 0:
+			pluName, err1 := encodeLUName(plu)
+			sluName, err2 := encodeLUName(slu)
+			if err1 != nil || err2 != nil {
+				return nil, ErrUserBind
+			}
+			format := byte(0)
+			if bytes.Compare(pluName, sluName) > 0 { // EBCDIC order
+				format = 0xf0
+			}
+			out = append(out, instance[0], 3, format)
+			out = append(out, instance[3:]...)
+		default:
+			return nil, ErrUserBind
+		}
+	}
+	if b.extended() {
+		name, err := encodeLUName(slu)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, byte(1+len(name)), 5)
+		out = append(out, name...)
+	}
+	return out, nil
+}
+
+// userSubfield returns the BIND user data subfield key, its length byte
+// included, or nil.
+func userSubfield(user []byte, key byte) []byte {
+	for cursor := 1; cursor < len(user); {
+		n := int(user[cursor])
+		if n < 1 || cursor+1+n > len(user) {
+			return nil
+		}
+		if user[cursor+1] == key {
+			return user[cursor : cursor+1+n]
+		}
+		cursor += 1 + n
+	}
+	return nil
+}
+
+// secondaryResponse assembles RSP(BIND) for b (GA27-3136-20, 6.5.7). To an
+// extended BIND it omits the PLU and SLU names and copies the X'60'
+// FQPCID (Peer Protocols 3.5.11.2). To a nonextended one it echoes both
+// names: "LUs in some LEN implementations cannot accept a RSP(BIND) with
+// the PLU and SLU names removed" (SC30-3422-04, 3.11.3.1.2, footnote 4).
+// The user request correlation field is returned as received.
+func secondaryResponse(b *negotiableBind, fixed, user []byte) []byte {
+	r := b.request
+	response := []byte{r[0], 0, b.OAF, b.DAF, r[4], r[5], 0xeb, 0x80, 0}
+	response = append(response, fixed...)
+	if b.extended() {
+		response = append(response, 0)
+	} else {
+		response = append(response, byte(len(b.plu)))
+		response = append(response, b.plu...)
+	}
+	response = append(response, byte(len(user)))
+	response = append(response, user...)
+	response = append(response, byte(len(b.urc)))
+	response = append(response, b.urc...)
+	if b.extended() {
+		response = append(response, 0)
+		return append(response, b.fqpcid...)
+	}
+	response = append(response, byte(len(b.slu)))
+	return append(response, b.slu...)
+}
+
+// checkUserIdentity checks the user data's network-qualified PLU name
+// (X'04'), when present, against plu. It may lack the network ID ("an
+// optional 1- to 8-byte network ID", GA27-3136-20, 8.2.5) and, from a
+// back-level node, be padded with blanks.
+func checkUserIdentity(user []byte, plu string) bool {
+	field := userSubfield(user, 4)
+	if field == nil {
+		return true
+	}
+	name, err := decodeName(field[2:], true)
+	return err == nil && sameLU(name, plu)
+}
+
+// modeOf returns the user data's mode name (X'02'), blanks removed.
+func modeOf(user []byte) (string, bool) {
+	field := userSubfield(user, 2)
+	if field == nil {
+		return "", false
+	}
+	name, err := decodeName(bytes.TrimRight(field[2:], "\x40"), false)
+	return name, err == nil
+}
+
+func encodeName(name string) ([]byte, error) {
+	if strings.Contains(name, ".") {
+		return nil, ErrUserBind
+	}
+	out := make([]byte, 0, len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'A' && c <= 'I':
+			out = append(out, 0xc1+c-'A')
+		case c >= 'J' && c <= 'R':
+			out = append(out, 0xd1+c-'J')
+		case c >= 'S' && c <= 'Z':
+			out = append(out, 0xe2+c-'S')
+		case c >= '0' && c <= '9':
+			out = append(out, 0xf0+c-'0')
+		case c == '#':
+			out = append(out, 0x7b)
+		case c == '@':
+			out = append(out, 0x7c)
+		case c == '$':
+			out = append(out, 0x5b)
+		default:
+			return nil, ErrUserBind
+		}
+	}
+	return out, nil
+}

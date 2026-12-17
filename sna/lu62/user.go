@@ -53,11 +53,6 @@ func bindUserData(user, mode, plu []byte, needIdentity bool) error {
 	return nil
 }
 
-var v4UserFixed = []byte{
-	0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 3, 0x83, 0xc7, 0xc7, 0x83, 3, 6, 2,
-	0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0x40, 0,
-}
-
 // RequestFQPCID returns the fully qualified procedure correlation ID from a
 // validated BIND. A session manager must retain this value until UNBIND.
 func RequestFQPCID(request []byte) ([]byte, error) {
@@ -104,63 +99,32 @@ func CandidateStandaloneUserResponse(request []byte, expectedPLU, expectedSLU st
 }
 
 func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, managementFQPCID []byte, receiveWindow byte, allowV5 bool) ([]byte, error) {
-	b, err := ParseBind(request)
-	if err != nil || b == nil || b.Management || b.Mode != "" || b.PLU != expectedPLU || b.SLU != expectedSLU || receiveWindow < 1 || receiveWindow > 3 {
+	b, ok := parseNegotiableBind(request)
+	if !ok || b.Management || b.Mode != "" || !sameLU(b.PLU, expectedPLU) || b.SLU != "" && !sameLU(b.SLU, expectedSLU) ||
+		receiveWindow < 1 || receiveWindow > 3 {
 		return nil, ErrUserBind
 	}
-	if len(request) < 9+28 || (request[0] != 0x2d && request[0] != 0x2f) || request[1] != 0 || request[6] != 0x6b ||
+	if (request[0] != 0x2d && request[0] != 0x2f) || request[1] != 0 || request[6] != 0x6b ||
 		(request[7] != 0x80 && request[7] != 0x85) || request[8] != 0 || b.DAF == 0 || b.OAF == 0 {
 		return nil, ErrUserBind
 	}
-	ru := request[9:]
-	// V4R4 offers 1536-byte RUs (X'C7'), V5R4 EE 32768 (X'8C'), both with
-	// or without adaptive pacing; see fixedBindMatches. The native FID2
-	// service takes RUs up to 1536 bytes, a carrier's standalone service up
-	// to 32768.
-	if !fixedBindMatches(ru, v4UserFixed) {
-		return nil, ErrUserBind
-	}
+	// The native FID2 service takes RUs up to 1536 bytes (X'C7'), a
+	// carrier's standalone service up to 32768 (X'8C').
 	maxRU := byte(0xc7)
 	if allowV5 {
 		maxRU = 0x8c
 	}
-	plu, err := encodeLUName(expectedPLU)
-	if err != nil || len(ru) < 28+len(plu) || int(ru[27]) != len(plu) || !bytes.Equal(ru[28:28+len(plu)], plu) {
+	if mode, ok := modeOf(b.user); !ok || mode != "" || !checkUserIdentity(b.user, expectedPLU) {
 		return nil, ErrUserBind
 	}
-	o := 28 + len(plu)
-	if o >= len(ru) {
+	// Each session has its own FQPCID: a user BIND may not reuse the
+	// SNASVCMG session's.
+	if b.extended() && len(managementFQPCID) != 0 && bytes.Equal(b.fqpcid, managementFQPCID) {
 		return nil, ErrUserBind
 	}
-	n := int(ru[o])
-	o++
-	if o+n >= len(ru) || bindUserData(ru[o:o+n], blankMode, plu, false) != nil {
+	user, err := responseUserData(b, "", expectedPLU, expectedSLU)
+	if err != nil {
 		return nil, ErrUserBind
 	}
-	o += n
-	slu, err := encodeLUName(expectedSLU)
-	if err != nil || o+2+len(slu) > len(ru) || ru[o] != 0 || ru[o+1] != byte(len(slu)) || !bytes.Equal(ru[o+2:o+2+len(slu)], slu) {
-		return nil, ErrUserBind
-	}
-	o += 2 + len(slu)
-	fq, err := RequestFQPCID(request)
-	if err != nil || (len(managementFQPCID) != 0 && bytes.Equal(fq, managementFQPCID)) || o+len(fq) > len(ru) || !bytes.Equal(ru[o:o+len(fq)], fq) {
-		return nil, ErrUserBind
-	}
-	if cos, ok := bindTrailingVectors(ru[o+len(fq):]); !ok || !cos {
-		return nil, ErrUserBind
-	}
-	responseUser := []byte{0, 9, 2, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 2, 3, 2, byte(1 + len(slu)), 5}
-	responseUser = append(responseUser, slu...)
-	fixed := append([]byte(nil), ru[:27]...)
-	fixed[8], fixed[9], fixed[12], fixed[13] = 3, receiveWindow, 0x80|receiveWindow, 3
-	negotiateRUSizes(fixed, ru, maxRU)
-	fixed[23], fixed[24] = 0, 0x23
-	response := []byte{request[0], 0, b.OAF, b.DAF, 0, 0, 0xeb, 0x80, 0}
-	response = append(response, fixed...)
-	response = append(response, 0, byte(len(responseUser)))
-	response = append(response, responseUser...)
-	response = append(response, 0, 0)
-	response = append(response, fq...)
-	return response, nil
+	return secondaryResponse(b, negotiatedFixed(b.ru, 3, receiveWindow, maxRU, false), user), nil
 }

@@ -15,8 +15,12 @@ package lu62
 //     the rest offer conversation-level security the concentrator's
 //     services never use; responses declare none. V3R2 sends X'80', V4R4
 //     and later X'94'.
-//   - byte 25: X'40' offers adaptive session pacing. Native V5R4 links set
-//     it and AnyNet nodes and V3R2 clear it; any other value is refused.
+//   - byte 25: X'40' is the limited-resource session indicator (bit 1).
+//     Native V5R4 links set it and AnyNet nodes and V3R2 clear it; any other
+//     value is refused by these templates.
+//
+// The LU 6.2 services' own BINDs are checked against the architecture
+// instead (validLU62Fixed in bindnegotiate.go).
 
 // fixedBindMatches reports whether ru, a BIND RU, has the fixed part of
 // template apart from the negotiable fields above.

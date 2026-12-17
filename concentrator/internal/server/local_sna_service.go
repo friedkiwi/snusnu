@@ -284,8 +284,15 @@ func (s *localSNAService) type1(c *localSNACircuit, input *wire.DlcType1) error 
 	return nil
 }
 
+// linkReady accepts the partner's link once XID3 activation is complete
+// and its node is the one the circuit's source route names. An APPN node
+// names its CP in XID3, and the name must be that route's CP. A back-level
+// LEN end node names none: the architecture then takes the adjacent CP
+// name from system definition (SC30-3422-04, 2.9.11.4,
+// VALIDATE_ADJACENT_NODE_ID), and here the concentrator's authenticated
+// source route is that definition.
 func (s *localSNAService) linkReady(c *localSNACircuit) error {
-	if c.linkReady || !c.xid.Ready() || c.xid.PeerName() != c.peer.NetID+"."+c.peer.CP {
+	if name := c.xid.PeerName(); c.linkReady || !c.xid.Ready() || name != "" && name != c.peer.NetID+"."+c.peer.CP {
 		return errLocalSNA
 	}
 	c.linkReady = true
@@ -432,8 +439,8 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 			// V4R4 addresses SNASVCMG to the selected remote location LU
 			// when that LU differs from the adjacent CP.
 			localLU := "SNUSNU.SVC"
-			if bind.SLU == "SNUSNU.PING" {
-				localLU = bind.SLU
+			if lu62.QualifiedName(bind.SLU, "SNUSNU") == "SNUSNU.PING" {
+				localLU = "SNUSNU.PING"
 			}
 			management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{
 				PartnerLU: c.peer.NetID + "." + c.peer.CP, LocalLU: localLU, Accept: lu62.CNOSLimit("", 8),

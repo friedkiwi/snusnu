@@ -9,6 +9,13 @@ var ErrActivation = errors.New("APPN XID3 activation failed")
 
 // Activation exchanges a locally owned fixed-role XID3 with one adjacent
 // station. The caller still owns DLC framing, retries, and SABME/UA.
+//
+// The local station has no data link of its own: it is the far end of a
+// circuit whose link (LLC2 in ABM, or SDLC in NRM) the partner's router
+// terminates. So it accepts either link mode and answers in the partner's:
+// the ABM indicator describes the link, and both stations must declare the
+// same one (SC30-3422-04, 2.9.12.2). It also accepts a back-level LEN node
+// that names no CP (PeerName is then empty; see there).
 type Activation struct {
 	local              XID
 	awaiting           []byte
@@ -23,13 +30,19 @@ type Activation struct {
 func NewActivation(local XID) (*Activation, error) {
 	name, err := local.CPName()
 	if err != nil || name == "" || local.Validate() != nil || local.State() != Prenegotiation ||
-		(local.Role() != Primary && local.Role() != Secondary) || local.Fixed[19]&0x40 == 0 {
+		(local.Role() != Primary && local.Role() != Secondary) {
 		return nil, ErrActivation
 	}
 	return &Activation{local: clone(local)}, nil
 }
 
-func (a *Activation) Ready() bool                 { return a.sentProceeding && a.receivedProceeding }
+func (a *Activation) Ready() bool { return a.sentProceeding && a.receivedProceeding }
+
+// PeerName is the CP name the peer's XID3 carried, or "" when it carried
+// none. An APPN node always sends its CP name; a back-level LEN end node
+// may not, and is then known by its node identification and by the name
+// the local system defines for it (SC30-3422-04, 2.9.5.4 and
+// VALIDATE_ADJACENT_NODE_ID in 2.9.11.4).
 func (a *Activation) PeerName() string            { return a.peerName }
 func (a *Activation) PeerNodeID() ([4]byte, bool) { return a.peerID, a.seenPeer }
 
@@ -49,7 +62,7 @@ func (a *Activation) OnNull() ([]byte, error) {
 // OnPeer validates one complete peer XID and prepares a locally owned reply.
 func (a *Activation) OnPeer(data []byte) ([]byte, error) {
 	peer, err := Parse(data)
-	if err != nil || peer.Fixed[19]&0x40 == 0 || (peer.State() != Prenegotiation && peer.State() != Proceeding && peer.State() != Unsupported) {
+	if err != nil || (peer.State() != Prenegotiation && peer.State() != Proceeding && peer.State() != Unsupported) {
 		return nil, ErrActivation
 	}
 	if peer.State() == Unsupported {
@@ -85,6 +98,7 @@ func (a *Activation) OnPeer(data []byte) ([]byte, error) {
 	if peer.State() == Proceeding && peer.Role() == expected {
 		a.receivedProceeding = true
 	}
+	a.local.SetABM(peer.ABM())
 	out := clone(a.local)
 	_ = out.SetState(Proceeding)
 	return a.prepare(out)

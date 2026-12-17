@@ -1,0 +1,84 @@
+# LEN nodes, NRM links and back-level BINDs
+
+snusnu's local SNA services (`SNUSNU.PING`, the printer and RWS services)
+terminate XID3, FID2 and LU 6.2 themselves. Their first checks were written
+against IBM i V4R4 traffic and refused anything that did not look like it.
+Several of those refusals were not SNA rules. The System/36 showed this:
+SSP's APPC is a back-level LEN node on an SDLC link. Its traffic is valid
+SNA, but the services refused it. This page records what the architecture
+allows, with sources, and what snusnu now accepts.
+
+Sources:
+
+- **FMT**: *SNA Formats*, GA27-3136-20.
+- **APPN**: *SNA APPN Architecture Reference*, SC30-3422-04.
+- **LU62**: *SNA LU 6.2 Reference: Peer Protocols*, SC31-6808-02.
+- **S36**: *System/36 Using System/36 Communications*, SC21-9082-3.
+
+## XID3
+
+| Field | What the architecture says | snusnu before | snusnu now |
+| --- | --- | --- | --- |
+| Byte 19 bit 1, ABM support | The link is either balanced (ABM) or normal response mode (NRM). Both ends must agree, and a mismatch is reported with CV X'22' X'10160010' (FMT 3.2, byte 19; APPN 2.9.12.2, Figure 9-58). | Required ABM from both sides. | A service has no data link of its own, so it takes the partner's mode and echoes it (`xid3.SetABM`). |
+| Byte 19 bits 2-3, link station role | A fixed primary is valid against a secondary or negotiable partner (APPN 2.9.2.8.1, Figure 9-60). S/36: "if the System/36 is the primary, the partners must be secondary or negotiable" (S36). | Did not check. | Unchanged. A fixed role against the same fixed role is refused. |
+| Bytes 8-9, exchange state 00 | 00 means the node does not support the negotiation-proceeding exchange. Back-level LEN nodes send it, and the receiver goes on as if negotiation were proceeding (APPN 2.9.5.1). | Accepted. | Accepted. |
+| CV X'0E' type F4, CP name | Back-level LEN nodes may leave it out (APPN 2.9.5.7.1, Figure 9-5 note 3; 2.9.12.2, "Node Identification"). The receiver then uses the system-defined adjacent CP name (APPN 2.9.11.4, VALIDATE_ADJACENT_NODE_ID). | Required. | Optional. `Activation.PeerName()` is empty for such a node. |
+
+There is no separately defined adjacent CP for a local service. The
+concentrator's authenticated source route plays that role. If the partner
+does send a CP name, it must match the route's `NETID.CP`. If it sends none,
+the route's name is used.
+
+## BIND (LU 6.2)
+
+| Field | What the architecture says | snusnu before | snusnu now |
+| --- | --- | --- | --- |
+| PLU and SLU names | "Back-level implementations may omit the network ID" (FMT 6.3.20). An unqualified name takes the network ID of the node that sent it (APPN 2.8.5.12). | Required network-qualified names that matched character for character. | `lu62.QualifiedName` qualifies a bare name with the partner's network ID before comparing. |
+| User data X'04', the PLU's user identity | Optional; it may omit the network ID (FMT 8.2.5). | Required. | Optional. When present it must name the PLU. |
+| User data X'03', session instance identifier, format X'00' | Retired, but a receiver must handle it. The SLU echoes it with X'F0' if the PLU's network-qualified name is greater than its own, otherwise with X'00' (FMT 8.2.4; LU62 3.5.11.2). | Refused. | Echoed as specified. Format X'01' is answered with X'02', as before. |
+| Extended BIND: X'60' (FQPCID) and the X'2C' vectors | Optional. A back-level node sends a non-extended BIND, and the SLU generates its own FQPCID (LU62 3.5.15). "Nodes sending unextended BINDs must receive unextended RSP(BIND)s" (APPN 3.11.3.1.2). | Required. | A non-extended BIND gets a non-extended RSP(BIND), with no X'60' and no vectors. |
+| Names in RSP(BIND) | Normally left out. But "LUs in some LEN implementations cannot accept a RSP(BIND) with the PLU and SLU names removed" (APPN 3.11.3.1.2, footnote 4). | Always left out. | Left out of an extended response. A non-extended response echoes them. |
+| Fixed part, bytes 0-26 | Each byte has a set of LU 6.2 values (FMT 6.3.20): bytes 4-5 X'B0' with only the LU 6.2 bits; byte 6 bit 1 (FM headers) on; byte 7 bits 0-1 00 or 10; bytes 8, 9, 12, 13 pacing (one- or two-stage, adaptive); bytes 10-11 RU sizes with bit 0 set; byte 14 LU type 6, byte 15 level 2; byte 24 sync level and parallel sessions, with CNOS required when parallel sessions are; byte 25 bit 1 limited resource, bit 2 NNS hint, bits 6-7 compression; byte 26 cryptography 0. | Compared byte for byte against the V4R4 SNASVCMG and user-session BINDs. | Checked field by field against those ranges (`validLU62Fixed`). The response negotiates pacing and RU sizes and clears what the services do not support. |
+
+Byte-for-byte templates remain where a service really does depend on them:
+the printer and RWS paths keep their replay templates (`bindfixed.go`).
+
+## What is still refused
+
+- A BIND that is not LU 6.2 (byte 14 not 6), or not FM profile 19 and TS
+  profile 7.
+- Cryptography (byte 26 not 0), or an unknown session instance identifier
+  format.
+- A fixed link station role against the same fixed role.
+- A CP name in the XID that differs from the authenticated route.
+- An SNASVCMG BIND whose PLU is not the routed partner, or whose SLU is not
+  the service.
+
+## Test vectors
+
+The tests use synthetic vectors, built field by field from the formats
+above. They contain no bytes captured from IBM software:
+
+- `sna/xid3/activation_test.go`: `lenNRMPrimary` is a LEN NRM primary XID3
+  with no CP name and exchange state 00. `TestActivationLinkModeAndRoles`
+  covers link mode echo and the role check.
+- `sna/lu62/bindnegotiate_test.go` builds a non-extended SNASVCMG BIND with
+  unqualified names and a format X'00' session instance identifier, and
+  checks the response: names echoed, X'F0' or X'00' chosen by name order, no
+  X'60'.
+- `concentrator/internal/server/local_sna_service_test.go` activates the
+  PING service with that XID3 and BIND.
+
+The IBM i replay tests still pass unchanged. The responses to V4R4 and V5R4
+partners are the same bytes as before.
+
+## Open: an NRM partner reached across LLC
+
+The Rust router relays a native XID unchanged (`remote.rs`). Its own LLC2
+link station requires ABM, which is correct for LLC. Suppose an S/36 on
+SDLC (ABM off) reaches an IBM i on LLC (ABM on) through snusnu. Then each
+side receives an XID that disagrees with its own link mode. Each end
+answers to the link it actually has, so a router that owns the local link
+would have to rewrite byte 19 bit 1 to its own link's mode. DLSw+ does the
+same for SDLC-to-LLC conversion. This is not implemented and has not been
+tried.

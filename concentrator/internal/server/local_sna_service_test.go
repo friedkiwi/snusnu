@@ -289,3 +289,100 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 		t.Fatalf("malformed SNA PIU did not reset circuit: %+v", reset)
 	}
 }
+
+// A back-level LEN node on an NRM (SDLC) link, as System/36 SSP is: its
+// XID3 has no CP name, exchange state 00 and ABM off, and its SNASVCMG BIND
+// is non-extended with names that carry no network ID (GA27-3136-20 6.3.20,
+// SC30-3422-04 2.9.5.7.1). The vectors are built field by field.
+func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
+	a := testApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := a.StartLocalSNA(ctx); err != nil {
+		t.Fatal(err)
+	}
+	owner := store.RandomUUID()
+	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "len-peer@example.com", "unused", store.Now(), "PEERNET"); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := a.DB.CreateRouter(ctx, owner, "LEN peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.Handler())
+	defer srv.Close()
+	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
+	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
+		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "PEERNET", Name: "CP"}}},
+		// The node's one LU has the CP's name, as an S/36 location can.
+		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "PEERNET", Name: "CP"}, HostingCp: &wire.SnaName{Netid: "PEERNET", Name: "CP"}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
+	}}})
+	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
+	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500}})
+	result := expectTestBody(t, conn, "result").GetOpenResult()
+	if !result.Accepted {
+		t.Fatalf("local SNA open rejected: %+v", result)
+	}
+	sendEvent := func(e *wire.CircuitEvent) {
+		e.CircuitId = result.CircuitId
+		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: e})
+	}
+
+	// Format 3 XID, node 03E/05D02: bytes 8-9 A0 80 (exchange state 00),
+	// byte 17 DLC SDLC, byte 19 X'10' (NRM, fixed primary), BTU 265,
+	// window 7, and a product set ID only.
+	peerXID := []byte{0x32, 0x33, 0x03, 0xe0, 0x5d, 0x02, 0, 0, 0xa0, 0x80, 0, 0, 0, 0, 0, 0,
+		0, 0x01, 0x0b, 0x10, 0, 0x01, 0x09, 0, 0, 0, 0, 0x07, 0}
+	peerXID = append(peerXID, 0x10, 0x08, 0x00, 0x06, 0x11, 0x04, 0xf1, 0xf2, 0xf3, 0xf4)
+	peerXID[1] = byte(len(peerXID))
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_Type1{Type1: &wire.DlcType1{Kind: wire.Type1Kind_TYPE1_KIND_XID, Dsap: 4, Ssap: 4, PollFinal: true, Information: peerXID}}})
+	event := expectTestBody(t, conn, "event").GetCircuitEvent()
+	if event.GetType1() == nil || !event.GetType1().Response {
+		t.Fatalf("missing XID response: %+v", event)
+	}
+	reply, err := xid3.Parse(event.GetType1().Information)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.ABM() || reply.Role() != xid3.Secondary {
+		t.Fatalf("reply to an NRM primary: ABM %v role %v", reply.ABM(), reply.Role())
+	}
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_LinkReady{LinkReady: &wire.LinkReady{}}})
+
+	ebcdic := func(s string) []byte {
+		out := bytes.Repeat([]byte{0x40}, 8)
+		for i, c := range []byte(s) {
+			switch {
+			case c >= 'A' && c <= 'I':
+				out[i] = 0xc1 + c - 'A'
+			case c >= 'J' && c <= 'R':
+				out[i] = 0xd1 + c - 'J'
+			case c >= 'S' && c <= 'Z':
+				out[i] = 0xe2 + c - 'S'
+			case c >= '0' && c <= '9':
+				out[i] = 0xf0 + c - '0'
+			}
+		}
+		return out
+	}
+	ru := []byte{0x31, 0, 0x13, 0x07, 0xb0, 0xb0, 0x50, 0xb1, 0x07, 0x00, 0x85, 0x8b, 0x80, 0x07, 0x06, 0x02,
+		0, 0, 0, 0, 0, 0, 0, 0x08, 0x23, 0, 0}
+	ru = append(append(ru, 8), ebcdic("CP")...)
+	user := append([]byte{0, 9, 2}, ebcdic("SNASVCMG")...)
+	user = append(user, 5, 3, 0, 3, 0xf2, 0x10)
+	user = append(append(user, 9, 4), ebcdic("CP")...)
+	ru = append(append(ru, byte(len(user))), user...)
+	ru = append(append(ru, 0, 8), ebcdic("PING")...)
+	bind := append([]byte{0x2d, 0, 1, 1, 0, 0, 0x6b, 0x80, 0}, ru...)
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: bind}})
+	response := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
+	if len(response) < 10 || response[6] != 0xeb || response[9] != 0x31 {
+		t.Fatalf("management BIND response: %x", response)
+	}
+	// Non-extended: no FQPCID, and the names are echoed.
+	if bytes.Contains(response, []byte{0x60, 0x11}) || !bytes.Contains(response, append([]byte{8}, ebcdic("PING")...)) {
+		t.Fatalf("response is not a non-extended RSP(BIND) naming the SLU: %x", response)
+	}
+}
