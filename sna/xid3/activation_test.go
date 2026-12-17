@@ -161,3 +161,32 @@ func TestAPPNNetworkNodeOnNRMLink(t *testing.T) {
 		t.Fatalf("reply ABM=%t role=%#x NN=%t err=%v", r.ABM(), r.Role(), r.NetworkNode(), err)
 	}
 }
+
+// Only a LEN node (exchange state 00) may leave out the CP name. A
+// prenegotiation or negotiation-proceeding XID3 without CV X'0E' is
+// refused, and so is a nameless XID3 after a named one.
+func TestCPNameRequiredOutsideStateZero(t *testing.T) {
+	for _, state := range []byte{byte(Proceeding), byte(Prenegotiation)} {
+		x := lenNRMPrimary()
+		x[9] = x[9]&^0x0c | state
+		local, _ := NewLocal("SNUSNU.SVC", "SVC", [4]byte{0xff, 0xf1, 0x23, 0x45}, 1, Secondary)
+		a, _ := NewActivation(local)
+		if _, err := a.OnPeer(x); err == nil {
+			t.Fatalf("state %#x XID3 without a CP name accepted", state)
+		}
+	}
+	named := lenNRMPrimary()
+	cp := []byte{0xf4, 0xd8, 0xc1, 0x4b, 0xe2, 0xf3, 0xf6} // QA.S36
+	named = append(named, 0x0e, byte(len(cp)))
+	named = append(named, cp...)
+	named[1] = byte(len(named))
+	local, _ := NewLocal("SNUSNU.SVC", "SVC", [4]byte{0xff, 0xf1, 0x23, 0x45}, 1, Secondary)
+	a, _ := NewActivation(local)
+	reply, err := a.OnPeer(named)
+	if err != nil || a.ConfirmSent(reply) != nil || a.PeerName() != "QA.S36" {
+		t.Fatalf("named state 00 XID3: %v, peer %q", err, a.PeerName())
+	}
+	if _, err := a.OnPeer(lenNRMPrimary()); err == nil {
+		t.Fatal("nameless XID3 after a named one accepted")
+	}
+}

@@ -65,7 +65,12 @@ func (a *Activation) OnPeer(data []byte) ([]byte, error) {
 	if err != nil || (peer.State() != Prenegotiation && peer.State() != Proceeding && peer.State() != Unsupported) {
 		return nil, ErrActivation
 	}
-	if peer.State() == Unsupported {
+	// Only a LEN node, which does not support the exchange-state
+	// indicators (state 00), may leave out its CP name (CV X'0E' type
+	// X'F4'); a node that negotiates the exchange sends it (SC30-3422-04,
+	// 2.9.5.7.1; GA27-3136-20, 3.2). Decided before the state is rewritten.
+	lenNode := peer.State() == Unsupported
+	if lenNode {
 		// A node without exchange-state support sends every XID3 as a
 		// proceeding one.
 		_ = peer.SetState(Proceeding)
@@ -81,7 +86,11 @@ func (a *Activation) OnPeer(data []byte) ([]byte, error) {
 		return nil, ErrActivation
 	}
 	name, err := peer.CPName()
-	if err != nil && !errors.Is(err, ErrNoCPName) {
+	if err != nil && (!errors.Is(err, ErrNoCPName) || !lenNode) {
+		return nil, ErrActivation
+	}
+	if name == "" && a.peerName != "" {
+		// A peer that named its CP does not drop the name later.
 		return nil, ErrActivation
 	}
 	localName, _ := a.local.CPName()

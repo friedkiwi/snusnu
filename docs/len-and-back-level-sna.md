@@ -22,7 +22,7 @@ Sources:
 | Byte 19 bit 1, ABM support | The link is either balanced (ABM) or normal response mode (NRM). Both ends must agree, and a mismatch is reported with CV X'22' X'10160010' (FMT 3.2, byte 19; APPN 2.9.12.2, Figure 9-58). | Required ABM from both sides. | A service has no data link of its own, so it takes the partner's mode and echoes it (`xid3.SetABM`). |
 | Byte 19 bits 2-3, link station role | A fixed primary is valid against a secondary or negotiable partner (APPN 2.9.2.8.1, Figure 9-60). S/36: "if the System/36 is the primary, the partners must be secondary or negotiable" (S36). | Did not check. | Unchanged. A fixed role against the same fixed role is refused. |
 | Bytes 8-9, exchange state 00 | 00 means the node does not support the negotiation-proceeding exchange. Back-level LEN nodes send it, and the receiver goes on as if negotiation were proceeding (APPN 2.9.5.1). | Accepted. | Accepted. |
-| CV X'0E' type F4, CP name | Back-level LEN nodes may leave it out (APPN 2.9.5.7.1, Figure 9-5 note 3; 2.9.12.2, "Node Identification"). The receiver then uses the system-defined adjacent CP name (APPN 2.9.11.4, VALIDATE_ADJACENT_NODE_ID). | Required. | Optional. `Activation.PeerName()` is empty for such a node. |
+| CV X'0E' type F4, CP name | Back-level LEN nodes may leave it out (APPN 2.9.5.7.1, Figure 9-5 note 3; 2.9.12.2, "Node Identification"). The receiver then uses the system-defined adjacent CP name (APPN 2.9.11.4, VALIDATE_ADJACENT_NODE_ID). | Required. | Optional only in an exchange-state 00 (LEN) XID3, and not after a named XID3. A prenegotiation or negotiation-proceeding XID3 must carry it. `Activation.PeerName()` is empty for such a node. |
 
 There is no separately defined adjacent CP for a local service. The
 concentrator's authenticated source route plays that role. If the partner
@@ -147,6 +147,8 @@ the printer and RWS paths keep their replay templates (`bindfixed.go`).
   format.
 - A fixed link station role against the same fixed role.
 - A CP name in the XID that differs from the authenticated route.
+- A prenegotiation or negotiation-proceeding XID3 with no CP name, or a
+  nameless XID3 after a named one.
 - An SNASVCMG BIND whose PLU is not the routed partner, or whose SLU is not
   the service.
 
