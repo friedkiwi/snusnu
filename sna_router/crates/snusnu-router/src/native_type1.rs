@@ -48,6 +48,11 @@ impl NativeType1 {
         })
     }
 
+    /// See `FixedRoleActivation::follow_peer_role`.
+    pub(crate) fn follow_peer_role(&mut self) {
+        self.activation.follow_peer_role();
+    }
+
     /// Start a single XID exchange with a passive APPN peer.
     /// The null poll is committed only after Endpoint accepts it for send.
     pub(crate) fn prepare_active_null_xid(&self) -> io::Result<OutboundType1> {

@@ -52,6 +52,17 @@ impl VirtualNativeCp {
         })
     }
 
+    /// Take the role that complements the peer's first fixed-role XID3
+    /// instead of the configured one (see `FixedRoleActivation`).
+    pub(crate) fn follow_peer_role(&mut self) {
+        self.type1.follow_peer_role();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_role(&self) -> Role {
+        self.type1.local_role()
+    }
+
     #[cfg(test)]
     pub(crate) fn local_cp(&self) -> &str {
         &self.local_cp

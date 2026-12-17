@@ -71,9 +71,13 @@ impl<P: RoutePort> WsNativeResponder<P> {
         if source == destination || source.netid != peer.netid || destination.netid != local.netid {
             return Err(invalid("native user LU pair disagrees with CP policy"));
         }
+        // The circuit's far end may be a fixed secondary (an SDLC LEN node
+        // defined secondary): complement its role rather than refuse it.
+        let mut cp = VirtualNativeCp::new(local_xid, local_cp, peer_cp)?;
+        cp.follow_peer_role();
         Ok(Self {
             inner,
-            cp: VirtualNativeCp::new(local_xid, local_cp, peer_cp)?,
+            cp,
             management: ManagementSession::new(peer_cp.to_owned(), local_cp.to_owned()),
             source_lu: source_lu.to_owned(),
             destination_lu: destination_lu.to_owned(),
@@ -741,5 +745,38 @@ mod tests {
         state.borrow_mut().completed = 1;
         leg.complete_egress().unwrap();
         assert_eq!(leg.management.phase(), ManagementPhase::Closed);
+    }
+
+    /// The AnyNet native responder is configured secondary. A fixed
+    /// secondary LEN peer (byte 19 X'00') makes it primary; a fixed
+    /// primary one (X'10') keeps it secondary. Both complete.
+    #[test]
+    fn responder_role_complements_the_peers_first_xid3() {
+        use crate::native_len_fixture::len_nrm_xid3_pdu;
+        for (peer_flags, local_role) in [(0x00, Role::Primary), (0x10, Role::Secondary)] {
+            let state = Rc::new(RefCell::new(State::default()));
+            let mut leg = WsNativeResponder::new(
+                FakePort(state),
+                xid(),
+                "QABOB.SNAB",
+                "S36NET.S36",
+                "S36NET.S36LU",
+                "QABOB.SNAB",
+            )
+            .unwrap();
+            leg.arm_inbound().unwrap();
+            let reply = leg
+                .cp
+                .receive_type1(&len_nrm_xid3_pdu(peer_flags, true))
+                .unwrap()
+                .unwrap();
+            assert_eq!(leg.cp.local_role(), local_role);
+            let sent = Xid3::decode(&reply[3..]).unwrap();
+            assert_eq!(sent.role(), Ok(local_role));
+            assert!(!sent.abm_capable());
+            leg.cp.confirm_sent(&reply).unwrap();
+            assert!(leg.cp.xid_ready());
+            leg.cp.receive_link_ready().unwrap();
+        }
     }
 }
