@@ -17,7 +17,7 @@ releases may differ. The SIM/36 line settings apply only to SIM/36.
 >   session with a concentrator that has back-level LEN support (merged
 >   2026-12-17). An older concentrator resets the circuit at the XID3.
 > - **A System/36 and a system on a LAN behind sna_router** need an
->   sna_router newer than 0.4.0 and SIM/36 with sim36 PR #62. This has not
+>   sna_router 0.4.1 or later and SIM/36 with sim36 PR #62. This has not
 >   been run end to end yet.
 >
 > See [What works today](#what-works-today) and [Not yet supported](#not-yet-supported).
@@ -298,7 +298,7 @@ X'22': parallel sessions without CNOS support".
 - **An SDLC System/36 reaching a partner on an LLC (ABM) link through
   sna_router.** Each side now rewrites the XID3 link fields for its own link
   (see `docs/websocket-protocol.md`, "Link fields in a relayed XID3"):
-  sna_router newer than 0.4.0 for the LAN, SIM/36 with sim36 PR #62 for the
+  sna_router 0.4.1 or later for the LAN, SIM/36 with sim36 PR #62 for the
   SDLC line. SIM/36 also marks its routes native-only, so a LAN guest calls
   the System/36 on a native circuit. Not yet run end to end.
 - **A System/36 reaching a partner on Enterprise Extender or AnyNet (MPTN)
