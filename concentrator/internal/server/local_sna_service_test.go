@@ -295,36 +295,7 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 // is non-extended with names that carry no network ID (GA27-3136-20 6.3.20,
 // SC30-3422-04 2.9.5.7.1). The vectors are built field by field.
 func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
-	a := testApp(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := a.StartLocalSNA(ctx); err != nil {
-		t.Fatal(err)
-	}
-	owner := store.RandomUUID()
-	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "len-peer@example.com", "unused", store.Now(), "PEERNET"); err != nil {
-		t.Fatal(err)
-	}
-	_, token, err := a.DB.CreateRouter(ctx, owner, "LEN peer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(a.Handler())
-	defer srv.Close()
-	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
-	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "PEERNET", Name: "CP"}}},
-		// The node's one LU has the CP's name, as an S/36 location can.
-		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "PEERNET", Name: "CP"}, HostingCp: &wire.SnaName{Netid: "PEERNET", Name: "CP"}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
-	}}})
-	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
-	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500}})
-	result := expectTestBody(t, conn, "result").GetOpenResult()
-	if !result.Accepted {
-		t.Fatalf("local SNA open rejected: %+v", result)
-	}
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: "len-peer@example.com", router: "LEN peer", netid: "PEERNET", cp: "CP", lu: "CP", profile: wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC}, "local SNA open rejected: %+v")
 	sendEvent := func(e *wire.CircuitEvent) {
 		e.CircuitId = result.CircuitId
 		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: e})

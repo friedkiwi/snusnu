@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+
+	"github.com/friedkiwi/snusnu/sna/appn"
 )
 
 // This file checks a partner's negotiable LU 6.2 BIND against the
@@ -296,31 +298,14 @@ func modeOf(user []byte) (string, bool) {
 	return name, err == nil
 }
 
+// encodeName encodes one type-A symbol string (no network ID) in EBCDIC.
 func encodeName(name string) ([]byte, error) {
 	if strings.Contains(name, ".") {
 		return nil, ErrUserBind
 	}
-	out := make([]byte, 0, len(name))
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'A' && c <= 'I':
-			out = append(out, 0xc1+c-'A')
-		case c >= 'J' && c <= 'R':
-			out = append(out, 0xd1+c-'J')
-		case c >= 'S' && c <= 'Z':
-			out = append(out, 0xe2+c-'S')
-		case c >= '0' && c <= '9':
-			out = append(out, 0xf0+c-'0')
-		case c == '#':
-			out = append(out, 0x7b)
-		case c == '@':
-			out = append(out, 0x7c)
-		case c == '$':
-			out = append(out, 0x5b)
-		default:
-			return nil, ErrUserBind
-		}
+	out, err := appn.EncodeName(name)
+	if err != nil {
+		return nil, ErrUserBind
 	}
 	return out, nil
 }

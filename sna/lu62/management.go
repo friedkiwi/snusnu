@@ -76,25 +76,12 @@ func encodeLUName(name string) ([]byte, error) {
 	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[0]) > 8 || len(parts[1]) == 0 || len(parts[1]) > 8 {
 		return nil, ErrManagement
 	}
-	out := make([]byte, 0, len(name))
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'A' && c <= 'I':
-			out = append(out, 0xc1+c-'A')
-		case c >= 'J' && c <= 'R':
-			out = append(out, 0xd1+c-'J')
-		case c >= 'S' && c <= 'Z':
-			out = append(out, 0xe2+c-'S')
-		case c >= '0' && c <= '9':
-			out = append(out, 0xf0+c-'0')
-		case c == '.':
-			out = append(out, 0x4b)
-		default:
-			return nil, ErrManagement
-		}
+	netid, err1 := encodeName(parts[0])
+	lu, err2 := encodeName(parts[1])
+	if err1 != nil || err2 != nil {
+		return nil, ErrManagement
 	}
-	return out, nil
+	return append(append(netid, 0x4b), lu...), nil
 }
 
 // bindTrailingVectors checks the control vectors that follow a BIND's
