@@ -56,8 +56,12 @@ func ParseCNOS(data []byte) (CNOS, error) {
 		uint32(c.SourceWinners)+uint32(c.TargetWinners) > uint32(c.SessionLimit) {
 		return CNOS{}, ErrCNOS
 	}
+	// Byte 6 is the action, X'00' set limits or X'02' close; byte 7 the
+	// drain flags, reserved unless the action is close (GA27-3136-20
+	// 13.3.2.1). System/36 SSP sets the target-drain bit in a set-limits
+	// request; a reserved bit is not a reason to refuse it.
 	c.Control = [2]byte{data[6], data[7]}
-	if c.Control != [2]byte{} && !c.IsReset() {
+	if c.Control[0] != 0 && !c.IsReset() {
 		return CNOS{}, ErrCNOS
 	}
 	c.ModeWidth = data[16]

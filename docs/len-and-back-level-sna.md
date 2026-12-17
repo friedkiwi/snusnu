@@ -40,6 +40,52 @@ the route's name is used.
 | Names in RSP(BIND) | Normally left out. But "LUs in some LEN implementations cannot accept a RSP(BIND) with the PLU and SLU names removed" (APPN 3.11.3.1.2, footnote 4). | Always left out. | Left out of an extended response. A non-extended response echoes them. |
 | Fixed part, bytes 0-26 | Each byte has a set of LU 6.2 values (FMT 6.3.20): bytes 4-5 X'B0' with only the LU 6.2 bits; byte 6 bit 1 (FM headers) on; byte 7 bits 0-1 00 or 10; bytes 8, 9, 12, 13 pacing (one- or two-stage, adaptive); bytes 10-11 RU sizes with bit 0 set; byte 14 LU type 6, byte 15 level 2; byte 24 sync level and parallel sessions, with CNOS required when parallel sessions are; byte 25 bit 1 limited resource, bit 2 NNS hint, bits 6-7 compression; byte 26 cryptography 0. | Compared byte for byte against the V4R4 SNASVCMG and user-session BINDs. | Checked field by field against those ranges (`validLU62Fixed`). The response negotiates pacing and RU sizes and clears what the services do not support. |
 
+## CNOS (X'1210')
+
+| Field | What the architecture says | snusnu before | snusnu now |
+| --- | --- | --- | --- |
+| Byte 7, drain flags | Reserved unless byte 6 (action) is X'02' close (FMT 13.3.2.1). | Any non-zero byte 6 or 7 refused unless every limit is 0. | A reserved bit is ignored. Only an action other than set (X'00') with non-zero limits is refused. A reply echoes bytes 6 and 7. |
+| Byte 16, mode name length | 0 to 8; the name is omitted when it is 0 (FMT 13.3.2.1). | Accepted already. | Unchanged. The blank mode of a back-level node is a zero-length name. |
+
+## Observed: a System/36 as PLU and SLU
+
+These come from runs of SSP 7.5 APPC on SIM/36 against the QA concentrator.
+SSP 7.5 is the operating system of the System/36.
+
+- **XID3:**
+  - block X'03E', with no CP name;
+  - exchange state 00;
+  - NRM, with ABM off;
+  - maximum BTU 265, window 7.
+- **SNASVCMG BIND from the System/36:**
+  - non-extended;
+  - unqualified names, blank-padded to 8;
+  - X'03' with format X'00';
+  - X'04' naming the PLU.
+- **The System/36's RSP(BIND) as SLU:**
+  - no names in the fixed part;
+  - user-data subfield X'05', the SLU name;
+  - X'03' echoed with format X'00'.
+
+  The System/36 also accepts snusnu's form, which echoes the names and
+  chooses X'F0' or X'00' by name order.
+- **CNOS request:**
+  - mode name length 0;
+  - byte 7 = X'01' (target drain) in a set-limits request;
+  - limits 8/4/0.
+
+  The CNOS reply echoes the request with byte 4 X'0A'.
+- **Two System/36s through the concentrator.** One System/36 is primary and
+  the other secondary, each on its own router. They complete all of the
+  following end to end, without the concentrator inspecting either side:
+  - XID;
+  - SNRM;
+  - the SNASVCMG BIND;
+  - CNOS;
+  - the user-session BINDs in both directions.
+
+  The SIM/36 gate `snusnu_s36_pair` runs this.
+
 Byte-for-byte templates remain where a service really does depend on them:
 the printer and RWS paths keep their replay templates (`bindfixed.go`).
 
@@ -68,6 +114,9 @@ above. They contain no bytes captured from IBM software:
   X'60'.
 - `concentrator/internal/server/local_sna_service_test.go` activates the
   PING service with that XID3 and BIND.
+- `sna/lu62/cnos_test.go` `TestCNOSSetLimitsEmptyModeNameAndReservedDrain`:
+  a set-limits request with an empty mode name and the reserved
+  target-drain bit set.
 
 The IBM i replay tests still pass unchanged. The responses to V4R4 and V5R4
 partners are the same bytes as before.
