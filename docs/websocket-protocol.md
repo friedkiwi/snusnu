@@ -209,7 +209,7 @@ Each direction has an absolute cumulative `allowance_bytes` for data bytes (`sna
 | Route snapshots applied | one per second per router; faster snapshots are coalesced |
 | Circuits from one owner to one target router | 16 by default (`SNUSNU_ROUTER_CIRCUITS_PER_PEER`); further opens get `OPEN_FAILURE_BUSY` |
 | Opens awaiting one target's decision | 32 by default (`SNUSNU_ROUTER_PENDING_OPENS`); pending opens time out after 10 seconds |
-| Circuits from one owner to the concentrator's services | 8 by default (`SNUSNU_SERVICE_CIRCUITS_PER_OWNER`) |
+| Circuits from one owner to the concentrator's services | 32 by default (`SNUSNU_SERVICE_CIRCUITS_PER_OWNER`) |
 | Idle router-to-router circuit | reset with `RESET_REASON_IDLE` after 24 hours without an event or credit in either direction (`SNUSNU_CIRCUIT_IDLE_TIMEOUT`); circuits to the concentrator's services rely on their own timers |
 
 - A router's outbound queue holds every circuit's budget; a router that stops reading until the queue is full is disconnected with 1013.

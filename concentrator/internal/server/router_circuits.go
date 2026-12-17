@@ -4,6 +4,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -374,9 +376,10 @@ func (h *routerHub) open(source *routerSession, req *wire.OpenRequest) error {
 			reason = wire.OpenFailure_OPEN_FAILURE_FORBIDDEN
 		} else if req.SourceRoute != nil && (target.subprotocol != "snusnu.v2" || !sourceLUValid(target, h.routeForRef(target, ref))) {
 			reason = wire.OpenFailure_OPEN_FAILURE_UNSUPPORTED
-		} else if h.circuitCount(source) >= maxWSCircuits || h.circuitCount(target) >= maxWSCircuits ||
-			int(target.pendingIn.Load()) >= limits.PendingOpensPerTarget ||
-			h.pairs.count(pairKey) >= pairLimit {
+		} else if busy := openBusyLimit(h.circuitCount(source), h.circuitCount(target), int(target.pendingIn.Load()), limits.PendingOpensPerTarget, h.pairs.count(pairKey), pairLimit, target.local || source.local || actor != ""); busy != "" {
+			// A refused open is otherwise visible only as the guest's
+			// session failure; say which limit it hit.
+			log.Printf("circuit open refused: %s (source router %s, target router %s)", busy, source.router.ID, target.router.ID)
 			reason = wire.OpenFailure_OPEN_FAILURE_BUSY
 		} else {
 			candidate := &wsCircuit{source: source, target: target, targetRef: proto.Clone(ref).(*wire.RouteReference), profile: req.Profile, openedAt: time.Now(), lastActivityAt: time.Now(), actor: actor}
@@ -817,4 +820,22 @@ func hexPrefix(data []byte) string {
 func uuidBytesString(value []byte) string { id, _ := uuidString(value); return id }
 func storeLog(router, peer *routerSession, direction, kind, details string) store.LogEntry {
 	return store.LogEntry{RouterID: router.router.ID, PeerUserID: peer.router.OwnerID, Direction: direction, Level: "info", EventType: kind, SourceIP: router.ip, Summary: kind + " relayed through concentrator", DetailsJSON: details}
+}
+
+// openBusyLimit names the circuit limit an open would exceed, or "" if it
+// fits.
+func openBusyLimit(sourceCircuits, targetCircuits, pendingIn, pendingLimit, pairCount, pairLimit int, service bool) string {
+	switch {
+	case sourceCircuits >= maxWSCircuits:
+		return fmt.Sprintf("source router has %d circuits, the most a router may have", sourceCircuits)
+	case targetCircuits >= maxWSCircuits:
+		return fmt.Sprintf("target router has %d circuits, the most a router may have", targetCircuits)
+	case pendingIn >= pendingLimit:
+		return fmt.Sprintf("target router has %d opens pending (SNUSNU_ROUTER_PENDING_OPENS)", pendingIn)
+	case pairCount >= pairLimit && service:
+		return fmt.Sprintf("owner has %d circuits to the concentrator's services (SNUSNU_SERVICE_CIRCUITS_PER_OWNER)", pairCount)
+	case pairCount >= pairLimit:
+		return fmt.Sprintf("owner has %d circuits to the target router (SNUSNU_ROUTER_CIRCUITS_PER_PEER)", pairCount)
+	}
+	return ""
 }

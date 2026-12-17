@@ -620,15 +620,17 @@ func TestLocalServiceCircuitsCappedPerOwner(t *testing.T) {
 	}
 	url := hardenServer(t, a)
 	_, open := openLocalService(t, a, url, "ATTACK")
+	limit := DefaultRouterLimits().ServiceCircuitsPerOwner
+	tries := uint64(limit + 8)
 	accepted, busy := 0, 0
-	for i := uint64(1); i <= 20; i++ {
+	for i := uint64(1); i <= tries; i++ {
 		if r := open(i); r.Accepted {
 			accepted++
 		} else if r.Reason == wire.OpenFailure_OPEN_FAILURE_BUSY {
 			busy++
 		}
 	}
-	if accepted != DefaultRouterLimits().ServiceCircuitsPerOwner || busy != 20-accepted {
+	if accepted != limit || busy != int(tries)-accepted {
 		t.Fatalf("attacker accepted=%d busy=%d", accepted, busy)
 	}
 	_, victimOpen := openLocalService(t, a, url, "VICTIM")
@@ -804,4 +806,31 @@ func TestBindingsIncludeSameOwnerCPsOnOtherRouters(t *testing.T) {
 	readUntil(t, cl, "offline same-owner binding withdrawn", func(e *wire.WsEnvelope) bool {
 		return hasExactly(bindingNames(e), map[string]int{})
 	})
+}
+
+// A refused open names the limit it hit, so a BUSY can be traced to its
+// cause instead of only the guest's session failure.
+func TestOpenBusyLimitNamesTheLimit(t *testing.T) {
+	cases := []struct {
+		args []int
+		svc  bool
+		want string
+	}{
+		{[]int{maxWSCircuits, 0, 0, 32, 0, 8}, false, "source router"},
+		{[]int{0, maxWSCircuits, 0, 32, 0, 8}, false, "target router has 64 circuits"},
+		{[]int{0, 0, 32, 32, 0, 8}, false, "SNUSNU_ROUTER_PENDING_OPENS"},
+		{[]int{0, 0, 0, 32, 8, 8}, true, "SNUSNU_SERVICE_CIRCUITS_PER_OWNER"},
+		{[]int{0, 0, 0, 32, 16, 16}, false, "SNUSNU_ROUTER_CIRCUITS_PER_PEER"},
+		{[]int{1, 1, 1, 32, 7, 8}, true, ""},
+	}
+	for _, c := range cases {
+		a := c.args
+		got := openBusyLimit(a[0], a[1], a[2], a[3], a[4], a[5], c.svc)
+		if c.want == "" && got != "" || c.want != "" && !strings.Contains(got, c.want) {
+			t.Fatalf("openBusyLimit(%v, %t) = %q, want %q", a, c.svc, got, c.want)
+		}
+	}
+	if DefaultRouterLimits().ServiceCircuitsPerOwner < 32 {
+		t.Fatal("an owner with several systems needs at least 32 service circuits")
+	}
 }

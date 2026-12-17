@@ -93,7 +93,10 @@ type RouterLimits struct {
 	// PendingOpensPerTarget caps opens awaiting one target router's decision.
 	PendingOpensPerTarget int
 	// ServiceCircuitsPerOwner caps circuits from one source owner to the
-	// concentrator's own services.
+	// concentrator's own services. Each system an owner links holds
+	// several (two CP-CP sessions, two or three for a 5494 printer, one
+	// per session to SNUSNU.SVC or PING), so 8 was too few for an owner
+	// with more than one system.
 	ServiceCircuitsPerOwner int
 	// CircuitIdleTimeout resets a router-to-router circuit with no event or
 	// credit in either direction for this long. Negative disables it.
@@ -108,7 +111,7 @@ func DefaultRouterLimits() RouterLimits {
 		ManagedCPAllocationsPerHour: store.DefaultManagedCPLimits.PerHour,
 		CircuitsPerPeer:             16,
 		PendingOpensPerTarget:       32,
-		ServiceCircuitsPerOwner:     8,
+		ServiceCircuitsPerOwner:     32,
 		CircuitIdleTimeout:          24 * time.Hour,
 	}
 }
