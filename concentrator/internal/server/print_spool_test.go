@@ -168,3 +168,20 @@ func TestPrintJobWithoutPreviewIsStoredAndDownloadable(t *testing.T) {
 		t.Fatalf("raw download: %d %x", scs.Code, scs.Body.Bytes())
 	}
 }
+
+// The greenbar preview is paper: a dark browser or site theme must not turn
+// it into light text on dark bars (#14).
+func TestGreenbarPreviewIgnoresDarkTheme(t *testing.T) {
+	css, err := os.ReadFile(filepath.Join("assets", "print.css"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dark := range []string{"prefers-color-scheme", "data-bs-theme"} {
+		if strings.Contains(string(css), dark) {
+			t.Fatalf("print.css restyles the sheet for a dark theme (%s)", dark)
+		}
+	}
+	if !strings.Contains(string(css), "color-scheme: light") {
+		t.Fatal("print.css does not pin the sheet to a light color scheme")
+	}
+}

@@ -2,7 +2,9 @@
    A sheet is half-inch tractor strips around a print area whose green and
    white bands are three lines (half an inch at 6 lpi) deep. Sizes are in
    em and ch so the sheet scales with zoom. Lines are 1.2em apart, a little
-   more open than 12pt Courier at 6 lpi (1em), for screen legibility. */
+   more open than 12pt Courier at 6 lpi (1em), for screen legibility.
+   The sheet is paper: it stays black on white and green in a dark theme,
+   as in the PDF (#14). */
 .greenbar {
   --paper: #fdfdf7;
   --bar: #d3ebd3;
@@ -15,29 +17,8 @@
   --lh: 1.2em;
   --band: calc(3 * var(--lh));
   --strip-w: 3em;
+  color-scheme: light;
   margin: 0 0 1.5rem;
-}
-@media (prefers-color-scheme: dark) {
-  .greenbar {
-    --paper: #26292a;
-    --bar: #213b2a;
-    --rule: #3e6b4b;
-    --ink: #e4ebe2;
-    --strip: #1f2223;
-    --hole: #101213;
-    --hole-edge: #4a5054;
-    --perf: #555b5f;
-  }
-}
-[data-bs-theme="dark"] .greenbar {
-  --paper: #26292a;
-  --bar: #213b2a;
-  --rule: #3e6b4b;
-  --ink: #e4ebe2;
-  --strip: #1f2223;
-  --hole: #101213;
-  --hole-edge: #4a5054;
-  --perf: #555b5f;
 }
 .greenbar figcaption {
   font-size: 0.875rem;
