@@ -475,7 +475,9 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 		c.user, c.userPath = user, nativeSessionOf(data)
 		return s.sendInformation(c, response, noAck)
 	}
-	if len(data) < 10 && !isLocalIPR(data) {
+	// A PIU may carry an empty RU: the System/36 passes the turn with one
+	// (TH and RH only, 9 bytes).
+	if len(data) < 9 {
 		return errLocalSNA
 	}
 	u, err := nativeUnit(data)

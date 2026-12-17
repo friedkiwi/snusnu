@@ -294,6 +294,28 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 	expectTestBody(t, conn, "credit")
 	outbound += len(rebindResponse)
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(outbound)}})
+	// BASIC $$FAIL on the System/36, as its trace shows it: SEND_ERROR
+	// (FMH-7 08890000, no end of bracket), then an empty RU passing the
+	// turn, a 9-byte PIU. APINGD answers with DEALLOCATE ABEND.
+	sendInfo([]byte{0x2c, 0, 2, 2, 0, 1, 0x0a, 0x91, 0, 0x07, 0x07, 0x08, 0x89, 0, 0, 0})
+	{
+		piu := readInfo()
+		if !isLocalIPR(piu) {
+			t.Fatalf("SEND_ERROR pacing response: %x", piu)
+		}
+		expectTestBody(t, conn, "credit")
+		outbound += len(piu)
+	}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(outbound)}})
+	sendInfo([]byte{0x2c, 0, 2, 2, 0, 2, 0x01, 0x91, 0x20})
+	turnIPR, abend := readInfo(), readInfo()
+	if !isLocalIPR(turnIPR) || len(abend) != 16 || abend[6] != 0x0b || abend[7]&^0x01 != 0x90 || abend[8] != 0x01 ||
+		!bytes.Equal(abend[9:], []byte{0x07, 0x07, 0x08, 0x64, 0, 0, 0}) {
+		t.Fatalf("turn after SEND_ERROR: %x then %x", turnIPR, abend)
+	}
+	expectTestBody(t, conn, "credit")
+	outbound += len(turnIPR) + len(abend)
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(outbound)}})
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SnaInformation{SnaInformation: []byte{1, 2, 3}}}})
 	if reset := readTestEnvelope(t, conn).GetCircuitReset(); reset == nil || reset.Reason != wire.ResetReason_RESET_REASON_PROTOCOL {
 		t.Fatalf("malformed SNA PIU did not reset circuit: %+v", reset)
