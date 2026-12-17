@@ -124,9 +124,9 @@ func (x XID) MaxBTU() int { return int(x.Fixed[21])<<8 | int(x.Fixed[22]) }
 
 // ABM reports byte 19 bit 1: the sender uses asynchronous balanced mode
 // (SABME, as on IEEE 802.2 LLC) on this link; clear means normal response
-// mode (SNRM, as on SDLC). Both stations of one link use the same mode
-// (APPN Architecture Reference SC30-3422-04, 2.9.12.2, "Resolution of ABM
-// Capabilities"), so it describes the link, not the node.
+// mode (SNRM, as on SDLC). It is set when the "XID sender is using ABM on
+// this link" (SNA Formats GA27-3136-20, 3.2), so it describes the link, not
+// the node.
 func (x XID) ABM() bool { return x.Fixed[19]&0x40 != 0 }
 
 // SetABM sets or clears the ABM indicator.

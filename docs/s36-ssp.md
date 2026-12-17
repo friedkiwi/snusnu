@@ -14,11 +14,13 @@ releases may differ. The SIM/36 line settings apply only to SIM/36.
 >   with each other through the concentrator. This works with snusnu as
 >   deployed today.
 > - **A System/36 and snusnu's own services (`SNUSNU.PING`)** complete a
->   session only with snusnu PR #18 ("Accept back-level LEN nodes"). Until
->   that is deployed, the concentrator resets the circuit at the XID3.
+>   session with a concentrator that has back-level LEN support (merged
+>   2026-12-17). An older concentrator resets the circuit at the XID3.
+> - **A System/36 and a system on a LAN behind sna_router** need an
+>   sna_router newer than 0.4.0 and SIM/36 with sim36 PR #62. This has not
+>   been run end to end yet.
 >
-> Statements that depend on #18 are marked **(needs #18)**. See
-> [What works today](#what-works-today) and [Not yet supported](#not-yet-supported).
+> See [What works today](#what-works-today) and [Not yet supported](#not-yet-supported).
 
 Sources:
 
@@ -68,8 +70,8 @@ set line1 snusnu-partner SNUSNU.PING
   SIM/36 uses that name instead. The CP is published only if it is in the
   assigned NETID.
 - An XID3 without a CP name is valid SNA from a LEN node. Snusnu's local
-  services accept it, and take the CP name from the authenticated route
-  **(needs #18)**. Router-to-router circuits pass it through unchanged.
+  services accept it, and take the CP name from the authenticated route.
+  Router-to-router circuits pass it through unchanged.
 - `snusnu-partner` is the name the line calls when SSP starts the link.
   `SNUSNU.PING` reaches the concentrator's own service, whose CP is
   `SNUSNU.SVC`.
@@ -214,7 +216,7 @@ System/36 behaved with `SVC`.
 
 Two System/36s talk to each other directly. The circuit runs from one
 System/36's router to the other's, and the concentrator relays it without
-inspecting it. Snusnu's `SVC` is not involved, and #18 is not needed.
+inspecting it. Snusnu's `SVC` is not involved, and any concentrator works.
 
 The SIM/36 gate `snusnu_s36_pair` runs exactly this setup with the values
 below. In that run:
@@ -259,10 +261,10 @@ below. In that run:
 ## What works today
 
 These results come from running SSP 7.5 on SIM/36, with sim36 PR #55,
-against a local QA concentrator. "master" means snusnu `master` d5a43d5;
-"#18" means a concentrator built from PR #18.
+against a local QA concentrator. "Before" means a concentrator without
+back-level LEN support (snusnu d5a43d5); "with LEN" means one with it.
 
-| Step | APPC, master | APPC, #18 | APPN (`SVC` as non-networking node), #18 |
+| Step | APPC, before | APPC, with LEN | APPN (`SVC` as non-networking node), with LEN |
 | --- | --- | --- | --- |
 | System/36 to System/36 (above): XID3, SNRM, SNASVCMG BIND, CNOS, user sessions | yes | yes | not run |
 | `SNUSNU.PING`: concentrator accepts the XID3 and link activation | no: no ABM bit, no CP name | yes | yes in synthetic tests; not run with a guest |
@@ -272,7 +274,7 @@ against a local QA concentrator. "master" means snusnu `master` d5a43d5;
 
 Several System/36 forms differ from OS/400's, and all of them are valid
 SNA. snusnu's `docs/len-and-back-level-sna.md` cites the SNA books for each
-one. With #18, the local services accept them all:
+one. With back-level LEN support, the local services accept them all:
 
 - an NRM XID3 without the ABM bit, and, for APPC, without a CP name;
 - a non-extended BIND with unqualified PLU and SLU names. The response is
@@ -283,8 +285,8 @@ one. With #18, the local services accept them all:
   confirm-only sync level;
 - a CNOS request with an empty mode name and the reserved target-drain bit set.
 
-Before #18 the concentrator logged only "unsupported management BIND". With
-#18 a refused BIND names the field that failed, for example "BIND byte 24 =
+Before, the concentrator logged only "unsupported management BIND". Now a
+refused BIND names the field that failed, for example "BIND byte 24 =
 X'22': parallel sessions without CNOS support".
 
 ## Not yet supported
@@ -293,10 +295,14 @@ X'22': parallel sessions without CNOS support".
   The System/36 then requires the partner to claim network node, and opens
   NN-to-NN CP-CP sessions (CPSVCMG, COS `#CONNECT`). Snusnu's local services
   are not a network node and serve no CPSVCMG session. Use option 1.
-- **An SDLC System/36 reaching a partner on an LLC (ABM) link through the Rust
-  router.** The router does not yet rewrite the ABM bit between an NRM SDLC
-  station and an LLC station. Concentrator services and router-to-router
-  SDLC circuits are not affected.
-- **The APPN SNASVCMG path to `SNUSNU.PING`.** It is covered by #18's
-  synthetic tests: the APPN XID3, and the extended BIND with unqualified names,
+- **An SDLC System/36 reaching a partner on an LLC (ABM) link through
+  sna_router.** Each side now rewrites the XID3 link fields for its own link
+  (see `docs/websocket-protocol.md`, "Link fields in a relayed XID3"):
+  sna_router newer than 0.4.0 for the LAN, SIM/36 with sim36 PR #62 for the
+  SDLC line. SIM/36 also marks its routes native-only, so a LAN guest calls
+  the System/36 on a native circuit. Not yet run end to end.
+- **A System/36 reaching a partner on Enterprise Extender or AnyNet (MPTN)
+  through sna_router.** sna_router does not yet carry a native-only peer's
+  sessions to these guests.
+- **The APPN SNASVCMG path to `SNUSNU.PING`.** It is covered by synthetic tests: the APPN XID3, and the extended BIND with unqualified names,
   `X'60'`, `X'2C'` and `X'2B'`. It has not yet been run with an APPN guest.

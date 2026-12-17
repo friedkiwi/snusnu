@@ -13,8 +13,8 @@ var ErrActivation = errors.New("APPN XID3 activation failed")
 // The local station has no data link of its own: it is the far end of a
 // circuit whose link (LLC2 in ABM, or SDLC in NRM) the partner's router
 // terminates. So it accepts either link mode and answers in the partner's:
-// the ABM indicator describes the link, and both stations must declare the
-// same one (SC30-3422-04, 2.9.12.2). It also accepts a back-level LEN node
+// the ABM indicator describes the link (GA27-3136-20, 3.2), and both
+// stations of one link use the same mode. It also accepts a back-level LEN node
 // that names no CP (PeerName is then empty; see there).
 type Activation struct {
 	local              XID
