@@ -3,7 +3,7 @@
 <p>Live CP and LU exports from all connected routers. LU types are publisher-declared capabilities; Unknown means the publisher did not declare one. Status comes from the concentrator's probes: an LLC TEST to each control point every few minutes, and an hourly APING to each LU 6.2, which also reports the system type.</p>
 <div class="mb-3" id="directory-tools" hidden>
   <label class="visually-hidden" for="directory-filter">Filter the directory</label>
-  <input class="form-control" type="search" id="directory-filter" placeholder="Filter by name, status, system type, LU type, router, owner or description" aria-controls="directory-table">
+  <input class="form-control" type="search" id="directory-filter" placeholder="Filter by name, status, system type, LU type, router, owner, description or guest sign-on" aria-controls="directory-table">
   <div class="form-text" id="directory-count" aria-live="polite"></div>
 </div>
 <table class="table table-striped" id="directory-table">
@@ -25,6 +25,7 @@
         <td>
           <a href="/directory/{{.Kind}}/{{.NetID}}/{{.Name}}"><code>{{.NetID}}.{{.Name}}</code></a>
           {{if .Description}}<div class="small text-muted text-truncate" style="max-width:22rem" title="{{.Description}}">{{.Description}}</div>{{end}}
+          {{if .Guest.UserProfile}}<span class="badge text-bg-success">guest sign-on</span>{{end}}
         </td>
         <td>
           {{with nodeState . $.ServiceOwnerID}}

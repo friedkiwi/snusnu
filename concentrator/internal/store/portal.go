@@ -17,6 +17,9 @@ type Export struct {
 	// Description is the owner's description of the CP, or of an LU's
 	// hosting CP.
 	Description string
+	// Guest is the owner's guest sign-on for the CP, or for an LU's
+	// hosting CP; an empty user profile means none.
+	Guest GuestAccount
 	// Status is the probe state: reachability of the CP (an LU's hosting
 	// CP), and the APING outcome of the name itself.
 	Status NodeStatus
@@ -52,7 +55,7 @@ func (s *Store) ListExports(ctx context.Context, ownerID string) ([]Export, erro
 	return s.listExports(ctx, ownerID, "")
 }
 func (s *Store) listExports(ctx context.Context, ownerID, routerID string) ([]Export, error) {
-	q := "SELECT e.router_id,r.display_name,r.owner_id,u.username,e.kind,e.netid,e.name,e.hosting_cp_netid,e.hosting_cp_name,e.route_id,e.generation,e.revision,COALESCE(m.mac_suffix,0),e.lu_types,COALESCE(d.description,''),COALESCE(cs.reach,''),COALESCE(cs.reach_checked_at,0),COALESCE(cs.reach_changed_at,0),COALESCE(cs.reach_rtt_us,0),COALESCE(ns.aping_checked_at,0),COALESCE(ns.aping_ok_at,0),COALESCE(ns.aping_ok,0),COALESCE(ns.system_type,''),COALESCE(ns.aping_ms,0),COALESCE(ns.aping_error,''),COALESCE(ns.aping_reached_at,0) FROM router_advertisements e JOIN routers r ON r.id=e.router_id JOIN users u ON u.id=r.owner_id LEFT JOIN managed_cp_addresses m ON m.owner_id=r.owner_id AND ((e.kind='CP' AND m.netid=e.netid AND m.cp_name=e.name) OR (e.kind='LU' AND m.netid=e.hosting_cp_netid AND m.cp_name=e.hosting_cp_name)) AND m.enabled=1 AND m.retired_at=0 LEFT JOIN node_descriptions d ON d.owner_id=r.owner_id AND ((e.kind='CP' AND d.netid=e.netid AND d.cp_name=e.name) OR (e.kind='LU' AND d.netid=e.hosting_cp_netid AND d.cp_name=e.hosting_cp_name)) LEFT JOIN node_status cs ON cs.owner_id=r.owner_id AND ((e.kind='CP' AND cs.netid=e.netid AND cs.name=e.name) OR (e.kind='LU' AND cs.netid=e.hosting_cp_netid AND cs.name=e.hosting_cp_name)) LEFT JOIN node_status ns ON ns.owner_id=r.owner_id AND ns.netid=e.netid AND ns.name=e.name WHERE r.paused=0"
+	q := "SELECT e.router_id,r.display_name,r.owner_id,u.username,e.kind,e.netid,e.name,e.hosting_cp_netid,e.hosting_cp_name,e.route_id,e.generation,e.revision,COALESCE(m.mac_suffix,0),e.lu_types,COALESCE(d.description,''),COALESCE(g.user_profile,''),COALESCE(g.password,''),COALESCE(cs.reach,''),COALESCE(cs.reach_checked_at,0),COALESCE(cs.reach_changed_at,0),COALESCE(cs.reach_rtt_us,0),COALESCE(ns.aping_checked_at,0),COALESCE(ns.aping_ok_at,0),COALESCE(ns.aping_ok,0),COALESCE(ns.system_type,''),COALESCE(ns.aping_ms,0),COALESCE(ns.aping_error,''),COALESCE(ns.aping_reached_at,0) FROM router_advertisements e JOIN routers r ON r.id=e.router_id JOIN users u ON u.id=r.owner_id LEFT JOIN managed_cp_addresses m ON m.owner_id=r.owner_id AND ((e.kind='CP' AND m.netid=e.netid AND m.cp_name=e.name) OR (e.kind='LU' AND m.netid=e.hosting_cp_netid AND m.cp_name=e.hosting_cp_name)) AND m.enabled=1 AND m.retired_at=0 LEFT JOIN node_descriptions d ON d.owner_id=r.owner_id AND ((e.kind='CP' AND d.netid=e.netid AND d.cp_name=e.name) OR (e.kind='LU' AND d.netid=e.hosting_cp_netid AND d.cp_name=e.hosting_cp_name)) LEFT JOIN node_guest_accounts g ON g.owner_id=r.owner_id AND ((e.kind='CP' AND g.netid=e.netid AND g.cp_name=e.name) OR (e.kind='LU' AND g.netid=e.hosting_cp_netid AND g.cp_name=e.hosting_cp_name)) LEFT JOIN node_status cs ON cs.owner_id=r.owner_id AND ((e.kind='CP' AND cs.netid=e.netid AND cs.name=e.name) OR (e.kind='LU' AND cs.netid=e.hosting_cp_netid AND cs.name=e.hosting_cp_name)) LEFT JOIN node_status ns ON ns.owner_id=r.owner_id AND ns.netid=e.netid AND ns.name=e.name WHERE r.paused=0"
 	args := []any{}
 	if ownerID != "" {
 		q += " AND r.owner_id=?"
@@ -75,7 +78,7 @@ func (s *Store) listExports(ctx context.Context, ownerID, routerID string) ([]Ex
 		var luTypes string
 		var apingOK int
 		st := &x.Status
-		if err = rows.Scan(&x.RouterID, &x.RouterName, &x.OwnerID, &x.OwnerUsername, &x.Kind, &x.NetID, &x.Name, &x.HostingCPNetID, &x.HostingCPName, &x.RouteID, &x.Generation, &x.Revision, &suffix, &luTypes, &x.Description,
+		if err = rows.Scan(&x.RouterID, &x.RouterName, &x.OwnerID, &x.OwnerUsername, &x.Kind, &x.NetID, &x.Name, &x.HostingCPNetID, &x.HostingCPName, &x.RouteID, &x.Generation, &x.Revision, &suffix, &luTypes, &x.Description, &x.Guest.UserProfile, &x.Guest.Password,
 			&st.Reach, &st.ReachCheckedAt, &st.ReachChangedAt, &st.ReachRTTMicros, &st.APINGCheckedAt, &st.APINGOKAt, &apingOK, &st.SystemType, &st.APINGMillis, &st.APINGError, &st.APINGReachedAt); err != nil {
 			return nil, err
 		}
