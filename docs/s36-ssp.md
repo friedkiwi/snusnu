@@ -8,12 +8,17 @@ steps follow SC21-9082-3, the release 5 communications manual, and apply to real
 System/36 hardware as well. The APPN displays were seen on SSP 7.5 only; earlier
 releases may differ. The SIM/36 line settings apply only to SIM/36.
 
-> **Status, 2026-12-17.** A System/36 does not complete a session with snusnu
-> yet. The guest gets as far as XID3, link activation and its first BIND, and
-> then the concentrator resets the circuit (see [What works today](#what-works-today)).
-> Snusnu is being changed to accept System/36 SNA natively. Until those changes
-> land, treat this page as the configuration to use, not as a verified recipe.
-> Each step says what was verified and how.
+> **Status, 2026-12-17.**
+>
+> - **Two System/36s, one primary and one secondary,** hold APPC sessions
+>   with each other through the concentrator. This works with snusnu as
+>   deployed today.
+> - **A System/36 and snusnu's own services (`SNUSNU.PING`)** complete a
+>   session only with snusnu PR #18 ("Accept back-level LEN nodes"). Until
+>   that is deployed, the concentrator resets the circuit at the XID3.
+>
+> Statements that depend on #18 are marked **(needs #18)**. See
+> [What works today](#what-works-today) and [Not yet supported](#not-yet-supported).
 
 Sources:
 
@@ -58,9 +63,13 @@ set line1 snusnu-partner SNUSNU.PING
 ```
 
 - `snusnu-cp` is the System/36's CP name in your NETID. With APPC it is
-  required, because SSP's APPC XID3 has no CP name. With APPN the XID3 names
-  the CP and SIM/36 uses that name instead. The CP is published only if it is
-  in the assigned NETID.
+  required: SSP's APPC XID3 has no CP name, and SIM/36 publishes the
+  System/36's route under `snusnu-cp`. With APPN the XID3 names the CP, and
+  SIM/36 uses that name instead. The CP is published only if it is in the
+  assigned NETID.
+- An XID3 without a CP name is valid SNA from a LEN node. Snusnu's local
+  services accept it, and take the CP name from the authenticated route
+  **(needs #18)**. Router-to-router circuits pass it through unchanged.
 - `snusnu-partner` is the name the line calls when SSP starts the link.
   `SNUSNU.PING` reaches the concentrator's own service, whose CP is
   `SNUSNU.SVC`.
@@ -187,12 +196,8 @@ System/36 behaved with `SVC`.
   above. Neither SC21-9082-3 nor the SSP procedures summary (SC21-9024-5)
   lists an APING command. `STRTGRP` shows whether sessions come up; an
   application program can then allocate a conversation.
-- **Another System/36 through the concentrator.** Define the other System/36's
-  local location name as a remote location under remote system `SVC`, exactly as
-  for `PING`. The adjacent node routes the session, so `snusnu-partner` stays
-  `SNUSNU.PING` (the call goes to `SNUSNU.SVC`). The partner's session group
-  names must match (p. 9-16). This depends on snusnu routing System/36 sessions
-  beyond `SVC`. That is part of the pending snusnu changes.
+- **Another System/36 through the concentrator.** This one has been run; see
+  [Two System/36s](#two-system36s).
 - **An AS/400 or IBM i.** Same pattern. The remote location name is the IBM i
   `LCLLOCNAME` (OS/400 calls it the default local location; p. 9-10 gives the
   System/38 equivalent, `LCLLU`). Use a session group that names an existing IBM i
@@ -205,29 +210,93 @@ System/36 behaved with `SVC`.
   3-15). Through snusnu the adjacent node is `SVC`, so keep the Peer
   definition, and set display 22.0's Network ID to your NETID.
 
+## Two System/36s
+
+Two System/36s talk to each other directly. The circuit runs from one
+System/36's router to the other's, and the concentrator relays it without
+inspecting it. Snusnu's `SVC` is not involved, and #18 is not needed.
+
+The SIM/36 gate `snusnu_s36_pair` runs exactly this setup with the values
+below. In that run:
+
+- both guests start from the same SSP 7.5 volume;
+- the routers are QA routers `QAALICE` and `QABOB`;
+- the APPC subsystem `APPCSUBS` is on line member `APPCLINE` on both sides.
+
+| | System/36 A (primary) | System/36 B (secondary) |
+| --- | --- | --- |
+| 12.0 Data link protocol | 1 (Primary) | 2 (Secondary) |
+| 12.0 Line type | 1 (Nonswitched) | 1 (Nonswitched) |
+| 12.0 Local station address | (not asked) | `01` |
+| 12.0 Local station XID | `05D02` | `05D01` |
+| 12.5 Remote system name | `REMSYS` | `REMSYS` |
+| 13.0 Remote system type | 2 (Peer) | 2 (Peer) |
+| 13.0 Remote station address | `01` (B's local address) | (not asked) |
+| 13.0 Remote block ID | **`03E`** | **`03E`** |
+| 13.0 Remote station XID | `05D01` (B's local XID) | `05D02` (A's local XID) |
+| 22.0 Local location name | `RMTLOC` | `LOCLOC` |
+| 29.0 Remote location / remote system | `LOCLOC` / `REMSYS` | `RMTLOC` / `REMSYS` |
+| SIM/36 `snusnu-cp` | `QAALICE.RMTLOC` | `QABOB.LOCLOC` |
+| SIM/36 `snusnu-partner` | `QABOB.LOCLOC` | (none: B waits to be called) |
+
+- **Block ID.** Every System/36 sends block ID 03E in its XID3. The remote
+  block ID on each side must therefore be 03E. Otherwise SSP rejects the
+  partner's XID3 with negotiation error CV `X'22'`.
+- **XIDs.** Each side's remote station XID must be the other side's local
+  station XID.
+- **Order.** Enable B first (`ENABLE APPCSUBS,#CNFGLIB,1`), then A. A's XID3
+  opens the circuit to `QABOB.LOCLOC` and contacts B. `STRTGRP LOCLOC` on A
+  then carries all of these over the circuit:
+  - the SNASVCMG BIND;
+  - CNOS;
+  - the user-session BINDs, in both directions.
+
+  `STATUS APPC,LOCLOC` shows `*BLANK Started`.
+- **SIM/36 version.** SIM/36 needs the SDLC secondary fixes from sim36
+  PR #55: the XID taken from the line open, the station address from PL+24,
+  and the contact read order.
+
 ## What works today
 
-Verified by running SSP 7.5 on SIM/36 against a QA concentrator built from
-snusnu `master` (c17d023):
+These results come from running SSP 7.5 on SIM/36, with sim36 PR #55,
+against a local QA concentrator. "master" means snusnu `master` d5a43d5;
+"#18" means a concentrator built from PR #18.
 
-| Step | APPC | APPN (`SVC` as non-networking node) |
-| --- | --- | --- |
-| Line opens, circuit to `SNUSNU.PING` opens | yes | yes |
-| Concentrator accepts the System/36 XID3 | no: no ABM bit | no: no ABM bit |
-| Concentrator accepts link activation (SNRM) | no: the XID3 names no CP | yes, once the ABM check is relaxed |
-| With those checks relaxed locally: station contacted, subsystem enabled | yes | yes |
-| `STRTGRP PING`: SNASVCMG BIND sent | yes | yes |
-| Concentrator accepts the BIND | no | no |
+| Step | APPC, master | APPC, #18 | APPN (`SVC` as non-networking node), #18 |
+| --- | --- | --- | --- |
+| System/36 to System/36 (above): XID3, SNRM, SNASVCMG BIND, CNOS, user sessions | yes | yes | not run |
+| `SNUSNU.PING`: concentrator accepts the XID3 and link activation | no: no ABM bit, no CP name | yes | yes in synthetic tests; not run with a guest |
+| `SNUSNU.PING`: SNASVCMG BIND accepted, RSP(BIND) accepted by SSP | no | yes | synthetic tests only |
+| `SNUSNU.PING`: CNOS from SSP accepted | no | yes | not run |
+| `SNUSNU.PING`: user-session BIND (mode blank) | no | yes | not run |
 
-The relaxed concentrators were local test builds only. For APPC they skipped
-the ABM and CP-name checks; for APPN, only the ABM check.
+Several System/36 forms differ from OS/400's, and all of them are valid
+SNA. snusnu's `docs/len-and-back-level-sna.md` cites the SNA books for each
+one. With #18, the local services accept them all:
 
-The concentrator logs "unsupported management BIND" for the SNASVCMG BIND. Its
-BIND checks were written against OS/400, and this BIND differs from OS/400's
-in several places, so the log does not say which difference caused the reset:
+- an NRM XID3 without the ABM bit, and, for APPC, without a CP name;
+- a non-extended BIND with unqualified PLU and SLU names. The response is
+  non-extended, echoes the names, and echoes the session instance identifier
+  with format `X'00'`;
+- a fixed part that differs from OS/400's in bytes 6, 7, 9, 23 and 24: no BIND
+  queuing, half-duplex flip-flop with the primary speaking first, and a
+  confirm-only sync level;
+- a CNOS request with an empty mode name and the reserved target-drain bit set.
 
-- the fixed part differs in bytes 6, 7, 9, 23 and 24: no BIND queuing,
-  half-duplex flip-flop with the primary speaking first, and a confirm-only
-  sync level;
-- the PLU and SLU name fields are unqualified;
-- under APPC, there is no FQPCID.
+Before #18 the concentrator logged only "unsupported management BIND". With
+#18 a refused BIND names the field that failed, for example "BIND byte 24 =
+X'22': parallel sessions without CNOS support".
+
+## Not yet supported
+
+- **The System/36 as an APPN network-node partner** (display 28.0, option 2).
+  The System/36 then requires the partner to claim network node, and opens
+  NN-to-NN CP-CP sessions (CPSVCMG, COS `#CONNECT`). Snusnu's local services
+  are not a network node and serve no CPSVCMG session. Use option 1.
+- **An SDLC System/36 reaching a partner on an LLC (ABM) link through the Rust
+  router.** The router does not yet rewrite the ABM bit between an NRM SDLC
+  station and an LLC station. Concentrator services and router-to-router
+  SDLC circuits are not affected.
+- **The APPN SNASVCMG path to `SNUSNU.PING`.** It is covered by #18's
+  synthetic tests: the APPN XID3, and the extended BIND with unqualified names,
+  `X'60'`, `X'2C'` and `X'2B'`. It has not yet been run with an APPN guest.
