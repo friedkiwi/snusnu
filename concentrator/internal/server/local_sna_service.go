@@ -454,7 +454,9 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 		if !c.managementUnbindable() {
 			return errLocalEarly
 		}
-		if c.user != nil {
+		// The partner may bind the user session again after it ended:
+		// the System/36 does at the next RUN after an UNBIND.
+		if c.user != nil && !c.user.Closed() {
 			return errLocalSNA
 		}
 		response, err := lu62.CandidateUserResponse(data, c.peer.NetID+"."+c.peer.LU, "SNUSNU.PING", c.management.FQPCID(), 1)

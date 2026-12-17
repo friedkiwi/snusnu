@@ -284,6 +284,16 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 	expectTestBody(t, conn, "credit")
 	outbound += len(userUnbindReply)
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(outbound)}})
+	// The partner binds the user session again, as the System/36 does at
+	// the next RUN after an UNBIND: a new session, not a protocol error.
+	sendInfo(userBind)
+	rebindResponse := readInfo()
+	if len(rebindResponse) < 10 || rebindResponse[6] != 0xeb || rebindResponse[9] != 0x31 {
+		t.Fatalf("user re-BIND response: %x", rebindResponse)
+	}
+	expectTestBody(t, conn, "credit")
+	outbound += len(rebindResponse)
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(outbound)}})
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SnaInformation{SnaInformation: []byte{1, 2, 3}}}})
 	if reset := readTestEnvelope(t, conn).GetCircuitReset(); reset == nil || reset.Reason != wire.ResetReason_RESET_REASON_PROTOCOL {
 		t.Fatalf("malformed SNA PIU did not reset circuit: %+v", reset)

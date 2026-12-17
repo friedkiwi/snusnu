@@ -65,12 +65,15 @@ type HalfSession struct {
 	sendSNF  uint16
 	recvSNF  uint16
 	bracket  uint16 // identifier of the current bracket; see bracketOf
-	fqpcid   []byte
-	form     HalfSessionForm
-	held     []heldRequest
-	out      []Unit
-	closed   bool
-	unbound  bool // this end sent UNBIND
+	// sequenceResponses: responses echo the request's sequence number
+	// even where an LU 6.2 would send the bracket identifier.
+	sequenceResponses bool
+	fqpcid            []byte
+	form              HalfSessionForm
+	held              []heldRequest
+	out               []Unit
+	closed            bool
+	unbound           bool // this end sent UNBIND
 }
 
 // heldRequest is a normal-flow request waiting to be numbered and sent.
@@ -153,7 +156,10 @@ func NewHalfSession(handle Session, primary bool, bind, response Unit) (*HalfSes
 		maxSend = 4096
 	}
 	fq, _ := RequestFQPCID(envelopeUnit(bind))
-	return &HalfSession{handle: handle, primary: primary, maxSend: maxSend, pacing: pacing, unpaced: unpaced, adaptive: n.Adaptive, fqpcid: fq, bracket: firstBracket}, nil
+	// A nonextended BIND (no X'60') comes from a back-level node. The
+	// System/36 answers with the request's sequence number, not a bracket
+	// identifier, and takes responses numbered the same way.
+	return &HalfSession{handle: handle, primary: primary, maxSend: maxSend, pacing: pacing, unpaced: unpaced, adaptive: n.Adaptive, fqpcid: fq, bracket: firstBracket, sequenceResponses: fq == nil}, nil
 }
 
 // decodeRUSize decodes X'ab' = a*2**b; zero means no limit was given.
@@ -266,7 +272,7 @@ func (h *HalfSession) Expedited(rh [3]byte, ru []byte) {
 // response echoes the request's sequence number.
 func (h *HalfSession) Respond(request Unit, rh [3]byte, ru []byte) {
 	snf := request.SNF
-	if bracketed(request) {
+	if bracketed(request) && !h.sequenceResponses {
 		snf = h.bracket
 	}
 	h.out = append(h.out, Unit{Expedited: request.Expedited, SNF: snf, RH: rh, RU: append([]byte(nil), ru...)})
@@ -310,9 +316,17 @@ func (h *HalfSession) RespondPositive(request Unit) {
 	h.Respond(request, positiveRH(request), ru)
 }
 
-// positiveRH is the RH of a positive response to request.
+// positiveRH is the RH of a positive response to request. A response to
+// an FMD request has the format indicator off, whether or not the request
+// began with an FMH: the System/36 unbinds (sense X'400F') when it is on.
+// A DFC or session control response begins with the request code and has
+// it on.
 func positiveRH(request Unit) [3]byte {
-	return [3]byte{rhResponse | request.RH[0]&rhCategory | request.RH[0]&rhFI | rhBC | rhEC, request.RH[1] & (rhDR1 | rhDR2), 0}
+	rh := [3]byte{rhResponse | request.RH[0]&rhCategory | rhBC | rhEC, request.RH[1] & (rhDR1 | rhDR2), 0}
+	if request.RH[0]&rhCategory != rhFMD {
+		rh[0] |= request.RH[0] & rhFI
+	}
+	return rh
 }
 
 // RespondNegative answers a request with a negative response and sense.

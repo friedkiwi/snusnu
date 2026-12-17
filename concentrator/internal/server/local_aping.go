@@ -72,6 +72,9 @@ func (a *localAPING) FQPCID() []byte    { return a.hs.FQPCID() }
 func (a *localAPING) Take() []lu62.Unit { return a.hs.Take() }
 func (a *localAPING) Versioned() bool   { return a.versioned }
 
+// Closed reports that the session has been unbound.
+func (a *localAPING) Closed() bool { return a.hs.Closed() }
+
 // Receive takes one unit of the session; Take returns the units to send.
 func (a *localAPING) Receive(u lu62.Unit) error {
 	events, err := a.conv.Receive(u)
