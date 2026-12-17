@@ -314,6 +314,18 @@ func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
 	return nil
 }
 
+// DeallocateAbend ends the conversation with an FMH-7 carrying sense (for
+// a transaction program, X'08640000') and CEB, exception response only. It
+// needs the turn. Buffered records are dropped.
+func (c *Conversation) DeallocateAbend(sense uint32) error {
+	if !c.mayWrite() || c.hs.closed {
+		return ErrConversation
+	}
+	c.records = nil
+	c.fmh = []byte{7, 7, byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0}
+	return c.flush(FlushEnd, false, false)
+}
+
 // RequestToSend asks the partner for the turn (SIGNAL X'00010001').
 func (c *Conversation) RequestToSend() {
 	c.hs.Expedited([3]byte{rhDFC | rhFI | rhBC | rhEC, rhDR1, 0}, []byte{0xc9, 0, 1, 0, 1})

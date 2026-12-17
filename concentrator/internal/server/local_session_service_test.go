@@ -278,7 +278,8 @@ func TestVirtualFID2TakesWholeRUs(t *testing.T) {
 // A System/36 ends an open conversation with DEALLOCATE ABEND: an FMH-7,
 // sense 08640000, with CEB. That ends the APINGD conversation, not the
 // circuit; the next Attach on the session runs APINGD again, and so does
-// the one after a conversation that ended normally.
+// the one after a conversation that ended normally. A SEND_ERROR followed
+// by the turn is answered with DEALLOCATE ABEND.
 func TestLocalAPINGSessionSurvivesDeallocateAbend(t *testing.T) {
 	conn, result := openLocalTestCircuit(t, localTestRouter{email: "abend-session@example.com", router: "Abend session router", netid: "PEERNET", cp: "CP", lu: "LU", profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "session open rejected: %+v")
 	sendEvent := func(event *wire.SessionEvent) {
@@ -329,6 +330,11 @@ func TestLocalAPINGSessionSurvivesDeallocateAbend(t *testing.T) {
 		}
 		expectTestBody(t, conn, "credit")
 		ack(len(reply.ReducedUnit))
+		if reply.ReducedUnit[3]&0x01 != 0 {
+			// The System/36 answers each paced request with a pacing
+			// response.
+			sendEvent(&wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 1}}})
+		}
 	}
 	conversation("first")
 	// The partner abends the conversation: FMH-7 sense 08640000, CEB,
@@ -344,4 +350,25 @@ func TestLocalAPINGSessionSurvivesDeallocateAbend(t *testing.T) {
 	grant("LUSTAT")
 	expectTestBody(t, conn, "credit")
 	conversation("third")
+	// BASIC $$FAIL while the System/36 holds the turn: SEND_ERROR, an
+	// FMH-7 (sense 08890000) beginning a chain with no end of bracket,
+	// then an empty RU that ends the chain and passes the turn. APINGD
+	// ends the conversation with DEALLOCATE ABEND.
+	send([3]byte{0x0a, 0x91, 0}, []byte{0x07, 0x07, 0x08, 0x89, 0, 0, 0})
+	grant("SEND_ERROR")
+	expectTestBody(t, conn, "credit")
+	send([3]byte{0x01, 0x91, 0x20}, nil)
+	grant("turn after SEND_ERROR")
+	abend := read().GetInformation()
+	if abend == nil || len(abend.ReducedUnit) != 12 || abend.ReducedUnit[2] != 0x0b || abend.ReducedUnit[3]&^0x01 != 0x90 || abend.ReducedUnit[4] != 0x01 ||
+		!bytes.Equal(abend.ReducedUnit[5:], []byte{0x07, 0x07, 0x08, 0x64, 0, 0, 0}) {
+		t.Fatalf("DEALLOCATE ABEND: %+v", abend)
+	}
+	expectTestBody(t, conn, "credit")
+	ack(len(abend.ReducedUnit))
+	if abend.ReducedUnit[3]&0x01 != 0 {
+		// The partner's pacing response for the paced FMH-7.
+		sendEvent(&wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: 1}}})
+	}
+	conversation("after SEND_ERROR")
 }

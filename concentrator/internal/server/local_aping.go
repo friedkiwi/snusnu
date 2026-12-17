@@ -35,8 +35,8 @@ type localAPING struct {
 	app       *apingd.Conversation
 	records   [][]byte
 	versioned bool
-	// aborted: the partner ended the conversation with an FMH-7; what it
-	// sends until the end of bracket belongs to that conversation.
+	// aborted: the partner sent an FMH-7; what it sends until the end of
+	// bracket or the turn belongs to that failed conversation.
 	aborted bool
 }
 
@@ -102,9 +102,15 @@ func (a *localAPING) Receive(u lu62.Unit) error {
 			a.records = append(a.records, e.Record)
 		case lu62.EventTurn:
 			if a.aborted {
-				// APINGD has ended; it has nothing to send in a
-				// conversation the partner abended.
-				return errLocalSNA
+				// The partner sent an error without ending the bracket
+				// (SEND_ERROR: the System/36's $$FAIL) and then passed
+				// the turn. APINGD gives up on the conversation the way
+				// it would after any error: DEALLOCATE ABEND.
+				a.aborted = false
+				if err := a.conv.DeallocateAbend(0x08640000); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := a.turn(); err != nil {
 				return err
