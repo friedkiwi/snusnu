@@ -5,7 +5,8 @@
 
 use crate::{
     endpoint::{
-        build_ethernet_frame, format_mac, relayed_type1_for_lan, validate_mac_pair, Endpoint, Event,
+        build_ethernet_frame, format_mac, guest_type1_for_circuit, relayed_type1_for_lan,
+        validate_mac_pair, Endpoint, Event,
     },
     local_status::{now_ms, LocalPeerStatus},
     routing::{IdentityObservation, RoutePort, RoutedUnit, RouterEvent},
@@ -562,7 +563,7 @@ impl RoutePort for AutoLlcPort {
 
 fn map_event(event: Event) -> RouterEvent {
     match event {
-        Event::Type1(pdu) => RouterEvent::Unit(RoutedUnit::DlcType1(pdu)),
+        Event::Type1(pdu) => RouterEvent::Unit(RoutedUnit::DlcType1(guest_type1_for_circuit(pdu))),
         Event::Information(data) => RouterEvent::Unit(RoutedUnit::SnaInformation(data)),
         Event::Connected => RouterEvent::Ready,
         Event::Disconnected => RouterEvent::Closed,
@@ -760,10 +761,10 @@ mod tests {
         assert_eq!(lan[..3 + 21], far[..3 + 21]);
     }
 
-    /// LAN to WebSocket: the guest's XID3 leaves unchanged. The far
-    /// adapter owns its own link's fields.
+    /// LAN to WebSocket: the guest's XID3 leaves with its own ABM bit and
+    /// window; only a BTU over what this LAN delivers to it is clamped.
     #[test]
-    fn guest_xid3_leaves_for_the_websocket_unchanged() {
+    fn guest_xid3_leaves_for_the_websocket_with_only_its_btu_clamped() {
         let mut guest = crate::native_len_fixture::len_nrm_xid3_pdu(0x70, false);
         guest[3 + 19] = 0x70;
         let RouterEvent::Unit(RoutedUnit::DlcType1(pdu)) = map_event(Event::Type1(guest.clone()))
@@ -772,5 +773,16 @@ mod tests {
         };
         let event = crate::remote::encode_type1(&pdu).unwrap();
         assert_eq!(event.information, guest[3..]);
+
+        let mut large = guest.clone();
+        large[3 + 21..3 + 23].copy_from_slice(&4105u16.to_be_bytes());
+        let RouterEvent::Unit(RoutedUnit::DlcType1(pdu)) = map_event(Event::Type1(large.clone()))
+        else {
+            panic!("not a Type1 unit");
+        };
+        let xid = Xid3::decode(&pdu[3..]).unwrap();
+        assert_eq!(xid.max_receive_btu(), 1496);
+        assert_eq!(pdu[..3 + 21], large[..3 + 21]);
+        assert_eq!(pdu[3 + 23..], large[3 + 23..]);
     }
 }

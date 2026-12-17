@@ -4,7 +4,10 @@ use crate::{
     anynet_port::AnyNetPort,
     backoff::Backoff,
     config::{self, BidirectionalGatewayConfig, RouterConfig},
-    endpoint::{format_mac, relayed_type1_for_lan, Endpoint, EndpointRegistry, Event},
+    endpoint::{
+        format_mac, guest_type1_for_circuit, relayed_type1_for_lan, Endpoint, EndpointRegistry,
+        Event,
+    },
     hpr_lan_port::HprLanPort,
     ip_ports::EePort,
     local_status::{now_ms, LocalPeerStatus},
@@ -214,7 +217,7 @@ impl LlcPort {
 
 fn map_event(event: Event) -> RouterEvent {
     match event {
-        Event::Type1(pdu) => RouterEvent::Unit(RoutedUnit::DlcType1(pdu)),
+        Event::Type1(pdu) => RouterEvent::Unit(RoutedUnit::DlcType1(guest_type1_for_circuit(pdu))),
         Event::Information(data) => RouterEvent::Unit(RoutedUnit::SnaInformation(data)),
         Event::Connected => RouterEvent::Ready,
         Event::Disconnected => RouterEvent::Closed,

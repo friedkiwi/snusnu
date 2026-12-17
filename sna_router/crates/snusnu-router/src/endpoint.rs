@@ -569,6 +569,19 @@ pub(crate) fn relayed_type1_for_lan(mut pdu: Vec<u8>) -> Vec<u8> {
     pdu
 }
 
+/// A Type 1 PDU from this LAN's guest, made ready for another link or a
+/// circuit: its XID3's maximum BTU is clamped to what this endpoint can
+/// deliver to the guest (`LinkFields::clamp_outgoing_btu`). Every other
+/// byte, the ABM bit and window included, is left to the far adapter.
+pub(crate) fn guest_type1_for_circuit(mut pdu: Vec<u8>) -> Vec<u8> {
+    if pdu.len() > 3 && pdu[2] & !0x10 == 0xaf {
+        let info = LINK_FIELDS.clamp_outgoing_btu(&pdu[3..]);
+        pdu.truncate(3);
+        pdu.extend(info);
+    }
+    pdu
+}
+
 pub(crate) fn build_ethernet_frame(
     guest_mac: [u8; 6],
     proxy_mac: [u8; 6],

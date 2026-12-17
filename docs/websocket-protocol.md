@@ -119,9 +119,10 @@ An XID3 on this profile crosses from the sender's link to the receiver's. Its li
 Rules:
 
 1. The adapter that delivers a relayed XID3 to its own station rewrites these fields for its own link: ABM set for that link's mode, bytes 21-22 and 27 clamped to what it honours. An LLC2 adapter sets ABM and clamps to 1496 and 1.
-2. Node identity, exchange state, link station role and control vectors cross unchanged.
-3. A station with no link of its own (a virtual CP that ends XID3 at the circuit) accepts either mode and answers in the peer's.
-4. The concentrator does not rewrite: the wire has no medium field.
+2. The adapter that sends its own station's XID3 onto a circuit clamps bytes 21-22 to what its link can deliver to that station, because no far adapter knows that limit. It leaves the ABM bit and the window to the far adapter. An LLC2 adapter clamps to 1496.
+3. Node identity, exchange state, link station role and control vectors cross unchanged.
+4. A station with no link of its own (a virtual CP that ends XID3 at the circuit) accepts either mode and answers in the peer's.
+5. The concentrator does not rewrite: the wire has no medium field.
 
 NRM and ABM use different XID exchange sequencing (SC30-3422-04, 2.9.11.1.3). Rewriting is sound only because each adapter answers the mode-setting command (SABME or SNRM) on its own link and reports `LinkReady`.
 

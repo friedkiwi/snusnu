@@ -356,6 +356,22 @@ impl LinkFields {
         out[27] = out[27] & 0x80 | (out[27] & 0x7f).min(self.max_iframes & 0x7f);
         out
     }
+
+    /// Clamp only the maximum BTU (bytes 21-22) of the station's own XID3
+    /// on its way off this link. The BTU is what the station receives, and
+    /// this link must carry it there: no far adapter knows this link's
+    /// limit, so it is applied here. The ABM bit and window stay for the
+    /// far adapter to set. Other XIDs are returned unchanged, as above.
+    pub fn clamp_outgoing_btu(&self, info: &[u8]) -> Vec<u8> {
+        let mut out = info.to_vec();
+        if Xid3::decode(info).is_err() || info[17] != DLC_NON_CHANNEL {
+            return out;
+        }
+        let btu = u16::from_be_bytes([out[21], out[22]]);
+        let clamped = btu & 0x8000 | (btu & 0x7fff).min(self.max_btu & 0x7fff);
+        out[21..23].copy_from_slice(&clamped.to_be_bytes());
+        out
+    }
 }
 
 fn decode_vectors(bytes: &[u8]) -> Result<Vec<ControlVector>, XidError> {
