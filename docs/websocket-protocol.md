@@ -106,6 +106,25 @@ Late and unexpected messages:
 - This profile is a **data-plane contract**, not a claim that every CP or LU uses LLC2 locally. The constrained MPTN gateway can convert an LU 6.2 session into it. The EE/HPR gateway has its own link, RTP and session adapter and uses the session profile below for verified LU 6.2 routes.
 - The owning router rejects unsupported opens. Go's relay checks message validity, route authorization, size, circuit binding and credit without parsing SNA; the concentrator-owned APING endpoint is a separate local consumer.
 
+#### Link fields in a relayed XID3
+
+An XID3 on this profile crosses from the sender's link to the receiver's. Its link fields describe the sender's link (GA27-3136-20, 3.2, XID format 3: "XID sender is using ABM on this link"):
+
+| Byte | Field |
+| --- | --- |
+| 19 bit 1 | ABM indicator (ABM on LLC2, NRM on SDLC) |
+| 21-22 | Maximum BTU the sender can receive |
+| 27 | Maximum I-frames received before acknowledgment |
+
+Rules:
+
+1. The adapter that delivers a relayed XID3 to its own station rewrites these fields for its own link: ABM set for that link's mode, bytes 21-22 and 27 clamped to what it honours. An LLC2 adapter sets ABM and clamps to 1496 and 1.
+2. Node identity, exchange state, link station role and control vectors cross unchanged.
+3. A station with no link of its own (a virtual CP that ends XID3 at the circuit) accepts either mode and answers in the peer's.
+4. The concentrator does not rewrite: the wire has no medium field.
+
+NRM and ABM use different XID exchange sequencing (SC30-3422-04, 2.9.11.1.3). Rewriting is sound only because each adapter answers the mode-setting command (SABME or SNRM) on its own link and reports `LinkReady`.
+
 ### Session profile
 
 `OpenRequest.profile = CIRCUIT_PROFILE_SESSION_V1` selects a carrier-neutral event profile with one LU session per circuit.

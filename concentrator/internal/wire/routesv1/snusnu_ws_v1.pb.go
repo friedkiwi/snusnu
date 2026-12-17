@@ -1730,6 +1730,11 @@ func (x *SessionPacingCredit) GetExpedited() uint32 {
 	return 0
 }
 
+// On the native profile an XID3 information field describes the sender's
+// link: ABM (byte 19 bit 1), max BTU (bytes 21-22) and receive window
+// (byte 27). The adapter that delivers it to its own station rewrites
+// those for its own link; everything else crosses unchanged. The
+// concentrator relays it opaquely. See docs/websocket-protocol.md.
 type DlcType1 struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Kind          Type1Kind              `protobuf:"varint,1,opt,name=kind,proto3,enum=snusnu.control.v1.Type1Kind" json:"kind,omitempty"`
