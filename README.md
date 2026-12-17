@@ -22,6 +22,7 @@ Snusnu connects SNA sites over authenticated WebSocket circuits. To join, regist
 - [Route advertisements](docs/route-advertisements.md) and [WebSocket protocol](docs/websocket-protocol.md)
 - [Reusable Go SNA packages](sna/README.md) and [APING lab evidence](docs/test-vectors/aping-v4r4.md)
 - [Go concentrator setup](concentrator/README.md) and [isolated QA environment](concentrator/QA.md)
+- [Configuring a System/36 (SSP)](docs/s36-ssp.md) for APPC or APPN over snusnu, on SIM/36
 - Lab records: [LLC2](docs/llc-lab.md), [Enterprise Extender](docs/ee-lab.md), [AnyNet](docs/anynet-lab.md), and [cross-NETID gateway](docs/cross-netid-lab.md)
 
 ## Development
