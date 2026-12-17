@@ -4,7 +4,7 @@ use crate::{
     anynet_port::AnyNetPort,
     backoff::Backoff,
     config::{self, BidirectionalGatewayConfig, RouterConfig},
-    endpoint::{format_mac, Endpoint, EndpointRegistry, Event},
+    endpoint::{format_mac, relayed_type1_for_lan, Endpoint, EndpointRegistry, Event},
     hpr_lan_port::HprLanPort,
     ip_ports::EePort,
     local_status::{now_ms, LocalPeerStatus},
@@ -238,7 +238,7 @@ impl RoutePort for LlcPort {
     fn send(&mut self, unit: RoutedUnit) -> io::Result<bool> {
         match unit {
             RoutedUnit::DlcType1(pdu) => {
-                self.endpoint.send_type1(&pdu)?;
+                self.endpoint.send_type1(&relayed_type1_for_lan(pdu))?;
                 Ok(true)
             }
             RoutedUnit::SnaInformation(data) => self.endpoint.queue_information(data),

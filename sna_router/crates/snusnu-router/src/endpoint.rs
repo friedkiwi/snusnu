@@ -6,8 +6,9 @@
 use link_linux::packet::{PacketPort, MAX_FRAME_LEN};
 use router_core::{
     llc::{parse_8023, Control, LlcFrame, SNA_SAP},
-    llc2::{Effect, Error as LlcError, Llc2, State},
+    llc2::{Effect, Error as LlcError, Llc2, State, MAX_INFORMATION},
     packet_log::{decode_ethernet, hex_dump},
+    xid3::LinkFields,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -544,6 +545,28 @@ fn idle_poll_due(state: State, timer_running: bool, last_heard: Instant, now: In
     state == State::Connected
         && !timer_running
         && now.saturating_duration_since(last_heard) >= IDLE_POLL_INTERVAL
+}
+
+/// The link this endpoint gives its guest: LLC2 in ABM, an I-field of
+/// at most 1496 bytes, and one I-frame received before it acknowledges
+/// (its own XID3 says the same, `xid3_local.rs`).
+pub(crate) const LINK_FIELDS: LinkFields = LinkFields {
+    abm: true,
+    max_btu: MAX_INFORMATION as u16,
+    max_iframes: 1,
+};
+
+/// A Type 1 PDU relayed from another link or a circuit, made ready for
+/// this LAN: an XID3's link fields are rewritten for this link (see
+/// `LinkFields`), so the guest never sees the far link's ABM bit, BTU or
+/// window. TEST and null XID pass unchanged.
+pub(crate) fn relayed_type1_for_lan(mut pdu: Vec<u8>) -> Vec<u8> {
+    if pdu.len() > 3 && pdu[2] & !0x10 == 0xaf {
+        let info = LINK_FIELDS.adapt_for_link(&pdu[3..]);
+        pdu.truncate(3);
+        pdu.extend(info);
+    }
+    pdu
 }
 
 pub(crate) fn build_ethernet_frame(

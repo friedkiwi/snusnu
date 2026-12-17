@@ -3562,7 +3562,7 @@ fn validate_managed_bindings(bindings: &[wire::ManagedCpBinding]) -> io::Result<
     Ok(())
 }
 
-fn encode_type1(pdu: &[u8]) -> io::Result<wire::DlcType1> {
+pub(crate) fn encode_type1(pdu: &[u8]) -> io::Result<wire::DlcType1> {
     if pdu.len() < 3 || pdu[0] != 4 || pdu[1] & !1 != 4 {
         return Err(protocol("invalid Type1 PDU"));
     }
@@ -3581,7 +3581,7 @@ fn encode_type1(pdu: &[u8]) -> io::Result<wire::DlcType1> {
     })
 }
 
-fn decode_type1(value: wire::DlcType1) -> io::Result<Vec<u8>> {
+pub(crate) fn decode_type1(value: wire::DlcType1) -> io::Result<Vec<u8>> {
     if value.dsap != 4 || value.ssap != 4 || value.information.len() > 1497 {
         return Err(protocol("invalid remote Type1 SAP or size"));
     }

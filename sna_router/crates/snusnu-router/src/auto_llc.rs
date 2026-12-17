@@ -4,7 +4,9 @@
 //! resolves that MAC, a separate endpoint owns the link and its LLC2 credit.
 
 use crate::{
-    endpoint::{build_ethernet_frame, format_mac, validate_mac_pair, Endpoint, Event},
+    endpoint::{
+        build_ethernet_frame, format_mac, relayed_type1_for_lan, validate_mac_pair, Endpoint, Event,
+    },
     local_status::{now_ms, LocalPeerStatus},
     routing::{IdentityObservation, RoutePort, RoutedUnit, RouterEvent},
 };
@@ -511,7 +513,7 @@ impl RoutePort for AutoLlcPort {
     fn send(&mut self, unit: RoutedUnit) -> io::Result<bool> {
         match unit {
             RoutedUnit::DlcType1(pdu) => {
-                self.endpoint.send_type1(&pdu)?;
+                self.endpoint.send_type1(&relayed_type1_for_lan(pdu))?;
                 Ok(true)
             }
             RoutedUnit::SnaInformation(data) => self.endpoint.queue_information(data),
@@ -714,5 +716,61 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    /// A native-profile XID3 from an SDLC LEN node, relayed over the
+    /// WebSocket, reaches the LAN with the LLC2 link's fields: ABM on, the
+    /// window this endpoint acknowledges. Node fields and role stay.
+    #[test]
+    fn relayed_nrm_xid3_reaches_the_lan_with_this_links_fields() {
+        use crate::native_len_fixture::{len_nrm_xid3, len_nrm_xid3_pdu};
+        let event = crate::remote::encode_type1(&len_nrm_xid3_pdu(0x10, false)).unwrap();
+        let from_ws = crate::remote::decode_type1(event).unwrap();
+        let lan = relayed_type1_for_lan(from_ws);
+        assert_eq!(lan[..3], [4, 4, 0xbf]);
+        let xid = Xid3::decode(&lan[3..]).unwrap();
+        assert!(xid.abm_capable());
+        assert_eq!(xid.role(), Ok(router_core::xid3::Role::Primary));
+        assert_eq!(xid.max_receive_btu(), 265);
+        assert_eq!(xid.max_iframes_before_ack(), 1);
+        let nrm = len_nrm_xid3(0x10);
+        for i in (0..nrm.len()).filter(|i| ![19, 27].contains(i)) {
+            assert_eq!(lan[3 + i], nrm[i], "byte {i}");
+        }
+        // TEST and null XID are not touched.
+        assert_eq!(
+            relayed_type1_for_lan(vec![4, 4, 0xf3, 1, 2]),
+            [4, 4, 0xf3, 1, 2]
+        );
+        assert_eq!(relayed_type1_for_lan(vec![4, 5, 0xbf]), [4, 5, 0xbf]);
+    }
+
+    /// LLC to LLC: a token-ring-sized BTU and a modulo-128 window from the
+    /// far LAN are clamped to what this endpoint honours.
+    #[test]
+    fn llc_to_llc_xid3_is_clamped_to_this_endpoint() {
+        let mut far = crate::native_len_fixture::len_nrm_xid3_pdu(0x70, true);
+        far[3 + 19] = 0x70; // ABM, negotiable
+        far[3 + 21..3 + 23].copy_from_slice(&4105u16.to_be_bytes());
+        far[3 + 27] = 127;
+        let lan = relayed_type1_for_lan(far.clone());
+        let xid = Xid3::decode(&lan[3..]).unwrap();
+        assert_eq!(xid.max_receive_btu(), 1496);
+        assert_eq!(xid.max_iframes_before_ack(), 1);
+        assert_eq!(lan[..3 + 21], far[..3 + 21]);
+    }
+
+    /// LAN to WebSocket: the guest's XID3 leaves unchanged. The far
+    /// adapter owns its own link's fields.
+    #[test]
+    fn guest_xid3_leaves_for_the_websocket_unchanged() {
+        let mut guest = crate::native_len_fixture::len_nrm_xid3_pdu(0x70, false);
+        guest[3 + 19] = 0x70;
+        let RouterEvent::Unit(RoutedUnit::DlcType1(pdu)) = map_event(Event::Type1(guest.clone()))
+        else {
+            panic!("not a Type1 unit");
+        };
+        let event = crate::remote::encode_type1(&pdu).unwrap();
+        assert_eq!(event.information, guest[3..]);
     }
 }

@@ -128,6 +128,8 @@ mod mptn_ws_gateway_lab;
 mod mptn_ws_reverse;
 #[cfg(target_os = "linux")]
 mod native_converter_lab;
+#[cfg(test)]
+mod native_len_fixture;
 #[cfg(target_os = "linux")]
 mod native_llc_port;
 #[cfg(target_os = "linux")]
