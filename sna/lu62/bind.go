@@ -98,6 +98,27 @@ func ParseBind(data []byte) (*Bind, error) {
 	return &Bind{PLU: plu, SLU: slu, Mode: mode, DAF: p.TH[2], OAF: p.TH[3], Management: mode == "SNASVCMG" || mode == "CPSVCMG" || mode == "CPSVCMGR"}, nil
 }
 
+// QualifiedName returns name network-qualified, giving a name without a
+// network ID the network netID. A BIND names its LUs with network IDs
+// at the current level of SNA, but "back-level implementations may omit
+// the network ID" (GA27-3136-20, 6.3.20 BIND, PLU and SLU Name fields), as
+// a back-level LEN node does; such a name is in the network implied by its
+// context (SC30-3422-04, 2.8.5.12): the partner's for the PLU, the
+// receiver's own for the SLU.
+func QualifiedName(name, netID string) string {
+	if name == "" || strings.Contains(name, ".") {
+		return name
+	}
+	return netID + "." + name
+}
+
+// sameLU reports whether a name from a BIND, qualified or not, names the
+// network-qualified LU want; an unqualified name is in want's network.
+func sameLU(got, want string) bool {
+	netID, _, ok := strings.Cut(want, ".")
+	return ok && QualifiedName(got, netID) == want
+}
+
 func nameAt(data []byte, offset int, dotted bool) (string, int, error) {
 	if offset >= len(data) {
 		return "", 0, ErrBind

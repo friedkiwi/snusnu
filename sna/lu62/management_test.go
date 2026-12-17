@@ -20,9 +20,11 @@ func TestManagementResponseAcceptsAnyNetBindWithoutAdaptivePacing(t *testing.T) 
 	if response[9+25] != 0 {
 		t.Fatalf("response byte 25 = %#x, want the request's 00", response[9+25])
 	}
+	// Byte 25 bit 2 asks a network node server to bind back over the same
+	// TG (GA27-3136-20, 6.3.20): a valid request the response does not echo.
 	request[9+25] = 0x20
-	if _, err := CandidateManagementResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 7); err == nil {
-		t.Fatal("unexpected byte 25 value accepted")
+	if response, err := CandidateManagementResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 7); err != nil || response[9+25] != 0 {
+		t.Fatalf("byte 25 X'20': %v", err)
 	}
 }
 
@@ -43,10 +45,15 @@ func TestManagementResponseAcceptsV3R2SecurityIndicators(t *testing.T) {
 	if response[9+23] != 0 {
 		t.Fatalf("response byte 23 = %#x, want 00", response[9+23])
 	}
-	// The rest of the fixed part is still checked.
-	request[9+22] = 1
+	// Byte 22 offers extended security; the response declares none.
+	request[9+22] = 0x80
+	if response, err := CandidateManagementResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 7); err != nil || response[9+22] != 0 {
+		t.Fatalf("byte 22 X'80': %v", err)
+	}
+	// Fields with a single LU 6.2 value are still checked.
+	request[9+14] = 2 // LU type 2
 	if _, err := CandidateManagementResponse(request, "SOLNET.S1054504", "SNUSNU.SVC", 7); err == nil {
-		t.Fatal("changed byte 22 accepted")
+		t.Fatal("LU type 2 accepted")
 	}
 }
 

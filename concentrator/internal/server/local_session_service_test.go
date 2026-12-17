@@ -2,48 +2,17 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
-	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/friedkiwi/snusnu/sna/lu62"
 )
 
 func TestLocalAPINGSessionProfileVersionAndEcho(t *testing.T) {
-	a := testApp(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := a.StartLocalSNA(ctx); err != nil {
-		t.Fatal(err)
-	}
-	owner := store.RandomUUID()
-	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "ee-session@example.com", "unused", store.Now(), "PEERNET"); err != nil {
-		t.Fatal(err)
-	}
-	_, token, err := a.DB.CreateRouter(ctx, owner, "EE session router")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(a.Handler())
-	defer srv.Close()
-	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
-	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "PEERNET", Name: "CP"}}},
-		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "PEERNET", Name: "LU"}, HostingCp: &wire.SnaName{Netid: "PEERNET", Name: "CP"}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
-	}}})
-	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
-	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500, Profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}})
-	result := expectTestBody(t, conn, "result").GetOpenResult()
-	if !result.Accepted {
-		t.Fatalf("session open rejected: %+v", result)
-	}
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: "ee-session@example.com", router: "EE session router", netid: "PEERNET", cp: "CP", lu: "LU", profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "session open rejected: %+v")
 	send := func(event *wire.SessionEvent) {
 		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: event}}})
 	}
@@ -164,35 +133,7 @@ func TestLocalAPINGSessionAcceptsSanitizedV5R4EEBind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := testApp(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := a.StartLocalSNA(ctx); err != nil {
-		t.Fatal(err)
-	}
-	owner := store.RandomUUID()
-	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "v5-ee-bind@example.com", "unused", store.Now(), "NETAAA"); err != nil {
-		t.Fatal(err)
-	}
-	_, token, err := a.DB.CreateRouter(ctx, owner, "V5 EE router")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(a.Handler())
-	defer srv.Close()
-	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
-	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "NETAAA", Name: "CPAA"}}},
-		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "NETAAA", Name: "LUAA"}, HostingCp: &wire.SnaName{Netid: "NETAAA", Name: "CPAA"}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
-	}}})
-	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
-	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500, Profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}})
-	result := expectTestBody(t, conn, "result").GetOpenResult()
-	if !result.Accepted {
-		t.Fatalf("V5 session open rejected: %+v", result)
-	}
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: "v5-ee-bind@example.com", router: "V5 EE router", netid: "NETAAA", cp: "CPAA", lu: "LUAA", profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "V5 session open rejected: %+v")
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_BindRequest{BindRequest: reduced}}}}})
 	response := expectTestBody(t, conn, "event").GetCircuitEvent().GetSessionEvent().GetBindResult()
 	if response == nil || !response.Accepted || len(response.ReducedUnit) < 32 || response.ReducedUnit[2] != 0xeb || response.ReducedUnit[5] != 0x31 {
@@ -215,35 +156,7 @@ func TestLocalAPINGSessionAcceptsV5R4EESNASVCMGPingBind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := testApp(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := a.StartLocalSNA(ctx); err != nil {
-		t.Fatal(err)
-	}
-	owner := store.RandomUUID()
-	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "v5-snasvcmg@example.com", "unused", store.Now(), "SOLNET"); err != nil {
-		t.Fatal(err)
-	}
-	_, token, err := a.DB.CreateRouter(ctx, owner, "V5 EE SNASVCMG router")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(a.Handler())
-	defer srv.Close()
-	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
-	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "SOLNET", Name: "SNAB"}}},
-		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "SOLNET", Name: "SNAB"}, HostingCp: &wire.SnaName{Netid: "SOLNET", Name: "SNAB"}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
-	}}})
-	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
-	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500, Profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}})
-	result := expectTestBody(t, conn, "result").GetOpenResult()
-	if !result.Accepted {
-		t.Fatalf("SNASVCMG PING session open rejected: %+v", result)
-	}
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: "v5-snasvcmg@example.com", router: "V5 EE SNASVCMG router", netid: "SOLNET", cp: "SNAB", lu: "SNAB", profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "SNASVCMG PING session open rejected: %+v")
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_BindRequest{BindRequest: reduced}}}}})
 	response := expectTestBody(t, conn, "event").GetCircuitEvent().GetSessionEvent().GetBindResult()
 	if response == nil || !response.Accepted || len(response.ReducedUnit) < 35 || response.ReducedUnit[2] != 0xeb || response.ReducedUnit[5] != 0x31 {
@@ -322,35 +235,7 @@ func snasvcmgPingBindResult(t *testing.T, hostCP, sourceLU string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := testApp(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := a.StartLocalSNA(ctx); err != nil {
-		t.Fatal(err)
-	}
-	owner := store.RandomUUID()
-	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "v5-location@example.com", "unused", store.Now(), "SOLNET"); err != nil {
-		t.Fatal(err)
-	}
-	_, token, err := a.DB.CreateRouter(ctx, owner, "V5 location router")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(a.Handler())
-	defer srv.Close()
-	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/router/v1/ws", token, "snusnu.v2")
-	routes := expectTestBody(t, conn, "routes").GetOriginRoutes()
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
-		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "SOLNET", Name: hostCP}}},
-		{Id: 2, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "SOLNET", Name: sourceLU}, HostingCp: &wire.SnaName{Netid: "SOLNET", Name: hostCP}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
-	}}})
-	source := &wire.RouteReference{RouterId: welcome.RouterId, Epoch: welcome.ConnectionEpoch, RouteId: 2, RouteGeneration: 1}
-	target := &wire.RouteReference{RouterId: uuidBytes(serviceRouterID), Epoch: routes.Snapshot.Epoch, RouteId: 2, RouteGeneration: 1}
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_OpenRequest{OpenRequest: &wire.OpenRequest{RequestId: 1, Target: target, SourceRoute: source, ReceiveAllowanceBytes: 1500, Profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}})
-	result := expectTestBody(t, conn, "result").GetOpenResult()
-	if !result.Accepted {
-		t.Fatalf("SNASVCMG PING session open rejected: %+v", result)
-	}
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: "v5-location@example.com", router: "V5 location router", netid: "SOLNET", cp: hostCP, lu: sourceLU, profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "SNASVCMG PING session open rejected: %+v")
 	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: &wire.SessionEvent{Event: &wire.SessionEvent_BindRequest{BindRequest: reduced}}}}})
 	for i := 0; i < 5; i++ {
 		envelope := readTestEnvelope(t, conn)

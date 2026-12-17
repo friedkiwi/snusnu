@@ -122,6 +122,21 @@ func (x XID) CPName() (string, error) {
 // MaxBTU is the largest BTU the node receives (bytes 21-22).
 func (x XID) MaxBTU() int { return int(x.Fixed[21])<<8 | int(x.Fixed[22]) }
 
+// ABM reports byte 19 bit 1: the sender uses asynchronous balanced mode
+// (SABME, as on IEEE 802.2 LLC) on this link; clear means normal response
+// mode (SNRM, as on SDLC). Both stations of one link use the same mode
+// (APPN Architecture Reference SC30-3422-04, 2.9.12.2, "Resolution of ABM
+// Capabilities"), so it describes the link, not the node.
+func (x XID) ABM() bool { return x.Fixed[19]&0x40 != 0 }
+
+// SetABM sets or clears the ABM indicator.
+func (x *XID) SetABM(abm bool) {
+	x.Fixed[19] &^= 0x40
+	if abm {
+		x.Fixed[19] |= 0x40
+	}
+}
+
 func (x XID) Role() Role { return Role(x.Fixed[19] & 0x30) }
 func (x *XID) SetRole(role Role) error {
 	if role != Primary && role != Secondary && role != Negotiable {

@@ -1,21 +1,12 @@
 package lu62
 
 import (
-	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 )
 
 var ErrManagement = errors.New("unsupported management BIND")
-
-var v4ManagementFixed = []byte{
-	0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2,
-	0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0x40, 0,
-}
-var managementResponseFixed = []byte{
-	0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 0, 0x80, 0x86, 0x86, 0x80, 0, 6, 2,
-	0, 0, 0, 0, 0, 0, 0, 0, 0x23, 0x40, 0,
-}
 
 // managementMaxRU is the largest RU (512 bytes) an SNASVCMG session takes
 // here: the size V4R4 and V5R4 offer, and plenty for CNOS.
@@ -23,78 +14,43 @@ const managementMaxRU = 0x86
 
 var snaSvcMode = []byte{0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7}
 
-// CandidateManagementResponse builds a fixed one-stage V4R4 SNASVCMG BIND
-// response with a bounded local receive window. A node must implement pacing,
-// CNOS, parallel sessions, and CONFIRM before
+// CandidateManagementResponse answers a partner's negotiable SNASVCMG
+// BIND to localSLU from remotePLU with a one-stage response (window 7 from
+// this end, receiveWindow, 1 to 7, to it) and RU sizes of at most 512 bytes.
+// The BIND may be extended (IBM i) or nonextended (a back-level LEN node such
+// as a System/36), with names qualified or not; see bindnegotiate.go. A node
+// must implement pacing, CNOS, parallel sessions, and CONFIRM before
 // transmitting this response. This function alone never activates a session.
 func CandidateManagementResponse(request []byte, remotePLU, localSLU string, receiveWindow byte) ([]byte, error) {
-	b, err := ParseBind(request)
-	if err != nil || b == nil || !b.Management || b.Mode != "SNASVCMG" || b.PLU != remotePLU || b.SLU != localSLU || receiveWindow < 1 || receiveWindow > 7 {
-		return nil, ErrManagement
+	b, why := parseNegotiableBind(request)
+	if why != "" {
+		return nil, fmt.Errorf("%w: %s", ErrManagement, why)
 	}
-	if len(request) < 9+28 || request[1] != 0 || request[4] != 0 || request[5] != 0 || request[6] != 0x6b ||
-		(request[7] != 0x80 && request[7] != 0x85) || request[8] != 0 {
-		return nil, ErrManagement
+	switch {
+	case !b.Management || b.Mode != "SNASVCMG":
+		return nil, fmt.Errorf("%w: mode %q is not SNASVCMG", ErrManagement, b.Mode)
+	case !sameLU(b.PLU, remotePLU):
+		return nil, fmt.Errorf("%w: PLU %s is not the partner %s", ErrManagement, b.PLU, remotePLU)
+	case b.SLU != "" && !sameLU(b.SLU, localSLU):
+		return nil, fmt.Errorf("%w: SLU %s is not %s", ErrManagement, b.SLU, localSLU)
+	case receiveWindow < 1 || receiveWindow > 7:
+		return nil, fmt.Errorf("%w: receive window %d", ErrManagement, receiveWindow)
+	case request[1] != 0 || request[4] != 0 || request[5] != 0:
+		return nil, fmt.Errorf("%w: TH % X is not a session's FID2 header", ErrManagement, request[:6])
+	case request[6] != 0x6b || (request[7] != 0x80 && request[7] != 0x85) || request[8] != 0:
+		return nil, fmt.Errorf("%w: RH % X", ErrManagement, request[6:9])
+	case b.ru[24]&0x03 != 0x03:
+		// SNASVCMG carries CNOS, so it is a parallel-session pair (Peer
+		// Protocols 4.9.3).
+		return nil, fmt.Errorf("%w: BIND byte 24 = X'%02X': SNASVCMG needs parallel sessions and CNOS", ErrManagement, b.ru[24])
+	case !checkUserIdentity(b.user, remotePLU):
+		return nil, fmt.Errorf("%w: user data X'04' does not name the PLU %s", ErrManagement, remotePLU)
 	}
-	ru := request[9:]
-	if !fixedBindMatches(ru, v4ManagementFixed) {
-		return nil, ErrManagement
-	}
-	pluName, err := encodeLUName(remotePLU)
-	if err != nil || len(ru) < 28+len(pluName) || int(ru[27]) != len(pluName) || !bytes.Equal(ru[28:28+len(pluName)], pluName) {
-		return nil, ErrManagement
-	}
-	_, offset, err := nameAt(ru, 27, true)
-	if err != nil || offset >= len(ru) {
-		return nil, ErrManagement
-	}
-	userLen := int(ru[offset])
-	offset++
-	if offset+userLen >= len(ru) {
-		return nil, ErrManagement
-	}
-	if bindUserData(ru[offset:offset+userLen], snaSvcMode, pluName, true) != nil {
-		return nil, ErrManagement
-	}
-	offset += userLen
-	if ru[offset] != 0 {
-		return nil, ErrManagement
-	}
-	_, offset, err = nameAt(ru, offset+1, true)
-	if err != nil || len(ru[offset:]) < 2 {
-		return nil, ErrManagement
-	}
-	fq := ru[offset:]
-	if fq[0] != 0x60 || int(fq[1]) < 12 || int(fq[1]) > 26 || len(fq) < 2+int(fq[1]) {
-		return nil, ErrManagement
-	}
-	vectorEnd := 2 + int(fq[1])
-	if _, ok := bindTrailingVectors(fq[vectorEnd:]); !ok {
-		return nil, ErrManagement
-	}
-	fq = fq[:vectorEnd]
-	if int(fq[10])+9 != int(fq[1]) {
-		return nil, ErrManagement
-	}
-	sluName, err := encodeLUName(localSLU)
+	user, err := responseUserData(b, "SNASVCMG", remotePLU, localSLU)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: user data: %w", ErrManagement, err)
 	}
-	userResponse := []byte{0, 9, 2}
-	userResponse = append(userResponse, snaSvcMode...)
-	userResponse = append(userResponse, 2, 3, 2, byte(1+len(sluName)), 5)
-	userResponse = append(userResponse, sluName...)
-	response := []byte{request[0], 0, b.OAF, b.DAF, 0, 0, 0xeb, 0x80, 0}
-	fixed := append([]byte(nil), managementResponseFixed...)
-	fixed[8], fixed[9], fixed[12], fixed[13] = 7, receiveWindow, 0x80|receiveWindow, 7
-	negotiateRUSizes(fixed, ru, managementMaxRU)
-	fixed[25] = request[9+25] // echo the adaptive pacing indicator
-	response = append(response, fixed...)
-	response = append(response, 0, byte(len(userResponse)))
-	response = append(response, userResponse...)
-	response = append(response, 0, 0)
-	response = append(response, fq...)
-	return response, nil
+	return secondaryResponse(b, negotiatedFixed(b.ru, 7, receiveWindow, managementMaxRU, false), user), nil
 }
 
 // managementResponse is CandidateManagementResponse; keepProfile copies the
@@ -120,25 +76,12 @@ func encodeLUName(name string) ([]byte, error) {
 	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[0]) > 8 || len(parts[1]) == 0 || len(parts[1]) > 8 {
 		return nil, ErrManagement
 	}
-	out := make([]byte, 0, len(name))
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case c >= 'A' && c <= 'I':
-			out = append(out, 0xc1+c-'A')
-		case c >= 'J' && c <= 'R':
-			out = append(out, 0xd1+c-'J')
-		case c >= 'S' && c <= 'Z':
-			out = append(out, 0xe2+c-'S')
-		case c >= '0' && c <= '9':
-			out = append(out, 0xf0+c-'0')
-		case c == '.':
-			out = append(out, 0x4b)
-		default:
-			return nil, ErrManagement
-		}
+	netid, err1 := encodeName(parts[0])
+	lu, err2 := encodeName(parts[1])
+	if err1 != nil || err2 != nil {
+		return nil, ErrManagement
 	}
-	return out, nil
+	return append(append(netid, 0x4b), lu...), nil
 }
 
 // bindTrailingVectors checks the control vectors that follow a BIND's
