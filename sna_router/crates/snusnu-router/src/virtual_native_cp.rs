@@ -6,6 +6,11 @@
 //! when it stands in for a guest that is primary on its own LLC link (the
 //! MPTN session relay toward the secondary concentrator QA probe). It cannot
 //! mark a circuit ready until the remote port reports LinkReady.
+//!
+//! It owns no link, so the far adapter's link mode is accepted either way
+//! and answered in kind, and a back-level LEN node that names no CP is the
+//! CP the circuit's authenticated route names
+//! (`FixedRoleActivation::for_circuit_peer`).
 
 use crate::native_type1::{NativeType1, OutboundType1};
 use router_core::{
@@ -39,7 +44,7 @@ impl VirtualNativeCp {
             ));
         }
         Ok(Self {
-            type1: NativeType1::new(local_xid)?,
+            type1: NativeType1::for_circuit_peer(local_xid, expected_peer_cp)?,
             local_cp: local_cp.to_owned(),
             expected_peer_cp: expected_peer_cp.to_owned(),
             pending: None,
@@ -299,6 +304,88 @@ mod tests {
         );
         assert_eq!(
             virtual_cp.receive_type1(&wrong).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    fn bob() -> VirtualNativeCp {
+        VirtualNativeCp::new(
+            xid("QABOB.SNAB", Role::Secondary, [0xff, 0xf1, 0x12, 0x34]),
+            "QABOB.SNAB",
+            "S36NET.S36",
+        )
+        .unwrap()
+    }
+
+    /// An SDLC LEN node (NRM, exchange state 00, no CP name) over the
+    /// WebSocket: the virtual CP answers in NRM, takes the route's CP as
+    /// the peer and accepts LinkReady.
+    #[test]
+    fn nrm_len_node_over_the_websocket_reaches_link_ready() {
+        use crate::native_len_fixture::len_nrm_xid3_pdu;
+        let mut virtual_cp = bob();
+        let null = virtual_cp.prepare_active_null_xid().unwrap();
+        virtual_cp.confirm_sent(&null).unwrap();
+        let reply = virtual_cp
+            .receive_type1(&len_nrm_xid3_pdu(0x10, true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[..3], [4, 4, 0xbf]);
+        let sent = Xid3::decode(&reply[3..]).unwrap();
+        assert!(!sent.abm_capable());
+        assert_eq!(sent.role(), Ok(Role::Secondary));
+        virtual_cp.confirm_sent(&reply).unwrap();
+        assert!(virtual_cp.xid_ready());
+        assert_eq!(virtual_cp.peer_cp(), Some("S36NET.S36"));
+        virtual_cp.receive_link_ready().unwrap();
+        assert!(virtual_cp.ready());
+    }
+
+    /// A station on a local LLC link still refuses the same XID3.
+    #[test]
+    fn local_llc_station_still_refuses_an_nrm_xid3() {
+        use crate::native_len_fixture::len_nrm_xid3_pdu;
+        let mut local =
+            NativeType1::new(xid("QABOB.SNAB", Role::Secondary, [0xff, 0xf1, 0x12, 0x34])).unwrap();
+        let error = local.on_pdu(&len_nrm_xid3_pdu(0x10, false)).err().unwrap();
+        assert!(error.to_string().contains("IncompatibleAbm"), "{error}");
+    }
+
+    #[test]
+    fn nameless_xid3_needs_exchange_state_00_and_a_steady_form() {
+        use crate::native_len_fixture::len_nrm_xid3_pdu;
+        let mut prenegotiation = len_nrm_xid3_pdu(0x10, true);
+        prenegotiation[3 + 9] |= 0x08;
+        let mut virtual_cp = bob();
+        let error = virtual_cp.receive_type1(&prenegotiation).unwrap_err();
+        assert!(error.to_string().contains("MissingCpName"), "{error}");
+
+        let mut virtual_cp = bob();
+        let mut named = vec![4, 5, 0xbf];
+        named.extend(
+            xid("S36NET.S36", Role::Negotiable, [0x03, 0xe0, 0x5d, 0x02])
+                .encode()
+                .unwrap(),
+        );
+        let reply = virtual_cp.receive_type1(&named).unwrap().unwrap();
+        virtual_cp.confirm_sent(&reply).unwrap();
+        assert!(virtual_cp
+            .receive_type1(&len_nrm_xid3_pdu(0x10, true))
+            .is_err());
+    }
+
+    /// A route that names another CP still refuses a named XID3.
+    #[test]
+    fn named_xid3_must_match_the_route() {
+        let mut virtual_cp = bob();
+        let mut other = vec![4, 5, 0xbf];
+        other.extend(
+            xid("S36NET.OTHER", Role::Primary, [0x03, 0xe0, 0x5d, 0x02])
+                .encode()
+                .unwrap(),
+        );
+        assert_eq!(
+            virtual_cp.receive_type1(&other).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
     }

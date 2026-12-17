@@ -37,6 +37,17 @@ impl NativeType1 {
         })
     }
 
+    /// Type 1 handling for a station that ends XID3 at a circuit, whose far
+    /// adapter owns the link (`FixedRoleActivation::for_circuit_peer`).
+    pub(crate) fn for_circuit_peer(local_xid: Xid3, adjacent_cp: &str) -> io::Result<Self> {
+        Ok(Self {
+            activation: FixedRoleActivation::for_circuit_peer(local_xid, adjacent_cp)
+                .map_err(protocol_error)?,
+            active_started: false,
+            awaiting_null_response: false,
+        })
+    }
+
     /// Start a single XID exchange with a passive APPN peer.
     /// The null poll is committed only after Endpoint accepts it for send.
     pub(crate) fn prepare_active_null_xid(&self) -> io::Result<OutboundType1> {

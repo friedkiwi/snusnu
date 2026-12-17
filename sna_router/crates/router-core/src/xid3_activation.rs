@@ -6,6 +6,12 @@
 //! link activation completes. This engine stops there. The caller remains
 //! responsible for LLC command/response framing, retries, and SABME, and must
 //! provide a truthful local capability profile rather than copying a peer XID.
+//!
+//! A station that ends XID3 at a circuit (`for_circuit_peer`) owns no link,
+//! so it accepts either link mode and answers in the peer's, accepts a
+//! back-level LEN node's XID3 (exchange state 00, which SC30-3422-04,
+//! 2.9.5.1, says is read as negotiation-proceeding), and knows a LEN node
+//! that sends no CP name by the circuit's authenticated route.
 
 use crate::xid3::{ExchangeState, Role, Xid3, XidError};
 use std::{error::Error, fmt};
@@ -16,6 +22,9 @@ pub enum ActivationError {
     InvalidPeer(XidError),
     IncompatibleAbm,
     IncompatibleRole,
+    /// A circuit peer's XID3 has no CP name but says it supports the
+    /// exchange-state indicators, which only a back-level LEN node may omit.
+    MissingCpName,
     UnexpectedState,
     UnconfirmedSend,
 }
@@ -53,6 +62,16 @@ pub struct FixedRoleActivation {
     /// image at all; off until the concentrator serves network node guests
     /// as their end node client.
     end_node_image: bool,
+    /// The CP the circuit's authenticated route names, for a station that
+    /// ends XID3 at a circuit; None for a station on its own local link.
+    circuit_peer: Option<String>,
+    /// The ABM indicator of outgoing XID3s: the local link's mode, or for
+    /// a circuit peer the mode of the peer's last XID3.
+    link_abm: bool,
+    /// Whether the peer's XID3s carry a CP name, once one was seen.
+    peer_named: Option<bool>,
+    /// Take the role that complements the peer's first fixed-role XID3.
+    follow_peer_role: bool,
 }
 
 impl FixedRoleActivation {
@@ -78,7 +97,39 @@ impl FixedRoleActivation {
             peer_node_id: None,
             peer_network_node: false,
             end_node_image: false,
+            circuit_peer: None,
+            link_abm: true,
+            peer_named: None,
+            follow_peer_role: false,
         })
+    }
+
+    /// An activation for a station that ends XID3 at a circuit rather than
+    /// on a link of its own (a virtual CP over the WebSocket). The far
+    /// adapter owns the link, its mode and its mode-setting command, so:
+    ///
+    /// - an XID3 in either link mode is accepted and answered in its mode
+    ///   (the ABM bit describes the link, GA27-3136-20, 3.2);
+    /// - exchange state 00 is read as negotiation-proceeding
+    ///   (SC30-3422-04, 2.9.5.1);
+    /// - an XID3 without a CP name is accepted only with exchange state 00,
+    ///   as a back-level LEN node sends it, and that node is then
+    ///   `adjacent_cp`, the CP the circuit's authenticated route names
+    ///   (SC30-3422-04, 2.9.5.4: the node ID then identifies it). The peer
+    ///   may not switch between named and nameless XID3s.
+    pub fn for_circuit_peer(local: Xid3, adjacent_cp: &str) -> Result<Self, ActivationError> {
+        let mut activation = Self::new(local)?;
+        activation.circuit_peer = Some(adjacent_cp.to_owned());
+        Ok(activation)
+    }
+
+    /// Before the peer's first XID3 is accepted, take the role that
+    /// complements it when it is fixed and equals the local role, as the
+    /// LLC dialer does (`xid3_dial.rs`). A negotiable peer keeps the local
+    /// role. Only a null XID or a prenegotiation XID3, whose role is not
+    /// inspected (SC30-3422-04, 2.9.5.7.1), can have been sent by then.
+    pub fn follow_peer_role(&mut self) {
+        self.follow_peer_role = true;
     }
 
     pub fn phase(&self) -> Phase {
@@ -120,6 +171,7 @@ impl FixedRoleActivation {
 
     fn outgoing(&self) -> Xid3 {
         let mut outgoing = self.local.clone();
+        outgoing.set_abm(self.link_abm);
         if self.presents_end_node_image() {
             outgoing.set_end_node_image();
         }
@@ -146,10 +198,24 @@ impl FixedRoleActivation {
     /// is seen; the local role remains fixed throughout.
     pub fn on_peer_xid(&mut self, bytes: &[u8]) -> Result<Xid3, ActivationError> {
         let peer = Xid3::decode(bytes).map_err(ActivationError::InvalidPeer)?;
-        if !peer.abm_capable() {
+        let circuit = self.circuit_peer.is_some();
+        if !circuit && !peer.abm_capable() {
             return Err(ActivationError::IncompatibleAbm);
         }
-        let expected_peer_role = match self.local_role {
+        let state = match peer.exchange_state() {
+            ExchangeState::Unsupported if circuit => ExchangeState::NegotiationProceeding,
+            state => state,
+        };
+        let local_role = match peer.role() {
+            Ok(Role::Primary) if self.follow_peer_role && self.peer_node_id.is_none() => {
+                Role::Secondary
+            }
+            Ok(Role::Secondary) if self.follow_peer_role && self.peer_node_id.is_none() => {
+                Role::Primary
+            }
+            _ => self.local_role,
+        };
+        let expected_peer_role = match local_role {
             Role::Primary => Role::Secondary,
             Role::Secondary => Role::Primary,
             Role::Negotiable => unreachable!("constructor rejects negotiable role"),
@@ -159,16 +225,29 @@ impl FixedRoleActivation {
             return Err(ActivationError::IncompatibleRole);
         }
         if !matches!(
-            peer.exchange_state(),
+            state,
             ExchangeState::Prenegotiation | ExchangeState::NegotiationProceeding
         ) {
             return Err(ActivationError::UnexpectedState);
         }
         if self.phase() == Phase::ReadyForSabme
-            && (peer.exchange_state() != ExchangeState::NegotiationProceeding
+            && (state != ExchangeState::NegotiationProceeding
                 || peer.role() != Ok(expected_peer_role))
         {
             return Err(ActivationError::UnexpectedState);
+        }
+        let named = peer.cp_name().is_ok();
+        if circuit && self.peer_named.is_some_and(|before| before != named) {
+            return Err(ActivationError::UnexpectedState);
+        }
+        if let Some(adjacent) = self.circuit_peer.as_ref().filter(|_| !named) {
+            if peer.exchange_state() != ExchangeState::Unsupported {
+                return Err(ActivationError::MissingCpName);
+            }
+            if self.peer_node_id.is_some_and(|id| id != peer.node_id()) {
+                return Err(ActivationError::UnexpectedState);
+            }
+            self.peer_name = Some(adjacent.clone());
         }
         if let Ok(name) = peer.cp_name() {
             if name == self.local.cp_name().expect("validated local CP name") {
@@ -183,11 +262,17 @@ impl FixedRoleActivation {
             }
             self.peer_name = Some(name);
         }
+        if local_role != self.local_role {
+            self.local.set_role(local_role);
+            self.local_role = local_role;
+        }
         self.peer_node_id = Some(peer.node_id());
+        self.peer_named = Some(named);
+        if circuit {
+            self.link_abm = peer.abm_capable();
+        }
         self.peer_network_node |= peer.sender_network_node();
-        if peer.exchange_state() == ExchangeState::NegotiationProceeding
-            && peer.role() == Ok(expected_peer_role)
-        {
+        if state == ExchangeState::NegotiationProceeding && peer.role() == Ok(expected_peer_role) {
             self.received_complementary_proceeding = true;
         }
         let mut outgoing = self.outgoing();
@@ -436,5 +521,152 @@ mod tests {
         let out = activation.on_peer_xid(&bytes).unwrap();
         assert!(activation.peer_network_node() && !activation.presents_end_node_image());
         assert!(out.network_node());
+    }
+
+    /// A back-level LEN node on an SDLC line in NRM (GA27-3136-20, 3.2):
+    /// exchange state 00, byte 19 `flags` (ABM off), max BTU 265, seven
+    /// I-frames, no CP name.
+    fn len_nrm(flags: u8) -> Vec<u8> {
+        let mut x = vec![
+            0x32, 0, 0x03, 0xe0, 0x5d, 0x02, 0, 0, 0xa0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0b,
+            flags, 0, 0x01, 0x09, 0, 0, 0, 0, 0x07, 0,
+        ];
+        x.extend([0x10, 8, 0x00, 0x06, 0x11, 0x04, 0xf1, 0xf2, 0xf3, 0xf4]);
+        x[1] = x.len() as u8;
+        x
+    }
+
+    fn router(role: Role) -> Xid3 {
+        xid("QABOB.ROUTER", role, ExchangeState::Prenegotiation)
+    }
+
+    #[test]
+    fn circuit_peer_completes_with_an_nrm_len_node_and_answers_in_nrm() {
+        let mut activation =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        let null = activation.on_null_xid().unwrap();
+        assert!(null.abm_capable());
+        activation.confirm_sent(&null).unwrap();
+        let reply = activation.on_peer_xid(&len_nrm(0x10)).unwrap();
+        assert!(!reply.abm_capable());
+        assert_eq!(reply.role(), Ok(Role::Secondary));
+        assert_eq!(reply.exchange_state(), ExchangeState::NegotiationProceeding);
+        assert_eq!(activation.confirm_sent(&reply), Ok(Phase::ReadyForSabme));
+        assert_eq!(activation.peer_name(), Some("S36NET.S36"));
+        assert_eq!(activation.peer_node_id(), Some([0x03, 0xe0, 0x5d, 0x02]));
+    }
+
+    #[test]
+    fn circuit_peer_answers_an_abm_peer_in_abm() {
+        let mut activation =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "SOLNET.SNAB").unwrap();
+        let peer = xid(
+            "SOLNET.SNAB",
+            Role::Primary,
+            ExchangeState::NegotiationProceeding,
+        );
+        let reply = activation.on_peer_xid(&peer.encode().unwrap()).unwrap();
+        assert!(reply.abm_capable());
+        assert_eq!(activation.confirm_sent(&reply), Ok(Phase::ReadyForSabme));
+    }
+
+    #[test]
+    fn local_link_still_refuses_an_nrm_or_state_00_xid3() {
+        let mut activation = FixedRoleActivation::new(router(Role::Secondary)).unwrap();
+        assert_eq!(
+            activation.on_peer_xid(&len_nrm(0x10)),
+            Err(ActivationError::IncompatibleAbm)
+        );
+        let mut abm = len_nrm(0x10);
+        abm[19] |= 0x40;
+        assert_eq!(
+            activation.on_peer_xid(&abm),
+            Err(ActivationError::UnexpectedState)
+        );
+    }
+
+    #[test]
+    fn circuit_peer_refuses_a_nameless_xid3_outside_exchange_state_00() {
+        let mut activation =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        for state in [0x08, 0x04] {
+            let mut x = len_nrm(0x10);
+            x[9] |= state;
+            assert_eq!(
+                activation.on_peer_xid(&x),
+                Err(ActivationError::MissingCpName)
+            );
+        }
+        assert_eq!(activation.peer_name(), None);
+    }
+
+    #[test]
+    fn circuit_peer_may_not_switch_between_named_and_nameless_xid3s() {
+        let named = xid(
+            "S36NET.S36",
+            Role::Negotiable,
+            ExchangeState::Prenegotiation,
+        );
+        let mut activation =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        activation.on_peer_xid(&named.encode().unwrap()).unwrap();
+        assert_eq!(
+            activation.on_peer_xid(&len_nrm(0x10)),
+            Err(ActivationError::UnexpectedState)
+        );
+        let mut activation =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        activation.on_peer_xid(&len_nrm(0x10)).unwrap();
+        assert_eq!(
+            activation.on_peer_xid(&named.encode().unwrap()),
+            Err(ActivationError::UnexpectedState)
+        );
+        // A nameless node must keep its node ID.
+        let mut other = len_nrm(0x10);
+        other[5] = 0x03;
+        assert_eq!(
+            activation.on_peer_xid(&other),
+            Err(ActivationError::UnexpectedState)
+        );
+    }
+
+    #[test]
+    fn role_follows_a_fixed_secondary_peer_only_when_asked() {
+        let mut fixed =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        assert_eq!(
+            fixed.on_peer_xid(&len_nrm(0x00)),
+            Err(ActivationError::IncompatibleRole)
+        );
+
+        let mut following =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        following.follow_peer_role();
+        let reply = following.on_peer_xid(&len_nrm(0x00)).unwrap();
+        assert_eq!(following.local_role(), Role::Primary);
+        assert_eq!(reply.role(), Ok(Role::Primary));
+        assert_eq!(following.confirm_sent(&reply), Ok(Phase::ReadyForSabme));
+
+        let mut toward_primary =
+            FixedRoleActivation::for_circuit_peer(router(Role::Secondary), "S36NET.S36").unwrap();
+        toward_primary.follow_peer_role();
+        let reply = toward_primary.on_peer_xid(&len_nrm(0x10)).unwrap();
+        assert_eq!(toward_primary.local_role(), Role::Secondary);
+        assert_eq!(reply.role(), Ok(Role::Secondary));
+        assert_eq!(
+            toward_primary.confirm_sent(&reply),
+            Ok(Phase::ReadyForSabme)
+        );
+
+        // The role is chosen once: a later same-role XID3 is refused.
+        let mut named_later =
+            FixedRoleActivation::for_circuit_peer(router(Role::Primary), "S36NET.S36").unwrap();
+        named_later.follow_peer_role();
+        named_later.on_peer_xid(&len_nrm(0x00)).unwrap();
+        assert_eq!(named_later.local_role(), Role::Primary);
+        assert_eq!(
+            named_later.on_peer_xid(&len_nrm(0x10)),
+            Err(ActivationError::IncompatibleRole)
+        );
     }
 }
