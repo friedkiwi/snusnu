@@ -35,6 +35,9 @@ type localAPING struct {
 	app       *apingd.Conversation
 	records   [][]byte
 	versioned bool
+	// aborted: the partner ended the conversation with an FMH-7; what it
+	// sends until the end of bracket belongs to that conversation.
+	aborted bool
 }
 
 func newLocalAPING(peer sna.Peer, bind, response lu62.Unit) (*localAPING, error) {
@@ -55,6 +58,8 @@ func (a *localAPING) Phase() string {
 		return "closed"
 	case a.conv.BISComplete():
 		return "bis-complete"
+	case a.aborted:
+		return "aborted"
 	case a.app == nil:
 		return "await-attach"
 	case !a.versioned:
@@ -76,6 +81,7 @@ func (a *localAPING) Receive(u lu62.Unit) error {
 	for _, e := range events {
 		switch e.Kind {
 		case lu62.EventAttach:
+			a.aborted = false
 			attach, err := lu62.ParseAttach(e.Attach)
 			if a.app != nil || err != nil || attach.TPName != "APINGD" {
 				return errLocalSNA
@@ -84,11 +90,19 @@ func (a *localAPING) Receive(u lu62.Unit) error {
 				return err
 			}
 		case lu62.EventRecord:
+			if a.aborted {
+				continue // purged with the conversation it belongs to
+			}
 			if a.app == nil {
 				return errLocalSNA
 			}
 			a.records = append(a.records, e.Record)
 		case lu62.EventTurn:
+			if a.aborted {
+				// APINGD has ended; it has nothing to send in a
+				// conversation the partner abended.
+				return errLocalSNA
+			}
 			if err := a.turn(); err != nil {
 				return err
 			}
@@ -105,7 +119,15 @@ func (a *localAPING) Receive(u lu62.Unit) error {
 				}
 			}
 			a.conv.Confirmed(e.Request)
-		case lu62.EventError, lu62.EventNegative, lu62.EventIgnored:
+		case lu62.EventError:
+			// An FMH-7 (DEALLOCATE ABEND, sense 08640000, for one)
+			// ends this conversation, not the session: the System/36
+			// sends one at the next RUN after a BASIC program ended with
+			// its conversation open. The next Attach starts APINGD anew.
+			a.app, a.records, a.versioned, a.aborted = nil, nil, false, true
+		case lu62.EventEnd:
+			a.aborted = false
+		case lu62.EventNegative, lu62.EventIgnored:
 			return errLocalSNA
 		}
 	}

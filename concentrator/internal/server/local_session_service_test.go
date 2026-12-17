@@ -274,3 +274,66 @@ func TestVirtualFID2TakesWholeRUs(t *testing.T) {
 		t.Fatal("oversized unit accepted")
 	}
 }
+
+// A System/36 ends an open conversation with DEALLOCATE ABEND: an FMH-7,
+// sense 08640000, with CEB. That ends the APINGD conversation, not the
+// circuit; the next Attach on the session runs APINGD again.
+func TestLocalAPINGSessionSurvivesDeallocateAbend(t *testing.T) {
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: "abend-session@example.com", router: "Abend session router", netid: "PEERNET", cp: "CP", lu: "LU", profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "session open rejected: %+v")
+	sendEvent := func(event *wire.SessionEvent) {
+		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: &wire.CircuitEvent{CircuitId: result.CircuitId, Event: &wire.CircuitEvent_SessionEvent{SessionEvent: event}}})
+	}
+	snf := byte(0)
+	send := func(rh [3]byte, ru []byte) {
+		snf++
+		unit := append([]byte{0, snf, rh[0], rh[1], rh[2]}, ru...)
+		sendEvent(&wire.SessionEvent{Event: &wire.SessionEvent_Information{Information: &wire.SessionInformation{ReducedUnit: unit}}})
+	}
+	read := func() *wire.SessionEvent {
+		event := expectTestBody(t, conn, "event").GetCircuitEvent()
+		if event.GetSessionEvent() == nil {
+			t.Fatalf("missing session event: %+v", event)
+		}
+		return event.GetSessionEvent()
+	}
+	grant := func(what string) {
+		if g := read().GetPacingCredit(); g == nil || g.Normal != 1 {
+			t.Fatalf("%s grant: %+v", what, g)
+		}
+	}
+	outbound := uint64(0)
+	ack := func(n int) {
+		outbound += uint64(n)
+		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + outbound}})
+	}
+	sendEvent(&wire.SessionEvent{Event: &wire.SessionEvent_BindRequest{BindRequest: userBindForLocalService()[4:]}})
+	bindResult := read().GetBindResult()
+	if bindResult == nil || !bindResult.Accepted {
+		t.Fatalf("user BIND result: %+v", bindResult)
+	}
+	expectTestBody(t, conn, "credit")
+	ack(len(bindResult.ReducedUnit))
+	attach, _ := hex.DecodeString("2f0502ff0003d1004006c1d7c9d5c7c400140be2d6d3d5c5e34be2d5c1c2e385edf404aa000108b024ee8df83c8000")
+	version, _ := hex.DecodeString("000e12ff01022b0289f561d6e200")
+	wantVersion, _ := hex.DecodeString("000e12ff01022b02534e55534e55")
+	conversation := func(round string) {
+		send([3]byte{0x0a, 0x91, 0}, attach)
+		grant(round + " Attach")
+		expectTestBody(t, conn, "credit")
+		send([3]byte{0x01, 0x91, 0x20}, version)
+		grant(round + " version")
+		reply := read().GetInformation()
+		if reply == nil || !bytes.Equal(reply.ReducedUnit[5:], wantVersion) {
+			t.Fatalf("%s version reply: %+v", round, reply)
+		}
+		expectTestBody(t, conn, "credit")
+		ack(len(reply.ReducedUnit))
+	}
+	conversation("first")
+	// The partner abends the conversation: FMH-7 sense 08640000, CEB,
+	// exception response only.
+	send([3]byte{0x0b, 0x91, 0x01}, []byte{0x07, 0x07, 0x08, 0x64, 0, 0, 0})
+	grant("FMH-7")
+	expectTestBody(t, conn, "credit")
+	conversation("second")
+}
