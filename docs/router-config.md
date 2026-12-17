@@ -361,7 +361,7 @@ This is a test setting; it needs router 0.4.0 or later. Leave it off unless you 
 `[[hpr_ip]]` is the router's HPR over IP attachment. It implements the Enterprise Extender (EE) IP-side link format. EE is the familiar name for this APPN/HPR transport over UDP; HPR/IP names the protocol used by the attachment.
 
 - Each entry binds UDP ports 12000–12004 on its `local_ip`, accepts datagrams only from `peer_ip`, and preserves the EE priority port.
-- An HPR/IP link can be attached without any LLC peers.
+- An HPR/IP link can be attached without any LLC peers, or next to them on the same router. Every `[[llc]]`, `[[hpr_ip]]`, `[[mptn]]` and `[[concentrator]]` entry needs its own `id`; a shared one stops the router with `duplicate port ID`.
 - `local_cp` is the CP the router presents to the peer. With a `[[concentrator]]` and no `[[route]]`, it defaults to `SNUSNU.SVC`: configure that as the remote CP name on the peer. Without a concentrator, `local_cp` is required.
 - With a `[[concentrator]]`, no `[[route]]` and relayed sessions (the default), the peer's CP-CP sessions run to `SNUSNU.SVC`, its network node server. The peer then finds concentrator LUs by Locate; it needs no remote location entries. On OS/400, with all APPC controllers varied off:
 

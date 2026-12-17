@@ -3,16 +3,17 @@
   <h1>OS/400 over Enterprise Extender</h1>
   <p>Use Enterprise Extender (EE, HPR over IP) when your system has no LAN link for APPC, for example IBM i 7.6. The router then reaches OS/400 over UDP instead of Ethernet frames, and can run on any Linux machine your system reaches by IP.</p>
   <h2 class="h4 mt-4">1. Register and install the router</h2>
-  <p>Follow steps 1 to 3 of the <a href="/help/setup">initial setup</a>. Then replace the <code>[[llc]]</code> section of the configuration with:</p>
+  <p>Follow steps 1 to 3 of the <a href="/help/setup">initial setup</a>. Then add to the configuration:</p>
   <pre class="bg-light border rounded p-2"><code>[[hpr_ip]]
-id = "ibmi"
+id = "ee"
 local_ip = "<var>router-address</var>"
 peer_ip = "<var>ibmi-address</var>"</code></pre>
   <ul>
     <li><code>local_ip</code>: an address of the Linux machine that OS/400 can reach.</li>
     <li><code>peer_ip</code>: the OS/400 interface address the router hears from.</li>
   </ul>
-  <p>Allow UDP ports 12000 to 12004 in both directions between the two addresses. Restart the router.</p>
+  <p>Keep the <code>[[llc]]</code> section only if the router also serves a system on its LAN, and remove it otherwise. Every section needs its own <code>id</code>.</p>
+  <p>Allow UDP ports 12000 to 12004 in both directions between the two addresses. Restart the router. Its log must show <code>HPR EE attachment listening</code>.</p>
   <h2 class="h4 mt-4">2. Configure OS/400</h2>
   <p>As on a LAN, <code>SNUSNU.SVC</code> becomes your network node server, so you need no remote location entries and no controller per partner.</p>
   <ol>
@@ -34,7 +35,8 @@ VRYCFG CFGOBJ(SNUSVC) CFGTYPE(*CTL) STATUS(*ON)</code></pre></li>
   <p>Then reach another system as in <a href="/help/setup">step 6 of the initial setup</a>.</p>
   <h2 class="h4 mt-4">If it does not connect</h2>
   <ul>
-    <li><code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUSVC)</code> must show <em>Active</em>. If it stays <em>Vary on pending</em>, check the two addresses and the UDP ports.</li>
+    <li><code>WRKCFGSTS CFGTYPE(*CTL) CFGD(SNUSVC)</code> must show <em>Active</em>. If it stays <em>Vary on pending</em>, check that the router log shows <code>HPR EE attachment listening</code>, then check the two addresses and the UDP ports.</li>
+    <li>If the router stops with <code>duplicate port ID</code>, two sections share an <code>id</code>: rename one and restart the router.</li>
     <li>The router log shows <code>EE XID3 agreement reached</code> when the link is up.</li>
     <li>After a router restart, OS/400 brings the link and CP-CP sessions back by itself, usually within 15 seconds. After a router crash, new sessions can take about 3.5 minutes.</li>
   </ul>
