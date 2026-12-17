@@ -135,6 +135,17 @@ Without a network node server, to stay reachable while idle, an IBM i guest need
 
   The guest must answer XID3 with the CP it showed before.
 
+### Native-only CPs
+
+A CP whose routes are all [native-only](websocket-protocol.md#native-only-routes) (for example an S/36 behind an SDLC client) takes no SessionV1 circuit. An LLC guest that dials its managed MAC gets its whole link on one native circuit instead:
+
+1. The router verifies the guest's XID3 CP and publishes it, as above.
+2. It opens one native circuit from the guest's CP route to the native-only CP route and relays the guest's XID3 on it.
+3. The peer's XID3 comes back with its link fields rewritten for LLC2 (see [Link fields in a relayed XID3](websocket-protocol.md#link-fields-in-a-relayed-xid3)).
+4. SNASVCMG, CNOS and every BIND then cross end to end on that circuit. The router answers none of them.
+
+A CP with any route that is not native-only keeps one SessionV1 circuit per session.
+
 ## AnyNet guests
 
 An AnyNet guest is handled the same way on its MPTN `gateway` listener. Each TCP62 association already carries one LU-LU session.

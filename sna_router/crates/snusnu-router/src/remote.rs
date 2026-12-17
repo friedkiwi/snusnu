@@ -2812,6 +2812,45 @@ impl AutoDirectory {
         }
     }
 
+    /// Whether `cp` accepts only the native circuit profile: it has at least
+    /// one route, and every route naming it (its CP route and the LU routes
+    /// it hosts) is `native_only`.
+    pub(crate) fn native_only_cp(&self, cp: &wire::SnaName) -> bool {
+        let mut found = false;
+        for (_, _, routes) in self.origins.values() {
+            for route in routes {
+                let names = match route.resource.as_ref() {
+                    Some(wire::route_export::Resource::ControlPoint(name)) => name == cp,
+                    Some(wire::route_export::Resource::LogicalUnit(lu)) => {
+                        lu.hosting_cp.as_ref() == Some(cp)
+                    }
+                    None => false,
+                };
+                if names {
+                    if !route.native_only {
+                        return false;
+                    }
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
+    /// The live CP route behind a managed MAC when its CP is native-only.
+    pub(crate) fn native_only_mac_target(
+        &self,
+        mac: &[u8; 6],
+    ) -> io::Result<Option<(wire::RouteReference, wire::SnaName)>> {
+        let Some((cp, _)) = self.managed.get(mac) else {
+            return Ok(None);
+        };
+        if !self.native_only_cp(cp) {
+            return Ok(None);
+        }
+        Ok(self.resolve_mac(mac)?.map(|target| (target, cp.clone())))
+    }
+
     /// Server-assigned address ownership is independent of live reachability.
     pub(crate) fn managed_cp_for_mac(&self, mac: &[u8; 6]) -> Option<wire::SnaName> {
         self.managed.get(mac).map(|(cp, _)| cp.clone())
@@ -3192,6 +3231,14 @@ impl AutoWsHub {
 
     pub(crate) fn managed_cp_for_mac(&self, mac: &[u8; 6]) -> Option<wire::SnaName> {
         self.directory.borrow().managed_cp_for_mac(mac)
+    }
+
+    /// See [`AutoDirectory::native_only_mac_target`].
+    pub(crate) fn native_only_mac_target(
+        &self,
+        mac: &[u8; 6],
+    ) -> io::Result<Option<(wire::RouteReference, wire::SnaName)>> {
+        self.directory.borrow().native_only_mac_target(mac)
     }
 
     pub(crate) fn managed_macs(&self) -> Vec<[u8; 6]> {

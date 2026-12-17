@@ -3216,7 +3216,17 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     let id = next_id
                         .checked_add(1)
                         .ok_or_else(|| io::Error::other("automatic session ID exhausted"))?;
-                    let owner = association("llc_upstream", id);
+                    // A CP that accepts only the native profile gets the
+                    // guest's link end to end on one native circuit, its XID3
+                    // included (docs/websocket-protocol.md, "Native-only
+                    // routes"); any other CP gets one SessionV1 circuit per
+                    // session.
+                    let native_target = connected.native_only_mac_target(&ingress_proxy)?;
+                    let owner = if native_target.is_some() {
+                        association("fabric", id)
+                    } else {
+                        association("llc_upstream", id)
+                    };
                     let peer_cp = offer.peer_cp.as_deref().expect("validated LLC XID3 CP");
                     proofs.observe_cp(&ingress_id, owner.clone(), peer_cp)?;
                     observe_guest_contact(proofs, on_demand, config, &ingress_id, peer_cp);
@@ -3229,12 +3239,44 @@ impl<'a> AutoLocalSessionRunner<'a> {
                         let (cps, lus) =
                             publication_records(fabric.directory(), connected.allowed_netid());
                         connected.publish_local(&cps, &lus)?;
-                        connected.local_reference_cp(&source_cp).ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::NotFound,
-                                "verified LLC CP was not published as an unambiguous route",
-                            )
-                        })?;
+                        let source_ref =
+                            connected.local_reference_cp(&source_cp).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::NotFound,
+                                    "verified LLC CP was not published as an unambiguous route",
+                                )
+                            })?;
+                        if let Some((target_ref, native_cp)) = native_target.clone() {
+                            let ws = connected.open_ref(
+                                target_ref,
+                                native_cp.clone(),
+                                None,
+                                Some(source_ref),
+                                source_cp.clone(),
+                            )?;
+                            fabric.open_pair(
+                                id,
+                                &ingress_id,
+                                &destination,
+                                &target,
+                                Box::new(offer.open_port()?),
+                                Box::new(ws),
+                            )?;
+                            sessions.insert(
+                                id,
+                                LlcSession {
+                                    ingress: Some((ingress, ingress_proxy)),
+                                    egress: None,
+                                    upstream: true,
+                                },
+                            );
+                            next_id = id;
+                            observe_circuit(id, &ingress_id.0, &target.0);
+                            tracing::info!(session = id, attachment = %ingress_id.0,
+                                target_cp = %format_args!("{}.{}", native_cp.netid, native_cp.name),
+                                "LLC upstream CP verified; native-only target gets the link on one native circuit");
+                            return Ok(());
+                        }
                         let target_cp = QualifiedName::new(&target_cp.netid, &target_cp.name)
                             .map_err(|_| {
                                 io::Error::new(

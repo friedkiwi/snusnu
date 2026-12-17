@@ -43,6 +43,16 @@ const PEER_NET_CP_ROUTE: u64 = 6;
 pub(crate) const PEER_NET_LU: &str = "SOLNET.HOSTSVC";
 pub(crate) const PEER_NET_CP: &str = "SOLNET.SVCCP";
 pub(crate) const SESSION_ALLOWANCE: u64 = 65536;
+/// A native-only peer router (`start_with_native_peer`): a back-level LEN
+/// node, as sim36 publishes an S/36, reachable only on native circuits.
+const NATIVE_ROUTER: [u8; 16] = [11; 16];
+const NATIVE_EPOCH: [u8; 16] = [12; 16];
+pub(crate) const NATIVE_CP: &str = "S36NET.S36CP";
+pub(crate) const NATIVE_LU: &str = "S36NET.S36LU";
+const NATIVE_CP_ROUTE: u64 = 1;
+const NATIVE_LU_ROUTE: u64 = 2;
+/// The managed MAC of `NATIVE_CP`.
+pub(crate) const NATIVE_MAC: [u8; 6] = [0x02, 0x53, 0x4e, 0, 0, 0x36];
 
 pub(crate) fn name(value: &str) -> wire::SnaName {
     let (netid, name) = value.split_once('.').unwrap();
@@ -74,6 +84,16 @@ pub(crate) enum Seen {
         circuit: Vec<u8>,
         reset: bool,
     },
+    /// A native circuit the router opened to the native-only peer.
+    NativeOpened {
+        circuit: Vec<u8>,
+        route_id: u64,
+    },
+    /// A native circuit event the router sent.
+    Native {
+        circuit: Vec<u8>,
+        event: wire::circuit_event::Event,
+    },
 }
 
 pub(crate) enum Command {
@@ -86,6 +106,14 @@ pub(crate) enum Command {
         target_lu: String,
     },
     RefuseOpens(bool),
+    /// A native circuit event from the native-only peer.
+    Native(Vec<u8>, wire::circuit_event::Event),
+    /// A native IncomingOpen from the native-only peer's CP route toward
+    /// the router's route for `target` (a CP or an LU name).
+    OpenNative {
+        circuit: Vec<u8>,
+        target: String,
+    },
     /// The concentrator process ends: the connection drops without a
     /// WebSocket close handshake.
     Drop,
@@ -102,6 +130,18 @@ pub(crate) struct FakeConcentrator {
 
 impl FakeConcentrator {
     pub(crate) fn start(allowed_netid: &str) -> Self {
+        Self::start_with(allowed_netid, false)
+    }
+
+    /// As `start`, and also publish a native-only peer router: CP
+    /// `NATIVE_CP` (managed MAC `NATIVE_MAC`) hosting LU 6.2 `NATIVE_LU`.
+    /// Native opens to it are accepted; SessionV1 opens are refused as
+    /// unsupported, as that peer does.
+    pub(crate) fn start_with_native_peer(allowed_netid: &str) -> Self {
+        Self::start_with(allowed_netid, true)
+    }
+
+    fn start_with(allowed_netid: &str, native_peer: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("ws://{}/router/v1/ws", listener.local_addr().unwrap());
         let (seen_tx, seen) = mpsc::channel();
@@ -111,7 +151,7 @@ impl FakeConcentrator {
             let Ok((tcp, _)) = listener.accept() else {
                 return;
             };
-            serve(tcp, &netid, seen_tx, command_rx);
+            serve(tcp, &netid, native_peer, seen_tx, command_rx);
         });
         Self {
             url,
@@ -145,6 +185,10 @@ impl FakeConcentrator {
     pub(crate) fn event(&self, circuit: &[u8], event: wire::session_event::Event) {
         self.send(Command::Event(circuit.to_vec(), event));
     }
+
+    pub(crate) fn native(&self, circuit: &[u8], event: wire::circuit_event::Event) {
+        self.send(Command::Native(circuit.to_vec(), event));
+    }
 }
 
 fn envelope(body: wire::ws_envelope::Body) -> WsMessage {
@@ -173,6 +217,32 @@ fn hosted_lu_route(id: u64, lu: &str, cp: &str) -> wire::RouteExport {
     }
 }
 
+fn native_routes() -> Vec<wire::RouteExport> {
+    let mut lu = hosted_lu_route(NATIVE_LU_ROUTE, NATIVE_LU, NATIVE_CP);
+    lu.native_only = true;
+    vec![
+        wire::RouteExport {
+            network_node: false,
+            hpr: false,
+            cp_cp_rebind: false,
+            native_only: true,
+            id: NATIVE_CP_ROUTE,
+            generation: 1,
+            resource: Some(wire::route_export::Resource::ControlPoint(name(NATIVE_CP))),
+        },
+        lu,
+    ]
+}
+
+fn native_ref(id: u64) -> wire::RouteReference {
+    wire::RouteReference {
+        router_id: NATIVE_ROUTER.to_vec(),
+        epoch: NATIVE_EPOCH.to_vec(),
+        route_id: id,
+        route_generation: 1,
+    }
+}
+
 fn service_ref(id: u64) -> wire::RouteReference {
     wire::RouteReference {
         router_id: SERVICE_ROUTER.to_vec(),
@@ -195,6 +265,7 @@ fn cost(event: &wire::session_event::Event) -> u64 {
 fn serve(
     tcp: TcpStream,
     allowed_netid: &str,
+    native_peer: bool,
     seen: mpsc::Sender<Seen>,
     commands: mpsc::Receiver<Command>,
 ) {
@@ -289,6 +360,53 @@ fn serve(
                     );
                 }
                 Ok(Command::RefuseOpens(value)) => refuse = value,
+                Ok(Command::Native(circuit, event)) => send(
+                    &mut socket,
+                    wire::ws_envelope::Body::CircuitEvent(wire::CircuitEvent {
+                        circuit_id: circuit,
+                        event: Some(event),
+                    }),
+                ),
+                Ok(Command::OpenNative { circuit, target }) => {
+                    let target = router_routes
+                        .iter()
+                        .find(|route| match route.resource.as_ref() {
+                            Some(wire::route_export::Resource::LogicalUnit(lu)) => {
+                                lu.lu.as_ref() == Some(&name(&target))
+                            }
+                            Some(wire::route_export::Resource::ControlPoint(cp)) => {
+                                cp == &name(&target)
+                            }
+                            None => false,
+                        });
+                    let lu_target = target.is_some_and(|route| {
+                        matches!(
+                            route.resource,
+                            Some(wire::route_export::Resource::LogicalUnit(_))
+                        )
+                    });
+                    let target = target.map(|route| wire::RouteReference {
+                        router_id: ROUTER_ID.to_vec(),
+                        epoch: ROUTER_EPOCH.to_vec(),
+                        route_id: route.id,
+                        route_generation: route.generation,
+                    });
+                    send(
+                        &mut socket,
+                        wire::ws_envelope::Body::IncomingOpen(wire::IncomingOpen {
+                            circuit_id: circuit,
+                            source_router_id: NATIVE_ROUTER.to_vec(),
+                            target,
+                            source_receive_allowance_bytes: SESSION_ALLOWANCE,
+                            source_route: Some(native_ref(if lu_target {
+                                NATIVE_LU_ROUTE
+                            } else {
+                                NATIVE_CP_ROUTE
+                            })),
+                            profile: wire::CircuitProfile::NativeDlc as i32,
+                        }),
+                    );
+                }
                 Ok(Command::Drop) => return,
                 Ok(Command::Sync(ack)) => {
                     let _ = ack.send(());
@@ -360,6 +478,76 @@ fn serve(
                         }),
                     }),
                 );
+                if native_peer {
+                    send(
+                        &mut socket,
+                        Body::OriginRoutes(wire::OriginRouteSnapshot {
+                            router_id: NATIVE_ROUTER.to_vec(),
+                            snapshot: Some(wire::RouteSnapshot {
+                                epoch: NATIVE_EPOCH.to_vec(),
+                                revision: service_revision,
+                                routes: native_routes(),
+                            }),
+                        }),
+                    );
+                    send(
+                        &mut socket,
+                        Body::ManagedCpBindings(wire::ManagedCpBindingSnapshot {
+                            schema_version: 2,
+                            recipient_epoch: ROUTER_EPOCH.to_vec(),
+                            revision: service_revision,
+                            bindings: vec![wire::ManagedCpBinding {
+                                address_id: vec![0x36; 16],
+                                control_point: Some(name(NATIVE_CP)),
+                                virtual_mac: NATIVE_MAC.to_vec(),
+                                candidates: vec![native_ref(NATIVE_CP_ROUTE)],
+                            }],
+                            part: 0,
+                            complete: true,
+                        }),
+                    );
+                }
+            }
+            Body::OpenRequest(request)
+                if request
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.router_id == NATIVE_ROUTER) =>
+            {
+                let route_id = request.target.as_ref().map_or(0, |t| t.route_id);
+                if request.profile != wire::CircuitProfile::NativeDlc as i32 {
+                    send(
+                        &mut socket,
+                        Body::OpenResult(wire::OpenResult {
+                            request_id: request.request_id,
+                            circuit_id: Vec::new(),
+                            accepted: false,
+                            peer_receive_allowance_bytes: 0,
+                            reason: wire::OpenFailure::Unsupported as i32,
+                        }),
+                    );
+                    let _ = seen.send(Seen::Opened {
+                        circuit: Vec::new(),
+                        target_lu: (route_id == NATIVE_LU_ROUTE).then(|| NATIVE_LU.to_owned()),
+                        accepted: false,
+                    });
+                    continue;
+                }
+                next_circuit += 1;
+                let mut circuit = vec![0xd0; 16];
+                circuit[12..].copy_from_slice(&next_circuit.to_be_bytes());
+                received.insert(circuit.clone(), SESSION_ALLOWANCE);
+                send(
+                    &mut socket,
+                    Body::OpenResult(wire::OpenResult {
+                        request_id: request.request_id,
+                        circuit_id: circuit.clone(),
+                        accepted: true,
+                        peer_receive_allowance_bytes: SESSION_ALLOWANCE,
+                        reason: 0,
+                    }),
+                );
+                let _ = seen.send(Seen::NativeOpened { circuit, route_id });
             }
             Body::OpenRequest(request) => {
                 let target_lu = match request.target.as_ref().map(|t| t.route_id) {
@@ -422,8 +610,30 @@ fn serve(
                 });
             }
             Body::CircuitEvent(event) => {
-                let Some(wire::circuit_event::Event::SessionEvent(session)) = event.event else {
-                    continue;
+                let session = match event.event {
+                    Some(wire::circuit_event::Event::SessionEvent(session)) => session,
+                    Some(native) => {
+                        if let wire::circuit_event::Event::SnaInformation(data) = &native {
+                            let allowance = received
+                                .entry(event.circuit_id.clone())
+                                .or_insert(SESSION_ALLOWANCE);
+                            *allowance += data.len() as u64;
+                            let allowance = *allowance;
+                            send(
+                                &mut socket,
+                                Body::CircuitCredit(wire::CircuitCredit {
+                                    circuit_id: event.circuit_id.clone(),
+                                    allowance_bytes: allowance,
+                                }),
+                            );
+                        }
+                        let _ = seen.send(Seen::Native {
+                            circuit: event.circuit_id,
+                            event: native,
+                        });
+                        continue;
+                    }
+                    None => continue,
                 };
                 let Some(inner) = session.event else {
                     continue;
