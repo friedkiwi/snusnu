@@ -129,7 +129,9 @@ func (a *localAPING) Receive(u lu62.Unit) error {
 			// its conversation open. The next Attach starts APINGD anew.
 			a.app, a.records, a.versioned, a.aborted = nil, nil, false, true
 		case lu62.EventEnd:
-			a.aborted = false
+			// The bracket is over. IBM i unbinds after one conversation;
+			// the System/36 begins the next one on the same session.
+			a.app, a.records, a.versioned, a.aborted = nil, nil, false, false
 		case lu62.EventNegative, lu62.EventIgnored:
 			return errLocalSNA
 		}

@@ -277,7 +277,8 @@ func TestVirtualFID2TakesWholeRUs(t *testing.T) {
 
 // A System/36 ends an open conversation with DEALLOCATE ABEND: an FMH-7,
 // sense 08640000, with CEB. That ends the APINGD conversation, not the
-// circuit; the next Attach on the session runs APINGD again.
+// circuit; the next Attach on the session runs APINGD again, and so does
+// the one after a conversation that ended normally.
 func TestLocalAPINGSessionSurvivesDeallocateAbend(t *testing.T) {
 	conn, result := openLocalTestCircuit(t, localTestRouter{email: "abend-session@example.com", router: "Abend session router", netid: "PEERNET", cp: "CP", lu: "LU", profile: wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1}, "session open rejected: %+v")
 	sendEvent := func(event *wire.SessionEvent) {
@@ -336,4 +337,11 @@ func TestLocalAPINGSessionSurvivesDeallocateAbend(t *testing.T) {
 	grant("FMH-7")
 	expectTestBody(t, conn, "credit")
 	conversation("second")
+	// The System/36 ends a conversation with LUSTAT X'0006' and CEB,
+	// exception response only, and begins the next one on the same
+	// session.
+	send([3]byte{0x4b, 0x91, 0x01}, []byte{0x04, 0x00, 0x06, 0, 0})
+	grant("LUSTAT")
+	expectTestBody(t, conn, "credit")
+	conversation("third")
 }

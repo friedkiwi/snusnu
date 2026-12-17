@@ -8,9 +8,10 @@ import (
 // The System/36 ends a conversation with DEALLOCATE ABEND: an FMH-7 with
 // CEB and a definite response requested. The positive response has the
 // format indicator off (the S/36 unbinds with sense X'400F' when it is
-// on) and, on a session the S/36 bound with a nonextended BIND, carries
-// the request's sequence number as the S/36's own responses do, not the
-// bracket identifier. Units from the sim36 trace of SSP 7.5.
+// on) and carries the bracket identifier: X'8001' for the bracket the
+// primary (the S/36) began with request 1. With the request's own sequence
+// number instead the S/36 unbinds with sense X'200E'. Units from the sim36
+// trace of SSP 7.5.
 func TestS36DeallocateAbendResponse(t *testing.T) {
 	bindPIU := mustHex(t, "2d00010100006b8000"+
 		"31001307b0b050b10700878b80070602000000000000000823000008e2c9d4f3f6404040"+
@@ -54,7 +55,7 @@ func TestS36DeallocateAbendResponse(t *testing.T) {
 			rsp = &out[i]
 		}
 	}
-	if rsp == nil || rsp.SNF != 3 || rsp.RH != [3]byte{0x83, 0x80, 0} || len(rsp.RU) != 0 {
+	if rsp == nil || rsp.SNF != 0x8001 || rsp.RH != [3]byte{0x83, 0x80, 0} || len(rsp.RU) != 0 {
 		t.Fatalf("response to the FMH-7: %+v", out)
 	}
 }
