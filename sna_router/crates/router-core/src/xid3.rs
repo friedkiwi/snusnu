@@ -12,6 +12,9 @@ const MAX_BYTES: usize = 255;
 const CV_NETWORK_NAME: u8 = 0x0e;
 const CV_PRODUCT_SET_ID: u8 = 0x10;
 const NAME_CP: u8 = 0xf4;
+/// Byte 17 X'01': non-channel DLC (SDLC, token ring, Ethernet, frame
+/// relay), whose DLC-dependent section bytes 19-28 `LinkFields` rewrites.
+const DLC_NON_CHANNEL: u8 = 0x01;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum XidError {
@@ -170,6 +173,13 @@ impl Xid3 {
         self.fixed[19] & 0x40 != 0
     }
 
+    /// Set byte 19 bit 1: the sender uses ABM on this link (SABME, as on
+    /// IEEE 802.2 LLC2); clear for NRM (SNRM, as on SDLC). It describes
+    /// the link, not the node (GA27-3136-20, 3.2, XID format 3).
+    pub fn set_abm(&mut self, abm: bool) {
+        self.fixed[19] = self.fixed[19] & !0x40 | if abm { 0x40 } else { 0 };
+    }
+
     pub fn exchange_state(&self) -> ExchangeState {
         match self.fixed[9] & 0x0c {
             0x00 => ExchangeState::Unsupported,
@@ -308,6 +318,43 @@ impl Xid3 {
             }
         }
         Ok(())
+    }
+}
+
+/// The XID3 fields that describe a link rather than a node, as one link
+/// adapter honours them: the ABM indicator (byte 19 bit 1), the maximum
+/// BTU the sender can receive (bytes 21-22) and its receive window (byte
+/// 27). GA27-3136-20, 3.2, defines them for the XID sender "on this link".
+///
+/// On the native circuit profile an XID3 crosses from one link to
+/// another. The receiving adapter rewrites these fields for its own link
+/// before its station sees the XID3; node identity, exchange state, role
+/// and control vectors cross unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LinkFields {
+    pub abm: bool,
+    /// Largest BTU this link carries to its station.
+    pub max_btu: u16,
+    /// I-frames this link's station may have unacknowledged (1..=127).
+    pub max_iframes: u8,
+}
+
+impl LinkFields {
+    /// Rewrite one relayed XID I-field for this link: set the ABM bit and
+    /// clamp bytes 21-22 and 27. Every other byte is kept. A null XID, a
+    /// format other than XID3, a malformed XID3, and an XID3 for a channel
+    /// DLC (byte 17 not X'01') are returned unchanged.
+    pub fn adapt_for_link(&self, info: &[u8]) -> Vec<u8> {
+        let mut out = info.to_vec();
+        if Xid3::decode(info).is_err() || info[17] != DLC_NON_CHANNEL {
+            return out;
+        }
+        out[19] = out[19] & !0x40 | if self.abm { 0x40 } else { 0 };
+        let btu = u16::from_be_bytes([out[21], out[22]]);
+        let clamped = btu & 0x8000 | (btu & 0x7fff).min(self.max_btu & 0x7fff);
+        out[21..23].copy_from_slice(&clamped.to_be_bytes());
+        out[27] = out[27] & 0x80 | (out[27] & 0x7f).min(self.max_iframes & 0x7f);
+        out
     }
 }
 
@@ -502,6 +549,112 @@ mod tests {
         xid.fixed[1] = xid.encoded_len().unwrap() as u8;
         assert_eq!(xid.encode(), Err(XidError::DuplicateCpName));
         assert!(xid.set_cp_name("lower.case").is_err());
+    }
+
+    /// GA27-3136-20, 3.2, XID format 3, field by field: a back-level LEN
+    /// end node that is fixed primary on an SDLC link in NRM. Node ID block
+    /// X'03E'; exchange state 00; DLC type X'01'; byte 19 X'10' (ABM off,
+    /// primary, two-way alternate); max BTU 265; seven I-frames; a product
+    /// set ID and no X'0E' CP name.
+    fn len_nrm_primary() -> Vec<u8> {
+        let mut x = vec![
+            0x32, 0, 0x03, 0xe0, 0x5d, 0x02, 0, 0, 0xa0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0b,
+            0x10, 0, 0x01, 0x09, 0, 0, 0, 0, 0x07, 0,
+        ];
+        x.extend([0x10, 8, 0x00, 0x06, 0x11, 0x04, 0xf1, 0xf2, 0xf3, 0xf4]);
+        x[1] = x.len() as u8;
+        x
+    }
+
+    const LLC2: LinkFields = LinkFields {
+        abm: true,
+        max_btu: 1496,
+        max_iframes: 1,
+    };
+
+    #[test]
+    fn set_abm_changes_only_byte_19_bit_1() {
+        let wire = len_nrm_primary();
+        let mut xid = Xid3::decode(&wire).unwrap();
+        assert!(!xid.abm_capable());
+        xid.set_abm(true);
+        let set = xid.encode().unwrap();
+        assert_eq!(set[19], 0x50);
+        assert_eq!(set[..19], wire[..19]);
+        assert_eq!(set[20..], wire[20..]);
+        xid.set_abm(false);
+        assert_eq!(xid.encode().unwrap(), wire);
+    }
+
+    #[test]
+    fn link_fields_turn_an_nrm_len_xid3_into_abm_and_keep_every_other_byte() {
+        let nrm = len_nrm_primary();
+        let wide = LinkFields {
+            abm: true,
+            max_btu: 4105,
+            max_iframes: 127,
+        };
+        let abm = wide.adapt_for_link(&nrm);
+        assert_eq!(abm.len(), nrm.len());
+        assert_eq!(abm[19], 0x50);
+        for (i, (a, b)) in abm.iter().zip(&nrm).enumerate() {
+            if i != 19 {
+                assert_eq!(a, b, "byte {i}");
+            }
+        }
+        let decoded = Xid3::decode(&abm).unwrap();
+        assert!(decoded.abm_capable());
+        assert_eq!(decoded.role(), Ok(Role::Primary));
+        assert_eq!(decoded.exchange_state(), ExchangeState::Unsupported);
+        assert_eq!(decoded.cp_name(), Err(XidError::InvalidCpName));
+        // And back for an NRM link: the round trip is exact.
+        let sdlc = LinkFields {
+            abm: false,
+            max_btu: 4105,
+            max_iframes: 7,
+        };
+        assert_eq!(sdlc.adapt_for_link(&abm), nrm);
+    }
+
+    #[test]
+    fn link_fields_clamp_btu_and_window_to_the_link() {
+        let mut wire = sample().encode().unwrap();
+        wire[17] = DLC_NON_CHANNEL;
+        wire[18] = 0x0b;
+        wire[21..23].copy_from_slice(&4105u16.to_be_bytes());
+        wire[27] = 127;
+        let out = LLC2.adapt_for_link(&wire);
+        assert_eq!(out.len(), wire.len());
+        let xid = Xid3::decode(&out).unwrap();
+        assert_eq!(xid.max_receive_btu(), 1496);
+        assert_eq!(xid.max_iframes_before_ack(), 1);
+        assert_eq!(out[..21], wire[..21]);
+        assert_eq!(out[23..27], wire[23..27]);
+        assert_eq!(out[28..], wire[28..]);
+        // Smaller values than the link's are kept.
+        let nrm = len_nrm_primary();
+        let out = LinkFields {
+            abm: false,
+            max_btu: 1496,
+            max_iframes: 7,
+        }
+        .adapt_for_link(&nrm);
+        assert_eq!(out, nrm);
+    }
+
+    #[test]
+    fn link_fields_pass_null_other_formats_and_malformed_xids_unchanged() {
+        assert_eq!(LLC2.adapt_for_link(&[]), Vec::<u8>::new());
+        let xid0 = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        assert_eq!(LLC2.adapt_for_link(&xid0), xid0);
+        let mut bad_length = len_nrm_primary();
+        bad_length[1] -= 1;
+        assert_eq!(LLC2.adapt_for_link(&bad_length), bad_length);
+        let truncated = &len_nrm_primary()[..20];
+        assert_eq!(LLC2.adapt_for_link(truncated), truncated);
+        let mut channel = len_nrm_primary();
+        channel[17] = 0x02;
+        assert_eq!(LLC2.adapt_for_link(&channel), channel);
     }
 
     #[test]
