@@ -2,6 +2,7 @@ package lu62
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 )
 
@@ -39,14 +40,19 @@ func (b *negotiableBind) extended() bool { return b.fqpcid != nil }
 
 // parseNegotiableBind parses request, a whole BIND PIU, and checks its
 // fixed part with validLU62Fixed. It does not check the names or the mode.
-func parseNegotiableBind(request []byte) (*negotiableBind, bool) {
+// On failure it says which field is wrong, so that a refused BIND can be
+// logged with its reason.
+func parseNegotiableBind(request []byte) (*negotiableBind, string) {
 	b, err := ParseBind(request)
-	if err != nil || b == nil || len(request) < 9+28 {
-		return nil, false
+	if err != nil || b == nil {
+		return nil, fmt.Sprintf("not a BIND request: %v", err)
+	}
+	if len(request) < 9+28 {
+		return nil, fmt.Sprintf("BIND RU of %d bytes is shorter than its fixed part", len(request)-9)
 	}
 	ru := request[9:]
-	if !validLU62Fixed(ru) {
-		return nil, false
+	if why := validLU62Fixed(ru); why != "" {
+		return nil, why
 	}
 	nb := &negotiableBind{Bind: b, request: request, ru: ru}
 	fields := make([][]byte, 0, 4)
@@ -54,13 +60,13 @@ func parseNegotiableBind(request []byte) (*negotiableBind, bool) {
 	for len(fields) < 4 && o < len(ru) {
 		n := int(ru[o])
 		if o+1+n > len(ru) {
-			return nil, false
+			return nil, fmt.Sprintf("BIND field at RU byte %d (length %d) runs past the RU", o, n)
 		}
 		fields = append(fields, ru[o+1:o+1+n])
 		o += 1 + n
 	}
 	if len(fields) < 2 {
-		return nil, false
+		return nil, "BIND has no user data field"
 	}
 	nb.plu, nb.user = fields[0], fields[1]
 	if len(fields) > 2 {
@@ -73,63 +79,76 @@ func parseNegotiableBind(request []byte) (*negotiableBind, bool) {
 	if len(nb.tail) > 0 {
 		at, err := bindVector(ru, 0x60)
 		if err != nil {
-			return nil, false
+			return nil, fmt.Sprintf("BIND control vectors: %v", err)
 		}
 		if at >= 0 {
 			fq := ru[at : at+2+int(ru[at+1])]
 			if int(fq[1]) < 12 || int(fq[1]) > 26 || int(fq[10])+9 != int(fq[1]) {
-				return nil, false
+				return nil, fmt.Sprintf("FQPCID control vector X'60' is malformed: % X", fq)
 			}
 			nb.fqpcid = fq
 		}
 		if _, ok := bindTrailingVectors(nb.tail); !ok {
-			return nil, false
+			return nil, fmt.Sprintf("BIND control vectors after the SLU name are malformed: % X", nb.tail)
 		}
 	}
-	return nb, true
+	return nb, ""
 }
 
 // validLU62Fixed checks the fixed part (bytes 0-26) of a negotiable LU 6.2
 // BIND RU for the values SNA Formats 6.3.20 defines for LU 6.2. Fields a
 // partner chooses (pacing, RU sizes, security, limited resource,
 // compression) are negotiated by the response, not matched here.
-func validLU62Fixed(ru []byte) bool {
+func validLU62Fixed(ru []byte) string {
 	if len(ru) < 27 {
-		return false
+		return "BIND RU is shorter than its fixed part"
+	}
+	field := func(i int, what string) string {
+		return fmt.Sprintf("BIND byte %d = X'%02X': %s", i, ru[i], what)
 	}
 	switch {
-	case ru[0] != 0x31 || ru[1] != 0 || ru[2] != 0x13 || ru[3] != 7:
-		// BIND, format 0 (negotiable), FM profile 19, TS profile 7.
-		return false
-	case ru[4]&0xf1 != 0xb0 || ru[5]&0xf1 != 0xb0:
+	case ru[0] != 0x31:
+		return field(0, "not a BIND")
+	case ru[1] != 0:
+		return field(1, "not format 0 (negotiable)")
+	case ru[2] != 0x13:
+		return field(2, "not FM profile 19")
+	case ru[3] != 7:
+		return field(3, "not TS profile 7")
+	case ru[4]&0xf1 != 0xb0:
 		// FM usage, each LU: multiple-RU chains, immediate request mode,
 		// definite or exception response, no EB: the only LU 6.2 values.
-		return false
+		return field(4, "primary FM usage is not an LU 6.2 value")
+	case ru[5]&0xf1 != 0xb0:
+		return field(5, "secondary FM usage is not an LU 6.2 value")
 	case ru[6]&0x40 == 0:
 		// FM headers allowed: the only LU 6.2 value.
-		return false
+		return field(6, "FM headers not allowed")
 	case ru[7]&0xc0 != 0 && ru[7]&0xc0 != 0x80:
 		// Full-duplex or half-duplex flip-flop: the only LU 6.2 values.
-		return false
-	case ru[10]&0x80 == 0 || ru[11]&0x80 == 0 || decodeRUSize(ru[10]) < 8 || decodeRUSize(ru[11]) < 8:
+		return field(7, "send/receive mode is neither full duplex nor HDX flip-flop")
+	case ru[10]&0x80 == 0 || decodeRUSize(ru[10]) < 8:
 		// Maximum RU sizes: bit 0 set is the only LU 6.2 encoding.
-		return false
-	case ru[14] != 6 || ru[15] != 2:
-		// LU 6.2.
-		return false
+		return field(10, "secondary maximum RU size is not an LU 6.2 encoding")
+	case ru[11]&0x80 == 0 || decodeRUSize(ru[11]) < 8:
+		return field(11, "primary maximum RU size is not an LU 6.2 encoding")
+	case ru[14] != 6:
+		return field(14, "not LU type 6")
+	case ru[15] != 2:
+		return field(15, "not LU 6 level 2")
 	case ru[24]&0x60 != 0x20 && ru[24]&0x60 != 0x40:
 		// Synchronization level: confirm, or confirm, sync point and
 		// backout.
-		return false
+		return field(24, "synchronization level is neither confirm nor sync point")
 	case ru[24]&0x02 != 0 && ru[24]&0x01 == 0:
 		// CNOS support is "set to 1 if byte 24, bit 6 = 1" (parallel
 		// sessions).
-		return false
+		return field(24, "parallel sessions without CNOS support")
 	case ru[26] != 0:
 		// No cryptography: the concentrator offers none.
-		return false
+		return field(26, "session cryptography is not offered here")
 	}
-	return true
+	return ""
 }
 
 // negotiatedFixed builds the fixed part of the secondary's RSP(BIND) for

@@ -2,6 +2,7 @@ package lu62
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -21,23 +22,33 @@ var snaSvcMode = []byte{0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7}
 // must implement pacing, CNOS, parallel sessions, and CONFIRM before
 // transmitting this response. This function alone never activates a session.
 func CandidateManagementResponse(request []byte, remotePLU, localSLU string, receiveWindow byte) ([]byte, error) {
-	b, ok := parseNegotiableBind(request)
-	if !ok || !b.Management || b.Mode != "SNASVCMG" || !sameLU(b.PLU, remotePLU) || b.SLU != "" && !sameLU(b.SLU, localSLU) ||
-		receiveWindow < 1 || receiveWindow > 7 {
-		return nil, ErrManagement
+	b, why := parseNegotiableBind(request)
+	if why != "" {
+		return nil, fmt.Errorf("%w: %s", ErrManagement, why)
 	}
-	if request[1] != 0 || request[4] != 0 || request[5] != 0 || request[6] != 0x6b ||
-		(request[7] != 0x80 && request[7] != 0x85) || request[8] != 0 {
-		return nil, ErrManagement
-	}
-	// SNASVCMG carries CNOS, so it is a parallel-session pair (Peer
-	// Protocols 4.9.3).
-	if b.ru[24]&0x03 != 0x03 || !checkUserIdentity(b.user, remotePLU) {
-		return nil, ErrManagement
+	switch {
+	case !b.Management || b.Mode != "SNASVCMG":
+		return nil, fmt.Errorf("%w: mode %q is not SNASVCMG", ErrManagement, b.Mode)
+	case !sameLU(b.PLU, remotePLU):
+		return nil, fmt.Errorf("%w: PLU %s is not the partner %s", ErrManagement, b.PLU, remotePLU)
+	case b.SLU != "" && !sameLU(b.SLU, localSLU):
+		return nil, fmt.Errorf("%w: SLU %s is not %s", ErrManagement, b.SLU, localSLU)
+	case receiveWindow < 1 || receiveWindow > 7:
+		return nil, fmt.Errorf("%w: receive window %d", ErrManagement, receiveWindow)
+	case request[1] != 0 || request[4] != 0 || request[5] != 0:
+		return nil, fmt.Errorf("%w: TH % X is not a session's FID2 header", ErrManagement, request[:6])
+	case request[6] != 0x6b || (request[7] != 0x80 && request[7] != 0x85) || request[8] != 0:
+		return nil, fmt.Errorf("%w: RH % X", ErrManagement, request[6:9])
+	case b.ru[24]&0x03 != 0x03:
+		// SNASVCMG carries CNOS, so it is a parallel-session pair (Peer
+		// Protocols 4.9.3).
+		return nil, fmt.Errorf("%w: BIND byte 24 = X'%02X': SNASVCMG needs parallel sessions and CNOS", ErrManagement, b.ru[24])
+	case !checkUserIdentity(b.user, remotePLU):
+		return nil, fmt.Errorf("%w: user data X'04' does not name the PLU %s", ErrManagement, remotePLU)
 	}
 	user, err := responseUserData(b, "SNASVCMG", remotePLU, localSLU)
 	if err != nil {
-		return nil, ErrManagement
+		return nil, fmt.Errorf("%w: user data: %w", ErrManagement, err)
 	}
 	return secondaryResponse(b, negotiatedFixed(b.ru, 7, receiveWindow, managementMaxRU, false), user), nil
 }

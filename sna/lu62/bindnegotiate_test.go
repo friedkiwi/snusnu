@@ -90,7 +90,8 @@ func TestManagementResponseToBackLevelBind(t *testing.T) {
 			if b.PLU != "SIM36" || b.SLU != "PING" || b.Mode != "SNASVCMG" {
 				t.Fatalf("response names PLU %q SLU %q mode %q, want the BIND's names echoed", b.PLU, b.SLU, b.Mode)
 			}
-			nb, ok := parseNegotiableBind(image)
+			nb, why := parseNegotiableBind(image)
+			ok := why == ""
 			if !ok {
 				t.Fatal("response is not a valid LU 6.2 BIND image")
 			}
@@ -144,5 +145,97 @@ func TestQualifiedName(t *testing.T) {
 	}
 	if sameLU("NETA.SIM36", "QAALICE.SIM36") {
 		t.Fatal("a name in another network matched")
+	}
+}
+
+// appnManagementBind is the extended form of the same BIND, built from
+// GA27-3136-20: byte 7 bit 6 (control vectors included), adaptive pacing
+// (byte 9 bit 0), a network-qualified X'04' user identity, an FQPCID
+// (X'60', 8.2.x), a COS/TPF vector (X'2C') and a one-hop Route Selection
+// vector (X'2B'). The PLU and SLU name fields stay unqualified: an APPN
+// node may send them that way (6.3.20). This is the shape a System/36 APPN
+// subsystem sends to a non-networking partner.
+func appnManagementBind(plu, netid, slu string) []byte {
+	ebcdic := func(s string, pad int) []byte {
+		out, err := encodeName(s)
+		if err != nil {
+			out, err = encodeLUName(s)
+			if err != nil {
+				panic(err)
+			}
+		}
+		for len(out) < pad {
+			out = append(out, 0x40)
+		}
+		return out
+	}
+	request := backLevelManagementBind(plu, slu)
+	ru := append([]byte(nil), request[9:9+27]...)
+	ru[7] |= 0x02 // control vectors included
+	ru[9] = 0x80  // adaptive session-level pacing
+	ru = append(ru, 8)
+	ru = append(ru, ebcdic(plu, 8)...)
+	user := []byte{0x00, 0x09, 0x02}
+	user = append(user, ebcdic("SNASVCMG", 8)...)
+	user = append(user, 0x05, 0x03, 0x00, 0x03, 0x74, 0x10)
+	qualified := ebcdic(netid+"."+plu, 0)
+	user = append(user, byte(1+len(qualified)), 0x04)
+	user = append(user, qualified...)
+	ru = append(ru, byte(len(user)))
+	ru = append(ru, user...)
+	ru = append(ru, 0x00, 8)
+	ru = append(ru, ebcdic(slu, 8)...)
+	// X'60': 8-byte PCID, then the network-qualified CP name with its length.
+	cp := ebcdic(netid+"."+plu, 0)
+	ru = append(ru, 0x60, byte(9+len(cp)), 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, byte(len(cp)))
+	ru = append(ru, cp...)
+	// X'2C': transmission priority 1, COS name.
+	cos := ebcdic("#CONNECT", 0)
+	ru = append(ru, 0x2c, byte(2+len(cos)), 0x01, byte(len(cos)))
+	ru = append(ru, cos...)
+	// X'2B': maximum and current hop count 1, one X'46' TG descriptor naming
+	// the partner CP.
+	partner := ebcdic(netid+".SVC", 0)
+	tg := []byte{0x46, byte(4 + len(partner)), 0x80, 0x00, byte(len(partner))}
+	tg = append(tg, partner...)
+	tg = append(tg, 0x00)
+	tg[1] = byte(len(tg) - 2)
+	ru = append(ru, 0x2b, byte(2+len(tg)), 0x01, 0x01)
+	ru = append(ru, tg...)
+	return append(request[:9:9], ru...)
+}
+
+func TestManagementResponseToAPPNBindWithUnqualifiedNames(t *testing.T) {
+	request := appnManagementBind("SIM36", "QAALICE", "PING")
+	response, err := CandidateManagementResponse(request, "QAALICE.SIM36", "SNUSNU.PING", 7)
+	if err != nil {
+		t.Fatalf("extended BIND with unqualified names rejected: %v", err)
+	}
+	// RSP(BIND) to an extended BIND: no PLU name, the user data, no URC,
+	// no SLU name, then the FQPCID (6.5.7; Peer Protocols 3.5.11.2).
+	ru := response[9:]
+	if !bytes.Equal(response[6:9], []byte{0xeb, 0x80, 0x00}) || ru[27] != 0 {
+		t.Fatalf("response % x: want a positive RSP(BIND) without the PLU name", response)
+	}
+	user := ru[29 : 29+int(ru[28])]
+	if got := userSubfield(user, 3); !bytes.Equal(got, []byte{0x05, 0x03, 0x00, 0x03, 0x74, 0x10}) {
+		t.Fatalf("session instance subfield = % x", got)
+	}
+	if userSubfield(user, 5) == nil {
+		t.Fatal("no X'05' SLU name in the extended response")
+	}
+	rest := ru[29+len(user):]
+	if len(rest) < 3 || rest[0] != 0 || rest[1] != 0 || rest[2] != 0x60 {
+		t.Fatalf("after the user data: % x, want empty URC and SLU name, then X'60'", rest)
+	}
+}
+
+// A refused BIND says which field was wrong.
+func TestManagementRefusalNamesTheField(t *testing.T) {
+	request := backLevelManagementBind("SIM36", "PING")
+	request[9+24] = 0x22
+	_, err := CandidateManagementResponse(request, "QAALICE.SIM36", "SNUSNU.PING", 7)
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("byte 24 = X'22'")) {
+		t.Fatalf("error %v does not name byte 24", err)
 	}
 }

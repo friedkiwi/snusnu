@@ -99,8 +99,11 @@ func CandidateStandaloneUserResponse(request []byte, expectedPLU, expectedSLU st
 }
 
 func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, managementFQPCID []byte, receiveWindow byte, allowV5 bool) ([]byte, error) {
-	b, ok := parseNegotiableBind(request)
-	if !ok || b.Management || b.Mode != "" || !sameLU(b.PLU, expectedPLU) || b.SLU != "" && !sameLU(b.SLU, expectedSLU) ||
+	b, why := parseNegotiableBind(request)
+	if why != "" {
+		return nil, fmt.Errorf("%w: %s", ErrUserBind, why)
+	}
+	if b.Management || b.Mode != "" || !sameLU(b.PLU, expectedPLU) || b.SLU != "" && !sameLU(b.SLU, expectedSLU) ||
 		receiveWindow < 1 || receiveWindow > 3 {
 		return nil, ErrUserBind
 	}

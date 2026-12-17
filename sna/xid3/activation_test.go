@@ -130,3 +130,34 @@ func TestActivationLinkModeAndRoles(t *testing.T) {
 		t.Fatal("accepted a fixed secondary facing a fixed secondary")
 	}
 }
+
+// An APPN node on an NRM link presents itself as a network node with CP-CP
+// sessions (byte 9 bits 1-3) and names its CP (X'0E' type X'F4') and its
+// adjacent link station (X'0E' type X'F7'). The local services are not a
+// network node: the reply does not claim to be one and stays NRM, and the
+// peer's CP name is taken from the XID.
+func TestAPPNNetworkNodeOnNRMLink(t *testing.T) {
+	x := lenNRMPrimary()
+	x[8], x[9], x[10] = 0x80, 0xf4, 0xc0                                                             // network node, CP services, CP-CP sessions; proceeding; adaptive pacing
+	cp := []byte{0xf4, 0xd8, 0xc1, 0xc1, 0xd3, 0xc9, 0xc3, 0xc5, 0x4b, 0xe2, 0xc9, 0xd4, 0xf3, 0xf6} // QAALICE.SIM36
+	x = append(x, 0x0e, byte(len(cp)))
+	x = append(x, cp...)
+	als := []byte{0xf7, 0xe2, 0xe5, 0xc3} // SVC
+	x = append(x, 0x0e, byte(len(als)))
+	x = append(x, als...)
+	x[1] = byte(len(x))
+
+	local, _ := NewLocal("SNUSNU.SVC", "SVC", [4]byte{0xff, 0xf1, 0x23, 0x45}, 1, Secondary)
+	a, _ := NewActivation(local)
+	reply, err := a.OnPeer(x)
+	if err != nil || a.ConfirmSent(reply) != nil || !a.Ready() {
+		t.Fatalf("activation: %v", err)
+	}
+	if a.PeerName() != "QAALICE.SIM36" {
+		t.Fatalf("peer CP = %q", a.PeerName())
+	}
+	r, err := Parse(reply)
+	if err != nil || r.ABM() || r.Role() != Secondary || r.NetworkNode() {
+		t.Fatalf("reply ABM=%t role=%#x NN=%t err=%v", r.ABM(), r.Role(), r.NetworkNode(), err)
+	}
+}

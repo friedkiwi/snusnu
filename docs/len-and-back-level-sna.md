@@ -86,6 +86,56 @@ SSP 7.5 is the operating system of the System/36.
 
   The SIM/36 gate `snusnu_s36_pair` runs this.
 
+## Observed: a System/36 APPN subsystem
+
+SSP 7.5's APPN subsystem sends a different XID3 and an extended BIND. The
+full capture is in the syspass_research note
+`docs/s36/comms/appn-vs-len-on-the-wire-2026-12-17.md`.
+
+- **XID3:**
+  - byte 9 = X'F4': network node, CP services, CP-CP sessions,
+    negotiation-proceeding;
+  - byte 10 = X'C0': adaptive BIND pacing;
+  - CV X'0E' X'F4' carries the CP name, NETID.LOCATION;
+  - CV X'0E' X'F7' carries the adjacent link station name (the remote
+    system);
+  - ABM is still 0 (NRM primary).
+
+  The local services accept this XID and answer as a non-networking node
+  (`TestAPPNNetworkNodeOnNRMLink`). The System/36 accepts that answer when
+  its remote system is defined as a non-networking node (CNFIGICF display
+  28.0, option 1).
+- **SNASVCMG BIND:**
+  - extended: byte 7 bit 6, CV X'60' FQPCID, X'2C' `#CONNECT`, and X'2B', a
+    one-hop RSCV;
+  - X'04' is network-qualified;
+  - the PLU and SLU name fields are still unqualified.
+
+  This BIND is accepted (`TestManagementResponseToAPPNBindWithUnqualifiedNames`).
+  The response is extended: no names, X'05', and the FQPCID echoed.
+
+**Not supported: the System/36 as an APPN network node peer.** Suppose the
+System/36 defines its partner as a networking node (display 28.0, option 2).
+It then requires the partner's XID3 to claim network node with CP-CP
+sessions. Otherwise it answers with CV X'22' (byte 8, bit 9) and
+disconnects. When the partner does claim network node, the System/36 sends
+a CPSVCMG BIND with COS `#CONNECT` at once, to set up NN-to-NN CP-CP
+sessions. That is valid APPN. But snusnu's local services are not a network
+node and serve no CPSVCMG sessions, so they cannot be that partner.
+A System/36 must define snusnu as a non-networking node. With that
+definition it works as a LEN-attached network node: every remote LU must be
+predefined under the remote system.
+
+## Refusals name the field
+
+When an LU 6.2 BIND is refused, the error now names what failed. Examples:
+
+- "BIND byte 24 = X'22': parallel sessions without CNOS support";
+- "PLU X is not the partner Y";
+- "user data X'04' does not name the PLU".
+
+Before, it said only "unsupported management BIND".
+
 Byte-for-byte templates remain where a service really does depend on them:
 the printer and RWS paths keep their replay templates (`bindfixed.go`).
 
@@ -114,6 +164,9 @@ above. They contain no bytes captured from IBM software:
   X'60'.
 - `concentrator/internal/server/local_sna_service_test.go` activates the
   PING service with that XID3 and BIND.
+- `sna/lu62/bindnegotiate_test.go` `appnManagementBind`: the extended form,
+  with unqualified name fields, a qualified X'04', X'60', X'2C' and X'2B'.
+- `sna/xid3/activation_test.go` `TestAPPNNetworkNodeOnNRMLink`.
 - `sna/lu62/cnos_test.go` `TestCNOSSetLimitsEmptyModeNameAndReservedDrain`:
   a set-limits request with an empty mode name and the reserved
   target-drain bit set.

@@ -107,7 +107,7 @@ func TestLiveV5R4EESNASVCMGPingBindIsStandaloneOnly(t *testing.T) {
 	if err != nil || bind == nil || bind.PLU != "SOLNET.SNAB" || bind.SLU != "SNUSNU.PING" || bind.Mode != "SNASVCMG" {
 		t.Fatalf("live EE BIND identity: %+v, %v", bind, err)
 	}
-	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); err != ErrUserBind {
+	if _, err := CandidateUserResponse(request, bind.PLU, bind.SLU, []byte{1}, 1); !errors.Is(err, ErrUserBind) {
 		t.Fatalf("native user path admitted SNASVCMG: %v", err)
 	}
 	if _, err := CandidateStandaloneUserResponse(request, bind.PLU, "SNUSNU.OTHER", 1); !errors.Is(err, ErrUserBind) {
