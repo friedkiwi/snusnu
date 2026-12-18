@@ -8,17 +8,19 @@ steps follow SC21-9082-3, the release 5 communications manual, and apply to real
 System/36 hardware as well. The APPN displays were seen on SSP 7.5 only; earlier
 releases may differ. The SIM/36 line settings apply only to SIM/36.
 
-> **Status, 2026-12-17.**
+> **Status, 2026-12-18.**
 >
 > - **Two System/36s, one primary and one secondary,** hold APPC sessions
->   with each other through the concentrator. This works with snusnu as
->   deployed today.
-> - **A System/36 and snusnu's own services (`SNUSNU.PING`)** complete a
->   session with a concentrator that has back-level LEN support (merged
->   2026-12-17). An older concentrator resets the circuit at the XID3.
-> - **A System/36 and a system on a LAN behind sna_router** need an
->   sna_router 0.4.1 or later and SIM/36 with sim36 PR #62. This has not
->   been run end to end yet.
+>   with each other through the concentrator.
+> - **A System/36 and snusnu's own services (`SNUSNU.PING`)** work with
+>   the concentrator in production (v0.4.3 or later). APING from SSP 7.5
+>   BASIC runs repeatedly on one session, including after a program ends
+>   abnormally or uses `$$FAIL`. An older concentrator resets the circuit.
+> - **A System/36 and a system on a LAN behind sna_router** need
+>   sna_router 0.4.1 or later and a current SIM/36. This has not been run
+>   end to end yet.
+> - **SSP 5.1** as distributed stops APPC with halt 80C1: it lacks the
+>   APPC module `$IRMAP`. Use a release that includes it, such as 7.5.
 >
 > See [What works today](#what-works-today) and [Not yet supported](#not-yet-supported).
 
