@@ -11,7 +11,7 @@
     <form method="get" class="row g-2 align-items-end mb-3">
       <div class="col-md-6">
         <label class="form-label" for="session-q">Search</label>
-        <input class="form-control" id="session-q" name="q" value="{{.Page.Search}}" placeholder="Router, software, IP, protocol or epoch">
+        <input class="form-control" id="session-q" name="q" value="{{.Page.Search}}" placeholder="Router, owner, software, IP, protocol or epoch">
       </div>
       <div class="col-md-2">
         <label class="form-label" for="session-size">Rows</label>
@@ -43,6 +43,7 @@
         <thead>
           <tr>
             <th>Router</th>
+            <th>Owner</th>
             <th>Connection</th>
             <th>Routes</th>
             <th>Dynamic outbound queue</th>
@@ -53,6 +54,7 @@
           {{range .Page.Items}}
             <tr>
               <td><a href="/routers/{{.ID}}">{{.Name}}</a><br><small><code>{{.ID}}</code></small></td>
+              <td>{{if .OwnerName}}<a href="/profiles/{{.OwnerID}}">{{.OwnerName}}</a>{{else}}<span class="text-muted">unknown</span>{{end}}</td>
               <td>
                 <code>{{.IP}}</code><br><small>{{.SoftwareName}} {{.SoftwareVersion}} · {{.Protocol}} · since {{date .ConnectedAt}}<br>epoch <code>{{.Epoch}}</code></small>
               </td>
@@ -64,7 +66,7 @@
             </tr>
           {{else}}
             <tr>
-              <td colspan="5">No connected routers match this search.</td>
+              <td colspan="6">No connected routers match this search.</td>
             </tr>
           {{end}}
         </tbody>

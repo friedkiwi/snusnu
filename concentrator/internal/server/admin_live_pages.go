@@ -65,11 +65,27 @@ func paginateLive[T any](r *http.Request, items []T, search, pageKey, sizeKey st
 func (a *App) adminRouterSessionsPage(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	search := liveSearch(r, "q")
 	items := a.hub.adminRouterSessions()
+	// Name each owner by username, else email (an admin sees both).
+	owners := map[string]string{}
+	for i := range items {
+		id := items[i].OwnerID
+		if _, ok := owners[id]; !ok {
+			if owner, err := a.DB.UserByID(r.Context(), id); err == nil {
+				owners[id] = owner.Username
+				if owner.Username == "" {
+					owners[id] = owner.Email
+				}
+			} else {
+				owners[id] = ""
+			}
+		}
+		items[i].OwnerName = owners[id]
+	}
 	if search != "" {
 		filtered := items[:0]
 		needle := strings.ToLower(search)
 		for _, item := range items {
-			if strings.Contains(strings.ToLower(strings.Join([]string{item.ID, item.Name, item.IP, item.Protocol, item.Epoch, item.SoftwareName, item.SoftwareVersion}, " ")), needle) {
+			if strings.Contains(strings.ToLower(strings.Join([]string{item.ID, item.Name, item.OwnerName, item.IP, item.Protocol, item.Epoch, item.SoftwareName, item.SoftwareVersion}, " ")), needle) {
 				filtered = append(filtered, item)
 			}
 		}

@@ -69,4 +69,17 @@ func TestAdminRouterSessionsSearchAndPages(t *testing.T) {
 	if filtered.Code != http.StatusOK || !strings.Contains(filtered.Body.String(), "1 matching router session(s)") || !strings.Contains(filtered.Body.String(), "Router 03</a>") || strings.Contains(filtered.Body.String(), "Router 04</a>") {
 		t.Fatalf("filtered session page: %d %s", filtered.Code, filtered.Body.String())
 	}
+	// The Owner column names the owner by email until a username is set,
+	// links to the profile, and is searchable.
+	ownerLink := `<a href="/profiles/` + adminID + `">sessions@example.com</a>`
+	if body := filtered.Body.String(); !strings.Contains(body, "<th>Owner</th>") || !strings.Contains(body, ownerLink) {
+		t.Fatalf("owner column: %s", body)
+	}
+	if _, err := a.DB.Exec(ctx, "UPDATE users SET username=? WHERE id=?", "opsadmin", adminID); err != nil {
+		t.Fatal(err)
+	}
+	byOwner := uiGet(t, a, "/admin/router-sessions?q=opsadmin", cookie)
+	if body := byOwner.Body.String(); !strings.Contains(body, "30 matching router session(s)") || !strings.Contains(body, `<a href="/profiles/`+adminID+`">opsadmin</a>`) {
+		t.Fatalf("owner by username: %s", body)
+	}
 }
