@@ -45,8 +45,11 @@ type localSNACircuit struct {
 	outboundSent     uint64
 	acks             []localSNAAck
 	segments         *piu.Reassembler
-	early            []localSNAEarly
-	earlySession     []*wire.SessionEvent
+	// gatewayIdle are the sessions a System/36 binds to the gateway's LU
+	// (see partnerGatewayBind); they stay bound and unused.
+	gatewayIdle  []nativeSession
+	early        []localSNAEarly
+	earlySession []*wire.SessionEvent
 }
 
 // localSNAEarly is a whole PIU held until the partner's acknowledgement
@@ -541,13 +544,18 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 			c.management, c.managementPath = management, nativeSessionOf(data)
 			return s.sendInformation(c, c.managementPath.piu(response), noAck)
 		}
+		if lu62.QualifiedName(bind.SLU, "SNUSNU") == gatewayLocalLU {
+			return s.partnerGatewayBind(c, data, u)
+		}
 		if !c.managementUnbindable() {
 			return errLocalEarly
 		}
 		// The partner may bind the user session again after it ended:
-		// the System/36 does at the next RUN after an UNBIND.
+		// the System/36 does at the next RUN after an UNBIND. A second
+		// session while one is active is refused; the circuit stays.
 		if c.user != nil && !c.user.Closed() {
-			return errLocalSNA
+			log.Printf("local SNA user BIND refused: a session is active (peer=%s.%s)", c.peer.NetID, c.peer.CP)
+			return s.sendInformation(c, nativeSessionOf(data).piu(lu62.NegativeBindResponse(u, 0x08050000)), noAck)
 		}
 		response, err := lu62.CandidateUserResponse(data, c.peer.NetID+"."+c.peer.LU, "SNUSNU.PING", c.management.FQPCID(), 1)
 		if err != nil {
@@ -575,6 +583,14 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 		return err
 	}
 	switch {
+	case c.gatewayIdleAt(data) >= 0:
+		i := c.gatewayIdleAt(data)
+		if !u.IsUnbindRequest() {
+			return nil // nothing is sent on it
+		}
+		path := c.gatewayIdle[i]
+		c.gatewayIdle = append(c.gatewayIdle[:i], c.gatewayIdle[i+1:]...)
+		return s.sendInformation(c, path.piu(lu62.UnbindResponse(u)), noAck)
 	case c.management != nil && c.management.Phase() != lu62.TargetDone && c.managementPath.carries(data):
 		if u.IsUnbindRequest() && !c.managementUnbindable() {
 			return errLocalEarly
@@ -593,6 +609,43 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 		return errLocalSNA
 	}
 	return errLocalEarly
+}
+
+// partnerGatewayBind answers a System/36's BIND to the gateway's LU. After
+// CNOS gives it contention-winner sessions, SSP binds them itself while
+// the gateway's pass-through runs, as it does toward another System/36,
+// and leaves them unused. They are accepted and kept until SSP ends them
+// or the circuit ends; without a gateway session on the circuit, the LU
+// is not there.
+func (s *localSNAService) partnerGatewayBind(c *localSNACircuit, data []byte, u lu62.Unit) error {
+	path := nativeSessionOf(data)
+	refuse := func(sense uint32, why string) error {
+		log.Printf("local SNA BIND to %s refused: %s, sense %08X (peer=%s.%s)", gatewayLocalLU, why, sense, c.peer.NetID, c.peer.CP)
+		return s.sendInformation(c, path.piu(lu62.NegativeBindResponse(u, sense)), noAck)
+	}
+	switch {
+	case c.link == nil || !c.link.busy():
+		return refuse(0x08060000, "no pass-through on the circuit")
+	case c.gatewayIdleAt(data) >= 0 || len(c.gatewayIdle) >= 8:
+		return refuse(0x08050000, "session limit")
+	}
+	response, err := lu62.CandidateUserResponse(data, c.peer.NetID+"."+c.peer.LU, gatewayLocalLU, nil, 1)
+	if err != nil {
+		return refuse(0x08350000, err.Error())
+	}
+	c.gatewayIdle = append(c.gatewayIdle, path)
+	return s.sendInformation(c, response, noAck)
+}
+
+// gatewayIdleAt returns the index of the idle gateway session data is on,
+// or -1.
+func (c *localSNACircuit) gatewayIdleAt(data []byte) int {
+	for i, path := range c.gatewayIdle {
+		if path.carries(data) {
+			return i
+		}
+	}
+	return -1
 }
 
 // sendNative sends what a session queued, in order, as PIUs.

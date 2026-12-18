@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"encoding/hex"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,11 +25,13 @@ func TestGatewayPassThroughRidesSystem36Circuit(t *testing.T) {
 		e.CircuitId = result.CircuitId
 		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: e})
 	}
+	sent := uint64(0) // bytes of PIUs from the concentrator
 	nextPIU := func() []byte {
 		t.Helper()
 		for i := 0; i < 5; i++ {
 			e := readTestEnvelope(t, conn)
 			if data := e.GetCircuitEvent().GetSnaInformation(); data != nil {
+				sent += uint64(len(data))
 				return data
 			}
 		}
@@ -76,5 +80,45 @@ func TestGatewayPassThroughRidesSystem36Circuit(t *testing.T) {
 	attach := nextPIU()
 	if !bytes.Equal(attach[:4], []byte{0x2e, 0, 3, 2}) || !bytes.Contains(attach, []byte{0x06, 0xf1}) {
 		t.Fatalf("CNOS attach %x", attach)
+	}
+
+	// SSP binds its own contention-winner session to TN5250 (DAF/OAF
+	// X'01', ODAI=0) during the pass-through: accepted and left idle, then
+	// unbound by SSP. The circuit stays.
+	h := func(s string) []byte {
+		b, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	sspBind := h("2d0001010000 6b8000 31001307b0b050b10700878b80070602000000000000000823000008 e2c9d4f3f6404040 1b000902 4040404040404040 05030004fc10 0904 e2c9d4f3f6404040 0008 e3d5f5f2f5f04040")
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: sspBind}})
+	accepted := nextPIU()
+	if !bytes.Equal(accepted[:4], []byte{0x2d, 0, 1, 1}) || accepted[6] != 0xeb || accepted[9] != 0x31 {
+		t.Fatalf("response to SSP's BIND: %x", accepted)
+	}
+	// The router acknowledges what it delivered (PING's responses wait).
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + sent}})
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: h("2d0001010001 6b8000 3201")}})
+	if unbound := nextPIU(); !bytes.Equal(unbound, h("2d0001010001 eb8000 32")) {
+		t.Fatalf("UNBIND response %x", unbound)
+	}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + sent}})
+	// Without a pass-through on the circuit, TN5250 is not there.
+	p.mu.Lock()
+	p.k.closeAll()
+	p.mu.Unlock()
+	sspBind[3] = 5
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: sspBind}})
+	for {
+		refused := nextPIU()
+		if refused[2] != 5 {
+			continue // the gateway's UNBINDs
+		}
+		if refused[6] != 0xeb || refused[7] != 0x90 || !bytes.Equal(refused[9:13], []byte{8, 6, 0, 0}) {
+			t.Fatalf("BIND without a pass-through: %x", refused)
+		}
+		break
 	}
 }

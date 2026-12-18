@@ -118,6 +118,13 @@ func (l *nativeLink) claim(owner linkOwner, c *carrierCircuit, key linkKey) erro
 	return nil
 }
 
+// busy reports a link that carries sessions.
+func (l *nativeLink) busy() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.ended && len(l.sessions) != 0
+}
+
 // forget frees key when c is still the session there.
 func (l *nativeLink) forget(key linkKey, c *carrierCircuit) {
 	l.mu.Lock()
