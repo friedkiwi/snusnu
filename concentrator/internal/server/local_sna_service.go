@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
@@ -22,8 +23,16 @@ type localSNAAck struct {
 }
 
 type localSNACircuit struct {
-	id               string
-	peer             sna.Peer
+	id     string
+	peer   sna.Peer
+	source LocalPeer
+	// link carries the TN5250 gateway's sessions to a LEN node (a
+	// System/36) on this circuit, at FID2 addresses with ODAI=1; the
+	// node's own sessions with PING use ODAI=0.
+	link *nativeLink
+	// tx guards the outbound accounting (outboundSent, acks): the
+	// gateway's sessions send from their own goroutines.
+	tx               sync.Mutex
 	profile          wire.CircuitProfile
 	xid              *xid3.Activation
 	linkReady        bool
@@ -52,7 +61,10 @@ type localSNAEarly struct {
 // its calls across circuit workers. Its circuit map has the same lifetime as
 // the registered local route origin.
 type localSNAService struct {
-	hub      *routerHub
+	hub *routerHub
+	// mu guards writes to circuits and every read outside the registry's
+	// serialized calls (linkFor).
+	mu       sync.Mutex
 	circuits map[string]*localSNACircuit
 }
 
@@ -66,6 +78,7 @@ func newLocalSNAService(h *routerHub) *localSNAService {
 // PRINTER is accepted as an alias for its management session.
 func (a *App) StartLocalSNA(ctx context.Context) error {
 	aping := newLocalSNAService(a.hub)
+	a.peerLinks = aping
 	a.prober = newNodeProber(a.hub)
 	printers := newLocalPrinterService(a.hub)
 	a.printerService = printers
@@ -190,7 +203,7 @@ func (s *localSNAService) handle(envelope *wire.WsEnvelope, source LocalPeer) {
 	s.debugState(c, "before_event")
 	defer s.debugState(c, "after_event")
 	if envelope.GetCircuitClose() != nil || envelope.GetCircuitReset() != nil {
-		delete(s.circuits, id)
+		s.remove(c)
 		return
 	}
 	var err error
@@ -213,7 +226,7 @@ func (s *localSNAService) handle(envelope *wire.WsEnvelope, source LocalPeer) {
 	}
 	if err != nil {
 		log.Printf("local SNA circuit %s reset: %v (XID ready=%t, link ready=%t, management phase=%s, user active=%t)", id, err, c.xid.Ready(), c.linkReady, c.managementPhase(), c.user != nil)
-		delete(s.circuits, id)
+		s.remove(c)
 		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
 	}
 }
@@ -238,12 +251,50 @@ func (s *localSNAService) open(open *wire.IncomingOpen, source LocalPeer) {
 		reject()
 		return
 	}
-	c := &localSNACircuit{id: id, peer: peer, profile: open.Profile, xid: activation, segments: piu.NewReassembler(printerMaxPIU), inboundAllowance: 1500, outboundBase: open.SourceReceiveAllowanceBytes}
+	c := &localSNACircuit{id: id, peer: peer, source: source, profile: open.Profile, xid: activation, segments: piu.NewReassembler(printerMaxPIU), inboundAllowance: 1500, outboundBase: open.SourceReceiveAllowanceBytes}
+	if open.Profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC {
+		c.link = newPeerLink(id, func(data [][]byte) error {
+			for _, d := range data {
+				if err := s.sendInformation(c, d, nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	s.mu.Lock()
 	s.circuits[id] = c
+	s.mu.Unlock()
 	s.debugState(c, "open")
 	if err := s.hub.decision(s.hub.local, &wire.OpenDecision{CircuitId: open.CircuitId, Accept: true, ReceiveAllowanceBytes: c.inboundAllowance}); err != nil {
-		delete(s.circuits, id)
+		s.remove(c)
 	}
+}
+
+// remove forgets circuit c and ends the gateway's sessions on its link.
+func (s *localSNAService) remove(c *localSNACircuit) {
+	s.mu.Lock()
+	if s.circuits[c.id] == c {
+		delete(s.circuits, c.id)
+	}
+	s.mu.Unlock()
+	if c.link != nil {
+		c.link.end()
+	}
+}
+
+// linkFor returns the live native link of the LEN node peer's circuit to
+// PING, or nil.
+func (s *localSNAService) linkFor(peer LocalPeer) *nativeLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.circuits {
+		if c.link != nil && c.link.up.Load() && c.source.RouterID == peer.RouterID && c.source.OwnerID == peer.OwnerID &&
+			c.source.NetID == peer.NetID && c.source.CP == peer.CP {
+			return c.link
+		}
+	}
+	return nil
 }
 
 func (s *localSNAService) type1(c *localSNACircuit, input *wire.DlcType1) error {
@@ -296,13 +347,20 @@ func (s *localSNAService) linkReady(c *localSNACircuit) error {
 		return errLocalSNA
 	}
 	c.linkReady = true
+	if c.link != nil {
+		c.link.up.Store(true)
+	}
 	return nil
 }
 
+// sendInformation sends one PIU. A nil ack marks a unit of the gateway's
+// sessions on c.link: the node's PIUs to PING do not wait for it.
 func (s *localSNAService) sendInformation(c *localSNACircuit, data []byte, ack func() error) error {
-	if len(data) < 9 || len(data) > 1496 || ack == nil {
+	if len(data) < 9 || len(data) > printerMaxPIU {
 		return errLocalSNA
 	}
+	c.tx.Lock()
+	defer c.tx.Unlock()
 	// A peer whose XID3 takes smaller BTUs gets the PIU in segments.
 	segments := [][]byte{data}
 	if n := c.xid.PeerMaxBTU(); n >= 16 && len(data) > n {
@@ -312,6 +370,9 @@ func (s *localSNAService) sendInformation(c *localSNACircuit, data []byte, ack f
 		}
 	}
 	for _, segment := range segments {
+		if len(segment) > 1496 {
+			return errLocalSNA
+		}
 		if err := s.hub.event(s.hub.local, &wire.CircuitEvent{CircuitId: uuidBytes(c.id), Event: &wire.CircuitEvent_SnaInformation{SnaInformation: segment}}); err != nil {
 			return err
 		}
@@ -320,7 +381,9 @@ func (s *localSNAService) sendInformation(c *localSNACircuit, data []byte, ack f
 	if _, present := s.hub.circuits.Load(c.id); !present {
 		return errLocalSNA
 	}
-	c.acks = append(c.acks, localSNAAck{end: c.outboundSent, fn: ack})
+	if ack != nil {
+		c.acks = append(c.acks, localSNAAck{end: c.outboundSent, fn: ack})
+	}
 	return nil
 }
 
@@ -333,13 +396,19 @@ func (s *localSNAService) grantInbound(c *localSNACircuit, size int) error {
 }
 
 func (s *localSNAService) credit(c *localSNACircuit, allowance uint64) error {
+	c.tx.Lock()
 	if allowance < c.outboundBase || allowance-c.outboundBase > c.outboundSent {
+		c.tx.Unlock()
 		return errLocalSNA
 	}
 	completed := allowance - c.outboundBase
+	var done []localSNAAck
 	for len(c.acks) != 0 && c.acks[0].end <= completed {
-		ack := c.acks[0]
+		done = append(done, c.acks[0])
 		c.acks = c.acks[1:]
+	}
+	c.tx.Unlock()
+	for _, ack := range done {
 		if err := ack.fn(); err != nil {
 			return err
 		}
@@ -367,7 +436,10 @@ func (s *localSNAService) information(c *localSNACircuit, data []byte) error {
 	if _, err := piu.ParseFID2(whole); err != nil {
 		return err
 	}
-	if len(c.acks) != 0 && !isLocalIPR(whole) {
+	if c.link != nil && c.link.receive(whole) {
+		return s.grantInbound(c, wire)
+	}
+	if c.awaitingAck() && !isLocalIPR(whole) {
 		return s.queueEarly(c, whole, wire)
 	}
 	if err := s.dispatch(c, whole); err != nil {
@@ -388,7 +460,7 @@ func (s *localSNAService) queueEarly(c *localSNACircuit, data []byte, wire int) 
 }
 
 func (s *localSNAService) drainEarly(c *localSNACircuit) error {
-	for len(c.acks) == 0 && len(c.early) != 0 {
+	for !c.awaitingAck() && len(c.early) != 0 {
 		early := c.early[0]
 		if err := s.dispatch(c, early.data); err != nil {
 			if errors.Is(err, errLocalEarly) {
@@ -402,6 +474,13 @@ func (s *localSNAService) drainEarly(c *localSNACircuit) error {
 		}
 	}
 	return nil
+}
+
+// awaitingAck reports sends to PING's partner not yet acknowledged.
+func (c *localSNACircuit) awaitingAck() bool {
+	c.tx.Lock()
+	defer c.tx.Unlock()
+	return len(c.acks) != 0
 }
 
 func isLocalIPR(data []byte) bool {

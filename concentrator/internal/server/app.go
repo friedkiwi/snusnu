@@ -81,6 +81,7 @@ type App struct {
 	printerProbe      *localPrinterProbe
 	printerService    *localPrinterService
 	prober            *nodeProber
+	peerLinks         *localSNAService // LEN nodes' native circuits to PING
 	gateway           *tn5250Gateway
 	maintenance       *maintenanceManager
 	circuitHistory    *dynamicQueue[circuitHistoryRecord]

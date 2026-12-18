@@ -62,9 +62,11 @@ type linkEntry struct {
 }
 
 type nativeLink struct {
-	id  string // the native circuit's ID
-	svc *localPrinterService
+	id  string               // the native circuit's ID
+	svc *localPrinterService // nil on a System/36's circuit to PING
 	pc  *printerCircuit
+	// tx sends whole PIUs on the native circuit.
+	tx func([][]byte) error
 	// up: XID3 activation is complete and the link is set (link_ready).
 	up atomic.Bool
 
@@ -74,7 +76,15 @@ type nativeLink struct {
 }
 
 func newNativeLink(svc *localPrinterService, pc *printerCircuit) *nativeLink {
-	return &nativeLink{id: pc.id, svc: svc, pc: pc, sessions: make(map[linkKey]linkEntry)}
+	return &nativeLink{id: pc.id, svc: svc, pc: pc, sessions: make(map[linkKey]linkEntry),
+		tx: func(data [][]byte) error { return svc.send(pc, data) }}
+}
+
+// newPeerLink is the link of a LEN node's native circuit to PING (a
+// System/36's): it carries the sessions the TN5250 gateway opens to the
+// node beside the node's own sessions with PING, and no APPN sessions.
+func newPeerLink(id string, tx func([][]byte) error) *nativeLink {
+	return &nativeLink{id: id, tx: tx, sessions: make(map[linkKey]linkEntry)}
 }
 
 // assign gives a session SVC opens free addresses on the link.
@@ -137,7 +147,7 @@ func (l *nativeLink) send(key linkKey, u lu62.Unit) error {
 	if err != nil {
 		return err
 	}
-	return l.svc.send(l.pc, [][]byte{data})
+	return l.tx([][]byte{data})
 }
 
 // receive takes one whole inbound PIU of the link; it reports false for a
@@ -159,7 +169,7 @@ func (l *nativeLink) receive(data []byte) bool {
 	case known:
 		e.owner.linkReceive(e.c, u.Clone())
 		return true
-	case !u.IsBindRequest() || l.svc.appn == nil:
+	case !u.IsBindRequest() || l.svc == nil || l.svc.appn == nil:
 		return false
 	}
 	b, err := lu62.ParseBind(data)

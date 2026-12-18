@@ -100,6 +100,22 @@ type gatewayOwner struct {
 	after func() // runs under mu after every carrier call
 }
 
+// linkReceive and linkEnded take the units and the loss of the owner's
+// sessions on a LEN node's native link (see localSNAService.linkFor).
+func (o *gatewayOwner) linkReceive(c *carrierCircuit, u lu62.Unit) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.k.linkUnit(c, u)
+	o.after()
+}
+
+func (o *gatewayOwner) linkEnded(c *carrierCircuit) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.k.linkLost(c)
+	o.after()
+}
+
 func (g *tn5250Gateway) newOwner(m sessionMachine, label string) *gatewayOwner {
 	o := &gatewayOwner{after: func() {}}
 	k := newCircuitCarrier(g.h, m, label)
@@ -240,6 +256,9 @@ type gatewayHost struct {
 	RouterName string
 	OwnerID    string
 	Ref        *wire.RouteReference
+	// Node, for a native-only route (a System/36), is its LEN node: the
+	// gateway reaches it on the node's own native circuit to PING.
+	Node *LocalPeer
 }
 
 // hosts lists the LU 6.2 routes userID may reach: every live router LU
@@ -254,13 +273,22 @@ func (g *tn5250Gateway) hosts(userID string) []gatewayHost {
 		if s.snapshot != nil {
 			for _, route := range s.snapshot.Routes {
 				unit := route.GetLogicalUnit()
-				// A native-only route (a System/36 on SIM/36) takes no SessionV1
-				// circuit, which is all the gateway opens.
-				if route.GetNativeOnly() || unit.GetLu() == nil || unit.GetHostingCp() == nil || !sourceLUValid(s, route) || !sourceLUSupports62(route) {
+				if unit.GetLu() == nil || unit.GetHostingCp() == nil || !sourceLUValid(s, route) || !sourceLUSupports62(route) {
 					continue
 				}
-				out = append(out, gatewayHost{Name: unit.Lu.Netid + "." + unit.Lu.Name, RouterID: s.router.ID, RouterName: s.router.DisplayName, OwnerID: s.router.OwnerID,
-					Ref: &wire.RouteReference{RouterId: uuidBytes(s.router.ID), Epoch: uuidBytes(s.epoch), RouteId: route.Id, RouteGeneration: route.Generation}})
+				host := gatewayHost{Name: unit.Lu.Netid + "." + unit.Lu.Name, RouterID: s.router.ID, RouterName: s.router.DisplayName, OwnerID: s.router.OwnerID,
+					Ref: &wire.RouteReference{RouterId: uuidBytes(s.router.ID), Epoch: uuidBytes(s.epoch), RouteId: route.Id, RouteGeneration: route.Generation}}
+				if route.GetNativeOnly() {
+					// A native-only route (a System/36 on SIM/36) takes no
+					// SessionV1 circuit: the gateway's sessions ride the
+					// node's own native circuit to PING, while it is up.
+					node := LocalPeer{RouterID: s.router.ID, OwnerID: s.router.OwnerID, NetID: unit.Lu.Netid, CP: unit.HostingCp.Name}
+					if g.a.peerLinks == nil || g.a.peerLinks.linkFor(node) == nil {
+						continue
+					}
+					host.Node = &node
+				}
+				out = append(out, host)
 			}
 		}
 		s.mu.Unlock()
@@ -907,7 +935,7 @@ func (c *gatewayConn) passThrough(ctx context.Context, host gatewayHost) passOut
 func (c *gatewayConn) startPass(host gatewayHost, device string, term tn5250.Terminal, skipCNOS bool) (*gatewayPass, error) {
 	g := c.g
 	label := fmt.Sprintf("tn5250 pass-through user=%s target=%s", c.user.ID, host.Name)
-	src, err := passthrough.NewSource(passthrough.Config{LocalLU: gatewayLocalLU, PartnerLU: host.Name,
+	src, err := passthrough.NewSource(passthrough.Config{LocalLU: gatewayLocalLU, PartnerLU: host.Name, BackLevel: host.Node != nil,
 		Device: device, Type: term.DeviceType, Model: strings.TrimSpace(term.DeviceModel), SkipCNOS: skipCNOS,
 		Logf: func(format string, args ...any) { log.Printf(label+": "+format, args...) }})
 	if err != nil {
@@ -918,6 +946,14 @@ func (c *gatewayConn) startPass(host gatewayHost, device string, term tn5250.Ter
 	routeID := g.h.localServices.routeIDFor(gatewayServiceLU)
 	p.k.openCircuit = func(lu62.Output) (uint64, error) {
 		return g.h.localServices.openAs(routeID, host.Ref, c.user.ID, printerSessionAllowance)
+	}
+	if host.Node != nil {
+		node := *host.Node
+		p.k.owner = p.gatewayOwner
+		p.k.linkOpen = func(lu62.Output) *nativeLink { return g.a.peerLinks.linkFor(node) }
+		p.k.openCircuit = func(lu62.Output) (uint64, error) {
+			return 0, errors.New("the System/36 is not connected")
+		}
 	}
 	p.after = func() {
 		for _, e := range src.Events() {
