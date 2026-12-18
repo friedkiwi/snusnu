@@ -68,9 +68,13 @@ type Config struct {
 	// SkipCNOS starts with the blank-mode BIND: session limits for the
 	// mode are already in place between the two LUs.
 	SkipCNOS bool
-	Rand     io.Reader
-	Now      func() time.Time
-	Logf     func(format string, args ...any)
+	// BackLevel binds as a System/36 does (lu62.BuildBackLevelBind):
+	// unqualified names, no FQPCID or class of service. A System/36
+	// target (SSP) needs it.
+	BackLevel bool
+	Rand      io.Reader
+	Now       func() time.Time
+	Logf      func(format string, args ...any)
 }
 
 const (
@@ -194,11 +198,19 @@ func (s *Source) Start() ([]lu62.Output, error) {
 	}
 	var pcid [8]byte
 	copy(pcid[:], s.random(8))
-	cnos, bind, err := lu62.NewSourceCNOS(lu62.Session{Initiator: lu62.LocalInitiated, Number: sessionSNASVCMG}, lu62.SourceCNOSParams{
+	params := lu62.SourceCNOSParams{
 		LocalLU: s.cfg.LocalLU, PartnerLU: s.cfg.PartnerLU, PCID: pcid, Instance: s.instance(),
 		Profile: lu62.ProfileAS400, MaxRU: 0x86, Window: 7, PCIDCP: s.cfg.CP, COS: blankModeCOS, TPF: 4,
 		CNOS: lu62.CNOS{Service: 2, SessionLimit: 8, SourceWinners: 4, TargetWinners: 4, ModeWidth: 8},
-	})
+	}
+	if s.cfg.BackLevel {
+		bind, err := s.backLevelBind("SNASVCMG")
+		if err != nil {
+			return nil, err
+		}
+		params.Bind = &bind
+	}
+	cnos, bind, err := lu62.NewSourceCNOS(lu62.Session{Initiator: lu62.LocalInitiated, Number: sessionSNASVCMG}, params)
 	if err != nil {
 		return nil, err
 	}
@@ -207,11 +219,26 @@ func (s *Source) Start() ([]lu62.Output, error) {
 	return s.take(), nil
 }
 
+// backLevelBind is the System/36 form of the BIND for mode.
+func (s *Source) backLevelBind(mode string) (lu62.Unit, error) {
+	var in [2]byte
+	copy(in[:], s.random(2))
+	_, plu, _ := strings.Cut(s.cfg.LocalLU, ".")
+	_, slu, _ := strings.Cut(s.cfg.PartnerLU, ".")
+	return lu62.BuildBackLevelBind(lu62.BackLevelBindParams{PLU: plu, SLU: slu, Mode: mode, Instance: in})
+}
+
 func (s *Source) bindUser() ([]lu62.Output, error) {
 	var pcid [8]byte
 	copy(pcid[:], s.random(8))
-	bind, _, err := lu62.BuildBind(lu62.BindParams{Profile: lu62.ProfileAS400, PLU: s.cfg.LocalLU, SLU: s.cfg.PartnerLU,
-		MaxRU: 0xc7, Window: 3, Instance: s.instance(), PCID: pcid, PCIDCP: s.cfg.CP, COS: blankModeCOS})
+	var bind lu62.Unit
+	var err error
+	if s.cfg.BackLevel {
+		bind, err = s.backLevelBind("")
+	} else {
+		bind, _, err = lu62.BuildBind(lu62.BindParams{Profile: lu62.ProfileAS400, PLU: s.cfg.LocalLU, SLU: s.cfg.PartnerLU,
+			MaxRU: 0xc7, Window: 3, Instance: s.instance(), PCID: pcid, PCIDCP: s.cfg.CP, COS: blankModeCOS})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -377,6 +404,12 @@ func (s *Source) record(r []byte) error {
 		return err
 	}
 	switch h.kind {
+	case TypeStartS36:
+		if s.phase != PhaseStarting {
+			return fmt.Errorf("%w: second startup response", ErrSource)
+		}
+		s.phase = PhaseActive
+		s.events = append(s.events, Event{Kind: EventStarted, Startup: s.startup})
 	case TypeStartOK:
 		st, err := ParseStartupResponse(r)
 		if err != nil {
@@ -522,7 +555,7 @@ func (s *Source) unbindAll() {
 	}
 	if s.cnos != nil && s.cnosOpen {
 		s.cnosOpen = false
-		if fq := s.cnosFQPCID(); fq != nil {
+		if fq := s.cnosFQPCID(); fq != nil || s.cfg.BackLevel {
 			s.emit(sessionSNASVCMG, nil, lu62.UnbindRequest(fq))
 		}
 	}

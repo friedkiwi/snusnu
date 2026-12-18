@@ -218,8 +218,12 @@ func encodeSymbol(s string, max int) ([]byte, error) {
 }
 
 // UnbindRequest is UNBIND type X'01' (normal end) for the session whose
-// BIND carried fqpcid (control vector X'60').
+// BIND carried fqpcid (control vector X'60'). Without one (a back-level
+// BIND has none) it is the two-byte UNBIND.
 func UnbindRequest(fqpcid []byte) Unit {
+	if len(fqpcid) == 0 {
+		return Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: []byte{0x32, 1}}
+	}
 	ru := []byte{0x32, 1, 0, 0, 0, 0}
 	ru = append(ru, fqpcid...)
 	return Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: ru}

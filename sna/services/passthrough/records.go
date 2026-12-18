@@ -34,6 +34,9 @@ const (
 	TypeStartup = 0x2000
 	TypeEnd     = 0x5000
 	TypeStartOK = 0x9000
+	// TypeStartS36 is a System/36 target's startup response: a 12-byte
+	// record with no code, system or device name. It means started.
+	TypeStartS36 = 0x8000
 )
 
 // TN5250 flag byte 1 (RFC 1205).

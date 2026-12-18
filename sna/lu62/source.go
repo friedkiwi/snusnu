@@ -72,6 +72,10 @@ type SourceCNOSParams struct {
 	// GrantReply answers the CNOS reply with a pacing response even when
 	// it carries no pacing indicator, as the 5494 does.
 	GrantReply bool
+	// Bind, when set, is the SNASVCMG BIND to send as built (a back-level
+	// form, see BuildBackLevelBind); the fields that shape a BIND are then
+	// not used.
+	Bind *Unit
 }
 
 // NewSourceCNOS returns the exchange and the SNASVCMG BIND to open the
@@ -80,7 +84,13 @@ func NewSourceCNOS(handle Session, p SourceCNOSParams) (*SourceCNOS, Unit, error
 	if _, err := EncodeCNOS(p.CNOS); err != nil {
 		return nil, Unit{}, err
 	}
-	bind, _, err := BuildBind(BindParams{Profile: p.Profile, MaxRU: p.MaxRU, Window: p.Window, PLU: p.LocalLU, SLU: p.PartnerLU, Mode: "SNASVCMG", PCID: p.PCID, Instance: p.Instance, PCIDCP: p.PCIDCP, COS: p.COS, TPF: p.TPF})
+	var bind Unit
+	var err error
+	if p.Bind != nil {
+		bind = p.Bind.Clone()
+	} else {
+		bind, _, err = BuildBind(BindParams{Profile: p.Profile, MaxRU: p.MaxRU, Window: p.Window, PLU: p.LocalLU, SLU: p.PartnerLU, Mode: "SNASVCMG", PCID: p.PCID, Instance: p.Instance, PCIDCP: p.PCIDCP, COS: p.COS, TPF: p.TPF})
+	}
 	if err != nil {
 		return nil, Unit{}, err
 	}
