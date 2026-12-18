@@ -19,8 +19,10 @@ releases may differ. The SIM/36 line settings apply only to SIM/36.
 > - **A System/36 and a system on a LAN behind sna_router** need
 >   sna_router 0.4.1 or later and a current SIM/36. This has not been run
 >   end to end yet.
-> - **SSP 5.1** as distributed stops APPC with halt 80C1: it lacks the
->   APPC module `$IRMAP`. Use a release that includes it, such as 7.5.
+> - **SSP 5.1** as distributed cannot start APPC conversations. The link,
+>   BIND and CNOS come up, but the evoke ends with ICF return code 80C1:
+>   the SSP-ICF APPC module `$IRMAP` is not installed. Use a release that
+>   has it, such as 7.5.
 >
 > See [What works today](#what-works-today) and [Not yet supported](#not-yet-supported).
 
