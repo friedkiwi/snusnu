@@ -95,6 +95,7 @@ const blankModeCOS = "#CONNECT"
 // lu62.Machine; the client side calls Client and Close and drains Events.
 type Source struct {
 	cfg       Config
+	s36       *s36Fields // a System/36 target's input fields (BackLevel)
 	phase     Phase
 	cnos      *lu62.SourceCNOS
 	cnosOpen  bool
@@ -140,7 +141,11 @@ func NewSource(cfg Config) (*Source, error) {
 	if !strings.Contains(cfg.PartnerLU, ".") {
 		return nil, ErrParams
 	}
-	return &Source{cfg: cfg}, nil
+	s := &Source{cfg: cfg}
+	if cfg.BackLevel {
+		s.s36 = newS36Fields()
+	}
+	return s, nil
 }
 
 func location(lu string) string {
@@ -442,6 +447,9 @@ func (s *Source) record(r []byte) error {
 		if err != nil {
 			return err
 		}
+		if s.s36 != nil {
+			s.s36.observe(c.Data)
+		}
 		s.events = append(s.events, Event{Kind: EventRecord, Record: c})
 		// A TN5250 client does not answer Output Only or Restore Screen
 		// (RFC 4777), but the target waits for the turn: like an IBM i
@@ -479,6 +487,9 @@ func (s *Source) Client(c ClientRecord) ([]lu62.Output, error) {
 	r, confirm, err := FromClient(c)
 	if err != nil {
 		return nil, err
+	}
+	if s.s36 != nil && c.Flags&(FlagSRQ|FlagATN|FlagTRQ) == 0 && len(c.Data) >= 3 && c.Opcode != OpSaveScreen && c.Data[2] != 0x88 {
+		r = s.s36.input(c)
 	}
 	s.queue = append(s.queue, r)
 	s.confirm = append(s.confirm, confirm)
