@@ -1,0 +1,79 @@
+{{define "content"}}
+<div class="col-lg-9">
+  <h1>Initial setup for System/36 (SIM/36)</h1>
+  <p>A System/36 running SSP connects through <a href="https://github.com/friedkiwi/sim36">SIM/36</a>, which emulates the System/36 and its communications line. SIM/36 is the router: you need no gateway download. The System/36 talks APPC over an SDLC line, and SIM/36 carries that line to this site.</p>
+  <p>APPC conversations need <strong>SSP 7.5</strong>. SSP 5.1 as installed from bitsavers (<code>autoinstall r5.1</code>) brings the line and sessions up, but every conversation ends with ICF return code <code>80C1</code>: its APPC module <code>$IRMAP</code> is missing. Releases 3 to 5 have not been tested for conversations.</p>
+  <h2 class="h4 mt-4">1. Register and create a token</h2>
+  <p>Register, and note your NETID on <a href="/profile/edit">your profile</a>. Go to <a href="/dashboard">My gateways</a> → <strong>Onboard a local gateway</strong>, and give it a name. Copy the token into a file, for example <code>snusnu.token</code>. It is shown only <strong>once</strong>. You do not need the configuration file.</p>
+  <h2 class="h4 mt-4">2. Install SIM/36</h2>
+  <p>Download SIM/36 for Linux x64, macOS arm64 or Windows x64 from the <a href="https://github.com/friedkiwi/sim36/releases">SIM/36 releases</a>. Supply your own SSP 7.5 volume.</p>
+  <h2 class="h4 mt-4">3. Configure the line</h2>
+  <p>At the SIM/36 console, before IPL. Replace <var>NETID</var> with your NETID and <code>SIM36</code> with the System/36's local location name (step 4):</p>
+  <pre class="bg-light border rounded p-2"><code>set line1 snusnu-token file:snusnu.token
+set line1 snusnu-cp <var>NETID</var>.SIM36
+set line1 snusnu-partner SNUSNU.PING</code></pre>
+  <ul>
+    <li><code>snusnu-token</code> also takes <code>env:<var>NAME</var></code>. <code>save config</code> and snapshots never store the token itself.</li>
+    <li><code>snusnu-cp</code> names the System/36 on the network. SSP's APPC does not send its own name, so SIM/36 publishes this one. It must be in your NETID.</li>
+    <li><code>snusnu-partner</code> is the system the line calls when SSP enables it.</li>
+  </ul>
+  <p>Certificates, trace classes and other settings: <a href="https://github.com/friedkiwi/sim36/blob/main/docs/snusnu-link.md">SIM/36 snusnu-link.md</a>.</p>
+  <h2 class="h4 mt-4">4. Configure SSP</h2>
+  <p>Run <code>CNFIGICF</code>. Create line member <code>APPCLINE</code> in library <code>#CNFGLIB</code>:</p>
+  <table class="table table-sm table-bordered">
+    <thead><tr><th>Display</th><th>Prompt</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>2.0</td><td>Member type</td><td>3 (SNA)</td></tr>
+      <tr><td>4.0</td><td>SNA member type</td><td>2 (SNA/SDLC line member)</td></tr>
+      <tr><td>4.0</td><td>Will APPC or APPN be used?</td><td>Y</td></tr>
+      <tr><td>12.0</td><td>Data link protocol</td><td>1 (Primary)</td></tr>
+      <tr><td>12.0</td><td>Line type</td><td>1 (Nonswitched)</td></tr>
+      <tr><td>12.0</td><td>Local system's station XID</td><td>any, for example <code>05D01</code></td></tr>
+      <tr><td>12.5</td><td>Remote system name</td><td><code>SVC</code></td></tr>
+      <tr><td>13.0</td><td>Remote system type</td><td>2 (Peer)</td></tr>
+      <tr><td>13.0</td><td>Remote system's station address</td><td><code>01</code></td></tr>
+      <tr><td>13.0</td><td>Remote system's block ID</td><td><code>FFF</code></td></tr>
+      <tr><td>13.0</td><td>Remote system's station XID</td><td><code>12345</code></td></tr>
+    </tbody>
+  </table>
+  <p>Then the APPC subsystem member <code>APPCSUBS</code>:</p>
+  <table class="table table-sm table-bordered">
+    <thead><tr><th>Display</th><th>Prompt</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>4.0</td><td>SNA member type</td><td>1 (SNA subsystem member)</td></tr>
+      <tr><td>21.0</td><td>Subsystem type / line member</td><td>6 (APPC) / <code>APPCLINE</code></td></tr>
+      <tr><td>22.0</td><td>Local location name</td><td><code>SIM36</code> (as in <code>snusnu-cp</code>)</td></tr>
+      <tr><td>29.0</td><td>Remote location / remote system</td><td><code>PING</code> / <code>SVC</code></td></tr>
+      <tr><td>30.0</td><td>Activate location at ENABLE?</td><td>Y</td></tr>
+      <tr><td>41.0</td><td>Single-session location? / Stay operational?</td><td>N / Y</td></tr>
+      <tr><td>42.0</td><td>Session groups</td><td><code>*BLANK</code></td></tr>
+    </tbody>
+  </table>
+  <p>The remote system name must be <code>SVC</code>, the name this site's services answer with. Block ID <code>FFF</code> and XID <code>12345</code> match their node ID.</p>
+  <h2 class="h4 mt-4">5. Enable and test</h2>
+  <ol>
+    <li>Enable the subsystem and start the session group:
+      <pre class="bg-light border rounded p-2"><code>ENABLE APPCSUBS,#CNFGLIB,1
+STRTGRP PING</code></pre></li>
+    <li>Check the sessions:
+      <pre class="bg-light border rounded p-2"><code>STATUS APPC,PING</code></pre>
+      <code>*BLANK</code> must show <em>Started</em>.</li>
+    <li>Run an APING program against remote location <code>PING</code>. <code>SNUSNU.PING</code> answers APINGD version and echo exchanges.</li>
+  </ol>
+  <p>The System/36 appears under the gateway's <strong>Advertised nodes</strong> only while the line is enabled: SIM/36 connects when SSP opens the line, not at IPL.</p>
+  <h2 class="h4 mt-4">6. Reach another system</h2>
+  <ul>
+    <li><strong>Another System/36:</strong> works. See <a href="https://github.com/friedkiwi/snusnu/blob/master/docs/s36-ssp.md#two-system36s">Two System/36s</a> for both sides' values.</li>
+    <li><strong>OS/400 or IBM i:</strong> not yet run end to end.</li>
+    <li><strong>Pass-through and TN5250:</strong> not yet.</li>
+  </ul>
+  <h2 class="h4 mt-4">7. If it does not work</h2>
+  <ul>
+    <li><strong>SIM/36 says <em>link refused</em>:</strong> the token or the certificates. Check the token file, and <code>snusnu-ca-file</code> for a private concentrator.</li>
+    <li><strong>SIM/36 says <em>link down</em></strong> after <em>call connected</em>: the call ended. Run <code>trace snusnu</code> and enable again to see why.</li>
+    <li><strong>No <em>call connected</em>:</strong> check <code>snusnu-partner</code>, and <code>comm</code> for the line state.</li>
+    <li><strong>SSP rejects the XID or the session:</strong> the remote system name must be <code>SVC</code>, the block ID <code>FFF</code> and the XID <code>12345</code>.</li>
+  </ul>
+  <p>More detail, including the APPN subsystem: <a href="https://github.com/friedkiwi/snusnu/blob/master/docs/s36-ssp.md">Configuring a System/36 (SSP) for snusnu</a>.</p>
+</div>
+{{end}}
