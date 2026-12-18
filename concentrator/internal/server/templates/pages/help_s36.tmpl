@@ -8,7 +8,7 @@
   <h2 class="h4 mt-4">2. Install SIM/36</h2>
   <p>Download SIM/36 for Linux x64, macOS arm64 or Windows x64 from the <a href="https://github.com/friedkiwi/sim36/releases">SIM/36 releases</a>. Supply your own SSP 7.5 volume.</p>
   <h2 class="h4 mt-4">3. Configure the line</h2>
-  <p>At the SIM/36 console, before IPL. Replace <var>NETID</var> with your NETID and <code>SIM36</code> with the System/36's local location name (step 4):</p>
+  <p>At the SIM/36 console, before IPL: line settings take effect at IPL. Replace <var>NETID</var> with your NETID and <code>SIM36</code> with the System/36's local location name (step 4):</p>
   <pre class="bg-light border rounded p-2"><code>set line1 snusnu-token file:snusnu.token
 set line1 snusnu-cp <var>NETID</var>.SIM36
 set line1 snusnu-partner SNUSNU.PING</code></pre>
@@ -17,7 +17,7 @@ set line1 snusnu-partner SNUSNU.PING</code></pre>
     <li><code>snusnu-cp</code> names the System/36 on the network. SSP's APPC does not send its own name, so SIM/36 publishes this one. It must be in your NETID.</li>
     <li><code>snusnu-partner</code> is the system the line calls when SSP enables it.</li>
   </ul>
-  <p>Certificates, trace classes and other settings: <a href="https://github.com/friedkiwi/sim36/blob/main/docs/snusnu-link.md">SIM/36 snusnu-link.md</a>.</p>
+  <p><code>show devices</code> lists the line and its settings. Certificates, trace classes and other settings: <a href="https://github.com/friedkiwi/sim36/blob/main/docs/snusnu-link.md">SIM/36 snusnu-link.md</a>.</p>
   <h2 class="h4 mt-4">4. Configure SSP</h2>
   <p>Run <code>CNFIGICF</code>. Create line member <code>APPCLINE</code> in library <code>#CNFGLIB</code>:</p>
   <table class="table table-sm table-bordered">
@@ -58,20 +58,44 @@ STRTGRP PING</code></pre></li>
     <li>Check the sessions:
       <pre class="bg-light border rounded p-2"><code>STATUS APPC,PING</code></pre>
       <code>*BLANK</code> must show <em>Started</em>.</li>
-    <li>Run an APING program against remote location <code>PING</code>. <code>SNUSNU.PING</code> answers APINGD version and echo exchanges.</li>
+    <li>Run APING. Enter <code>BASIC</code>, type this program, then <code>RUN</code>. It prints <code>PING OK</code>:
+      <pre class="bg-light border rounded p-2"><code>0005 DIM R$*255,E$*255,D$*20
+0010 OPEN #1: "SESSION,LOC=PING,RECL=255" IOERR 900
+0020 WRITE #1, USING 30, FORMAT "$$EVOKNI": "APINGD","","","" IOERR 900
+0030 FORM 4*C 8
+0040 WRITE #1, USING 50, FORMAT "$$SEND": "VERSION" IOERR 900
+0050 FORM C 7
+0060 READ #1, USING 70: R$ IOERR 900
+0070 FORM V 255
+0080 PRINT "VERSION REPLY";LEN(R$);"BYTES RC ";RETCODE$
+0090 LET D$=("HELLO FROM SYSTEM/36")
+0100 WRITE #1, USING 110, FORMAT "$$SEND": D$ IOERR 900
+0110 FORM C 20
+0120 READ #1, USING 70: E$ IOERR 900
+0130 PRINT "ECHO ";E$;" RC ";RETCODE$
+0140 IF E$=D$ THEN PRINT "PING OK";
+0145 IF E$&lt;&gt;D$ THEN PRINT "ECHO MISMATCH";
+0150 WRITE #1, FORMAT "$$SENDET": IOERR 900
+0160 CLOSE #1: IOERR 900
+0170 STOP
+0900 PRINT "ERROR";ERR;"RC ";RETCODE$
+0910 STOP</code></pre></li>
   </ol>
   <p>The System/36 appears under the gateway's <strong>Advertised nodes</strong> only while the line is enabled: SIM/36 connects when SSP opens the line, not at IPL.</p>
   <h2 class="h4 mt-4">6. Reach another system</h2>
   <ul>
-    <li><strong>Another System/36:</strong> works. See <a href="https://github.com/friedkiwi/snusnu/blob/master/docs/s36-ssp.md#two-system36s">Two System/36s</a> for both sides' values.</li>
+    <li><strong>Another System/36:</strong> APPC sessions come up between two System/36s (BIND, CNOS, user sessions). A conversation between them has not been run. One side must be primary and the other secondary; see <a href="https://github.com/friedkiwi/snusnu/blob/master/docs/s36-ssp.md#two-system36s">Two System/36s</a> for both sides' values.</li>
     <li><strong>OS/400 or IBM i:</strong> not yet run end to end.</li>
     <li><strong>Pass-through and TN5250:</strong> not yet.</li>
   </ul>
+  <p><strong>One call per line.</strong> A SIM/36 line carries one call at a time. While the System/36 is in its call to <code>SNUSNU.PING</code>, other systems that try to reach it are refused as busy.</p>
   <h2 class="h4 mt-4">7. If it does not work</h2>
   <ul>
-    <li><strong>SIM/36 says <em>link refused</em>:</strong> the token or the certificates. Check the token file, and <code>snusnu-ca-file</code> for a private concentrator.</li>
-    <li><strong>SIM/36 says <em>link down</em></strong> after <em>call connected</em>: the call ended. Run <code>trace snusnu</code> and enable again to see why.</li>
-    <li><strong>No <em>call connected</em>:</strong> check <code>snusnu-partner</code>, and <code>comm</code> for the line state.</li>
+    <li><strong>Nothing on the console:</strong> the link connects when SSP opens the line at <code>ENABLE</code>, not at IPL.</li>
+    <li><strong><code>line1: link refused: </code><var>reason</var>:</strong> a rejected token or a failed certificate check. SIM/36 waits 5 to 10 minutes before trying again, so after fixing it, set <code>snusnu-token</code> again and <code>ENABLE</code>, or restart SIM/36.</li>
+    <li><strong><code>line1: link down: </code><var>reason</var><code>; reconnecting</code>:</strong> the connection to this site was lost. SIM/36 reconnects by itself.</li>
+    <li><strong><code>line1: call connected to </code><var>partner</var>, then <code>line1: call ended</code>:</strong> the call itself. If it ends at once, check <code>snusnu-partner</code>.</li>
+    <li><strong>To see more:</strong> <code>trace snusnu</code>, then <code>DISABLE</code> and <code>ENABLE</code>. <code>trace comm</code> shows the System/36's side; <code>comm</code> shows the line state.</li>
     <li><strong>SSP rejects the XID or the session:</strong> the remote system name must be <code>SVC</code>, the block ID <code>FFF</code> and the XID <code>12345</code>.</li>
   </ul>
   <p>More detail, including the APPN subsystem: <a href="https://github.com/friedkiwi/snusnu/blob/master/docs/s36-ssp.md">Configuring a System/36 (SSP) for snusnu</a>.</p>
