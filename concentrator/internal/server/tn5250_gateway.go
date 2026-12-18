@@ -254,7 +254,9 @@ func (g *tn5250Gateway) hosts(userID string) []gatewayHost {
 		if s.snapshot != nil {
 			for _, route := range s.snapshot.Routes {
 				unit := route.GetLogicalUnit()
-				if unit.GetLu() == nil || unit.GetHostingCp() == nil || !sourceLUValid(s, route) || !sourceLUSupports62(route) {
+				// A native-only route (a System/36 on SIM/36) takes no SessionV1
+				// circuit, which is all the gateway opens.
+				if route.GetNativeOnly() || unit.GetLu() == nil || unit.GetHostingCp() == nil || !sourceLUValid(s, route) || !sourceLUSupports62(route) {
 					continue
 				}
 				out = append(out, gatewayHost{Name: unit.Lu.Netid + "." + unit.Lu.Name, RouterID: s.router.ID, RouterName: s.router.DisplayName, OwnerID: s.router.OwnerID,

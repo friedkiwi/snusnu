@@ -73,6 +73,35 @@ func startTestGateway(t *testing.T) (*App, string, string) {
 	return a, srv.URL, "127.0.0.1:" + strconv.Itoa(plain)
 }
 
+// A native-only route (a System/36 on SIM/36) refuses the SessionV1
+// circuits the gateway opens, so the gateway does not offer it.
+func TestGatewayHostsSkipNativeOnlyRoutes(t *testing.T) {
+	a, srvURL, _ := startTestGateway(t)
+	viewer := gatewayTestUser(t, a, "viewer", "VIEWNET", "GATEWAY1")
+	owner := gatewayTestUser(t, a, "owners36", "S36NET", "")
+	_, token, err := a.DB.CreateRouter(context.Background(), owner, "SIM/36")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, welcome := connectTestRouterVersion(t, "ws"+strings.TrimPrefix(srvURL, "http")+"/router/v1/ws", token, "snusnu.v2")
+	expectTestBody(t, conn, "routes")
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
+		{Id: 1, Generation: 1, NativeOnly: true, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "S36NET", Name: "SIM36"}}},
+		{Id: 2, Generation: 1, NativeOnly: true, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: &wire.SnaName{Netid: "S36NET", Name: "SIM36"},
+			HostingCp: &wire.SnaName{Netid: "S36NET", Name: "SIM36"}, SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}},
+	}}})
+	gatewayTestRouter(t, a, srvURL, "SOLNET", "SYSA")
+	deadline := time.Now().Add(5 * time.Second)
+	for len(a.gateway.hosts(viewer)) < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	hosts := a.gateway.hosts(viewer)
+	if len(hosts) != 1 || hosts[0].Name != "SOLNET.SYSA" {
+		t.Fatalf("hosts %+v, want only SOLNET.SYSA", hosts)
+	}
+}
+
 func TestGatewaySignOnAndHostList(t *testing.T) {
 	a, srvURL, addr := startTestGateway(t)
 	viewer := gatewayTestUser(t, a, "viewer", "VIEWNET", "GATEWAY1")

@@ -433,8 +433,19 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 			return err
 		}
 		if bind.Management {
-			if c.management != nil {
-				return errLocalSNA
+			slu := lu62.QualifiedName(bind.SLU, "SNUSNU")
+			ours := slu == "SNUSNU.PING" || slu == "SNUSNU.SVC"
+			if c.management != nil && (!ours || c.management.Phase() != lu62.TargetDone) {
+				// A second SNASVCMG for another LU (a System/36's
+				// STRTGRP for a location this circuit does not serve), or
+				// while CNOS is still running: refuse the BIND, keep the
+				// circuit and its PING sessions.
+				sense := uint32(0x08050000) // session limit exceeded
+				if !ours {
+					sense = 0x08060000 // resource unknown
+				}
+				log.Printf("local SNA management BIND refused: SLU %s, sense %08X (peer=%s.%s)", slu, sense, c.peer.NetID, c.peer.CP)
+				return s.sendInformation(c, nativeSessionOf(data).piu(lu62.NegativeBindResponse(u, sense)), noAck)
 			}
 			// V4R4 addresses SNASVCMG to the selected remote location LU
 			// when that LU differs from the adjacent CP.

@@ -86,7 +86,10 @@ STRTGRP PING</code></pre></li>
   <ul>
     <li><strong>Another System/36:</strong> APPC sessions come up between two System/36s (BIND, CNOS, user sessions). A conversation between them has not been run. One side must be primary and the other secondary; see <a href="https://github.com/friedkiwi/snusnu/blob/master/docs/s36-ssp.md#two-system36s">Two System/36s</a> for both sides' values.</li>
     <li><strong>OS/400 or IBM i:</strong> not yet run end to end.</li>
-    <li><strong>Pass-through and TN5250:</strong> not yet.</li>
+    <li><strong>Pass-through to another System/36:</strong> works. It needs display station pass-through (feature 6079), which <code>autoinstall</code> installs, and an APPC remote location for the other System/36 with session group <code>*BLANK</code>:
+      <pre class="bg-light border rounded p-2"><code>STRTGRP <var>location</var>
+PASSTHRU <var>location</var></code></pre></li>
+    <li><strong>TN5250 to a System/36:</strong> not yet. The gateway does not list System/36s.</li>
   </ul>
   <p><strong>One call per line.</strong> A SIM/36 line carries one call at a time. While the System/36 is in its call to <code>SNUSNU.PING</code>, other systems that try to reach it are refused as busy.</p>
   <h2 class="h4 mt-4">7. If it does not work</h2>

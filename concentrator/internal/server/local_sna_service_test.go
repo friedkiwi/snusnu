@@ -388,4 +388,17 @@ func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
 	if bytes.Contains(response, []byte{0x60, 0x11}) || !bytes.Contains(response, append([]byte{8}, ebcdic("PING")...)) {
 		t.Fatalf("response is not a non-extended RSP(BIND) naming the SLU: %x", response)
 	}
+	// STRTGRP for another location sends a second SNASVCMG BIND on the same
+	// link. It is refused (resource unknown); the circuit stays up.
+	expectTestBody(t, conn, "credit")
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitCredit{CircuitCredit: &wire.CircuitCredit{CircuitId: result.CircuitId, AllowanceBytes: 1500 + uint64(len(response))}})
+	other := append([]byte(nil), bind...)
+	i := bytes.LastIndex(other, ebcdic("PING"))
+	copy(other[i:], ebcdic("TN5250"))
+	other[3] = 2 // its own session address
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: other}})
+	refusal := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
+	if len(refusal) != 14 || refusal[6] != 0xeb || refusal[7] != 0x90 || !bytes.Equal(refusal[9:], []byte{0x08, 0x06, 0, 0, 0x31}) {
+		t.Fatalf("second SNASVCMG BIND: %x", refusal)
+	}
 }
