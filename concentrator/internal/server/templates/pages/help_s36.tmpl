@@ -49,6 +49,14 @@ set line1 snusnu-partner SNUSNU.PING</code></pre>
       <tr><td>42.0</td><td>Session groups</td><td><code>*BLANK</code></td></tr>
     </tbody>
   </table>
+  <p>For the TN5250 gateway, add a second remote location with the same values:</p>
+  <table class="table table-sm table-bordered">
+    <thead><tr><th>Display</th><th>Prompt</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>29.0</td><td>Remote location / remote system</td><td><code>TN5250</code> / <code>SVC</code></td></tr>
+      <tr><td>42.0</td><td>Session groups</td><td><code>*BLANK</code></td></tr>
+    </tbody>
+  </table>
   <p>The remote system name must be <code>SVC</code>, the name this site's services answer with. Block ID <code>FFF</code> and XID <code>12345</code> match their node ID.</p>
   <h2 class="h4 mt-4">5. Enable and test</h2>
   <ol>
@@ -89,7 +97,7 @@ STRTGRP PING</code></pre></li>
     <li><strong>Pass-through to another System/36:</strong> works. It needs display station pass-through (feature 6079), which <code>autoinstall</code> installs, and an APPC remote location for the other System/36 with session group <code>*BLANK</code>:
       <pre class="bg-light border rounded p-2"><code>STRTGRP <var>location</var>
 PASSTHRU <var>location</var></code></pre></li>
-    <li><strong>TN5250 to a System/36:</strong> not yet. The gateway does not list System/36s.</li>
+    <li><strong>TN5250 to a System/36:</strong> works. The gateway lists the System/36 while its <code>PING</code> group is started; pick it to get the SSP sign-on. It needs the <code>TN5250</code> remote location from step 4.</li>
   </ul>
   <p><strong>One call per line.</strong> A SIM/36 line carries one call at a time. While the System/36 is in its call to <code>SNUSNU.PING</code>, other systems that try to reach it are refused as busy.</p>
   <h2 class="h4 mt-4">7. If it does not work</h2>
