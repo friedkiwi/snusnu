@@ -88,13 +88,14 @@ type TargetCNOSParams struct {
 // maxSessions sessions (SNA LU 6.2 Peer Protocols, NEGOTIATE_REPLY): a
 // request for another mode is answered "mode name not recognized"; a
 // session limit above maxSessions is negotiated down to it, with the
-// contention winners lowered to fit (source first); a reset is accepted.
+// contention winners lowered to fit (source first); a reset, or a close of
+// all modes, is accepted.
 func CNOSLimit(mode string, maxSessions uint16) func(CNOS) (CNOS, error) {
 	return func(c CNOS) (CNOS, error) {
 		switch {
 		case c.Service != 2:
 			return CNOS{}, fmt.Errorf("%w: CNOS service %#x", ErrTargetCNOS, c.Service)
-		case c.Mode != mode:
+		case c.Mode != mode && !c.AllModes:
 			return CNOS{}, fmt.Errorf("%w: mode %q", ErrCNOSModeNotRecognized, c.Mode)
 		case c.SessionLimit > maxSessions:
 			c.SessionLimit = maxSessions

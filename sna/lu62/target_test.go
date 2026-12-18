@@ -223,6 +223,30 @@ func TestTargetCNOSAcceptsQRMTWSCReset(t *testing.T) {
 	}
 }
 
+// System/36 SSP closes every mode for STOPGRP: action X'02' (close),
+// byte 15 bit 7 (all mode names) and no mode name (GA27-3136-20
+// 13.3.2.1). The reply echoes it, and the target reports a reset.
+func TestTargetCNOSAcceptsAllModesClose(t *testing.T) {
+	bind, _ := hex.DecodeString("2d00010200006b800031001307b0b05133078786868707060200000000000000944340000fe2d6d3d5c5e34be2f1f0f5f4f5f0f431000902e2d5c1e2e5c3d4c709030147abbd93e780001004e2d6d3d5c5e34be2f1f0f5f4f5f0f40a1300b047abbd93e78000000ae2d5e4e2d5e44be2e5c36018d35b3e4ae184ba8f0fe2d6d3d5c5e34bd7d9e3c7e4c5e2e32c0a04087bc3d6d5d5c5c3e3")
+	closeAll, _ := hex.DecodeString("2c00010200010b91200c0502ff0003d000000206f10011121002000200000000000000000100")
+	x, _ := newTargetPIU(t, bind, TargetCNOSParams{PartnerLU: "SOLNET.S1054504", LocalLU: "SNUSNU.SVC", Accept: CNOSLimit("", 8), Form: targetForm, Conversation: targetConversation})
+	want, _ := hex.DecodeString("2c0002010001039101001112100a000200000000000000000100")
+	x.expect(closeAll, []byte{0x2d, 0, 2, 1, 0, 0, 0x83, 1, 0}, want)
+	if !x.target.Reset() {
+		t.Fatal("close not reported as a reset")
+	}
+	parsed, err := ParseCNOS(closeAll[21:])
+	if err != nil || !parsed.AllModes || parsed.Mode != "" || parsed.Control[0] != 2 {
+		t.Fatalf("parsed close: %+v %v", parsed, err)
+	}
+	// All modes is valid only with a close.
+	bad := append([]byte(nil), closeAll[21:]...)
+	bad[6] = 0
+	if _, err := ParseCNOS(bad); err == nil {
+		t.Fatal("accepted all modes with set limits")
+	}
+}
+
 // A changed limit is encoded afresh as the reply, a plain BIS answers the
 // partner's under the default conversation form, and the pacing responses
 // stay on the normal flow.

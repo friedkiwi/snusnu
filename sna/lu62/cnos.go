@@ -15,6 +15,10 @@ type CNOS struct {
 	// Control holds GDS bytes 6 and 7, the drain and responsibility
 	// indicators of a reset (all limits zero). A reply echoes them.
 	Control [2]byte
+	// AllModes: a close for every mode name (byte 15 bit 7, valid only
+	// with action X'02'); Mode is then empty. System/36 SSP's STOPGRP
+	// sends one.
+	AllModes bool
 }
 
 // IsReset reports a CNOS that sets every session limit to zero, as IBM i
@@ -39,8 +43,17 @@ func New5494ControllerCNOS(deviceSessions uint16) (CNOS, error) {
 func ParseCNOS(data []byte) (CNOS, error) {
 	var c CNOS
 	if len(data) < 17 || len(data) > 25 || int(binary.BigEndian.Uint16(data[:2])) != len(data) ||
-		data[2] != 0x12 || data[3] != 0x10 || data[8]&^byte(1) != 0 ||
-		data[15] != 0 || data[16] > 8 || len(data) != 17+int(data[16]) {
+		data[2] != 0x12 || data[3] != 0x10 || data[8]&^byte(1) != 0 || data[15]&^byte(1) != 0 {
+		return c, ErrCNOS
+	}
+	// Byte 15 bit 7: all mode names, valid only for a close (byte 6 =
+	// X'02'); byte 16 is then reserved and no mode name follows
+	// (GA27-3136-20 13.3.2.1).
+	c.AllModes = data[15]&1 != 0
+	switch {
+	case c.AllModes && (data[6] != 2 || len(data) != 17):
+		return c, ErrCNOS
+	case !c.AllModes && (data[16] > 8 || len(data) != 17+int(data[16])):
 		return c, ErrCNOS
 	}
 	c.Service, c.Modifier = data[4], data[5]
@@ -63,6 +76,9 @@ func ParseCNOS(data []byte) (CNOS, error) {
 	c.Control = [2]byte{data[6], data[7]}
 	if c.Control[0] != 0 && !c.IsReset() {
 		return CNOS{}, ErrCNOS
+	}
+	if c.AllModes {
+		return c, nil
 	}
 	c.ModeWidth = data[16]
 	mode, err := decodeName(data[17:], false)
