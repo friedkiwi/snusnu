@@ -3,6 +3,7 @@ package passthrough
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,43 @@ func TestS36InputRecord(t *testing.T) {
 	f.observe([]byte{esc5250, cmdClearUnit, esc5250, cmdWTD, 0, 0, ordSBA, 20, 6, ordSF, 0x40, 0, 0x20, 0, 2})
 	if len(f.fields) != 1 || f.fields[0] != (s36Field{19*80 + 6, 2}) {
 		t.Fatalf("fields after clear %+v", f.fields)
+	}
+}
+
+// A screen built like SSP 7.5's sign-on display: Clear Unit, a Write To
+// Display whose orders start with an SOH (three bytes after its length)
+// and an IC, then ten input fields, some with field control words.
+func TestS36InputSSPSignOn(t *testing.T) {
+	h := func(s string) []byte {
+		b, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	data := h("0440 0411 0028 0103000001 130638" +
+		"110437 1d6e2081012700 09" +
+		"110637 1d48203000 08 4040404040404040" +
+		"110837 1d68202700 04" +
+		"110a37 1d48203000 06" +
+		"110c37 1d48203000 08" +
+		"110e37 1d48203000 08" +
+		"110f37 1d69202700 01 e8" +
+		"111037 1d6b202700 06" +
+		"111137 1d6b272700 06" +
+		"111237 1d692080ff2700 01 d5" +
+		"110122 27 c9d7d320")
+	f := newS36Fields()
+	f.observe(data)
+	var lengths []int
+	for _, field := range f.fields {
+		lengths = append(lengths, field.n)
+	}
+	if fmt.Sprint(lengths) != "[9 8 4 6 8 8 1 6 6 1]" || f.fields[1].pos != 5*80+55 {
+		t.Fatalf("fields %+v", f.fields)
+	}
+	r := f.input(ClientRecord{Opcode: OpPutGet, Data: append([]byte{6, 0x38, 0xf1, ordSBA, 6, 0x38}, 0xd8, 0xe2, 0xc5, 0xc3, 0xd6, 0xc6, 0xd9, 0x40)})
+	if len(r) != 16+57 || !bytes.Equal(r[16+9:16+17], []byte{0xd8, 0xe2, 0xc5, 0xc3, 0xd6, 0xc6, 0xd9, 0x40}) {
+		t.Fatalf("input %x", r)
 	}
 }

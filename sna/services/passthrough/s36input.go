@@ -127,7 +127,7 @@ func (t *s36Fields) wtd(d []byte, i int) int {
 			if i+2 > len(d) {
 				return -1
 			}
-			i += 1 + int(d[i+1])
+			i += 2 + int(d[i+1]) // the length counts the bytes after it
 		case ordTD, ordWDSF:
 			if i+3 > len(d) {
 				return -1
