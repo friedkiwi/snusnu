@@ -29,6 +29,14 @@ func TestS36InputRecord(t *testing.T) {
 	if got := f.input(in); !bytes.Equal(got, want) {
 		t.Fatalf("input\n got %x\nwant %x", got, want)
 	}
+	// A client answering Read Input Fields sends every field at full
+	// length, in screen order, with no SBA orders.
+	readInput := ClientRecord{Opcode: OpPutGet, Data: []byte{6, 0x38, 0xf1,
+		0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+		0xd8, 0xe2, 0xc5, 0xc3, 0xd6, 0xc6, 0xd9, 0x00}}
+	if got := f.input(readInput); !bytes.Equal(got, want) {
+		t.Fatalf("Read Input Fields input\n got %x\nwant %x", got, want)
+	}
 	// A command key sends the fields too.
 	if got := f.input(ClientRecord{Data: []byte{6, 0x38, 0x33}}); len(got) != 16+17 || got[13] != 0x33 {
 		t.Fatalf("F3: %x", got)

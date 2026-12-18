@@ -180,13 +180,26 @@ func (t *s36Fields) define(pos, n int) {
 	sort.Slice(t.fields, func(a, b int) bool { return t.fields[a].pos < t.fields[b].pos })
 }
 
-// input rebuilds a client's input (row, column, AID, then SBA-addressed
-// field data) as a System/36 source sends it. A field the client did not
-// send is blank.
+// input rebuilds a client's input (row, column, AID, then the field
+// data) as a System/36 source sends it. The client answers Read MDT Fields
+// with SBA-addressed fields and Read Input Fields with every field at full
+// length, in screen order and with no SBA orders. A field the client did
+// not send is blank.
 func (t *s36Fields) input(c ClientRecord) []byte {
 	row, col, aid := c.Data[0], c.Data[1], c.Data[2]
 	got := map[int][]byte{}
 	var order []int
+	if d := c.Data[3:]; len(d) > 0 && d[0] != ordSBA {
+		for _, f := range t.fields {
+			n := min(f.n, len(d))
+			got[f.pos] = d[:n]
+			order = append(order, f.pos)
+			d = d[n:]
+		}
+		if len(t.fields) == 0 {
+			got[0], order = d, []int{0}
+		}
+	}
 	for d := c.Data[3:]; len(d) >= 3 && d[0] == ordSBA; {
 		pos := (int(d[1])-1)*t.cols + int(d[2]) - 1
 		end := 3
