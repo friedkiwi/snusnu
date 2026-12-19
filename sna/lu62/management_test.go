@@ -74,3 +74,20 @@ func TestManagementResponseNegotiatesRUSizes(t *testing.T) {
 		t.Fatalf("response RU sizes %x %x, want 86 85", response[9+10], response[9+11])
 	}
 }
+
+// A SNASVCMG BIND in the form VTAM sends through a network node: VTAM
+// numbers its expedited BIND (SNF X'0056'), where OS/400 sends zero. The
+// response must echo the number.
+func TestManagementResponseAcceptsVTAMBindSequenceNumber(t *testing.T) {
+	request, err := hex.DecodeString("2d00010200566b800031001307b0b050b33f808585803f060200000000000000002300000bd5c5e3c14bc8d6e2e3c1d722000902e2d5c1e2e5c3d4c7090300112233445566770c04d5c5e3c14bc8d6e2e3c1d7000be2d5e4e2d5e44bd7c9d5c76014e7112233445566770bd5c5e3c14bc8d6e2e3c1d72c0a0708e2d5c1e2e5c3d4c72b13010111460f80010ae2d5e4e2d5e44be2e5c304")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := CandidateManagementResponse(request, "NETA.HOSTAP", "SNUSNU.PING", 7)
+	if err != nil {
+		t.Fatalf("VTAM management BIND rejected: %v", err)
+	}
+	if response[4] != 0x00 || response[5] != 0x56 {
+		t.Fatalf("response SNF = % X, want the request's 00 56", response[4:6])
+	}
+}

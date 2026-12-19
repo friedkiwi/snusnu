@@ -35,7 +35,9 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 		return nil, fmt.Errorf("%w: SLU %s is not %s", ErrManagement, b.SLU, localSLU)
 	case receiveWindow < 1 || receiveWindow > 7:
 		return nil, fmt.Errorf("%w: receive window %d", ErrManagement, receiveWindow)
-	case request[1] != 0 || request[4] != 0 || request[5] != 0:
+	case request[1] != 0:
+		// Bytes 4-5 are the expedited BIND's sequence number: OS/400 sends
+		// zero, VTAM numbers it. secondaryResponse echoes it.
 		return nil, fmt.Errorf("%w: TH % X is not a session's FID2 header", ErrManagement, request[:6])
 	case request[6] != 0x6b || (request[7] != 0x80 && request[7] != 0x85) || request[8] != 0:
 		return nil, fmt.Errorf("%w: RH % X", ErrManagement, request[6:9])
