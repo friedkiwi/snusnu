@@ -314,6 +314,11 @@ fn tls_connector() -> Result<Connector, Error> {
                     .unwrap_or_default();
                 return Err(format!("no trusted root certificates found{detail}"));
             }
+            // rustls 0.23.48 deprecates the ring provider for lacking
+            // post-quantum key exchange. ring stays: aws-lc-rs would add a
+            // C toolchain to every release target, and the classical
+            // exchange is what the concentrator offers today.
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
