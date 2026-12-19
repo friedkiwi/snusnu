@@ -9,7 +9,7 @@ use std::io;
 use router_core::session::{QualifiedName, SessionIdentity};
 use transport_ws::wire::{self, route_export::Resource};
 
-use crate::remote::{AutoWsHub, SessionWsPort};
+use crate::remote::{AutoWsHub, SessionWsPort, WsRoutePort};
 
 pub(crate) fn admit(
     hub: &mut AutoWsHub,
@@ -30,6 +30,7 @@ pub(crate) fn admit(
         source_route.as_ref(),
         peer_cp,
         hub.allowed_netid(),
+        wire::CircuitProfile::SessionV1,
     ) {
         Ok(identity) => identity,
         Err(reason) => {
@@ -43,14 +44,56 @@ pub(crate) fn admit(
     Ok(Some((identity, port)))
 }
 
+/// Admission of a native-only peer's native circuit to an EE guest's LU
+/// (native fallback, `ee_native_circuit`). Only a source whose route is
+/// native-only may open one; any other source opens sessions.
+pub(crate) fn admit_native(
+    hub: &mut AutoWsHub,
+    open: wire::IncomingOpen,
+    peer_cp: &QualifiedName,
+) -> io::Result<Option<(SessionIdentity, WsRoutePort)>> {
+    let local_route = open
+        .target
+        .as_ref()
+        .and_then(|reference| hub.local_route(reference));
+    let source_route = open
+        .source_route
+        .as_ref()
+        .and_then(|reference| hub.remote_route(reference));
+    let identity = match validate(
+        &open,
+        local_route,
+        source_route.as_ref(),
+        peer_cp,
+        hub.allowed_netid(),
+        wire::CircuitProfile::NativeDlc,
+    ) {
+        Ok(identity) => identity,
+        Err(reason) => {
+            hub.reject_incoming(&open, reason)?;
+            return Ok(None);
+        }
+    };
+    let Some(port) = hub.accept_incoming(open)? else {
+        return Ok(None);
+    };
+    Ok(Some((identity, port)))
+}
+
 fn validate(
     open: &wire::IncomingOpen,
     local_route: Option<&wire::RouteExport>,
     source_route: Option<&wire::RouteExport>,
     peer_cp: &QualifiedName,
     allowed_netid: &str,
+    profile: wire::CircuitProfile,
 ) -> Result<SessionIdentity, wire::OpenFailure> {
-    if open.profile != wire::CircuitProfile::SessionV1 as i32 {
+    if open.profile != profile as i32 {
+        return Err(wire::OpenFailure::Unsupported);
+    }
+    if profile == wire::CircuitProfile::NativeDlc
+        && !source_route.is_some_and(|route| route.native_only)
+    {
         return Err(wire::OpenFailure::Unsupported);
     }
     if open.circuit_id.len() != 16
@@ -158,8 +201,15 @@ mod tests {
         let local_cp = QualifiedName::new("SOLNET", "SNAB").unwrap();
         let target = lu_route(name("SOLNET", "SNAB"), name("SOLNET", "SNAB"));
         let source = lu_route(name("OTHERNET", "CLIENT"), name("OTHERNET", "CP"));
-        let identity =
-            validate(&open(), Some(&target), Some(&source), &local_cp, "SOLNET").unwrap();
+        let identity = validate(
+            &open(),
+            Some(&target),
+            Some(&source),
+            &local_cp,
+            "SOLNET",
+            wire::CircuitProfile::SessionV1,
+        )
+        .unwrap();
         assert_eq!(identity.source_lu.to_string(), "OTHERNET.CLIENT");
         assert_eq!(identity.target_lu.to_string(), "SOLNET.SNAB");
         assert_eq!(identity.target_cp, Some(local_cp));
@@ -172,24 +222,52 @@ mod tests {
         let source = lu_route(name("OTHERNET", "CLIENT"), name("OTHERNET", "CP"));
         let mut request = open();
         assert!(matches!(
-            validate(&request, None, Some(&source), &local_cp, "SOLNET"),
+            validate(
+                &request,
+                None,
+                Some(&source),
+                &local_cp,
+                "SOLNET",
+                wire::CircuitProfile::SessionV1
+            ),
             Err(wire::OpenFailure::RouteGone)
         ));
         request.profile = wire::CircuitProfile::NativeDlc as i32;
         assert!(matches!(
-            validate(&request, Some(&target), Some(&source), &local_cp, "SOLNET"),
+            validate(
+                &request,
+                Some(&target),
+                Some(&source),
+                &local_cp,
+                "SOLNET",
+                wire::CircuitProfile::SessionV1
+            ),
             Err(wire::OpenFailure::Unsupported)
         ));
         request.profile = wire::CircuitProfile::SessionV1 as i32;
         request.source_router_id = vec![4; 16];
         assert!(matches!(
-            validate(&request, Some(&target), Some(&source), &local_cp, "SOLNET"),
+            validate(
+                &request,
+                Some(&target),
+                Some(&source),
+                &local_cp,
+                "SOLNET",
+                wire::CircuitProfile::SessionV1
+            ),
             Err(wire::OpenFailure::Protocol)
         ));
         request.source_router_id = vec![2; 16];
         let wrong_cp = QualifiedName::new("SOLNET", "OTHER").unwrap();
         assert!(matches!(
-            validate(&request, Some(&target), Some(&source), &wrong_cp, "SOLNET"),
+            validate(
+                &request,
+                Some(&target),
+                Some(&source),
+                &wrong_cp,
+                "SOLNET",
+                wire::CircuitProfile::SessionV1
+            ),
             Err(wire::OpenFailure::RouteGone)
         ));
     }

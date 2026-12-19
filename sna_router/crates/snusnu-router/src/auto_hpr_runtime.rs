@@ -27,6 +27,7 @@ use crate::{
     backoff::Backoff,
     config::RouterConfig,
     ee_ldlc_endpoint::EeLdlcEndpoint,
+    ee_native_circuit::{NativeCircuit, SharedNativeCircuit},
     ee_peer_lus::EePeerLus,
     hpr_destination_directory::{Destination, HprDestinationDirectory},
     hpr_local_llc::HprToLlcSession,
@@ -37,7 +38,7 @@ use crate::{
     native_peer_port::NativePeerPort,
     publication::EeOwnerExport,
     registered_lus::RegisteredLus,
-    remote::{AutoWsHub, SessionWsUpdate},
+    remote::{AutoWsHub, SessionWsUpdate, WsRoutePort},
     session_circuit::loop_pair,
     session_circuit::SessionCircuit,
     session_relay::{negative_response, SENSE_RESOURCE_UNAVAILABLE},
@@ -209,6 +210,11 @@ pub(crate) fn process_seed() -> u64 {
         time ^ u64::from(std::process::id()).rotate_left(32)
     })
 }
+
+/// The node ID the router presents to a native-only peer standing in for an
+/// EE guest: block X'FFF', ID X'12345', as the concentrator's services do,
+/// so the peer's remote system definition is the same.
+const NATIVE_FALLBACK_NODE_ID: &str = "FFF12345";
 
 fn reciprocal_nonce() -> u64 {
     let seed = process_seed();
@@ -395,6 +401,8 @@ pub(crate) struct DirectHprRuntime {
     /// and are relayed whole instead of answered by `cp_management`.
     cp_relay: Option<CpRelay>,
     pending_opens: Vec<PendingOpen>,
+    /// Native-only peers' circuits to this peer's LUs (native fallback).
+    native_circuits: Vec<SharedNativeCircuit<WsRoutePort>>,
     pending_cp_replies: VecDeque<Vec<u8>>,
     pending_cp_reply_bytes: usize,
     reciprocal_cp: Option<ReciprocalCpSession>,
@@ -452,6 +460,7 @@ impl DirectHprRuntime {
             cp_failed: false,
             cp_relay: None,
             pending_opens: Vec::new(),
+            native_circuits: Vec::new(),
             lu_nce_instance: lu_nce_instance_base(),
             bootstrap,
             route_setup: HashMap::new(),
@@ -505,6 +514,7 @@ impl DirectHprRuntime {
         for mut pending in self.pending_opens.drain(..) {
             pending.source.close()?;
         }
+        self.native_circuits.clear();
         if let Some(relay) = self.cp_relay.as_mut() {
             relay.begin_shutdown()?;
         } else if !self.cp_failed {
@@ -582,6 +592,7 @@ impl DirectHprRuntime {
     /// are dropped, never used again.
     pub(crate) fn on_hub_lost(&mut self) -> io::Result<()> {
         self.pending_opens.clear();
+        self.native_circuits.clear();
         if let Some(relay) = self.cp_relay.as_mut() {
             relay.on_hub_lost()?;
         }
@@ -777,6 +788,9 @@ impl DirectHprRuntime {
         link: &EeLdlcEndpoint,
         attachment_id: &str,
     ) -> io::Result<()> {
+        if open.profile == wire::CircuitProfile::NativeDlc as i32 {
+            return self.admit_native_open(hub, open);
+        }
         let peer_cp = self.bootstrap.peer.cp.clone();
         let Some((route_identity, ws)) = crate::auto_hpr_inbound::admit(hub, open, &peer_cp)?
         else {
@@ -791,14 +805,100 @@ impl DirectHprRuntime {
             });
             return Ok(());
         }
-        self.start_reverse(route_identity, source, link, attachment_id)
+        let relayed = self.relay_sessions;
+        self.start_reverse(
+            route_identity,
+            Box::new(source),
+            relayed,
+            link,
+            attachment_id,
+        )
+    }
+
+    /// Admit a native-only peer's native circuit to this peer's LU: the
+    /// router stands in for the link and carries each of its sessions
+    /// relayed (`ee_native_circuit`). A refused open does not touch the
+    /// EE link.
+    fn admit_native_open(
+        &mut self,
+        hub: &mut AutoWsHub,
+        open: wire::IncomingOpen,
+    ) -> io::Result<()> {
+        let peer_cp = self.bootstrap.peer.cp.clone();
+        let Some((identity, port)) = crate::auto_hpr_inbound::admit_native(hub, open, &peer_cp)?
+        else {
+            return Ok(());
+        };
+        let started = (|| {
+            let xid = crate::auto_gateway_runtime::virtual_xid(
+                &wire::SnaName {
+                    netid: peer_cp.netid.clone(),
+                    name: peer_cp.name.clone(),
+                },
+                b"",
+                None,
+                Some(NATIVE_FALLBACK_NODE_ID),
+                1,
+            )?;
+            let mut circuit =
+                NativeCircuit::new(port, xid, &identity, self.bootstrap.local.cp.clone())?;
+            circuit.arm()?;
+            Ok::<_, io::Error>(circuit)
+        })();
+        match started {
+            Ok(circuit) => {
+                tracing::info!(source_lu = %identity.source_lu, target_lu = %identity.target_lu,
+                    peer_cp = %peer_cp, "native-only peer's circuit admitted to EE peer");
+                self.native_circuits.push(SharedNativeCircuit::new(circuit));
+            }
+            Err(error) => {
+                tracing::warn!(source_lu = %identity.source_lu, target_lu = %identity.target_lu,
+                    %error, "native-only peer's circuit to EE peer not started");
+            }
+        }
+        Ok(())
+    }
+
+    /// Read every native circuit and start an EE session for each BIND.
+    /// A circuit that fails is dropped alone, never the EE link.
+    fn pump_native_circuits(&mut self, link: &EeLdlcEndpoint) -> io::Result<()> {
+        let mut index = 0;
+        while index < self.native_circuits.len() {
+            let circuit = &self.native_circuits[index];
+            let started = circuit.pump().and_then(|()| circuit.take_started());
+            match started {
+                Ok(sessions) => {
+                    for session in sessions {
+                        let attachment_id = self.ee_attachment_id.clone().unwrap_or_default();
+                        self.start_reverse(
+                            session.identity,
+                            Box::new(session.source),
+                            true,
+                            link,
+                            &attachment_id,
+                        )?;
+                    }
+                    if self.native_circuits[index].is_finished() {
+                        self.native_circuits.swap_remove(index);
+                    } else {
+                        index += 1;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "native-only peer's circuit to EE peer failed; dropped");
+                    self.native_circuits.swap_remove(index);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Start a concentrator LU session toward the EE peer.
     fn start_reverse(
         &mut self,
         route_identity: SessionIdentity,
-        mut source: WsSessionSource,
+        mut source: Box<dyn SessionSource>,
+        relayed: bool,
         link: &EeLdlcEndpoint,
         attachment_id: &str,
     ) -> io::Result<()> {
@@ -830,7 +930,7 @@ impl DirectHprRuntime {
             "concentrator LU session admitted to EE peer");
         let runtime = ReverseRuntime::with_source(
             route_identity,
-            Box::new(source),
+            source,
             WS_ADAPTER,
             self.bootstrap.clone(),
             handle,
@@ -844,7 +944,7 @@ impl DirectHprRuntime {
                 liveness_seconds: 10,
             },
         )
-        .relayed(self.relay_sessions)
+        .relayed(relayed)
         .network_node_peer(link.presents_end_node_image());
         self.insert_reverse(None, None, runtime);
         Ok(())
@@ -1407,6 +1507,7 @@ impl DirectHprRuntime {
             self.try_bind_refusals(link, now_us)?;
         }
         self.pump_pending_opens(link)?;
+        self.pump_native_circuits(link)?;
         if let Some(relay) = self.cp_relay.as_mut() {
             if !self.cp_failed {
                 if let Err(error) = relay.pump(link, &mut self.rtp, hub.as_deref_mut(), now_us) {
@@ -1778,7 +1879,14 @@ impl DirectHprRuntime {
                 continue;
             }
             let attachment_id = self.ee_attachment_id.clone().unwrap_or_default();
-            self.start_reverse(pending.identity, pending.source, link, &attachment_id)?;
+            let relayed = self.relay_sessions;
+            self.start_reverse(
+                pending.identity,
+                Box::new(pending.source),
+                relayed,
+                link,
+                &attachment_id,
+            )?;
         }
         Ok(())
     }

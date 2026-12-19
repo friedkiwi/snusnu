@@ -56,6 +56,7 @@ mod backoff;
 mod config;
 #[cfg(target_os = "linux")]
 mod ee_ldlc_endpoint;
+mod ee_native_circuit;
 #[cfg(target_os = "linux")]
 mod ee_peer_lus;
 #[cfg(target_os = "linux")]

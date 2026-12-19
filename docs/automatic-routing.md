@@ -146,6 +146,15 @@ A CP whose routes are all [native-only](websocket-protocol.md#native-only-routes
 
 A CP with any route that is not native-only keeps one SessionV1 circuit per session.
 
+A native-only peer can also open a native circuit to an EE guest's LU. The router stands in for the link:
+
+1. It answers the peer's XID3 itself, as the EE guest's CP with node ID X'FFF12345'.
+2. It splits the circuit by session. Each BIND, SNASVCMG included, starts one relayed session to the guest over EE.
+3. A back-level BIND (no control vectors, unqualified names) is sent to the guest in the extended form, with qualified names and an X'60' FQPCID. The guest's responses go back in the peer's form.
+4. Pacing crosses end to end.
+
+The router accepts this only from a source route that is native-only. TCP62 guests and an EE guest calling a native-only peer are not supported yet.
+
 ## AnyNet guests
 
 An AnyNet guest is handled the same way on its MPTN `gateway` listener. Each TCP62 association already carries one LU-LU session.

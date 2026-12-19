@@ -305,8 +305,11 @@ X'22': parallel sessions without CNOS support".
   sna_router 0.4.1 or later for the LAN, SIM/36 with sim36 PR #62 for the
   SDLC line. SIM/36 also marks its routes native-only, so a LAN guest calls
   the System/36 on a native circuit. Not yet run end to end.
-- **A System/36 reaching a partner on Enterprise Extender or AnyNet (MPTN)
-  through sna_router.** sna_router does not yet carry a native-only peer's
-  sessions to these guests.
+- **A System/36 reaching a partner on Enterprise Extender through
+  sna_router.** sna_router 0.4.6 or later carries the System/36's sessions to
+  an EE guest (`docs/automatic-routing.md`, "Native-only CPs"). Covered by
+  synthetic tests; not yet run end to end.
+- **A System/36 reaching a partner on AnyNet (MPTN) through sna_router,** and
+  an EE partner calling the System/36 first.
 - **The APPN SNASVCMG path to `SNUSNU.PING`.** It is covered by synthetic tests: the APPN XID3, and the extended BIND with unqualified names,
   `X'60'`, `X'2C'` and `X'2B'`. It has not yet been run with an APPN guest.

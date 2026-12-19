@@ -347,7 +347,19 @@ impl Harness {
         (harness, peer_circuit, svc_circuit)
     }
 
+    /// As `new_relayed`, with the fake concentrator also publishing a
+    /// native-only peer (`test_concentrator::NATIVE_CP`).
+    fn new_relayed_with_native_peer(ip_octet: u8) -> Self {
+        let mut harness = Self::start_with(ip_octet, true, true);
+        harness.relayed_cp_sessions();
+        harness
+    }
+
     fn start(ip_octet: u8, relayed: bool) -> Self {
+        Self::start_with(ip_octet, relayed, false)
+    }
+
+    fn start_with(ip_octet: u8, relayed: bool, native_peer: bool) -> Self {
         let trace = std::env::var("EE_PEER_TRACE").ok().map(|filter| {
             tracing::subscriber::set_default(
                 tracing_subscriber::fmt()
@@ -370,7 +382,7 @@ impl Harness {
         assert_eq!(bootstrap.local.cp, q(router_cp));
         assert_eq!(peer_bootstrap.local.cp, q(PEER_CP));
 
-        let (server, mut hub) = connect_concentrator();
+        let (server, mut hub) = connect_concentrator_with(native_peer);
         let attachment = EeConfig {
             id: "ibmi".into(),
             local_ip,
@@ -1019,7 +1031,15 @@ impl Harness {
 
 /// A concentrator connection with its service routes received.
 fn connect_concentrator() -> (FakeConcentrator, AutoWsHub) {
-    let server = FakeConcentrator::start("SOLNET");
+    connect_concentrator_with(false)
+}
+
+fn connect_concentrator_with(native_peer: bool) -> (FakeConcentrator, AutoWsHub) {
+    let server = if native_peer {
+        FakeConcentrator::start_with_native_peer("SOLNET")
+    } else {
+        FakeConcentrator::start("SOLNET")
+    };
     let mut hub = AutoWsHub::connect(
         &server.url,
         "",
@@ -2662,4 +2682,148 @@ fn stop_after_concentrator_loss_still_drains_the_ee_link() {
         let _ = h.peer.link.poll(Instant::now()).unwrap();
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// A native-only peer (a System/36) opens one native circuit to the EE
+/// peer's LU. The router answers its XID3 and carries its back-level BIND
+/// to the peer relayed, upgraded; the peer's response comes back in the
+/// System/36's form.
+#[test]
+fn native_only_peer_reaches_the_ee_peer_through_the_native_fallback() {
+    use crate::{
+        native_len_fixture::len_nrm_xid3_pdu,
+        remote::encode_type1,
+        test_concentrator::{NATIVE_CP, NATIVE_LU},
+    };
+    use wire::circuit_event::Event as Native;
+    let mut h = Harness::new_relayed_with_native_peer(196);
+    let circuit = vec![0x5e; 16];
+    h.server.send(Command::OpenNative {
+        circuit: circuit.clone(),
+        target: PEER_LU.into(),
+    });
+    let Seen::Decision { accept, .. } = h.wait_seen(
+        "native open decision",
+        |seen| matches!(seen, Seen::Decision { circuit: c, .. } if *c == circuit),
+    ) else {
+        unreachable!()
+    };
+    assert!(accept, "router refused the native circuit");
+
+    // XID3: the router's null XID, the System/36's LEN XID3, the router's
+    // answer; then the far side's LinkReady.
+    let mut type1 = Vec::new();
+    for _ in 0..2 {
+        let Seen::Native { event: Native::Type1(pdu), .. } = h.wait_seen("router XID3", |seen| {
+            matches!(seen, Seen::Native { circuit: c, event: Native::Type1(_) } if *c == circuit)
+        }) else {
+            unreachable!()
+        };
+        type1.push(pdu);
+        if type1.len() == 1 {
+            h.server.send(Command::Native(
+                circuit.clone(),
+                Native::Type1(encode_type1(&len_nrm_xid3_pdu(0x10, true)).unwrap()),
+            ));
+        }
+    }
+    h.server.send(Command::Native(
+        circuit.clone(),
+        Native::LinkReady(wire::LinkReady {}),
+    ));
+
+    // SSP's back-level blank-mode BIND, S36LU to SNAB, on 01/02.
+    let s36lu: Vec<u8> = ebcdic_mode(&q(NATIVE_LU).name);
+    let snab: Vec<u8> = ebcdic_mode(&q(PEER_LU).name);
+    let pad = |mut name: Vec<u8>| {
+        name.resize(8, 0x40);
+        name
+    };
+    let mut ru = vec![
+        0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x50, 0xb1, 7, 0, 0x87, 0x87, 0x80, 7, 6, 2, 0, 0, 0, 0, 0,
+        0, 0, 8, 0x23, 0, 0, 8,
+    ];
+    ru.extend(pad(s36lu.clone()));
+    ru.extend([0x1b, 0, 9, 2]);
+    ru.extend([0x40; 8]);
+    ru.extend([5, 3, 0, 4, 0xc6, 0x10, 9, 4]);
+    ru.extend(pad(s36lu));
+    ru.extend([0, 8]);
+    ru.extend(pad(snab));
+    let mut piu = vec![0x2d, 0, 1, 2, 0, 0, 0x6b, 0x80, 0];
+    piu.extend_from_slice(&ru);
+    h.server.send(Command::Native(
+        circuit.clone(),
+        Native::SnaInformation(piu),
+    ));
+
+    h.answer_route_setup();
+    let (peer, request) = h.accept_router_bind_from(FIXED_REPLY, NATIVE_CP);
+    let identity = router_core::fid2_bind::classify_reduced_bind(
+        request.rh().try_into().unwrap(),
+        request.ru(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(identity.plu, NATIVE_LU);
+    assert_eq!(identity.slu, PEER_LU);
+    assert!(router_core::bind_profile::bind_fqpcid(request.ru()).is_some());
+
+    // The peer's RSP(BIND) reaches the System/36 without control vectors
+    // and with its own names.
+    let Seen::Native { event: Native::SnaInformation(response), .. } =
+        h.wait_seen("RSP(BIND) to the System/36", |seen| {
+            matches!(seen, Seen::Native { circuit: c, event: Native::SnaInformation(_) } if *c == circuit)
+        })
+    else {
+        unreachable!()
+    };
+    assert_eq!(response[..9], [0x2d, 0, 2, 1, 0, 0, 0xeb, 0x80, 0]);
+    assert_eq!(response[9], 0x31);
+    assert_eq!(response[9 + 7] & 0x02, 0);
+    let tail = router_core::bind_profile::bind_tail(&response[9..]).unwrap();
+    assert_eq!(tail.plu, &ru[28..36]);
+    assert_eq!(tail.vectors_offset, response.len() - 9);
+
+    // Data from the System/36 reaches the peer, and the peer's data
+    // reaches the System/36 on the swapped address pair.
+    h.server.send(Command::Native(
+        circuit.clone(),
+        Native::SnaInformation(vec![0x2c, 0, 1, 2, 0, 1, 0x03, 0x90, 0x20, 0xc1, 0xc2]),
+    ));
+    let SessionEvent::Information { unit: data, .. } = h.peer_event(peer) else {
+        panic!("peer got no data");
+    };
+    assert_eq!(data.ru(), &[0xc1, 0xc2][..]);
+    h.peer.send_session(
+        peer,
+        SessionEvent::Information {
+            flow: Flow::Normal,
+            unit: data_unit(1, &[0xc3]),
+        },
+    );
+    let Seen::Native { event: Native::SnaInformation(back), .. } =
+        h.wait_seen("data to the System/36", |seen| {
+            matches!(seen, Seen::Native { circuit: c, event: Native::SnaInformation(_) } if *c == circuit)
+        })
+    else {
+        unreachable!()
+    };
+    assert_eq!(back[2..4], [2, 1]);
+    assert_eq!(back.last(), Some(&0xc3));
+
+    // SSP ends the session with its two-byte UNBIND; the peer's response
+    // goes back to it.
+    h.server.send(Command::Native(
+        circuit.clone(),
+        Native::SnaInformation(vec![0x2d, 0, 1, 2, 0, 2, 0x6b, 0x80, 0, 0x32, 0x01]),
+    ));
+    assert!(matches!(h.peer_event(peer), SessionEvent::Unbind(_)));
+}
+
+fn data_unit(snf: u16, ru: &[u8]) -> SessionUnit {
+    let mut reduced = snf.to_be_bytes().to_vec();
+    reduced.extend_from_slice(&[0x03, 0x90, 0x20]);
+    reduced.extend_from_slice(ru);
+    SessionUnit::from_reduced(&reduced).unwrap()
 }
