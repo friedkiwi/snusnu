@@ -24,6 +24,10 @@ const (
 	// the full-duplex option refuses a full-duplex BIND (System/38 CPF:
 	// -RSP X'08350007'). Byte 7 is otherwise IBM i's: symmetric recovery,
 	// primary contention winner, control vectors, primary sends first.
+	// Byte 24 offers sync level CONFIRM (X'23'), not IBM i's SYNCPT
+	// (X'43'): SVC supports no sync point, and an OS/400 V4R4 SLU refuses
+	// a flip-flop BIND offering it (-RSP X'08350018', byte 24); VTAM and
+	// the 5494 profile send X'B3' with X'23'.
 	// Adaptive pacing stays offered: an SLU that does not support it
 	// declines it in RSP(BIND) and does not refuse the BIND for it (Peer
 	// Protocols SC31-6808-02 3.5.11.2, "non-check").
@@ -69,7 +73,7 @@ var profile5494Fixed = []byte{0x31, 0, 0x13, 7, 0xb0, 0xb0, 0xd0, 0xb3, 0, 0, 0x
 	0, 0, 0, 0, 0, 0, 0, 0, 0x23, 0, 0}
 
 var profileAS400Fixed = []byte{0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0xb3, 3, 0x83, 0x87, 0x87, 0x83, 3, 6, 2,
-	0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0x40, 0}
+	0, 0, 0, 0, 0, 0, 0, 0x94, 0x23, 0x40, 0}
 
 // BuildBind returns the BIND request as a reduced unit (expedited, SNF 0,
 // RH 6B 80 00) and its FQPCID control vector, which identifies the

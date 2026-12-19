@@ -27,10 +27,11 @@ func TestBuildBindReproducesCapturedPassThroughBind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The capture's byte 7 is X'33' (full duplex); ProfileAS400 offers
-	// half-duplex flip-flop, X'B3', and is otherwise IBM i's BIND.
+	// The capture's byte 7 is X'33' (full duplex) and byte 24 X'43'
+	// (SYNCPT); ProfileAS400 offers half-duplex flip-flop, X'B3', and
+	// CONFIRM, X'23', and is otherwise IBM i's BIND.
 	want := mustHex(t, capturedPassThroughBind)
-	want[7] = 0xb3
+	want[7], want[24] = 0xb3, 0x23
 	if !bytes.Equal(u.RU, want) {
 		t.Fatalf("BIND\n got %x\nwant %x", u.RU, want)
 	}

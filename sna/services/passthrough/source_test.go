@@ -107,9 +107,14 @@ func normal(u lu62.Unit) (lu62.Unit, bool) {
 	if u.IsBindRequest() {
 		u.RH[1] &^= 0x04
 		// IBM i offers full duplex (byte 7 X'33'); the Source offers
-		// half-duplex flip-flop (X'B3'), which it runs (see ProfileAS400).
+		// half-duplex flip-flop (X'B3'), which it runs, and sync level
+		// CONFIRM (byte 24 X'23') where IBM i offers SYNCPT (X'43'); see
+		// ProfileAS400.
 		if u.RU[7] == 0x33 {
 			u.RU[7] = 0xb3
+		}
+		if len(u.RU) > 24 && u.RU[24] == 0x43 {
+			u.RU[24] = 0x23
 		}
 	}
 	return u, true
