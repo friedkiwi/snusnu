@@ -282,6 +282,7 @@ impl MptnGatewayPort {
             locator: format!("{} <- {}", self.config.local, self.config.peer_ip),
             cp: None,
             lus,
+            lu_seen_ms: Default::default(),
             state: state.into(),
             first_seen_ms: now,
             last_seen_ms: now,

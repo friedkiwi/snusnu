@@ -2,10 +2,15 @@
 //!
 //! A single guest MAC can use several proxy MACs at once. Closing one LLC2
 //! association must not withdraw CP/LU reachability still proved by another.
+//!
+//! Each LU keeps the time a BIND or a sighting last named it. One not named
+//! again for the expiry period (`[learned_lus] expiry_days`) is withdrawn
+//! (`expire_lus`); the CP's own name stays while its CP is proved.
 
 use std::{
     collections::{HashMap, HashSet},
     io,
+    time::Duration,
 };
 
 use router_core::session::QualifiedName;
@@ -30,16 +35,34 @@ pub(crate) struct LlcProofSnapshot {
 #[derive(Default)]
 struct AssociationProof {
     cp: Option<QualifiedName>,
-    lus: HashSet<QualifiedName>,
+    /// Proved LUs and when each was last named (ms since the Unix epoch).
+    lus: HashMap<QualifiedName, u64>,
     lu62: HashSet<QualifiedName>,
 }
 
-#[derive(Default)]
 pub(crate) struct LlcProofRegistry {
     attachments: HashMap<PortId, HashMap<AssociationId, AssociationProof>>,
+    learned_expiry_ms: u64,
+}
+
+impl Default for LlcProofRegistry {
+    fn default() -> Self {
+        Self::with_learned_expiry(crate::config::default_learned_lu_expiry())
+    }
 }
 
 impl LlcProofRegistry {
+    pub(crate) fn with_learned_expiry(expiry: Duration) -> Self {
+        Self {
+            attachments: HashMap::new(),
+            learned_expiry_ms: u64::try_from(expiry.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    fn expired(&self, seen_ms: u64, now_ms: u64) -> bool {
+        now_ms.saturating_sub(seen_ms) > self.learned_expiry_ms
+    }
+
     pub(crate) fn observe_cp(
         &mut self,
         attachment: &PortId,
@@ -61,11 +84,24 @@ impl LlcProofRegistry {
         Ok(())
     }
 
+    /// A BIND (or a sighting) named `lu` on this association now.
     pub(crate) fn observe_lu(
         &mut self,
         attachment: &PortId,
         association: &AssociationId,
         lu: &str,
+    ) -> io::Result<()> {
+        self.observe_lu_at(attachment, association, lu, crate::local_status::now_ms())
+    }
+
+    /// `lu` was last named at `seen_ms`; a later time already recorded
+    /// stays.
+    pub(crate) fn observe_lu_at(
+        &mut self,
+        attachment: &PortId,
+        association: &AssociationId,
+        lu: &str,
+        seen_ms: u64,
     ) -> io::Result<()> {
         let lu = parse_name(lu)?;
         let cp = self
@@ -77,8 +113,120 @@ impl LlcProofRegistry {
         if lu.netid != cp.0.netid {
             return Err(invalid("LLC LU NETID differs from its live CP"));
         }
-        cp.1.insert(lu);
+        let seen = cp.1.entry(lu).or_insert(seen_ms);
+        *seen = (*seen).max(seen_ms);
         Ok(())
+    }
+
+    /// Install a remembered LU last named at `seen_ms`, unless its expiry
+    /// period has already passed (it keeps counting across restarts and
+    /// link drops). The CP's own name is always installed.
+    pub(crate) fn restore_lu(
+        &mut self,
+        attachment: &PortId,
+        association: &AssociationId,
+        lu: &str,
+        lu62: bool,
+        seen_ms: u64,
+        now_ms: u64,
+    ) -> io::Result<()> {
+        let is_cp = self
+            .attachments
+            .get(attachment)
+            .and_then(|proofs| proofs.get(association))
+            .and_then(|proof| proof.cp.as_ref())
+            .is_some_and(|cp| parse_name(lu).is_ok_and(|lu| lu == *cp));
+        if !is_cp && self.expired(seen_ms, now_ms) {
+            return Ok(());
+        }
+        self.observe_lu_at(attachment, association, lu, seen_ms)?;
+        if lu62 {
+            let lu = parse_name(lu)?;
+            if let Some(proof) = self
+                .attachments
+                .get_mut(attachment)
+                .and_then(|proofs| proofs.get_mut(association))
+            {
+                proof.lu62.insert(lu);
+            }
+        }
+        Ok(())
+    }
+
+    /// When each LU proved on one association was last named.
+    pub(crate) fn association_seen(
+        &self,
+        attachment: &PortId,
+        association: &AssociationId,
+    ) -> HashMap<QualifiedName, u64> {
+        self.attachments
+            .get(attachment)
+            .and_then(|proofs| proofs.get(association))
+            .map(|proof| proof.lus.clone())
+            .unwrap_or_default()
+    }
+
+    /// Withdraw LUs not named for the expiry period from every association;
+    /// the CP's own name stays. Returns the attachments that changed.
+    pub(crate) fn expire_lus(&mut self, now_ms: u64) -> Vec<PortId> {
+        let expiry = self.learned_expiry_ms;
+        let mut changed = Vec::new();
+        for (attachment, proofs) in &mut self.attachments {
+            let mut any = false;
+            for proof in proofs.values_mut() {
+                let cp = proof.cp.clone();
+                let expired = proof
+                    .lus
+                    .iter()
+                    .filter(|(lu, seen)| {
+                        cp.as_ref() != Some(*lu) && now_ms.saturating_sub(**seen) > expiry
+                    })
+                    .map(|(lu, _)| lu.clone())
+                    .collect::<Vec<_>>();
+                for lu in expired {
+                    tracing::info!(attachment = %attachment.0, lu = %lu,
+                        "learned LLC LU not seen within the expiry period; withdrawn");
+                    proof.lus.remove(&lu);
+                    proof.lu62.remove(&lu);
+                    any = true;
+                }
+            }
+            if any {
+                changed.push(attachment.clone());
+            }
+        }
+        changed
+    }
+
+    /// The attachment and live association (not one of `stand_ins`) that
+    /// prove `cp`, if any.
+    pub(crate) fn live_proof_of(
+        &self,
+        cp: &QualifiedName,
+        stand_ins: &[AssociationId],
+    ) -> Option<(PortId, AssociationId)> {
+        let mut attachments = self.attachments.keys().collect::<Vec<_>>();
+        attachments.sort_by(|left, right| left.0.cmp(&right.0));
+        attachments.into_iter().find_map(|attachment| {
+            self.live_association(attachment, cp, stand_ins)
+                .map(|owner| (attachment.clone(), owner))
+        })
+    }
+
+    fn live_association(
+        &self,
+        attachment: &PortId,
+        cp: &QualifiedName,
+        stand_ins: &[AssociationId],
+    ) -> Option<AssociationId> {
+        let snapshot = self.snapshot(attachment)?;
+        if snapshot.cp != *cp {
+            return None;
+        }
+        snapshot
+            .associations
+            .into_iter()
+            .find(|id| !stand_ins.contains(id))
     }
 
     pub(crate) fn observe_lu62(
@@ -130,7 +278,7 @@ impl LlcProofRegistry {
         let proof = self.attachments.get(attachment)?.get(association)?;
         Some((
             proof.cp.clone()?,
-            proof.lus.iter().cloned().collect(),
+            proof.lus.keys().cloned().collect(),
             proof.lu62.iter().cloned().collect(),
         ))
     }
@@ -163,7 +311,7 @@ impl LlcProofRegistry {
                 return None;
             }
             cp = Some(observed_cp.clone());
-            lus.extend(proof.lus.iter().cloned());
+            lus.extend(proof.lus.keys().cloned());
             lu62.extend(proof.lu62.iter().cloned());
             associations.push(id.clone());
         }
@@ -327,5 +475,83 @@ mod tests {
         assert!(snapshot.lu62.is_empty());
         assert!(snapshot.lus.is_empty());
         assert_eq!(snapshot.cp, "LOCAL.CPA".parse().unwrap());
+    }
+
+    #[test]
+    fn learned_lus_expire_unless_named_again_and_the_cp_stays() {
+        let day = 86_400_000;
+        let attachment = PortId::new("llc-a");
+        let mut registry = LlcProofRegistry::with_learned_expiry(Duration::from_secs(7 * 86400));
+        let link = id("llc_upstream", 1);
+        registry
+            .observe_cp(&attachment, link.clone(), "NETA.CPA")
+            .unwrap();
+        registry
+            .observe_lu_at(&attachment, &link, "NETA.CPA", 0)
+            .unwrap();
+        registry
+            .observe_lu_at(&attachment, &link, "NETA.LUA", 0)
+            .unwrap();
+        registry
+            .observe_lu_at(&attachment, &link, "NETA.LUB", 0)
+            .unwrap();
+        // LUB is named again on day 5; an older time does not move it back.
+        registry
+            .observe_lu_at(&attachment, &link, "NETA.LUB", 5 * day)
+            .unwrap();
+        registry
+            .observe_lu_at(&attachment, &link, "NETA.LUB", day)
+            .unwrap();
+        assert!(registry.expire_lus(7 * day).is_empty());
+        assert_eq!(registry.expire_lus(7 * day + 1), vec![attachment.clone()]);
+        let lus = |registry: &LlcProofRegistry| registry.snapshot(&attachment).unwrap().lus;
+        assert_eq!(
+            lus(&registry),
+            vec!["NETA.CPA".parse().unwrap(), "NETA.LUB".parse().unwrap()]
+        );
+        assert_eq!(registry.expire_lus(12 * day + 1), vec![attachment.clone()]);
+        assert_eq!(lus(&registry), vec!["NETA.CPA".parse().unwrap()]);
+    }
+
+    #[test]
+    fn restored_lus_keep_counting_and_live_proofs_exclude_stand_ins() {
+        let day = 86_400_000;
+        let attachment = PortId::new("llc-a");
+        let mut registry = LlcProofRegistry::with_learned_expiry(Duration::from_secs(7 * 86400));
+        let remembered = id("on_demand", 0);
+        registry
+            .observe_cp(&attachment, remembered.clone(), "NETA.CPA")
+            .unwrap();
+        let now = 20 * day;
+        for (lu, seen) in [
+            ("NETA.OLD", 12 * day),
+            ("NETA.NEW", 19 * day),
+            ("NETA.CPA", 0),
+        ] {
+            registry
+                .restore_lu(&attachment, &remembered, lu, true, seen, now)
+                .unwrap();
+        }
+        let snapshot = registry.snapshot(&attachment).unwrap();
+        assert_eq!(
+            snapshot.lus,
+            vec!["NETA.CPA".parse().unwrap(), "NETA.NEW".parse().unwrap()]
+        );
+        assert_eq!(snapshot.lu62, snapshot.lus);
+        let cp: QualifiedName = "NETA.CPA".parse().unwrap();
+        assert!(registry
+            .live_proof_of(&cp, std::slice::from_ref(&remembered))
+            .is_none());
+        let link = id("llc_upstream", 3);
+        registry
+            .observe_cp(&attachment, link.clone(), "NETA.CPA")
+            .unwrap();
+        assert_eq!(
+            registry.live_proof_of(&cp, &[remembered]),
+            Some((attachment, link))
+        );
+        assert!(registry
+            .live_proof_of(&"NETA.CPB".parse().unwrap(), &[])
+            .is_none());
     }
 }

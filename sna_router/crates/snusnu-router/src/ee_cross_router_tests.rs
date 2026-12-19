@@ -162,6 +162,7 @@ impl Side {
                 local_cp: Some(SVC.into()),
                 peer_lus: vec![lu.into()],
                 sessions: EeSessionMode::Relayed,
+                learned_lu_expiry: crate::config::default_learned_lu_expiry(),
             })
             .unwrap();
         // As the attachment loop does behind a concentrator.

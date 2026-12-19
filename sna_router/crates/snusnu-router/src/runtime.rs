@@ -119,6 +119,7 @@ impl LlcPort {
             locator: format!("{} {}", self.interface, format_mac(self.guest_mac)),
             cp: cp.or_else(|| existing.as_ref().and_then(|peer| peer.cp.clone())),
             lus: Vec::new(),
+            lu_seen_ms: Default::default(),
             state: state.into(),
             first_seen_ms: now,
             last_seen_ms: now,

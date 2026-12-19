@@ -1084,6 +1084,36 @@ impl DirectHprRuntime {
         Ok(forgot)
     }
 
+    /// Take the LU sightings SNUSNU.SVC sent for the live peer CP
+    /// (`AutoLocalSessionRunner::take_ee_sightings`): each counts as a
+    /// BIND naming the LU. Then withdraw learned LUs past their expiry
+    /// period. Returns whether the published LUs changed.
+    pub(crate) fn sync_learned(
+        &mut self,
+        local: &mut AutoLocalSessionRunner<'_>,
+    ) -> io::Result<bool> {
+        let Some(peer_lus) = self.peer_lus.as_mut() else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        if let Some(peer_cp) = peer_lus.peer_cp().cloned() {
+            for lu in local.take_ee_sightings(&peer_cp) {
+                if peer_lus.sight(&lu) {
+                    tracing::info!(peer_cp = %peer_cp, lu = %lu,
+                        "LU sighted behind the EE peer; published");
+                    changed = true;
+                }
+            }
+        }
+        changed |= peer_lus.expire();
+        if changed {
+            if let Some(attachment_id) = self.ee_attachment_id.clone() {
+                self.refresh_ee_directory(&attachment_id)?;
+            }
+        }
+        Ok(changed)
+    }
+
     fn refresh_ee_directory(&mut self, attachment_id: &str) -> io::Result<()> {
         let routes = self
             .peer_lus
@@ -4011,6 +4041,7 @@ fn service_offline_slot(
         };
         runtime.pump(link.link(), None, now_us, Some(&mut access))?;
         runtime.sync_registered(local.registered())?;
+        runtime.sync_learned(local)?;
         let export = runtime.ee_owner_export();
         local.replace_ee_records(&export.owner, export.records)?;
         for ready in runtime.take_ee_handoffs() {
@@ -4271,6 +4302,7 @@ fn run_connected(
                 Some(&mut access),
             )?;
             runtime.sync_registered(local.registered())?;
+            runtime.sync_learned(local)?;
             let export = runtime.ee_owner_export();
             local.replace_ee_records(&export.owner, export.records)?;
             let elapsed = started.elapsed();
@@ -4745,6 +4777,7 @@ fn run_connected_multi<'a>(
                     };
                     runtime.pump(link.link(), Some(hub), now_us, Some(&mut access))?;
                     runtime.sync_registered(local.registered())?;
+                    runtime.sync_learned(local)?;
                     let export = runtime.ee_owner_export();
                     local.replace_ee_records(&export.owner, export.records)?;
                     handoffs.extend(runtime.take_ee_handoffs());

@@ -471,6 +471,12 @@ struct UpstreamLlcMux {
     proved: bool,
 }
 
+/// LU sightings held for EE attachments between two passes.
+const MAX_PEER_LU_SIGHTINGS: usize = 256;
+/// A sighting adds no LU to an LLC attachment that already proves this
+/// many, as for an EE peer (`ee_peer_lus`).
+const MAX_PEER_LU_SIGHTINGS_PER_CP: usize = 64;
+
 /// How often remembered on-demand guests are checked for expiry.
 const ON_DEMAND_EXPIRY_CHECK: Duration = Duration::from_secs(60);
 
@@ -516,11 +522,18 @@ fn remember_association(
     let Some((cp, lus, lu62)) = proofs.association(attachment, owner) else {
         return;
     };
-    on_demand.remember(
+    let seen = proofs.association_seen(attachment, owner);
+    let now_ms = crate::local_status::now_ms();
+    on_demand.remember_seen(
         &attachment.0,
         &cp.to_string(),
-        lus.iter().map(ToString::to_string),
-        lu62.iter().map(ToString::to_string),
+        lus.iter().map(|lu| {
+            (
+                lu.to_string(),
+                lu62.contains(lu),
+                seen.get(lu).copied().unwrap_or(now_ms),
+            )
+        }),
         SystemTime::now(),
     );
     on_demand.apply(proofs, attachment);
@@ -751,7 +764,11 @@ pub(crate) struct AutoLocalSessionRunner<'a> {
     /// LUs end nodes registered with SNUSNU.SVC, and the hub's key for them.
     registered: RegisteredLus,
     registered_key: (Vec<u8>, u64),
+    /// Registered or sighted LUs changed the local records.
     registered_changed: bool,
+    /// LU sightings for a verified EE CP, as (hosting CP, LU), until that
+    /// attachment's runtime takes them (`take_ee_sightings`).
+    ee_sightings: Vec<(QualifiedName, QualifiedName)>,
     ee_llc_targets: HashMap<[u8; 6], (String, QualifiedName)>,
     ee_llc_handoffs: Vec<ReadyLocalLlc>,
     on_demand: OnDemandGuests,
@@ -821,9 +838,10 @@ impl<'a> AutoLocalSessionRunner<'a> {
         }
         let mut fabric = AutomaticFabric::new();
         let mut bridge = AutoLlcWsBridge::default();
-        let mut proofs = LlcProofRegistry::default();
+        let mut proofs = LlcProofRegistry::with_learned_expiry(config.learned_lu_expiry());
         let on_demand =
-            OnDemandGuests::load(config.on_demand_state_file(), config.on_demand_expiry());
+            OnDemandGuests::load(config.on_demand_state_file(), config.on_demand_expiry())
+                .with_lu_expiry(config.learned_lu_expiry());
         for peer in &config.llc {
             let mac = proxies.get(&peer.id).expect("local LLC proxy allocated");
             fabric
@@ -926,6 +944,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
             registered: RegisteredLus::new(),
             registered_key: (Vec::new(), 0),
             registered_changed: false,
+            ee_sightings: Vec::new(),
             ee_llc_targets: HashMap::new(),
             ee_llc_handoffs: Vec::new(),
             on_demand,
@@ -1010,6 +1029,95 @@ impl<'a> AutoLocalSessionRunner<'a> {
             "registered end node LUs applied to local attachments"
         );
         Ok(())
+    }
+
+    /// SNUSNU.SVC found each LU behind its hosting CP (`LuSighting`). On
+    /// the LLC attachment where a live association proves that CP, the
+    /// sighting counts as a BIND naming the LU: it is learned, or its
+    /// last-seen time refreshed, and remembered as the guest's BINDs are.
+    /// One for a verified EE CP waits for that attachment's runtime
+    /// (`take_ee_sightings`). Any other is ignored.
+    fn apply_sightings(
+        &mut self,
+        sightings: Vec<(QualifiedName, QualifiedName)>,
+    ) -> io::Result<()> {
+        for (cp, lu) in self.ee_sightings.drain(..) {
+            tracing::debug!(hosting_cp = %cp, lu = %lu,
+                "LU sighting not taken by its EE attachment; ignored");
+        }
+        let mut changed = HashSet::new();
+        for (cp, lu) in sightings {
+            if let Some(attachment) = self.sight_llc(&cp, &lu) {
+                changed.insert(attachment);
+            } else if self.ee_verifies(&cp) {
+                if self.ee_sightings.len() < MAX_PEER_LU_SIGHTINGS {
+                    self.ee_sightings.push((cp, lu));
+                }
+            } else {
+                tracing::debug!(hosting_cp = %cp, lu = %lu,
+                    "LU sighting for a CP not verified live on a local attachment; ignored");
+            }
+        }
+        if !changed.is_empty()
+            && reconcile_proofs(&self.proofs, &mut self.bridge, changed.into_iter())?
+        {
+            refresh_local_addresses(&mut self.fabric, &self.bridge, self.config, &self.proxies)?;
+            self.registered_changed = true;
+        }
+        Ok(())
+    }
+
+    /// Record a sighting on the LLC attachment whose live association
+    /// proves `cp`. Returns that attachment, or `None` when no live
+    /// association proves it or the LU would pass the LU cap.
+    fn sight_llc(&mut self, cp: &QualifiedName, lu: &QualifiedName) -> Option<PortId> {
+        let stand_ins = [remembered_association(), configured_association()];
+        let (attachment, owner) = self.proofs.live_proof_of(cp, &stand_ins)?;
+        let proved = self.proofs.snapshot(&attachment)?.lus;
+        if !proved.contains(lu) && proved.len() >= MAX_PEER_LU_SIGHTINGS_PER_CP {
+            tracing::debug!(attachment = %attachment.0, hosting_cp = %cp, lu = %lu,
+                "LU sighting ignored: the attachment already proves the most LUs it may");
+            return None;
+        }
+        let name = lu.to_string();
+        if let Err(error) = self.proofs.observe_lu62(&attachment, &owner, &name) {
+            tracing::debug!(attachment = %attachment.0, lu = %lu, error = %error,
+                "LU sighting not recorded");
+            return None;
+        }
+        self.on_demand.remember(
+            &attachment.0,
+            &cp.to_string(),
+            [name.clone()],
+            [name],
+            SystemTime::now(),
+        );
+        self.on_demand.apply(&mut self.proofs, &attachment);
+        tracing::debug!(attachment = %attachment.0, hosting_cp = %cp, lu = %lu,
+            "LU sighted behind an LLC guest");
+        Some(attachment)
+    }
+
+    /// Whether a live EE attachment verifies `cp`.
+    fn ee_verifies(&self, cp: &QualifiedName) -> bool {
+        self.ee_snapshots
+            .values()
+            .flatten()
+            .any(|record| matches!(&record.key, RouteKey::ControlPoint(verified) if verified == cp))
+    }
+
+    /// The sightings for an EE attachment's live verified CP.
+    pub(crate) fn take_ee_sightings(&mut self, cp: &QualifiedName) -> Vec<QualifiedName> {
+        let mut taken = Vec::new();
+        self.ee_sightings.retain(|(hosting_cp, lu)| {
+            if hosting_cp == cp {
+                taken.push(lu.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
     }
 
     /// The LUs end nodes registered with SNUSNU.SVC, by hosting CP.
@@ -1417,6 +1525,7 @@ impl<'a> AutoLocalSessionRunner<'a> {
     pub(crate) fn sync_upstream(&mut self, connected: &AutoWsHub) -> io::Result<()> {
         self.dial_known_guests(connected);
         self.sync_registered(connected)?;
+        self.apply_sightings(connected.take_lu_sightings())?;
         let addresses = connected.advertised_addresses();
         let next_macs = connected.managed_macs().into_iter().collect::<HashSet<_>>();
         for mac in self.remote_macs.difference(&next_macs) {
@@ -2921,6 +3030,14 @@ impl<'a> AutoLocalSessionRunner<'a> {
                     changed_proofs.insert(attachment);
                 }
             }
+            // Learned LUs not named by a BIND or sighting for
+            // `[learned_lus] expiry_days` leave the proofs and the records.
+            changed_proofs.extend(proofs.expire_lus(crate::local_status::now_ms()));
+            for attachment in on_demand.expire_lus(SystemTime::now()) {
+                let attachment = PortId::new(&attachment);
+                on_demand.apply(proofs, &attachment);
+                changed_proofs.insert(attachment);
+            }
         }
         let closed_sessions = fabric.take_closed_sessions();
         for observation in fabric.take_identity_observations() {
@@ -4368,6 +4485,7 @@ fn observe_native_llc_peer(offer: &crate::auto_llc::LlcIngressOffer, cp: &str) {
             locator: format!("{} {mac}", offer.interface),
             cp: Some(cp.into()),
             lus: Vec::new(),
+            lu_seen_ms: Default::default(),
             state: "observed".into(),
             first_seen_ms: now,
             last_seen_ms: now,
@@ -5370,6 +5488,178 @@ mod session_profile_tests {
         assert!(restarted.withdraw(&attachment, &remembered_association()));
         assert!(advertised(&restarted, &attachment).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn q(value: &str) -> QualifiedName {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn llc_learned_lu_keeps_its_time_across_relink_and_restart_then_expires() {
+        let config: RouterConfig = toml::from_str(
+            "[[concentrator]]\nid = 'upstream'\nurl = 'ws://127.0.0.1:8081/router'\n",
+        )
+        .unwrap();
+        let path = on_demand_state("learned-relink");
+        let week = Duration::from_secs(7 * 86400);
+        let day_ms = 86_400_000;
+        let now = crate::local_status::now_ms();
+        let six_days_ago = now - 6 * day_ms;
+        let attachment = PortId::new("guest-a");
+        let first = association("llc_upstream", 1);
+        let mut proofs = LlcProofRegistry::with_learned_expiry(week);
+        let mut guests = OnDemandGuests::load(Some(path.clone()), week).with_lu_expiry(week);
+        proofs
+            .observe_cp(&attachment, first.clone(), "NETA.CPA")
+            .unwrap();
+        observe_guest_contact(&mut proofs, &mut guests, &config, &attachment, "NETA.CPA");
+        // A BIND named NETA.LUA six days ago.
+        proofs
+            .observe_lu_at(&attachment, &first, "NETA.LUA", six_days_ago)
+            .unwrap();
+        proofs
+            .observe_lu62(&attachment, &first, "NETA.CPA")
+            .unwrap();
+        let lua = RouteKey::LogicalUnit {
+            lu: q("NETA.LUA"),
+            hosting_cp: q("NETA.CPA"),
+        };
+        assert!(advertised(&proofs, &attachment).contains(&lua));
+        // The link drops and the same CP comes back on a new link.
+        remember_association(&mut proofs, &mut guests, &attachment, &first);
+        proofs.withdraw(&attachment, &first);
+        let second = association("llc_upstream", 2);
+        proofs
+            .observe_cp(&attachment, second.clone(), "NETA.CPA")
+            .unwrap();
+        observe_guest_contact(&mut proofs, &mut guests, &config, &attachment, "NETA.CPA");
+        assert!(advertised(&proofs, &attachment).contains(&lua));
+        assert_eq!(
+            proofs.association_seen(&attachment, &remembered_association())[&q("NETA.LUA")],
+            six_days_ago
+        );
+        // A restarted router restores it with the same time.
+        let mut restarted = LlcProofRegistry::with_learned_expiry(week);
+        let mut reloaded = OnDemandGuests::load(Some(path.clone()), week).with_lu_expiry(week);
+        reloaded.apply(&mut restarted, &attachment);
+        assert!(advertised(&restarted, &attachment).contains(&lua));
+        assert_eq!(
+            restarted.association_seen(&attachment, &remembered_association())[&q("NETA.LUA")],
+            six_days_ago
+        );
+        // Two days on, its week has passed: it goes, the CP stays.
+        let later = SystemTime::now() + Duration::from_secs(2 * 86400);
+        assert_eq!(
+            restarted.expire_lus(now + 2 * day_ms),
+            vec![attachment.clone()]
+        );
+        assert_eq!(reloaded.expire_lus(later), vec!["guest-a".to_owned()]);
+        reloaded.apply(&mut restarted, &attachment);
+        let keys = advertised(&restarted, &attachment);
+        assert!(!keys.contains(&lua));
+        assert!(keys.contains(&RouteKey::ControlPoint(q("NETA.CPA"))));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn lu_sightings_count_only_for_a_live_verified_local_cp() {
+        let config: RouterConfig = toml::from_str(
+            "[[hpr_ip]]\nid = 'ee'\nlocal_ip = '127.0.0.1'\npeer_ip = '127.0.0.2'\n\
+             [[concentrator]]\nid = 'upstream'\nurl = 'ws://127.0.0.1:8081/router'\n",
+        )
+        .unwrap();
+        let mut runner = AutoLocalSessionRunner::new(&config).unwrap();
+        let attachment = PortId::new("guest-a");
+        // As for an `[[llc]]` attachment (no interface needed here).
+        runner
+            .bridge
+            .register(attachment.clone(), "tap0".into(), [2, 0, 0, 0, 0, 1])
+            .unwrap();
+        // The attachment's records, as published for an `[[llc]]` one.
+        let exported = |runner: &AutoLocalSessionRunner, lu: &str, cp: &str| {
+            let key = RouteKey::LogicalUnit {
+                lu: q(lu),
+                hosting_cp: q(cp),
+            };
+            runner
+                .bridge
+                .route_records(&PortId::new("guest-a"))
+                .unwrap()
+                .iter()
+                .any(|record| record.key == key)
+        };
+        // No local attachment verifies the CP yet.
+        runner
+            .apply_sightings(vec![(q("NETA.CPA"), q("NETA.LUA"))])
+            .unwrap();
+        assert!(!runner.take_registered_changed());
+        assert!(!exported(&runner, "NETA.LUA", "NETA.CPA"));
+
+        let live = association("llc_upstream", 1);
+        runner
+            .proofs
+            .observe_cp(&attachment, live.clone(), "NETA.CPA")
+            .unwrap();
+        runner
+            .apply_sightings(vec![
+                (q("NETA.CPA"), q("NETA.LUA")),
+                (q("NETA.CPB"), q("NETA.LUB")),
+            ])
+            .unwrap();
+        assert!(runner.take_registered_changed());
+        assert!(exported(&runner, "NETA.LUA", "NETA.CPA"));
+        assert!(!exported(&runner, "NETA.LUB", "NETA.CPB"));
+        // It is remembered as a BIND would be.
+        assert!(runner
+            .on_demand
+            .record("guest-a")
+            .unwrap()
+            .lu62
+            .contains("NETA.LUA"));
+        // A second sighting only refreshes it.
+        runner
+            .apply_sightings(vec![(q("NETA.CPA"), q("NETA.LUA"))])
+            .unwrap();
+        assert!(!runner.take_registered_changed());
+
+        // A remembered identity alone is not a live proof.
+        runner.proofs.withdraw(&attachment, &live);
+        runner
+            .apply_sightings(vec![(q("NETA.CPA"), q("NETA.LUC"))])
+            .unwrap();
+        assert!(!exported(&runner, "NETA.LUC", "NETA.CPA"));
+
+        // A verified EE CP gets its sightings through its runtime.
+        runner
+            .replace_ee_records(
+                "ee",
+                vec![RouteRecord::from(RouteKey::ControlPoint(q("NETA.EECP")))],
+            )
+            .unwrap();
+        runner
+            .apply_sightings(vec![
+                (q("NETA.EECP"), q("NETA.LUE")),
+                (q("NETA.EECP"), q("NETA.LUF")),
+            ])
+            .unwrap();
+        assert!(runner.take_ee_sightings(&q("NETA.CPA")).is_empty());
+        assert_eq!(
+            runner.take_ee_sightings(&q("NETA.EECP")),
+            vec![q("NETA.LUE"), q("NETA.LUF")]
+        );
+        assert!(runner.take_ee_sightings(&q("NETA.EECP")).is_empty());
+        // Ones its runtime did not take go with the next pass.
+        runner
+            .apply_sightings(vec![(q("NETA.EECP"), q("NETA.LUG"))])
+            .unwrap();
+        runner.apply_sightings(Vec::new()).unwrap();
+        assert!(runner.take_ee_sightings(&q("NETA.EECP")).is_empty());
+        // Once the EE link is gone its CP is no longer verified.
+        runner.withdraw_ee_records("ee").unwrap();
+        runner
+            .apply_sightings(vec![(q("NETA.EECP"), q("NETA.LUH"))])
+            .unwrap();
+        assert!(runner.take_ee_sightings(&q("NETA.EECP")).is_empty());
     }
 
     #[test]

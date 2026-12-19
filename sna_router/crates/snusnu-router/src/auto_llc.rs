@@ -416,6 +416,7 @@ impl AutoLlcPort {
             locator: format!("{} {}", self.interface, format_mac(self.guest_mac)),
             cp: self.observed_cp.clone(),
             lus: Vec::new(),
+            lu_seen_ms: Default::default(),
             state: state.into(),
             first_seen_ms: now,
             last_seen_ms: now,

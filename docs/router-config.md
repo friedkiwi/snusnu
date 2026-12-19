@@ -343,6 +343,19 @@ state_file = "/var/lib/snusnu-router/guests.json"
 
 When the file cannot be read or written, the router logs a warning and keeps the state in memory only.
 
+### Learned LUs
+
+The router learns an LU behind a local attachment's verified CP from a validated BIND, or when `SNUSNU.SVC` finds it behind that CP (an LU behind a network node). The optional `[learned_lus]` table sets how long a learned LU stays without either:
+
+```toml
+[learned_lus]
+expiry_days = 7
+```
+
+- `expiry_days`: days without a BIND or sighting before a learned LU is withdrawn. At least 1. Default: 7.
+- Configured LUs (`lus`, `peer_lus`) and the CP's own name are not affected.
+- The time counts across router restarts and link drops. An LU past its expiry is not restored.
+
 ### APPN network node guests (test)
 
 By default the router shows `SNUSNU.SVC` to every LLC guest as an APPN network node. An OS/400 network node in another NETID then treats `SNUSNU.SVC` as an end node and only searches it for `SNUSNU.*` LUs. The optional `[appn]` table changes this:

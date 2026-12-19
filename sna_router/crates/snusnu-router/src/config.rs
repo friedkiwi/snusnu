@@ -28,6 +28,7 @@ pub(crate) struct RouterConfig {
     pub(crate) route: Vec<RouteConfig>,
     pub(crate) remote: Vec<RemoteConfig>,
     pub(crate) on_demand: OnDemandConfig,
+    pub(crate) learned_lus: LearnedLusConfig,
     pub(crate) appn: AppnConfig,
     /// The file this configuration was loaded from.
     pub(crate) path: Option<std::path::PathBuf>,
@@ -56,6 +57,29 @@ impl Default for OnDemandConfig {
     }
 }
 
+/// `[learned_lus]`: LUs the router learned behind a local attachment's
+/// verified CP, from its BINDs or from SNUSNU.SVC's sightings, are withdrawn
+/// after this long without one. Configured LUs and the CP itself stay.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LearnedLusConfig {
+    /// Days without a BIND or sighting before a learned LU is withdrawn.
+    #[serde(default = "default_learned_lu_days")]
+    pub(crate) expiry_days: u64,
+}
+
+impl Default for LearnedLusConfig {
+    fn default() -> Self {
+        Self {
+            expiry_days: default_learned_lu_days(),
+        }
+    }
+}
+
+fn default_learned_lu_days() -> u64 {
+    7
+}
+
 /// `[appn]`: how the router presents SNUSNU.SVC to APPN guests.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +98,11 @@ fn default_on_demand_days() -> u64 {
 impl RouterConfig {
     pub(crate) fn on_demand_expiry(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.on_demand.expiry_days.saturating_mul(86400))
+    }
+
+    /// How long a learned LU stays without a BIND or sighting.
+    pub(crate) fn learned_lu_expiry(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.learned_lus.expiry_days.saturating_mul(86400))
     }
 
     pub(crate) fn on_demand_state_file(&self) -> Option<std::path::PathBuf> {
@@ -103,6 +132,8 @@ struct RawRouterConfig {
     remote: Vec<RemoteConfig>,
     #[serde(default)]
     on_demand: OnDemandConfig,
+    #[serde(default)]
+    learned_lus: LearnedLusConfig,
     #[serde(default)]
     appn: AppnConfig,
 }
@@ -144,6 +175,11 @@ impl<'de> Deserialize<'de> for RouterConfig {
             }
         }
         let mut ee = raw.hpr_ip;
+        let learned_lu_expiry =
+            std::time::Duration::from_secs(raw.learned_lus.expiry_days.saturating_mul(86400));
+        for attachment in &mut ee {
+            attachment.learned_lu_expiry = learned_lu_expiry;
+        }
         if raw.route.is_empty() && !raw.remote.is_empty() {
             // In automatic mode the concentrator publishes its own CP to every
             // router, so an EE attachment can present that CP to its guest.
@@ -163,6 +199,7 @@ impl<'de> Deserialize<'de> for RouterConfig {
             route: raw.route,
             remote: raw.remote,
             on_demand: raw.on_demand,
+            learned_lus: raw.learned_lus,
             appn: raw.appn,
             path: None,
         })
@@ -209,6 +246,13 @@ pub(crate) struct EeConfig {
     /// How LU sessions to the concentrator are carried.
     #[serde(default)]
     pub(crate) sessions: EeSessionMode,
+    /// `[learned_lus] expiry_days`, copied here when the config is read.
+    #[serde(skip, default = "default_learned_lu_expiry")]
+    pub(crate) learned_lu_expiry: std::time::Duration,
+}
+
+pub(crate) fn default_learned_lu_expiry() -> std::time::Duration {
+    std::time::Duration::from_secs(default_learned_lu_days() * 86400)
 }
 
 /// `[[hpr_ip]] sessions`: `relayed` (default) carries each LU session whole
@@ -949,6 +993,9 @@ impl RouterConfig {
             return Err(invalid(
                 "at least one [[llc]], [[hpr_ip]], [[mptn]] or [[hpr_lan]] peer is required",
             ));
+        }
+        if self.learned_lus.expiry_days == 0 {
+            return Err(invalid("[learned_lus] expiry_days must be at least 1"));
         }
         let mut peers = HashSet::new();
         let mut ids = HashSet::new();
@@ -2924,6 +2971,30 @@ url = "ws://127.0.0.1:8081/router/v1/ws"
         let error = relay.validate().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("MPTN relay attachments"));
+    }
+
+    #[test]
+    fn learned_lu_expiry_defaults_to_seven_days_and_is_at_least_one() {
+        let ee =
+            "[[hpr_ip]]\nid='ee'\nlocal_ip='192.0.2.1'\npeer_ip='192.0.2.2'\nlocal_cp='NETA.RTR'\n";
+        let defaulted = parse(ee);
+        defaulted.validate().unwrap();
+        assert_eq!(
+            defaulted.learned_lu_expiry(),
+            std::time::Duration::from_secs(7 * 86400)
+        );
+        let set = parse(&format!("{ee}[learned_lus]\nexpiry_days = 2\n"));
+        set.validate().unwrap();
+        assert_eq!(
+            set.learned_lu_expiry(),
+            std::time::Duration::from_secs(2 * 86400)
+        );
+        let zero = parse(&format!("{ee}[learned_lus]\nexpiry_days = 0\n"));
+        assert!(zero
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("expiry_days must be at least 1"));
     }
 
     #[test]

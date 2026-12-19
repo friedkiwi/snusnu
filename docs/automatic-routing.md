@@ -101,6 +101,7 @@ IBM i drops an idle switched LAN link about 30 seconds after its last session en
 
 - **What stays published.** The CP its XID3 proved and the LUs its BINDs proved, after the link drops. A guest configured with `local_cp` (and `lus`) on `[[llc]]` is advertised the same way from startup.
 - **State file.** The remembered identity is written to a small state file and restored after a router restart. It expires `expiry_days` (default 7) after the last successful contact, a link that came up or a guest BIND; see [`[on_demand]`](router-config.md#on-demand-llc-guests).
+- **Learned LUs.** Each LU learned from a BIND, or found by `SNUSNU.SVC` behind the guest's CP, is withdrawn on its own after `[learned_lus] expiry_days` (default 7) without a BIND or sighting; see [Learned LUs](router-config.md#learned-lus).
 - **Identity change.** A verified XID3 from the guest with another CP replaces the remembered identity and withdraws a configured `local_cp` that differs.
 
 A session the concentrator starts toward an idle guest makes the router dial it as the calling station:

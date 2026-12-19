@@ -64,6 +64,10 @@ pub(crate) struct LocalPeerStatus {
     pub(crate) locator: String,
     pub(crate) cp: Option<String>,
     pub(crate) lus: Vec<String>,
+    /// When each learned LU in `lus` was last seen in a BIND or sighting.
+    /// An LU without an entry counts as seen at `last_seen_ms`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) lu_seen_ms: std::collections::BTreeMap<String, u64>,
     pub(crate) state: String,
     pub(crate) first_seen_ms: u64,
     pub(crate) last_seen_ms: u64,
@@ -697,6 +701,7 @@ mod tests {
             locator: "tap0 02:00:00:00:00:01".into(),
             cp: Some("NETA.CPA".into()),
             lus: vec![],
+            lu_seen_ms: Default::default(),
             state: "observed".into(),
             first_seen_ms: 10,
             last_seen_ms: 10,
@@ -722,6 +727,7 @@ mod tests {
             locator: "tap0 02:00:00:00:00:01".into(),
             cp: Some("NETA.CPA".into()),
             lus: vec!["NETA.LUA".into()],
+            lu_seen_ms: Default::default(),
             state: "active".into(),
             first_seen_ms: 10,
             last_seen_ms: 20,
@@ -764,6 +770,7 @@ mod tests {
             locator: "ee1 192.0.2.2".into(),
             cp: Some("NETA.CPA".into()),
             lus: vec![],
+            lu_seen_ms: Default::default(),
             state: "disconnected".into(),
             first_seen_ms: 10,
             last_seen_ms,

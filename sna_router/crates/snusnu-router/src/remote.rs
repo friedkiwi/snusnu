@@ -500,6 +500,13 @@ impl SharedWs {
                     directory.borrow_mut().replace_registered(snapshot);
                 }
             }
+            Body::LuSighting(sighting) => {
+                if let Some(directory) = &self.auto_directory {
+                    directory.borrow_mut().push_sighting(sighting.clone());
+                } else {
+                    debug_limited!("ignoring LU sighting outside automatic mode");
+                }
+            }
             Body::IdentityUpdate(_) => {
                 if !self.inbox.is_empty() {
                     self.push_inbox(0, body)?;
@@ -2345,6 +2352,40 @@ fn retryable_open_failure(reason: i32) -> bool {
     reason == wire::OpenFailure::RouteGone as i32 || reason == wire::OpenFailure::Busy as i32
 }
 
+fn lu_sightings_for(
+    epoch: &[u8],
+    sightings: impl IntoIterator<Item = wire::LuSighting>,
+) -> Vec<(
+    router_core::session::QualifiedName,
+    router_core::session::QualifiedName,
+)> {
+    let qualified = |name: Option<&wire::SnaName>| {
+        name.filter(|name| validate_name(name).is_ok())
+            .and_then(|name| router_core::session::QualifiedName::new(&name.netid, &name.name).ok())
+    };
+    let mut out = Vec::new();
+    for sighting in sightings {
+        if sighting.recipient_epoch != epoch {
+            debug_limited!("ignoring LU sighting for another connection");
+            continue;
+        }
+        let (Some(cp), Some(lu)) = (
+            qualified(sighting.hosting_cp.as_ref()),
+            qualified(sighting.lu.as_ref()),
+        ) else {
+            debug_limited!("ignoring LU sighting with an invalid name");
+            continue;
+        };
+        if lu.netid != cp.netid {
+            debug_limited!(hosting_cp = %cp, lu = %lu,
+                "ignoring LU sighting outside its hosting CP's NETID");
+            continue;
+        }
+        out.push((cp, lu));
+    }
+    out
+}
+
 fn validate_name(name: &wire::SnaName) -> io::Result<()> {
     let valid = |value: &str| {
         (1..=8).contains(&value.len())
@@ -2620,7 +2661,12 @@ pub(crate) struct AutoDirectory {
     managed: HashMap<[u8; 6], (wire::SnaName, Vec<wire::RouteReference>)>,
     /// The latest registered LU snapshot: recipient epoch, revision, LUs.
     registered: Option<(Vec<u8>, u64, RegisteredLus)>,
+    /// LU sightings not yet taken by the local runner (`take_lu_sightings`).
+    sightings: VecDeque<wire::LuSighting>,
 }
+
+/// LU sightings held between two runner passes; more are dropped.
+const MAX_PENDING_SIGHTINGS: usize = 256;
 
 impl AutoDirectory {
     fn route_for_reference(&self, reference: &wire::RouteReference) -> Option<&wire::RouteExport> {
@@ -2739,6 +2785,16 @@ impl AutoDirectory {
                 ));
             }
         }
+    }
+
+    /// Hold an LU sighting for the local runner. Sightings are a hint,
+    /// never a reason to drop the connection: a full queue drops it.
+    pub(crate) fn push_sighting(&mut self, sighting: wire::LuSighting) {
+        if self.sightings.len() >= MAX_PENDING_SIGHTINGS {
+            debug_limited!("LU sighting queue full; sighting dropped");
+            return;
+        }
+        self.sightings.push_back(sighting);
     }
 
     pub(crate) fn replace_managed(
@@ -3261,6 +3317,21 @@ impl AutoWsHub {
         self.directory.borrow().managed_mac_for_cp(cp)
     }
 
+    /// Take the LU sightings SNUSNU.SVC sent for this connection, as
+    /// (hosting CP, LU) pairs. One for another connection epoch, with an
+    /// invalid name, or with the LU outside the hosting CP's NETID is
+    /// ignored. The caller still checks that the hosting CP is the live
+    /// verified CP of a local attachment.
+    pub(crate) fn take_lu_sightings(
+        &self,
+    ) -> Vec<(
+        router_core::session::QualifiedName,
+        router_core::session::QualifiedName,
+    )> {
+        let sightings = std::mem::take(&mut self.directory.borrow_mut().sightings);
+        lu_sightings_for(&self.welcome.connection_epoch, sightings)
+    }
+
     /// A current, medium-neutral view for the local automatic directory.
     /// OPEN still rechecks the selected live RouteReference before use.
     pub(crate) fn advertised_addresses(&self) -> Vec<RouteAddress> {
@@ -3777,6 +3848,44 @@ mod tests {
             .unwrap()
             .routes
             .is_empty());
+    }
+
+    #[test]
+    fn lu_sightings_need_this_connection_valid_names_and_one_netid() {
+        let name = |netid: &str, name: &str| {
+            Some(wire::SnaName {
+                netid: netid.into(),
+                name: name.into(),
+            })
+        };
+        let sighting = |epoch: u8, cp: (&str, &str), lu: (&str, &str)| wire::LuSighting {
+            recipient_epoch: vec![epoch; 16],
+            hosting_cp: name(cp.0, cp.1),
+            lu: name(lu.0, lu.1),
+            owning_cp: None,
+        };
+        let mut directory = AutoDirectory::default();
+        for item in [
+            sighting(1, ("NETA", "CPA"), ("NETA", "LUA")),
+            sighting(2, ("NETA", "CPA"), ("NETA", "LUB")),
+            sighting(1, ("NETA", "CPA"), ("NETB", "LUC")),
+            sighting(1, ("NETA", "CPA"), ("NETA", "bad")),
+            wire::LuSighting {
+                lu: None,
+                ..sighting(1, ("NETA", "CPA"), ("NETA", "LUD"))
+            },
+        ] {
+            directory.push_sighting(item);
+        }
+        let taken = lu_sightings_for(&[1; 16], std::mem::take(&mut directory.sightings));
+        assert_eq!(
+            taken,
+            vec![("NETA.CPA".parse().unwrap(), "NETA.LUA".parse().unwrap())]
+        );
+        for _ in 0..MAX_PENDING_SIGHTINGS + 10 {
+            directory.push_sighting(sighting(1, ("NETA", "CPA"), ("NETA", "LUA")));
+        }
+        assert_eq!(directory.sightings.len(), MAX_PENDING_SIGHTINGS);
     }
 
     #[test]

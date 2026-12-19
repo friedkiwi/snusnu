@@ -225,6 +225,10 @@ fn run_multi_standalone(config: &RouterConfig) -> io::Result<()> {
                         fail_slot(slot, &mut local, &mut shared, error)?;
                         continue;
                     }
+                    if let Err(error) = runtime.sync_learned(&mut local) {
+                        fail_slot(slot, &mut local, &mut shared, error)?;
+                        continue;
+                    }
                     let export = runtime.ee_owner_export();
                     for record in &export.records {
                         if let RouteKey::LogicalUnit { lu, hosting_cp } = &record.key {
@@ -455,6 +459,7 @@ fn run_link<'a>(
                     runner: local,
                 };
                 runtime.pump(link.link(), None, now_us, Some(&mut access))?;
+                runtime.sync_learned(local)?;
                 let export = runtime.ee_owner_export();
                 local.replace_ee_records(&export.owner, export.records)?;
             } else {

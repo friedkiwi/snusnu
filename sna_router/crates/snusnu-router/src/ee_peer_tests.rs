@@ -390,6 +390,7 @@ impl Harness {
             local_cp: Some(router_cp.into()),
             peer_lus: vec![PEER_LU.into()],
             sessions: EeSessionMode::Relayed,
+            learned_lu_expiry: crate::config::default_learned_lu_expiry(),
         };
         let mut runtime = start_runtime(bootstrap, &attachment, &mut hub);
         if relayed {
