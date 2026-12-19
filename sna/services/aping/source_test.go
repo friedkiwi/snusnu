@@ -25,7 +25,19 @@ func TestVersionRecordsMatchCapture(t *testing.T) {
 	if got, err := ParseVersionResponse(VersionRecord("OS/400")); err != nil || got != "OS/400" {
 		t.Fatalf("EBCDIC system type %q, %v", got, err)
 	}
-	for _, bad := range []string{"", "000412ff", "000f12ff01022b02d6e261f4f0f0", "000e12fe01022b024f532f343030"} {
+	// z/OS VTAM's APINGD answers with version 2R33 and no system type;
+	// a bare X'12FF' record is a version record too.
+	vtam, _ := hex.DecodeString("000712ff010221")
+	if v, err := ParseVersion(vtam); err != nil || v.Version != "2.33" || v.SystemType != "" {
+		t.Fatalf("VTAM version record: %+v %v", v, err)
+	}
+	if v, err := ParseVersion(response); err != nil || v.Version != "2.43" || v.SystemType != "OS/400" {
+		t.Fatalf("IBM i version record: %+v %v", v, err)
+	}
+	if v, err := ParseVersion([]byte{0, 4, 0x12, 0xff}); err != nil || v != (Version{}) {
+		t.Fatalf("bare version record: %+v %v", v, err)
+	}
+	for _, bad := range []string{"", "0003120000", "000f12ff01022b02d6e261f4f0f0", "000e12fe01022b024f532f343030"} {
 		b, _ := hex.DecodeString(bad)
 		if _, err := ParseVersionResponse(b); err == nil {
 			t.Errorf("%s accepted", bad)
@@ -55,9 +67,12 @@ func TestAttachNamesAPINGD(t *testing.T) {
 // partner is an APINGD target built from the same pieces as the
 // concentrator's SNUSNU.PING responder.
 type partner struct {
-	t        *testing.T
-	localLU  string
-	refuse   uint32 // sense for refusing the user BIND
+	t       *testing.T
+	localLU string
+	refuse  uint32 // sense for refusing the user BIND
+	// rejectTP refuses the Attach: -RSP(X'0846') to the request that
+	// passes the turn, then an FMH-7 with this sense and CEB.
+	rejectTP uint32
 	sessions map[uint32]*partnerSession
 }
 
@@ -140,6 +155,12 @@ func (p *partner) receive(number uint32, u lu62.Unit) []lu62.Unit {
 		case lu62.EventRecord:
 			ps.records = append(ps.records, e.Record)
 		case lu62.EventTurn:
+			if p.rejectTP != 0 {
+				if err := ps.conv.Reject(&u, p.rejectTP); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
 			ru := bytes.Join(ps.records, nil)
 			ps.records = nil
 			var reply [][]byte
@@ -230,6 +251,23 @@ func TestSourceReportsRefusal(t *testing.T) {
 	r := s.Result()
 	if !errors.Is(r.Err, ErrAPING) || r.Sense != 0x08060000 || !r.Reached || !s.Done() {
 		t.Fatalf("result %+v, done %v", r, s.Done())
+	}
+}
+
+// A partner that refuses APINGD with -RSP(X'0846'), "ERP message
+// forthcoming", then sends the reason in an FMH-7: the FMH-7's sense is
+// the result.
+func TestSourceWaitsForTheFMH7AfterERPForthcoming(t *testing.T) {
+	s, _ := NewSource(Config{LocalLU: "SNUSNU.PING", PartnerLU: "SOLNET.SNAB", SkipCNOS: true})
+	p := &partner{t: t, localLU: "SOLNET.SNAB", rejectTP: 0x10086021, sessions: map[uint32]*partnerSession{}}
+	outs, _ := s.Start()
+	run(t, s, p, outs)
+	r := s.Result()
+	if !errors.Is(r.Err, ErrAPING) || r.Sense != 0x10086021 || !s.Done() {
+		t.Fatalf("result %+v, done %v", r, s.Done())
+	}
+	if !lu62.IsErrorLog([]byte{0, 4, 0x12, 0xe1}) || lu62.IsErrorLog([]byte{0, 4, 0x12, 0xff}) {
+		t.Fatal("IsErrorLog")
 	}
 }
 

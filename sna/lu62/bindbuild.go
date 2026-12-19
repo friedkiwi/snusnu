@@ -18,7 +18,15 @@ const (
 	Profile5494 BindProfile = iota
 	// ProfileAS400 is the fixed part IBM i V5R4 sends for an LU 6.2 user
 	// session (captured for the blank-mode pass-through BIND): adaptive
-	// pacing and parallel-session support, bytes 23-25 X'944340'.
+	// pacing and parallel-session support, bytes 23-25 X'944340'. Byte 7
+	// offers half-duplex flip-flop (X'B3') where IBM i offers full duplex
+	// (X'33'): every session here runs flip-flop, and an LU 6.2 without
+	// the full-duplex option refuses a full-duplex BIND (System/38 CPF:
+	// -RSP X'08350007'). Byte 7 is otherwise IBM i's: symmetric recovery,
+	// primary contention winner, control vectors, primary sends first.
+	// Adaptive pacing stays offered: an SLU that does not support it
+	// declines it in RSP(BIND) and does not refuse the BIND for it (Peer
+	// Protocols SC31-6808-02 3.5.11.2, "non-check").
 	ProfileAS400
 	// ProfileCPSVCMG is the fixed part of the CPSVCMG BIND an OS/400 V4R4
 	// network node sends its end node: pacing window 7, 768-byte RUs, no
@@ -60,7 +68,7 @@ type BindParams struct {
 var profile5494Fixed = []byte{0x31, 0, 0x13, 7, 0xb0, 0xb0, 0xd0, 0xb3, 0, 0, 0x86, 0x86, 0x80, 0, 6, 2,
 	0, 0, 0, 0, 0, 0, 0, 0, 0x23, 0, 0}
 
-var profileAS400Fixed = []byte{0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0x33, 3, 0x83, 0x87, 0x87, 0x83, 3, 6, 2,
+var profileAS400Fixed = []byte{0x31, 0, 0x13, 7, 0xb0, 0xb0, 0x51, 0xb3, 3, 0x83, 0x87, 0x87, 0x83, 3, 6, 2,
 	0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0x40, 0}
 
 // BuildBind returns the BIND request as a reduced unit (expedited, SNF 0,
@@ -232,6 +240,26 @@ func UnbindRequest(fqpcid []byte) Unit {
 // UnbindResponse is the positive response to an UNBIND request.
 func UnbindResponse(request Unit) Unit {
 	return Unit{Expedited: true, SNF: request.SNF, RH: [3]byte{0xeb, 0x80, 0}, RU: []byte{0x32}}
+}
+
+// UnbindSense returns the sense data of an UNBIND request: bytes 2-5 of
+// a type X'FE' (session failure) UNBIND, or of the Extended Sense Data
+// (X'35') control vector that follows bytes 2-5; zero for another type,
+// where bytes 2-5 are reserved (GA27-3136-20 6.3.141).
+func UnbindSense(u Unit) uint32 {
+	ru := u.RU
+	if len(ru) < 6 || ru[0] != 0x32 {
+		return 0
+	}
+	if ru[1] == 0xfe {
+		return senseOf(ru[2:6])
+	}
+	for o := 6; o+2 <= len(ru) && o+2+int(ru[o+1]) <= len(ru); o += 2 + int(ru[o+1]) {
+		if ru[o] == 0x35 && ru[o+1] >= 4 {
+			return senseOf(ru[o+2 : o+6])
+		}
+	}
+	return 0
 }
 
 // envelopeUnit wraps a unit as a FID2 PIU on a fixed private address pair

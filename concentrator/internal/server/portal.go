@@ -175,7 +175,7 @@ func (a *App) routerDelete(w http.ResponseWriter, r *http.Request, u store.User,
 	http.Redirect(w, r, "/dashboard", 303)
 }
 func (a *App) globalDirectory(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
-	exports, err := a.liveDirectoryExports(r.Context())
+	exports, err := a.liveDirectoryExports(r.Context(), u.ID)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -188,9 +188,15 @@ func (a *App) globalDirectory(w http.ResponseWriter, r *http.Request, u store.Us
 	a.render(w, "global_directory", map[string]any{"User": u, "CSRF": s.CSRF, "Exports": exports, "Avatars": avatars, "ServiceOwnerID": serviceOwnerID})
 }
 
-func (a *App) liveDirectoryExports(ctx context.Context) ([]store.Export, error) {
+// liveDirectoryExports is the directory viewerID sees: the routers'
+// exports, with LUs behind network nodes marked (markBehind), and the
+// concentrator's services.
+func (a *App) liveDirectoryExports(ctx context.Context, viewerID string) ([]store.Export, error) {
 	exports, err := a.DB.ListExports(ctx, "")
 	if err != nil {
+		return nil, err
+	}
+	if exports, err = a.markBehind(ctx, viewerID, exports); err != nil {
 		return nil, err
 	}
 	if a.hub.local != nil {

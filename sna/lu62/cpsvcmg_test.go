@@ -51,15 +51,20 @@ func TestCPSessionResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rsp.IsBindResponse() || rsp.Negative() || !bytes.Equal(rsp.RU[:27], bind.RU[:27]) {
+	// The BIND offers adaptive pacing (byte 9 X'87'); it is declined and
+	// the windows are the BIND's 7 each way (one-stage), fixed.
+	want := append([]byte(nil), bind.RU[:27]...)
+	want[9] &^= 0x80
+	if !rsp.IsBindResponse() || rsp.Negative() || !bytes.Equal(rsp.RU[:27], want) {
 		t.Fatalf("response %s", rsp)
 	}
 	fq, _ := RequestFQPCID(envelopeUnit(bind))
 	if !bytes.HasSuffix(rsp.RU, fq) {
 		t.Fatalf("FQPCID not echoed: %x", rsp.RU)
 	}
-	if _, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, bind, rsp); err != nil {
-		t.Fatalf("half-session: %v", err)
+	hs, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, bind, rsp)
+	if err != nil || hs.adaptive || hs.unpaced || hs.pacing.sendWindow != 7 {
+		t.Fatalf("half-session: %+v %v", hs, err)
 	}
 	if _, err := CPSessionResponse(bind, "SNUSNU.OTHER"); err == nil {
 		t.Fatal("BIND for another CP accepted")

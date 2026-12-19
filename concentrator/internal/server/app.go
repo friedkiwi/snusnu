@@ -83,6 +83,8 @@ type App struct {
 	prober            *nodeProber
 	peerLinks         *localSNAService // LEN nodes' native circuits to PING
 	gateway           *tn5250Gateway
+	appn              *appnService     // SNUSNU.SVC's APPN service
+	sightings         sightingThrottle // lu_sightings writes from bound sessions
 	maintenance       *maintenanceManager
 	circuitHistory    *dynamicQueue[circuitHistoryRecord]
 	routerLogs        *dynamicQueue[store.LogEntry]

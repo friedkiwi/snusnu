@@ -116,7 +116,7 @@ func TestGatewayPassThroughRidesSystem36Circuit(t *testing.T) {
 		if refused[2] != 5 {
 			continue // the gateway's UNBINDs
 		}
-		if refused[6] != 0xeb || refused[7] != 0x90 || !bytes.Equal(refused[9:13], []byte{8, 6, 0, 0}) {
+		if refused[6] != 0xef || refused[7] != 0x90 || !bytes.Equal(refused[9:13], []byte{8, 6, 0, 0}) {
 			t.Fatalf("BIND without a pass-through: %x", refused)
 		}
 		break

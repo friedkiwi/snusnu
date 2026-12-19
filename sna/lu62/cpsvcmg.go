@@ -151,10 +151,19 @@ func RSCVEndsHere(bind Unit) (bool, error) {
 }
 
 // CPSessionResponse answers an end node's CPSVCMG BIND to localCP, the
-// network node server's CP: the response echoes the fixed part (the
-// partner's pacing windows and RU sizes), names localCP as SLU and echoes
-// the FQPCID, as a V4R4 network node does; it adds no session instance.
-// The PLU must be a network-qualified CP name.
+// network node server's CP: the response names localCP as SLU and echoes
+// the FQPCID; it adds no session instance. The PLU must be a
+// network-qualified CP name. The fixed part is negotiated (cpSessionFixed):
+// the BIND's RU sizes, security, synchronization and limited-resource
+// bytes are kept, reserved bytes 16-21 are zero.
+//
+// Adaptive pacing, when the BIND offers it, is declined (GA27-3136-20
+// 6.3.20 byte 9 bit 0: "if the SLU does not support adaptive pacing, this
+// bit will be set to 0 in RSP(BIND)"): the fixed windows are negotiated
+// from the BIND (negotiatedWindows), with up to 7 toward this end. A
+// carrier that paces on the concentrator's behalf (a router's session
+// pacing, SVC's linkPacing) cannot see IPM window sizes; with fixed
+// windows it paces exactly as the session does.
 func CPSessionResponse(bind Unit, localCP string) (Unit, error) {
 	b, err := ParseBind(envelopeUnit(bind))
 	if err != nil || b == nil || b.Mode != "CPSVCMG" || b.SLU != localCP || !strings.Contains(b.PLU, ".") {
@@ -177,7 +186,7 @@ func CPSessionResponse(bind Unit, localCP string) (Unit, error) {
 	user = append(user, mode...)
 	user = append(user, 2, 3, 2, byte(1+len(slu)), 5)
 	user = append(user, slu...)
-	out := append([]byte(nil), ru[:27]...)
+	out := cpSessionFixed(ru)
 	out = append(out, 0, byte(len(user)))
 	out = append(out, user...)
 	out = append(out, 0, 0)
@@ -185,9 +194,15 @@ func CPSessionResponse(bind Unit, localCP string) (Unit, error) {
 	return Unit{Expedited: true, SNF: bind.SNF, RH: [3]byte{0xeb, 0x80, 0}, RU: out}, nil
 }
 
+// cpSessionFixed is the fixed part of RSP(BIND) for a CPSVCMG BIND RU.
+func cpSessionFixed(ru []byte) []byte {
+	return negotiatedFixed(ru, 7, 0xff, true) // RU sizes as the BIND's
+}
+
 // NegativeBindResponse refuses a BIND request with sense (for example
-// X'08060000', resource unknown).
+// X'08060000', resource unknown). Its RH has the sense data included
+// indicator set, as on every negative response.
 func NegativeBindResponse(bind Unit, sense uint32) Unit {
-	return Unit{Expedited: true, SNF: bind.SNF, RH: [3]byte{0xeb, 0x90, 0},
+	return Unit{Expedited: true, SNF: bind.SNF, RH: [3]byte{0xef, 0x90, 0},
 		RU: []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0x31}}
 }

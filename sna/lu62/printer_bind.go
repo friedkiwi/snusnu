@@ -16,7 +16,7 @@ func Candidate5494DeviceResponse(request []byte, expectedPLU, expectedSLU string
 	bind, err := ParseBind(request)
 	if err != nil || bind == nil || bind.Mode != "QRMTWSC" || bind.PLU != expectedPLU || bind.SLU != expectedSLU ||
 		receiveWindow < 1 || receiveWindow > 7 || len(request) < 9+28 ||
-		(request[0] != 0x2d && request[0] != 0x2f) || request[6] != 0x6b || request[7] != 0x80 || request[8] != 0 {
+		(request[0] != 0x2d && request[0] != 0x2f) || !bindRH(request) {
 		return nil, ErrUserBind
 	}
 	if !fixedBindMatches(request[9:], v5PrinterDeviceFixed) {
@@ -33,11 +33,12 @@ func Candidate5494DeviceResponse(request []byte, expectedPLU, expectedSLU string
 	user := []byte{0, 8, 2, 0xd8, 0xd9, 0xd4, 0xe3, 0xe6, 0xe2, 0xc3, 2, 3, 2, byte(1 + len(slu)), 5}
 	user = append(user, slu...)
 	fixed := append([]byte(nil), v5PrinterDeviceFixed...)
-	fixed[8], fixed[9], fixed[12], fixed[13] = 7, receiveWindow, 0x80|receiveWindow, 7
+	fixed[8], fixed[9], fixed[12], fixed[13] = negotiatedWindows(request[9:], receiveWindow)
 	negotiateRUSizes(fixed, request[9:], 0xc7)
 	fixed[23], fixed[24] = 0x90, 0x23
-	fixed[25] = request[9+25] // echo the adaptive pacing indicator
-	response := []byte{request[0], 0, bind.OAF, bind.DAF, 0, 0, 0xeb, 0x80, 0}
+	fixed[25] = request[9+25] // echo the limited-resource indicator (bit 1)
+	// The response echoes the BIND's sequence number (TH bytes 4-5).
+	response := []byte{request[0], 0, bind.OAF, bind.DAF, request[4], request[5], 0xeb, 0x80, 0}
 	response = append(response, fixed...)
 	response = append(response, 0, byte(len(user)))
 	response = append(response, user...)

@@ -35,9 +35,17 @@ func TestCNOSSetLimitsEmptyModeNameAndReservedDrain(t *testing.T) {
 	if c.Mode != "" || c.SessionLimit != 8 || c.SourceWinners != 4 || c.TargetWinners != 0 {
 		t.Fatalf("parsed %+v", c)
 	}
-	// A close (action X'02') that does not zero the limits is still refused.
+	// In a close (action X'02') bytes 9-14 are reserved: they are
+	// ignored and the close is a reset.
 	request[6] = 0x02
-	if _, err := ParseCNOS(request); err == nil {
-		t.Fatal("close with limits accepted")
+	if c, err := ParseCNOS(request); err != nil || !c.IsReset() {
+		t.Fatalf("close with reserved limits: %+v %v", c, err)
+	}
+	// Reserved bits of bytes 4, 8 and 15 and the limits' high-order bits
+	// are ignored too.
+	request = []byte{0x00, 0x11, 0x12, 0x10, 0xf2, 0x00, 0x00, 0x00, 0xfe,
+		0x80, 0x08, 0x80, 0x04, 0x80, 0x00, 0xfe, 0x00}
+	if c, err := ParseCNOS(request); err != nil || c.Service != 2 || c.SessionLimit != 8 || c.SourceWinners != 4 || c.AllModes {
+		t.Fatalf("reserved bits: %+v %v", c, err)
 	}
 }

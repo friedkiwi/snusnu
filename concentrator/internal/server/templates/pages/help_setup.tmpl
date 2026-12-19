@@ -66,6 +66,16 @@ network_node_guests = true</code></pre></li>
     <li>Check <code>DSPMODSTS DEV(SVC) MODE(CPSVCMG)</code> as in step 4.4.</li>
   </ol>
   <p>Systems in your NETID behind your network node become reachable too. A LEN node behind it still needs its location entries on your network node.</p>
+  <h3 class="h5 mt-3" id="behind">List a system behind your network node</h3>
+  <p>A system behind your network node joins the <a href="/directory">global directory</a> once it starts a session through <code>SNUSNU.SVC</code>. Your network node must be set up as in <a href="#netnode">Network node</a>.</p>
+  <ol>
+    <li>From the system behind your network node, start one session to <code>SNUSNU.PING</code>. On OS/400:
+      <pre class="bg-light border rounded p-2"><code>APING RMTLOCNAME(SNUSNU.PING) NBRITER(1)</code></pre>
+      On VTAM:
+      <pre class="bg-light border rounded p-2"><code>D NET,APING,ID=SNUSNU.PING</code></pre></li>
+    <li>Open the <a href="/directory">global directory</a>. The system's LU shows <em>Seen behind</em> your network node.</li>
+  </ol>
+  <p>The concentrator searches your network node for the LU every hour. The LU stays listed until 7 days after it was last seen. To keep a system listed that is often off, repeat step 1 from a scheduled job.</p>
   <h3 class="h5 mt-3" id="noserver">Without a network node server</h3>
   <p>A LEN node, or a <code>*NETNODE</code> system without <code>network_node_guests</code>, needs a controller and a remote location entry for every partner. Each system's directory page shows these commands with the values filled in. Let OS/400 create controllers for callers:</p>
   <pre class="bg-light border rounded p-2"><code>CHGLINETH LIND(ETHLINE) AUTOCRTCTL(*YES)</code></pre>

@@ -1,9 +1,6 @@
 package lu62
 
-import (
-	"bytes"
-	"errors"
-)
+import "errors"
 
 var ErrPacing = errors.New("invalid fixed SNA pacing")
 
@@ -44,7 +41,7 @@ func NegotiateBindPacing(requestRU, responseRU []byte, localPrimary bool) (Negot
 // pacing response or message (Unit.IsPacingResponse). Session code
 // validates the FID2 addresses.
 func IsPacingResponse(data []byte) bool {
-	return (len(data) == 9 || len(data) == 12) && bytes.Equal(data[6:9], []byte{0x83, 1, 0})
+	return (len(data) == 9 || len(data) == 12) && isIPRHeader([3]byte(data[6:9]))
 }
 
 // fixedPacing is a HalfSession's one-stage session pacing. Sending, the
@@ -103,6 +100,33 @@ func (p *fixedPacing) ReceiveIPR() error {
 	}
 	p.awaiting, p.nextSend = false, true
 	return nil
+}
+
+// receiveSolicited takes a solicited IPM (adaptive pacing): the next
+// window opens with window requests, or the current size when window is
+// zero. One that arrives when no pacing request is outstanding (the
+// partner answering one sent before its unsolicited IPM) only resizes.
+func (p *fixedPacing) receiveSolicited(window int) {
+	if window > 0 {
+		p.sendWindow = byte(min(window, 63))
+	}
+	if p.awaiting && !p.nextSend {
+		p.awaiting, p.nextSend = false, true
+	}
+}
+
+// reset takes an unsolicited IPM (GA27-3136-20 5.4.2): every window
+// granted so far is withdrawn, and the next one has window requests; zero
+// grants none until a solicited IPM. The first request of the new window
+// carries the pacing indicator.
+func (p *fixedPacing) reset(window int) {
+	p.sendLeft, p.sendFirst = 0, false
+	if window > 0 {
+		p.sendWindow = byte(min(window, 63))
+		p.awaiting, p.nextSend = false, true
+		return
+	}
+	p.awaiting, p.nextSend = true, false
 }
 
 func (p *fixedPacing) ReceiveRequest(pi bool) error {

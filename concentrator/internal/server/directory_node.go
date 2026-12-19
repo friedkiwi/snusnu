@@ -39,7 +39,7 @@ func (a *App) directoryNode(w http.ResponseWriter, r *http.Request, u store.User
 		http.NotFound(w, r)
 		return
 	}
-	exports, err := a.liveDirectoryExports(r.Context())
+	exports, err := a.liveDirectoryExports(r.Context(), u.ID)
 	if err != nil {
 		dbError(w, err)
 		return

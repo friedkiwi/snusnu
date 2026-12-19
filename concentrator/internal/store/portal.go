@@ -23,6 +23,10 @@ type Export struct {
 	// Status is the probe state: reachability of the CP (an LU's hosting
 	// CP), and the APING outcome of the name itself.
 	Status NodeStatus
+	// Behind is set for an LU its router publishes as hosted by a
+	// network node's CP (the LU is not the CP): the network node it was
+	// seen behind, with the last sighting when one is stored.
+	Behind *LUSighting `json:",omitempty"`
 }
 
 func (s *Store) ListRouters(ctx context.Context, ownerID string) ([]Router, error) {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"time"
@@ -283,6 +284,20 @@ func (k *circuitCarrier) sessionEvent(c *carrierCircuit, event *wire.SessionEven
 // deliverUnit gives the machine one unit of session c: rejected marks a
 // negative BIND response, unbindResponse an UNBIND response.
 func (k *circuitCarrier) deliverUnit(c *carrierCircuit, unit lu62.Unit, rejected, unbindResponse bool) error {
+	if !c.bindSeen && c.session.Initiator == lu62.LocalInitiated {
+		switch {
+		case unit.IsUnbindRequest():
+			return k.unbindBeforeBindResponse(c, unit)
+		case unbindResponse && !c.unbindSent.IsZero():
+			// Our UNBIND (a BIND that went unanswered) was answered before
+			// any BIND response: the session never started.
+			k.debugf("session %s: UNBIND answered before its BIND response", c.session)
+			c.done = true
+			k.close(c)
+			k.deliver(k.machine.SessionEnded(c.session))
+			return nil
+		}
+	}
 	if !c.bindSeen && !unit.IsBindRequest() && !unit.IsBindResponse() {
 		return fmt.Errorf("session %s unit before its BIND", c.session)
 	}
@@ -315,6 +330,49 @@ func (k *circuitCarrier) deliverUnit(c *carrierCircuit, unit lu62.Unit, rejected
 		k.close(c)
 	}
 	return nil
+}
+
+// unbindBeforeBindResponse handles an UNBIND request that comes instead
+// of the response to a BIND the machine sent. A partner that supports
+// extended BINDs may refuse one that way, with UNBIND type X'0F' carrying
+// sense data and an Extended Sense Data (X'35') control vector
+// (GA27-3136-20 6.3.141); a partner may also end the session with UNBIND
+// while the BIND response is still on its way. Either way the session
+// never started: the machine sees a negative BIND response with the
+// UNBIND's sense, and the partner gets its RSP(UNBIND).
+func (k *circuitCarrier) unbindBeforeBindResponse(c *carrierCircuit, unbind lu62.Unit) error {
+	sense := unbindRefusalSense(unbind)
+	log.Printf("%s: session %s: partner sent UNBIND type %02x instead of the BIND response, sense %08x", k.label, c.session, unbind.RU[1:min(2, len(unbind.RU))], sense)
+	c.done = true
+	if err := k.sendUnit(c, lu62.UnbindResponse(unbind)); err != nil {
+		k.reset(c, err)
+		return nil
+	}
+	if !k.deliver(k.machine.Receive(c.session, lu62.NegativeBindResponse(lu62.Unit{SNF: unbind.SNF}, sense))) {
+		return nil
+	}
+	k.deliver(k.machine.SessionEnded(c.session))
+	return nil
+}
+
+// unbindRefusalSense is the sense of an UNBIND that refuses a BIND: that
+// of its Extended Sense Data (X'35') control vector, else its bytes 2-5,
+// else X'08010000' (resource not available) for an UNBIND without sense.
+func unbindRefusalSense(u lu62.Unit) uint32 {
+	ru := u.RU
+	for o := 6; o+2 <= len(ru) && o+2+int(ru[o+1]) <= len(ru); o += 2 + int(ru[o+1]) {
+		if ru[o] == 0x35 && ru[o+1] >= 4 {
+			if s := binary.BigEndian.Uint32(ru[o+2 : o+6]); s != 0 {
+				return s
+			}
+		}
+	}
+	if len(ru) >= 6 {
+		if s := binary.BigEndian.Uint32(ru[2:6]); s != 0 {
+			return s
+		}
+	}
+	return 0x08010000
 }
 
 // deliver dispatches a machine's answer; false when the machine failed.

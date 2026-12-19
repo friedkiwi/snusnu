@@ -29,6 +29,15 @@
             </td>
           </tr>
         {{end}}
+        {{with .Node.Behind}}
+          <tr>
+            <th scope="row">Seen behind</th>
+            <td>
+              Network node <code>{{.NetworkNode}}</code>{{if .OwningCP}}, owning CP <code>{{.OwningCP}}</code>{{end}}
+              <div class="small text-muted">{{if .LastSeenAt}}Last seen {{date .LastSeenAt}}{{if .LastVerifiedAt}}, last found by a search {{date .LastVerifiedAt}}{{end}}.{{else}}Not seen by the concentrator yet.{{end}} Listed until 7 days after the last sighting.</div>
+            </td>
+          </tr>
+        {{end}}
         {{with nodeState .Node $.ServiceOwnerID}}
           <tr>
             <th scope="row">Status</th>
@@ -46,12 +55,14 @@
             <tr>
               <th scope="row">Last APING</th>
               <td>
-                {{if eq .APINGReachedAt .APINGCheckedAt}}
+                {{if .APINGNotApplicable}}
+                  Not applicable. (A native-only node, such as a System/36, does not run APINGD.)
+                {{else if eq .APINGReachedAt .APINGCheckedAt}}
                   Answered - APINGD did not run ({{date .APINGCheckedAt}}). (Not all systems have APINGD; this does not indicate a failure.)
                 {{else}}
                   No answer - ({{date .APINGCheckedAt}}). (Not all systems run APINGD; the status above indicates if the host is up.)
                 {{end}}
-                <div class="small text-muted">{{.APINGError}}</div>
+                {{if not .APINGNotApplicable}}<div class="small text-muted">{{.APINGError}}</div>{{end}}
               </td>
             </tr>
           {{end}}

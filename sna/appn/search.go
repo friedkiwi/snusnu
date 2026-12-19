@@ -84,10 +84,22 @@ type Search struct {
 	CDInit []byte
 }
 
-// ParseSearch reads the GDS variables of one Locate search request.
+// ParseSearch reads the GDS variables of one Locate search request,
+// leaving names as they came.
 func ParseSearch(gs []GDS) (*Search, error) {
+	return ParseSearchFor(gs, "")
+}
+
+// ParseSearchFor reads a search request received by a node in network
+// netID, qualifying the names that omit their network ID: the target
+// (Find X'82') and an Associated Resource Entry (X'3C') name one in the
+// receiver's network, a Directory Entry (X'3D') one in that of the X'3C'
+// before it, or else the receiver's (GA27-3136-20 13.3.2.15, 9.3.2.62,
+// 9.3.2.63). An empty netID leaves names as they came.
+func ParseSearchFor(gs []GDS, netID string) (*Search, error) {
 	var s Search
 	var located, found bool
+	q := hierarchy{receiver: netID}
 	for _, g := range gs {
 		switch g.Key {
 		case KeyLocate:
@@ -123,13 +135,14 @@ func ParseSearch(gs []GDS) (*Search, error) {
 					if s.Target, err = parseResource(v.Data); err != nil {
 						return nil, err
 					}
+					s.Target.Name = Qualify(s.Target.Name, netID)
 					found = true
 				case 0x3c, 0x3d:
 					r, err := parseResource(v.Data)
 					if err != nil {
 						return nil, err
 					}
-					s.Origin = append(s.Origin, r)
+					s.Origin = append(s.Origin, q.qualify(v.Key, r))
 				}
 			}
 		case KeyCDInitiate:
@@ -143,6 +156,59 @@ func ParseSearch(gs []GDS) (*Search, error) {
 		return nil, fmt.Errorf("%w: search without Locate or Find", ErrFormat)
 	}
 	return &s, nil
+}
+
+// Qualify returns name with netID as its network ID when it has none; an
+// empty netID leaves it as it is.
+func Qualify(name, netID string) string {
+	if netID == "" || name == "" || strings.Contains(name, ".") {
+		return name
+	}
+	return netID + "." + name
+}
+
+// netIDOf is the network ID of a qualified name, or "".
+func netIDOf(name string) string {
+	id, _, ok := strings.Cut(name, ".")
+	if !ok {
+		return ""
+	}
+	return id
+}
+
+// hierarchy qualifies a resource hierarchy's X'3C' and X'3D' names in
+// order (GA27-3136-20 9.3.2.62, 9.3.2.63).
+type hierarchy struct {
+	receiver string
+	above    string // network ID of the last X'3C'
+}
+
+func (h *hierarchy) qualify(key byte, r Resource) Resource {
+	if key == 0x3c {
+		r.Name = Qualify(r.Name, h.receiver)
+		h.above = netIDOf(r.Name)
+		return r
+	}
+	netID := h.above
+	if netID == "" {
+		netID = h.receiver
+	}
+	r.Name = Qualify(r.Name, netID)
+	return r
+}
+
+// qualifyRoute qualifies the partner names of a route's hops that omit
+// their network ID: a hop's partner is in the network of the node the TG
+// leaves, the route's origin (in network netID) for the first hop
+// (GA27-3136-20 9.3.2.72, TG Identifier bytes 4-m).
+func qualifyRoute(hops []TG, netID string) {
+	if netID == "" {
+		return
+	}
+	for i := range hops {
+		hops[i].Partner = Qualify(hops[i].Partner, netID)
+		netID = netIDOf(hops[i].Partner)
+	}
 }
 
 // FQPCID returns the data of the search's Fully-Qualified PCID (X'60')
@@ -176,10 +242,21 @@ func cdInitFixedEnd(data []byte) (int, error) {
 
 // TG is one transmission group of a route: its number, the CP at its far
 // end, and the TG Identifier's flags byte (SV40-1018 X'4680').
+//
+// A TG read from a TG Descriptor (X'46') vector keeps the vector as
+// received when it carries more than its number, partner name and flags
+// (other subfields such as Real Partner CP Name X'83', Composite Route
+// Selection X'85', TG Identifier Extension X'88' or DLC signalling X'91',
+// or TG Identifier bytes past the flags), and the vector is forwarded in
+// its entirety (GA27-3136-20 9.3.2.72). Two TGs are equal when their
+// descriptors are.
 type TG struct {
 	Number  byte
 	Partner string
 	Flags   byte
+	// raw is the X'46' vector as received, header included, when it is
+	// not the one descriptor builds from Number, Partner and Flags.
+	raw string
 }
 
 // TG Identifier flags: HPR is supported over the TG, and so is the RTP
@@ -189,9 +266,23 @@ const (
 	TGFlagRTP byte = 0x01
 )
 
-// descriptor is the TG Descriptor (X'46') control vector with its TG
-// Identifier (X'80') subfield (GA27-3136-20 9.3.2.72).
+// descriptor is the TG Descriptor (X'46') control vector: the one the TG
+// was read from, or, for a TG built here (or one whose number, partner or
+// flags were changed since), one with just its TG Identifier (X'80')
+// subfield (GA27-3136-20 9.3.2.72).
 func (t TG) descriptor() (Vector, error) {
+	if t.raw != "" {
+		v := Vector{Key: 0x46, Data: []byte(t.raw[2:])}
+		// A partner name qualified since (qualifyRoute) is the same name.
+		if got, _, err := parseTGFields(v); err == nil && got.Number == t.Number && got.Flags == t.Flags &&
+			(got.Partner == t.Partner || !strings.Contains(got.Partner, ".") && strings.HasSuffix(t.Partner, "."+got.Partner)) {
+			return v, nil
+		}
+	}
+	return t.minimalDescriptor()
+}
+
+func (t TG) minimalDescriptor() (Vector, error) {
 	name, err := EncodeName(t.Partner)
 	if err != nil {
 		return Vector{}, err
@@ -201,24 +292,67 @@ func (t TG) descriptor() (Vector, error) {
 	return Vector{Key: 0x46, Data: Vector{Key: 0x80, Data: id}.Encode()}, nil
 }
 
+// parseTG reads a TG Descriptor (X'46') vector. The TG Identifier (X'80')
+// subfield gives the number, partner and flags; it is absent only in a
+// FID2 Encapsulation or beside a Node-Specific TG Identifier, and then the
+// TG has no number. A Real Partner CP Name (X'83') subfield is used in
+// preference to the X'80' partner name (GA27-3136-20 9.3.2.72).
 func parseTG(v Vector) (TG, error) {
+	tg, plain, err := parseTGFields(v)
+	if err != nil {
+		return TG{}, err
+	}
+	if plain {
+		if min, err := tg.minimalDescriptor(); err == nil && string(min.Encode()) == string(v.Encode()) {
+			return tg, nil
+		}
+	}
+	tg.raw = string(v.Encode())
+	return tg, nil
+}
+
+// parseTGFields returns the TG a descriptor names; plain is false when
+// it cannot be rebuilt from the TG: no X'80', a partner name without its
+// network ID, or a X'83' that changes the partner.
+func parseTGFields(v Vector) (tg TG, plain bool, err error) {
 	subs, err := ParseVectors(v.Data)
 	if err != nil {
-		return TG{}, err
+		return TG{}, false, err
 	}
-	id, ok := find(subs, 0x80)
-	if !ok || len(id.Data) < 3 || len(id.Data) < 2+int(id.Data[1])+1 {
-		return TG{}, fmt.Errorf("%w: TG identifier", ErrFormat)
+	plain = true
+	if id, ok := find(subs, 0x80); ok {
+		// Bytes 2-m+1 are required; a subarea number may follow.
+		if len(id.Data) < 3 || len(id.Data) < 2+int(id.Data[1])+1 {
+			return TG{}, false, fmt.Errorf("%w: TG identifier", ErrFormat)
+		}
+		name, err := DecodeName(id.Data[2 : 2+int(id.Data[1])])
+		if err != nil {
+			return TG{}, false, err
+		}
+		tg = TG{Number: id.Data[0], Partner: name, Flags: id.Data[2+int(id.Data[1])]}
+		// A partner without its network ID is kept as sent when the
+		// route is forwarded, though qualified for the caller.
+		plain = strings.Contains(name, ".")
+	} else {
+		plain = false
 	}
-	name, err := DecodeName(id.Data[2 : 2+int(id.Data[1])])
-	if err != nil {
-		return TG{}, err
+	if rp, ok := find(subs, 0x83); ok {
+		if len(rp.Data) < 2 || len(rp.Data) < 1+int(rp.Data[0]) {
+			return TG{}, false, fmt.Errorf("%w: real partner CP name", ErrFormat)
+		}
+		name, err := DecodeName(rp.Data[1 : 1+int(rp.Data[0])])
+		if err != nil {
+			return TG{}, false, err
+		}
+		tg.Partner = name
+		plain = false
 	}
-	return TG{Number: id.Data[0], Partner: name, Flags: id.Data[2+int(id.Data[1])]}, nil
+	return tg, plain, nil
 }
 
 // RouteSelection is the Route Selection (X'2B') control vector of a route
-// over hops, its current hop count zero.
+// over hops, its current hop count zero. A hop read from a TG Descriptor
+// keeps that descriptor.
 func RouteSelection(hops ...TG) (Vector, error) {
 	data := []byte{byte(len(hops)), 0}
 	for _, h := range hops {
@@ -227,6 +361,9 @@ func RouteSelection(hops ...TG) (Vector, error) {
 			return Vector{}, err
 		}
 		data = append(data, v.Encode()...)
+	}
+	if len(data) > 253 {
+		return Vector{}, fmt.Errorf("%w: route selection too long", ErrFormat)
 	}
 	return Vector{Key: 0x2b, Data: data}, nil
 }
@@ -290,7 +427,8 @@ func RouteDescriptor(data []byte) (characteristics byte, origin string, ok bool,
 }
 
 // OriginTG returns the TG the search's origin end node reported to server
-// in its CD-Initiate endpoint TG vectors, if any.
+// in its CD-Initiate endpoint TG vectors, if any. A partner name without a
+// network ID is in the network of the origin's CP (its X'3C' ENCP entry).
 func (s *Search) OriginTG(server string) (TG, bool) {
 	if s.CDInit == nil {
 		return TG{}, false
@@ -303,11 +441,28 @@ func (s *Search) OriginTG(server string) (TG, bool) {
 		if v.Key != 0x46 {
 			continue
 		}
-		if tg, err := parseTG(v); err == nil && tg.Partner == server {
+		tg, err := parseTG(v)
+		if err != nil {
+			continue
+		}
+		tg.Partner = Qualify(tg.Partner, s.originNetID())
+		if tg.Partner == server {
 			return tg, true
 		}
 	}
 	return TG{}, false
+}
+
+// originNetID is the network ID of the search's origin CP, the last CP
+// its Find names (after the origin's server), if qualified.
+func (s *Search) originNetID() string {
+	id := ""
+	for _, r := range s.Origin {
+		if r.Type == ResourceENCP || r.Type == ResourceNNCP {
+			id = netIDOf(r.Name)
+		}
+	}
+	return id
 }
 
 // Answer is a positive reply to a search: where the target LU is.
@@ -391,15 +546,16 @@ const SenseNotFound uint32 = 0x08400007
 // termination procedure origin.
 //
 // The vector takes its full form as on a Locate (GA27-3136-20 9.3.2.55):
-// RU information for a GDS variable, the identifier of the search's
-// variable, the origin name and an empty related resource. OS/400 V5R4
-// rejects a shorter one that stops inside the extended sense information
-// with UNBIND sense X'08953500' and ends its CP-CP sessions.
+// RU information for a GDS variable, the identifier X'12C4' (Locate), the
+// origin name and an empty related resource. The identifier is the
+// Locate's even for a search with a CD-Initiate: a resource not located
+// is a directory services failure, X'12C5' marks a session services one,
+// which goes with a Found and a CD-Initiate (SC30-3422 2.8.7.12, SV40-0128
+// 2.3.1.1). OS/400 V5R4 rejects a shorter vector that stops inside the
+// extended sense information with UNBIND sense X'08953500' and ends its
+// CP-CP sessions.
 func (s *Search) NotFound(sense uint32, origin string) []byte {
 	id := KeyLocate
-	if s.CDInit != nil {
-		id = KeyCDInitiate
-	}
 	data := []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0x90, 2, byte(id >> 8), byte(id)}
 	// Without a network-qualified origin, the longer abbreviated form ends
 	// after the identifier.

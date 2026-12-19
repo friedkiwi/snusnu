@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/friedkiwi/snusnu/sna/lu62"
@@ -478,11 +479,11 @@ func (c *SessionController) ignoreBytes(what string, data []byte) {
 }
 
 func (c *SessionController) acceptsManagementLU(name string) bool {
-	if name == c.cfg.ControllerLU {
+	if sameLUName(name, c.cfg.ControllerLU) {
 		return true
 	}
 	for _, lu := range c.cfg.ManagementLUs {
-		if name == lu {
+		if sameLUName(name, lu) {
 			return true
 		}
 	}
@@ -1136,7 +1137,7 @@ func (c *SessionController) deviceBind(s Session, u Unit) error {
 	data := envelope(u)
 	bind, err := lu62.ParseBind(data)
 	if err != nil || bind == nil || s.Initiator != PartnerInitiated || bind.Mode != "QRMTWSC" ||
-		bind.PLU != c.cfg.HostLU || bind.SLU != c.cfg.ControllerLU {
+		!sameLUName(bind.PLU, c.cfg.HostLU) || !sameLUName(bind.SLU, c.cfg.ControllerLU) {
 		c.ignore("BIND", s, u)
 		return nil
 	}
@@ -1654,4 +1655,12 @@ func (c *SessionController) printerCancel(s Session, u Unit, inner printer.LU4PI
 		return err
 	}
 	return c.sendDeviceGDS(response)
+}
+
+// sameLUName reports whether name, from a BIND, names want: a back-level
+// partner may omit the network ID, which is then that of the LU it names
+// (SC30-3422-04, 2.8.5.12).
+func sameLUName(name, want string) bool {
+	netID, _, ok := strings.Cut(want, ".")
+	return ok && lu62.QualifiedName(name, netID) == want
 }

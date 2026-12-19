@@ -46,6 +46,7 @@ type SourceCNOS struct {
 	form       HalfSessionForm
 	grantReply bool
 	reply      []byte
+	pre        []Unit // units sent before the session is bound
 	Negotiated CNOS
 	failure    error
 }
@@ -105,10 +106,12 @@ func (s *SourceCNOS) Err() error { return s.failure }
 
 // Take returns the units to send on the SNASVCMG session.
 func (s *SourceCNOS) Take() []Unit {
-	if s.hs == nil {
-		return nil
+	out := s.pre
+	s.pre = nil
+	if s.hs != nil {
+		out = append(out, s.hs.Take()...)
 	}
-	return s.hs.Take()
+	return out
 }
 
 func (s *SourceCNOS) fail(err error) error {
@@ -124,6 +127,12 @@ func (s *SourceCNOS) Receive(u Unit) error {
 	case SourceDone, SourceFailed:
 		return nil
 	case SourceAwaitBindResponse:
+		if u.IsUnbindRequest() {
+			// The partner refuses an extended BIND with UNBIND instead of
+			// a negative response (Peer Protocols 3.5.11.2).
+			s.pre = append(s.pre, UnbindResponse(u))
+			return s.fail(fmt.Errorf("%w: SNASVCMG BIND refused by UNBIND type %02x, sense %08x", ErrSourceCNOS, u.RU[1:2], UnbindSense(u)))
+		}
 		if !u.IsBindResponse() {
 			return nil
 		}

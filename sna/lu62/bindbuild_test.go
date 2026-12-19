@@ -27,7 +27,11 @@ func TestBuildBindReproducesCapturedPassThroughBind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := mustHex(t, capturedPassThroughBind); !bytes.Equal(u.RU, want) {
+	// The capture's byte 7 is X'33' (full duplex); ProfileAS400 offers
+	// half-duplex flip-flop, X'B3', and is otherwise IBM i's BIND.
+	want := mustHex(t, capturedPassThroughBind)
+	want[7] = 0xb3
+	if !bytes.Equal(u.RU, want) {
 		t.Fatalf("BIND\n got %x\nwant %x", u.RU, want)
 	}
 	if u.RH != [3]byte{0x6b, 0x80, 0} || !u.Expedited {

@@ -187,11 +187,16 @@ func TestNotFound(t *testing.T) {
 	}
 	vs, _ := ParseVectors(reply[0].Data[5:])
 	ext, ok := find(vs, 0x35)
-	// Sense, RU information for a GDS variable (the search's CD-Initiate),
-	// the termination procedure origin and an empty related resource, as
-	// OS/400 sends it; V5R4 ends its CP-CP sessions on a shorter vector.
+	// Sense, RU information for a GDS variable, the termination procedure
+	// origin and an empty related resource; V5R4 ends its CP-CP sessions
+	// on a shorter vector. The variable is the Locate (X'12C4') though the
+	// search has a CD-Initiate: not locating the resource is a directory
+	// services failure (SV40-0128 2.3.1.1).
+	if s.CDInit == nil {
+		t.Fatal("search without CD-Initiate")
+	}
 	name, _ := EncodeName("SNUSNU.SVC")
-	want := append(append([]byte{0x08, 0x40, 0, 0x07, 0x90, 2, 0x12, 0xc5, byte(len(name))}, name...), 0)
+	want := append(append([]byte{0x08, 0x40, 0, 0x07, 0x90, 2, 0x12, 0xc4, byte(len(name))}, name...), 0)
 	if !ok || !bytes.Equal(ext.Data, want) {
 		t.Fatalf("vectors %+v, X'35' want %x", vs, want)
 	}

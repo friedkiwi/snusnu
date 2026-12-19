@@ -17,7 +17,7 @@ This page specifies the WebSocket protocol between a Rust router and the Go conc
 2. **Welcome.** Go's first application message is `RouterWelcome`: router UUID, owner-selected display name, owner-assigned NETID, a fresh server-generated 16-byte connection epoch, and limits (`max_message_bytes`, `max_circuits`, `max_information_bytes` and `max_circuit_window_bytes`; see [Limits](#limits-applied-by-go)).
    - **Update notice.** For `sna_router` only, an older allowed version gets `SoftwareUpdateAvailable.latest_version` in the welcome, and the router logs a warning. A newer version is accepted without a notice. A Go test keeps the concentrator's compiled latest version in sync with the router Cargo manifest. Server code defines a minimum and an exact-version blacklist for `sna_router`; third-party names get no first-party update notice or version restriction.
    - Go logs every client's reported name and version, third-party clients included, and shows them on the admin router sessions page.
-   - Rust logs the assigned UUID, display name and NETID but cannot set them. The server fences any older WebSocket using that UUID and rejects advertisements outside the assigned NETID.
+   - Rust logs the assigned UUID, display name and NETID but cannot set them. The server fences any older WebSocket using that UUID and drops each advertisement outside the assigned NETID, noting it in the router log; the connection stays up.
    - If the owner renames an active router, Go sends `RouterIdentityUpdate` with the new display name; a reconnect always gets the latest name in `RouterWelcome`.
 3. **Routes.** Rust sends a complete `RouteSnapshot` echoing the server epoch, revision 1. Go stamps the authenticated router UUID, filters each recipient's view and sends `OriginRouteSnapshot`/`OriginWithdraw`.
    - Later changes are complete atomic snapshots with increasing revisions. Go rejects an epoch mismatch or stale revision.
@@ -69,6 +69,17 @@ An APPN end node registers its LUs with `SNUSNU.SVC` on its CP-CP session. Go pa
 - A withdrawal removes directory entries only, as in APPN (SC30-3422 2.8.5.10): LU-LU sessions already bound to the LU continue. New searches and opens for it fail. See [LU route withdrawal](route-advertisements.md#lu-route-withdrawal).
 - The router treats an invalid snapshot (bad name, LU outside its CP's NETID, over 4096 LUs) as empty: it withdraws all its registered LUs.
 - A router that predates `RegisteredLuSnapshot` ignores it. Its end nodes' registered LUs then stay out of the directory, so no search finds an LU its router would refuse. The exception is an end node on a native circuit to `SNUSNU.SVC`: Go binds its registered LUs on that circuit, with no route.
+
+### LUs seen behind a network node
+
+A router learns an LU from a validated BIND its member node sends. When the member is an APPN network node, such an LU sits behind it. Go adds sightings from searches.
+
+1. When a Locate through the network node's CP-CP sessions answers Found, and the LU, its owning CP and every route hop are in the network node's NETID, Go sends the router `LuSighting(recipient_epoch, hosting_cp, lu, owning_cp)`. `owning_cp` may be unset.
+2. Go repeats the search hourly for each LU the router publishes under the network node's CP, at most 64 per network node per run.
+3. The router treats a sighting like a BIND naming the LU from that CP: it learns the LU or refreshes its last sighting, if the CP is live on one of its attachments and the LU is in that CP's NETID. Otherwise it ignores the sighting. At most 64 LUs per CP.
+4. The router withdraws a learned LU after `[learned_lus] expiry_days` (default 7) without a BIND or sighting. Configured LUs and the CP's own name never expire.
+
+- A router that predates `LuSighting` ignores it. Its learned LUs then stay until the link or CP goes.
 
 ### Framing
 

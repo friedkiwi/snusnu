@@ -31,7 +31,13 @@ import (
 // it and reads its BIND: mode CPSVCMG goes to the end node's CP server, a
 // BIND for SVC itself to the 5494 printer controller, and a BIND for any
 // other LU to a splice.
-const appnServerCP = "SNUSNU.SVC"
+const appnServerCP = appnServerNetID + ".SVC"
+
+// appnServerNetID is SVC's NETID. A name a Locate gives without a NETID is
+// in the receiver's NETID, SVC's (GA27-3136-20 13.3.2.15, 9.3.2.62,
+// 9.3.2.63), so SVC qualifies them with this as it parses searches and
+// replies.
+const appnServerNetID = "SNUSNU"
 
 // appnOwnerTG is the TG number the routes SVC computes give the TG from
 // SVC to the destination end node: the routers' XID3 to the end node
@@ -53,6 +59,7 @@ type svcDispatcher struct {
 	hub      *routerHub
 	printers *localPrinterService
 	appn     *appnService
+	gateway  *tn5250Gateway // nil in some tests
 	mu       sync.Mutex
 	pending  map[string]svcPending
 }
@@ -98,7 +105,7 @@ func (d *svcDispatcher) handle(envelope *wire.WsEnvelope, source LocalPeer) {
 		d.dispatch(id, p, envelope)
 		return
 	}
-	if d.appn.envelope(id, envelope) {
+	if d.appn.envelope(id, envelope) || d.gateway != nil && d.gateway.circuitEnvelope(id, envelope) {
 		return
 	}
 	d.printers.handle(envelope, source)
@@ -160,13 +167,18 @@ func (d *svcDispatcher) dispatch(id string, p svcPending, envelope *wire.WsEnvel
 		d.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
 		return
 	}
+	// An unqualified SLU is in SNUSNU, the receiver's network: a
+	// back-level or LEN partner binds the concentrator's LUs that way.
+	slu := lu62.QualifiedName(b.SLU, appnServerNetID)
 	switch {
 	case b.Mode == "CPSVCMG" && b.SLU == appnServerCP:
 		d.appn.cpSession(id, p, envelope, b)
-	case b.SLU == appnServerCP || b.SLU == "SNUSNU.PRINTER":
+	case slu == printerControllerLU || slu == printerServiceLU:
 		d.printers.adoptSession(p.open, p.source)
 		d.printers.handle(envelope, p.source)
+	case slu == gatewayLocalLU && d.gateway != nil && d.gateway.adoptPartner(id, p.open, p.source, envelope):
 	default:
+		// Other LUs are spliced; the splice refuses the rest of SNUSNU's.
 		d.appn.splice(id, p, envelope, b)
 	}
 }
@@ -213,6 +225,7 @@ func (o *appnOwner) linkEnded(c *carrierCircuit) {
 type appnService struct {
 	hub      *routerHub
 	printers *localPrinterService // native links to SVC; nil in some tests
+	gateway  *tn5250Gateway       // nil in some tests
 	mu       sync.Mutex
 	servers  map[string]*appnOwner // by owner and end node CP
 	owners   map[*appnOwner]struct{}
@@ -532,6 +545,8 @@ func (s *appnService) linkBind(link *nativeLink, key linkKey, u lu62.Unit, b *lu
 			return
 		}
 		o.k.linkOpen = func(lu62.Output) *nativeLink { return link }
+	} else if lu62.QualifiedName(b.SLU, appnServerNetID) == gatewayLocalLU && s.gateway != nil && s.gateway.linkPartner(link, key, u, guest) {
+		return
 	} else if o = s.newSplice(guest, b); o == nil {
 		link.refuse(key, u, senseResourceUnavailable)
 		return
@@ -559,8 +574,7 @@ type appnDestination struct {
 // router that the user may reach, or an LU registered by an end node on a
 // native link to SVC.
 func (s *appnService) lookup(userID, lu string) (appnDestination, bool) {
-	if strings.HasPrefix(lu, "SNUSNU.") {
-		name := strings.TrimPrefix(lu, "SNUSNU.")
+	if name, ok := strings.CutPrefix(lu, appnServerNetID+"."); ok {
 		if s.hub.localServices.routeIDFor(name) != 0 {
 			return appnDestination{}, true
 		}
@@ -853,7 +867,7 @@ func (c *cpServer) outbound(u lu62.Unit) error {
 
 // search answers one Locate search from the directory.
 func (c *cpServer) search(gs []appn.GDS) error {
-	s, err := appn.ParseSearch(gs)
+	s, err := appn.ParseSearchFor(gs, appnServerNetID)
 	if err != nil {
 		c.logf("Locate ignored: %v", err)
 		return nil
@@ -1031,6 +1045,10 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnavailable)}}
 	}
 	sp.a = session
+	if why, local := svcLocalRefusal(sp.slu); local {
+		log.Printf("%s: refused: %s", sp.label, why)
+		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
+	}
 	var via []appn.TG
 	dest, ok := sp.svc.lookup(sp.origin.OwnerID, sp.slu)
 	if !ok {
@@ -1050,6 +1068,28 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		}
 	}
 	return sp.forward(u, dest, via, ok)
+}
+
+// svcLocalRefusal reports an SLU that names one of the concentrator's own
+// LUs, qualified or not (an unqualified name is in SNUSNU, the receiver's
+// network: GA27-3136-20 6.3.141), and why SVC refuses to splice a session
+// to it: SVC's dispatcher hands the sessions those LUs take to them before
+// any splice. A bare SNUSNU is the network ID configured as the partner's
+// remote location name.
+func svcLocalRefusal(slu string) (string, bool) {
+	if slu == appnServerNetID {
+		return "the BIND names the network ID SNUSNU as its LU; configure the remote location as SNUSNU.SVC", true
+	}
+	name, local := strings.CutPrefix(lu62.QualifiedName(slu, appnServerNetID), appnServerNetID+".")
+	switch {
+	case !local:
+		return "", false
+	case name == gatewayServiceLU:
+		return "no TN5250 pass-through to this system is running", true
+	case name == "PING":
+		return "SNUSNU.PING takes APING sessions only on the partner's own circuit to it", true
+	}
+	return fmt.Sprintf("SNUSNU.%s takes no sessions routed through SVC", name), true
 }
 
 // forward routes the origin's BIND on to dest, on via past SVC when the

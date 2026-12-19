@@ -111,6 +111,10 @@ type nodeTarget struct {
 	name             store.NodeName
 	hostingCP        string // LU targets
 	routerName, kind string
+	// nativeOnly: the LU's route takes native circuits only (a System/36
+	// LEN node). Its node runs no APINGD and no SessionV1 circuit reaches
+	// it, so APING does not apply.
+	nativeOnly bool
 }
 
 // nodeTargets lists the live CP routes (cp) and LU 6.2 routes (lu) of
@@ -140,7 +144,7 @@ func (h *routerHub) nodeTargets() (cps, lus []nodeTarget) {
 				}
 				seen["L"+s.router.OwnerID+unit.Lu.Netid+"."+unit.Lu.Name] = true
 				lus = append(lus, nodeTarget{session: s, ref: ref, kind: "LU", routerName: s.router.DisplayName, hostingCP: unit.HostingCp.Name,
-					name: store.NodeName{OwnerID: s.router.OwnerID, NetID: unit.Lu.Netid, Name: unit.Lu.Name}})
+					name: store.NodeName{OwnerID: s.router.OwnerID, NetID: unit.Lu.Netid, Name: unit.Lu.Name}, nativeOnly: route.GetNativeOnly()})
 			}
 		}
 		s.mu.Unlock()
@@ -229,7 +233,7 @@ func (a *App) nodeAPINGTask(ctx context.Context) (string, error) {
 		byOwner[t.name.OwnerID] = append(byOwner[t.name.OwnerID], t)
 	}
 	var mu sync.Mutex
-	var ok, refused, failed, skipped int
+	var ok, refused, failed, skipped, notApplicable int
 	var firstErr error
 	count := func(n *int, err error) {
 		mu.Lock()
@@ -243,6 +247,10 @@ func (a *App) nodeAPINGTask(ctx context.Context) (string, error) {
 		for _, t := range byOwner[first.name.OwnerID] {
 			if ctx.Err() != nil {
 				return
+			}
+			if t.nativeOnly {
+				count(&notApplicable, a.DB.RecordNodeAPINGNotApplicable(ctx, t.name))
+				continue
 			}
 			cp, err := a.DB.NodeStatus(ctx, store.NodeName{OwnerID: t.name.OwnerID, NetID: t.name.NetID, Name: t.hostingCP})
 			if err == nil && cp.Reach == store.ReachNoAnswer && store.Now()-cp.ReachCheckedAt < int64(apingSkipDown/time.Second) {
@@ -268,7 +276,7 @@ func (a *App) nodeAPINGTask(ctx context.Context) (string, error) {
 			}
 		}
 	})
-	return fmt.Sprintf("APING to %d LUs: %d answered, %d without APINGD or refusing it, %d not reached, %d skipped (control point not answering).", len(lus), ok, refused, failed, skipped), firstErr
+	return fmt.Sprintf("APING to %d LUs: %d answered, %d without APINGD or refusing it, %d not reached, %d skipped (control point not answering), %d not applicable (native-only).", len(lus), ok, refused, failed, skipped, notApplicable), firstErr
 }
 
 // nodeProber runs APINGs as SNUSNU.PING. Its circuits share PING's local

@@ -329,3 +329,24 @@ wait:
 		t.Fatalf("sessions on the link: %v", keys)
 	}
 }
+
+// An LU on a native-only route (a System/36 LEN node) runs no APINGD and
+// takes no SessionV1 circuit: the APING task does not try it and records
+// APING as not applicable, not as failed.
+func TestNodeAPINGSkipsNativeOnlyRoutes(t *testing.T) {
+	a, owner, conn, _ := openLocalTestCircuitApp(t, localTestRouter{email: "native-only@example.com", router: "LEN router", netid: "NETA", cp: "CPA", lu: "LUA",
+		profile: wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC, nativeOnly: true}, "native circuit refused: %+v")
+	_ = conn
+	ctx := context.Background()
+	msg, err := a.nodeAPINGTask(ctx)
+	if err != nil || !strings.Contains(msg, "0 not reached") || !strings.Contains(msg, "1 not applicable") {
+		t.Fatalf("APING task: %q %v", msg, err)
+	}
+	st, err := a.DB.NodeStatus(ctx, store.NodeName{OwnerID: owner, NetID: "NETA", Name: "LUA"})
+	if err != nil || !st.APINGNotApplicable() || st.APINGOK {
+		t.Fatalf("APING status %+v %v", st, err)
+	}
+	if v := nodeState(store.Export{Status: st}, false, time.Now()); v.State != "unknown" {
+		t.Fatalf("node state %+v", v)
+	}
+}

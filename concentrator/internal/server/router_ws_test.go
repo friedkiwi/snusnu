@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -389,14 +390,17 @@ func TestRouterWebSocketRejectsRetargetWithoutGeneration(t *testing.T) {
 	}
 }
 
-func TestRouterWebSocketRejectsUnownedNETID(t *testing.T) {
+// A route outside the owner's NETID (a CP, an LU or an LU's hosting CP)
+// is dropped on its own; the rest of the snapshot is kept and the
+// connection stays up.
+func TestRouterWebSocketSkipsUnownedNETID(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
 	owner := store.RandomUUID()
 	if _, err := a.DB.Exec(ctx, "INSERT INTO users(id,email,password_hash,role,verified_at,netid) VALUES(?,?,?,'user',?,?)", owner, "namespace@example.com", "unused", store.Now(), "OWNNET"); err != nil {
 		t.Fatal(err)
 	}
-	router, token, err := a.DB.CreateRouter(ctx, owner, "Namespace publisher")
+	_, token, err := a.DB.CreateRouter(ctx, owner, "Namespace publisher")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,14 +411,42 @@ func TestRouterWebSocketRejectsUnownedNETID(t *testing.T) {
 	if welcome.AllowedNetid != "OWNNET" {
 		t.Fatalf("welcome NETID: %q", welcome.AllowedNetid)
 	}
-	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: &wire.SnaName{Netid: "OTHER", Name: "SNAA"}}}}}})
-	if !expectTestClose(conn) {
-		t.Fatal("unowned NETID publication kept connection open")
+	name := func(netid, value string) *wire.SnaName { return &wire.SnaName{Netid: netid, Name: value} }
+	lu := func(id uint64, netid, value, cpNetid string) *wire.RouteExport {
+		return &wire.RouteExport{Id: id, Generation: 1, Resource: &wire.RouteExport_LogicalUnit{LogicalUnit: &wire.LuReachability{Lu: name(netid, value), HostingCp: name(cpNetid, "CPA"), SupportedTypes: []wire.LuType{wire.LuType_LU_TYPE_6_2}}}}
 	}
-	var count int
-	if err = a.DB.Row(ctx, "SELECT COUNT(*) FROM router_advertisements WHERE router_id=?", router.ID).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("unowned advertisement persisted: %d %v", count, err)
+	exports := func(want string) {
+		t.Helper()
+		var names []string
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			list, err := a.DB.ListExports(ctx, owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = names[:0]
+			for _, x := range list {
+				names = append(names, x.NetID+"."+x.Name)
+			}
+			sort.Strings(names)
+			if strings.Join(names, ",") == want {
+				return
+			}
+		}
+		t.Fatalf("exports kept: %v, want %s", names, want)
 	}
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 1, Routes: []*wire.RouteExport{
+		{Id: 1, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("OTHER", "SNAA")}},
+		{Id: 2, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("OWNNET", "CPA")}},
+		lu(3, "OTHER", "LUA", "OWNNET"),
+		lu(4, "OWNNET", "LUB", "OTHER"),
+		lu(5, "OWNNET", "LUC", "OWNNET"),
+	}}})
+	exports("OWNNET.CPA,OWNNET.LUC")
+	// The connection is still up: the next snapshot is applied.
+	sendTestEnvelope(t, conn, &wire.WsEnvelope_PublishRoutes{PublishRoutes: &wire.RouteSnapshot{Epoch: welcome.ConnectionEpoch, Revision: 2, Routes: []*wire.RouteExport{
+		{Id: 2, Generation: 1, Resource: &wire.RouteExport_ControlPoint{ControlPoint: name("OWNNET", "CPA")}},
+	}}})
+	exports("OWNNET.CPA")
 }
 
 func TestRouterPublishesEveryDeclaredLUType(t *testing.T) {

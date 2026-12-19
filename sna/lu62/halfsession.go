@@ -125,14 +125,18 @@ func NewHalfSession(handle Session, primary bool, bind, response Unit) (*HalfSes
 		return nil, err
 	}
 	send := n.SendWindow
-	// Under adaptive pacing a zero window means the partner sizes each
-	// window in its pacing responses (IBM i grants one request at a time);
-	// the carrier hides those sizes, so send one request per window.
-	// Without adaptive pacing a zero window leaves the direction unpaced.
+	// Each adaptive pacing partner starts its send window at 1 (GA27-3136-20
+	// 6.3.20 byte 9 bit 0; SC31-6808-02 3.5.11.2): the BIND's values are
+	// only preferred minimums for the IPMs. Later windows are sized by the
+	// partner's solicited IPMs; a carrier that turns pacing responses into
+	// credit drops the sizes, and the window stays 1. Without adaptive
+	// pacing a zero window leaves the direction unpaced.
 	unpaced := false
-	if send == 0 {
+	switch {
+	case n.Adaptive:
 		send = 1
-		unpaced = !n.Adaptive
+	case send == 0:
+		send, unpaced = 1, true
 	}
 	pacing, err := newFixedPacing(send)
 	if err != nil {
@@ -323,9 +327,10 @@ func positiveRH(request Unit) [3]byte {
 	return rh
 }
 
-// RespondNegative answers a request with a negative response and sense.
+// RespondNegative answers a request with a negative response and sense;
+// the sense data included indicator is set.
 func (h *HalfSession) RespondNegative(request Unit, sense uint32) {
-	rh := [3]byte{rhResponse | request.RH[0]&rhCategory | rhBC | rhEC, request.RH[1]&(rhDR1|rhDR2) | rhERI, 0}
+	rh := [3]byte{rhResponse | request.RH[0]&rhCategory | rhSDI | rhBC | rhEC, request.RH[1]&(rhDR1|rhDR2) | rhERI, 0}
 	if request.RH[0]&rhCategory != rhFMD {
 		rh[0] |= rhFI
 	}
@@ -341,6 +346,39 @@ func (h *HalfSession) Unbind() {
 	h.out = append(h.out, UnbindRequest(h.fqpcid))
 	h.closed, h.unbound = true, true
 	h.held = nil
+}
+
+// receiveIPM takes an adaptive-pacing IPM (GA27-3136-20 5.4.2): byte 0
+// bits 0-1 the type, bytes 1-2 the next window in bits 1-15. A solicited
+// IPM opens the next window with its size. An unsolicited one withdraws
+// the windows granted so far and is answered with a reset acknowledgment
+// (type 10, the next window echoed) on the normal flow, ahead of any
+// request of the new window. A reset acknowledgment answers an unsolicited
+// IPM, which this end never sends: it is ignored.
+func (h *HalfSession) receiveIPM(u Unit) (Inbound, error) {
+	window := int(u.RU[1]&0x7f)<<8 | int(u.RU[2])
+	switch u.RU[0] & 0xc0 {
+	case 0x00:
+		h.pacing.receiveSolicited(window)
+	case 0x40:
+		h.pacing.reset(window)
+		h.out = append(h.out, Unit{RH: [3]byte{0x83, 1, 0}, RU: []byte{0x80, u.RU[1] & 0x7f, u.RU[2]}})
+	case 0x80:
+		return InboundPacing, nil
+	default:
+		// X'10010003': IPM format error.
+		return 0, fmt.Errorf("%w: IPM type %02x", ErrHalfSession, u.RU[0])
+	}
+	h.release()
+	return InboundPacing, nil
+}
+
+// AwaitingPacing reports that this end waits for a pacing response to open
+// its next send window. A carrier that turns pacing responses into credit
+// may deliver more than the session asked for; a caller passes only those
+// that open a window.
+func (h *HalfSession) AwaitingPacing() bool {
+	return !h.unpaced && !h.form.PaceEveryRequest && h.pacing.awaiting && !h.pacing.nextSend
 }
 
 // Inbound classifies one received unit.
@@ -369,17 +407,11 @@ func (h *HalfSession) Receive(u Unit) (Inbound, error) {
 	switch {
 	case u.IsPacingResponse() && h.form.PaceEveryRequest:
 		return InboundPacing, nil
+	case u.IsPacingResponse() && h.adaptive && len(u.RU) == 3:
+		return h.receiveIPM(u)
 	case u.IsPacingResponse():
 		if err := h.pacing.ReceiveIPR(); err != nil {
 			return 0, fmt.Errorf("%w: unexpected pacing response", ErrHalfSession)
-		}
-		// A solicited adaptive pacing response names the next window. A
-		// carrier that turns pacing responses into credit drops the size,
-		// and the window stays as it was.
-		if h.adaptive && len(u.RU) == 3 && u.RU[0]&0xc0 == 0 {
-			if w := int(u.RU[1]&0x7f)<<8 | int(u.RU[2]); w > 0 {
-				h.pacing.sendWindow = byte(min(w, 63))
-			}
 		}
 		h.release()
 		return InboundPacing, nil
@@ -392,6 +424,14 @@ func (h *HalfSession) Receive(u Unit) (Inbound, error) {
 		h.closed = true
 		return InboundUnbindResponse, nil
 	case !u.IsRequest():
+		// A pacing response may ride on a normal response (PI set on it)
+		// under fixed pacing.
+		if u.RH[1]&rhPI != 0 && !h.adaptive && !h.unpaced && !h.form.PaceEveryRequest {
+			if err := h.pacing.ReceiveIPR(); err != nil {
+				return 0, fmt.Errorf("%w: unexpected pacing response on %s", ErrHalfSession, u)
+			}
+			h.release()
+		}
 		return InboundResponse, nil
 	case u.Expedited:
 		return InboundExpedited, nil

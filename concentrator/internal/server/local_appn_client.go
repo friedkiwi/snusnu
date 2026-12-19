@@ -443,7 +443,7 @@ func (c *cpClient) message() error {
 // answer replies to the network node's search for an LU, as the end node
 // that owns the LUs SVC can reach for the guest's owner.
 func (c *cpClient) answer(gs []appn.GDS) error {
-	s, err := appn.ParseSearch(gs)
+	s, err := appn.ParseSearchFor(gs, appnServerNetID)
 	if err != nil {
 		c.logf("Locate ignored: %v", err)
 		return nil
@@ -556,7 +556,7 @@ func (c *cpClient) locate(lu, originLU string, done func(*appn.Reply, error)) er
 
 // reply hands the network node's reply to the search it answers.
 func (c *cpClient) reply(gs []appn.GDS) {
-	r, err := appn.ParseReply(gs)
+	r, err := appn.ParseReplyFor(gs, appnServerNetID)
 	if err != nil {
 		c.logf("Locate reply ignored: %v", err)
 		return
@@ -574,6 +574,9 @@ func (c *cpClient) reply(gs []appn.GDS) {
 	}
 	if r.Found {
 		c.logf("search for %s: found at %s, route %v", s.target, r.OwnerCP(), r.Route)
+		// Every trusted Found, whichever search asked (answerFar,
+		// answerBehind, the network-node-lus task), is a sighting.
+		c.svc.sighted(c, s.target, r)
 	} else {
 		c.logf("search for %s: not found (sense %08X)", s.target, r.Sense)
 	}
@@ -718,8 +721,11 @@ func (s *appnService) extendRoute(origin LocalPeer, bind lu62.Unit, dest appnDes
 
 // vouchesFor reports whether a name is one the network node may answer
 // for: its owner registered the network node's NETID with its CP, so the
-// network node vouches only for names in that NETID. An unqualified name
-// is a LEN node's, which takes its network node's NETID.
+// network node vouches only for names in that NETID. Names in searches and
+// replies arrive qualified (an omitted NETID is SVC's, so a reply naming
+// an unqualified owner or route hop names SVC's NETID and is refused);
+// an unqualified name here is a LEN node's, which takes its network
+// node's NETID.
 func (c *cpClient) vouchesFor(name string) bool {
 	netID, _, qualified := strings.Cut(name, ".")
 	return !qualified || netID == c.guest.NetID
@@ -756,15 +762,7 @@ func (s *appnService) networkNodeFor(userID, lu string) (appnDestination, bool) 
 			continue
 		}
 		nnCP := g.peer.NetID + "." + g.peer.CP
-		o := s.client(g.peer.OwnerID, nnCP)
-		if o == nil {
-			continue
-		}
-		o.mu.Lock()
-		c, _ := o.k.machine.(*cpClient)
-		up := !o.k.ended && c != nil && c.capsDone && !c.unbound
-		o.mu.Unlock()
-		if up {
+		if s.clientUp(g.peer.OwnerID, nnCP) {
 			return appnDestination{ownerCP: nnCP, ref: g.ref, peer: g.peer, viaNetworkNode: true}, true
 		}
 	}
@@ -839,11 +837,8 @@ func (s *appnService) answerBehind(server *appnOwner, search *appn.Search, r *ap
 		c.logf("search for %s: not found behind the network node", search.Target.Name)
 		reply = search.NotFound(appn.SenseNotFound, appnServerCP)
 	} else {
+		// The reply's names are qualified (cpClient.reply).
 		owner := r.OwnerCP()
-		if !strings.Contains(owner, ".") {
-			owner, _, _ = strings.Cut(search.Target.Name, ".")
-			owner += "." + r.OwnerCP()
-		}
 		a := appn.Answer{Server: appnServerCP, OwnerCP: owner, LU: search.Target.Name, Via: r.Route}
 		if reply, err = search.Found(a); err != nil {
 			c.logf("search for %s: %v", search.Target.Name, err)

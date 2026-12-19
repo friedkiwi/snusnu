@@ -40,15 +40,19 @@ func New5494ControllerCNOS(deviceSessions uint16) (CNOS, error) {
 		Mode: "QRMTWSC", ModeWidth: 8}, nil
 }
 
+// ParseCNOS reads a CNOS GDS variable (GA27-3136-20 13.3.2.1). Reserved
+// fields are ignored, not refused: byte 4 bits 0-3, byte 7 bits 0-2 and
+// 4-6 (and its drain bits unless the action is close), byte 8 bits 0-6,
+// the high-order bit of each limit, byte 15 bits 0-6, and bytes 9-14 when
+// the action is close, which are then taken as zero.
 func ParseCNOS(data []byte) (CNOS, error) {
 	var c CNOS
 	if len(data) < 17 || len(data) > 25 || int(binary.BigEndian.Uint16(data[:2])) != len(data) ||
-		data[2] != 0x12 || data[3] != 0x10 || data[8]&^byte(1) != 0 || data[15]&^byte(1) != 0 {
+		data[2] != 0x12 || data[3] != 0x10 {
 		return c, ErrCNOS
 	}
 	// Byte 15 bit 7: all mode names, valid only for a close (byte 6 =
-	// X'02'); byte 16 is then reserved and no mode name follows
-	// (GA27-3136-20 13.3.2.1).
+	// X'02'); byte 16 is then reserved and no mode name follows.
 	c.AllModes = data[15]&1 != 0
 	switch {
 	case c.AllModes && (data[6] != 2 || len(data) != 17):
@@ -56,25 +60,29 @@ func ParseCNOS(data []byte) (CNOS, error) {
 	case !c.AllModes && (data[16] > 8 || len(data) != 17+int(data[16])):
 		return c, ErrCNOS
 	}
-	c.Service, c.Modifier = data[4], data[5]
+	c.Service, c.Modifier = data[4]&0x0f, data[5]
 	if (c.Service != 2 && c.Service != 0x0a && c.Service != 8) ||
-		(c.Service == 2 && c.Modifier != 0) ||
 		(c.Service != 2 && c.Modifier != 0 && c.Modifier != 1 && c.Modifier != 2 && c.Modifier != 4 && c.Modifier != 5) {
 		return c, ErrCNOS
 	}
-	c.SessionLimit = binary.BigEndian.Uint16(data[9:11])
-	c.SourceWinners = binary.BigEndian.Uint16(data[11:13])
-	c.TargetWinners = binary.BigEndian.Uint16(data[13:15])
-	if c.SessionLimit&0x8000 != 0 || c.SourceWinners&0x8000 != 0 || c.TargetWinners&0x8000 != 0 ||
-		uint32(c.SourceWinners)+uint32(c.TargetWinners) > uint32(c.SessionLimit) {
-		return CNOS{}, ErrCNOS
+	if c.Service == 2 {
+		c.Modifier = 0 // reserved in a request
 	}
 	// Byte 6 is the action, X'00' set limits or X'02' close; byte 7 the
-	// drain flags, reserved unless the action is close (GA27-3136-20
-	// 13.3.2.1). System/36 SSP sets the target-drain bit in a set-limits
-	// request; a reserved bit is not a reason to refuse it.
+	// drain flags. System/36 SSP sets the target-drain bit in a
+	// set-limits request; a reply echoes the bytes as received.
 	c.Control = [2]byte{data[6], data[7]}
-	if c.Control[0] != 0 && !c.IsReset() {
+	switch data[6] {
+	case 0:
+		c.SessionLimit = binary.BigEndian.Uint16(data[9:11]) & 0x7fff
+		c.SourceWinners = binary.BigEndian.Uint16(data[11:13]) & 0x7fff
+		c.TargetWinners = binary.BigEndian.Uint16(data[13:15]) & 0x7fff
+		if uint32(c.SourceWinners)+uint32(c.TargetWinners) > uint32(c.SessionLimit) {
+			return CNOS{}, ErrCNOS
+		}
+	case 2:
+		// A close: bytes 9-14 are reserved; the limits become zero.
+	default:
 		return CNOS{}, ErrCNOS
 	}
 	if c.AllModes {

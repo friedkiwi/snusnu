@@ -194,7 +194,8 @@ func linkAPPNBind(b *lu62.Bind) bool {
 	switch {
 	case b.Mode == "CPSVCMG":
 		return b.SLU == appnServerCP
-	case b.SLU == printerControllerLU || b.SLU == printerServiceLU:
+	case lu62.QualifiedName(b.SLU, appnServerNetID) == printerControllerLU || lu62.QualifiedName(b.SLU, appnServerNetID) == printerServiceLU:
+		// An unqualified name is in SNUSNU, the receiver's network.
 		return false
 	default:
 		return true

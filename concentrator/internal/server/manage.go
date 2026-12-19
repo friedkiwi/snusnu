@@ -164,7 +164,7 @@ func (a *App) adminVerifyUser(w http.ResponseWriter, r *http.Request, u store.Us
 	http.Redirect(w, r, "/admin/users", http.StatusSeeOther)
 }
 func (a *App) apiDirectory(w http.ResponseWriter, r *http.Request, u store.User) {
-	items, err := a.liveDirectoryExports(r.Context())
+	items, err := a.liveDirectoryExports(r.Context(), u.ID)
 	if err != nil {
 		dbError(w, err)
 		return

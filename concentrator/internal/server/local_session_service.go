@@ -181,7 +181,7 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 			// server-stamped source LU (an OS/400 location name can differ
 			// from its CP name), not necessarily the guest CP.
 			management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{
-				PartnerLU: sessionSourceLU(c.peer), LocalLU: "SNUSNU.PING", KeepProfile: true, Accept: lu62.CNOSLimit("", 8),
+				PartnerLU: sessionSourceLU(c.peer), LocalLU: "SNUSNU.PING", KeepProfile: true, Accept: lu62.CNOSAnyMode(8),
 				Form: localManagementForm, Conversation: localAPINGConversation})
 			if err != nil {
 				return err
@@ -189,7 +189,7 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 			c.management = management
 			return s.sendSession(c, &wire.SessionEvent{Event: &wire.SessionEvent_BindResult{BindResult: &wire.SessionBindResult{Accepted: true, ReducedUnit: response.Reduced()}}}, noAck)
 		}
-		response, err := lu62.CandidateStandaloneUserResponse(request, c.peer.NetID+"."+c.peer.LU, "SNUSNU.PING", 1)
+		response, err := lu62.CandidateStandaloneUserResponseMode(request, sessionSourceLU(c.peer), "SNUSNU.PING", 1, lu62.AnyMode)
 		if err != nil {
 			return err
 		}
@@ -222,8 +222,19 @@ func (s *localSNAService) dispatchSession(c *localSNACircuit, event *wire.Sessio
 			return errLocalSNA
 		}
 		// Each pacing response refills the send window of this circuit's
-		// one session; the session rejects one it did not ask for.
+		// one session. A surplus credit, one the session did not ask for,
+		// is dropped rather than ending the circuit.
 		for range credit.Normal {
+			var hs *lu62.HalfSession
+			switch {
+			case c.management != nil:
+				hs = c.management.HalfSession()
+			case c.user != nil:
+				hs = c.user.hs
+			}
+			if hs != nil && !hs.AwaitingPacing() {
+				continue
+			}
 			if err := s.sessionReceive(c, lu62.Unit{RH: [3]byte{0x83, 1, 0}}); err != nil {
 				return err
 			}

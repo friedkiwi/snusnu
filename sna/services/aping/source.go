@@ -53,8 +53,12 @@ type Result struct {
 	// the conversation.
 	Sense uint32
 	// SystemType is the partner's operating system as its version record
-	// names it, for example "OS/400".
+	// names it, for example "OS/400"; empty when the record names none
+	// (z/OS VTAM's APINGD).
 	SystemType string
+	// Version is the partner APINGD's version and release, for example
+	// "2.43" (VTAM shows 2R33 as "PARTNER TP VERSION 2R33").
+	Version string
 	// Allocate is the time from Start to the version response; Echo the
 	// round trip of the echo record.
 	Allocate, Echo time.Duration
@@ -101,7 +105,10 @@ type Source struct {
 	records  [][]byte
 	result   Result
 	finished bool // result is final
-	out      []lu62.Output
+	erp      bool // sense X'0846' seen: the partner's FMH-7 follows
+	// deallocating: the CEB with confirmation is sent, its response due.
+	deallocating bool
+	out          []lu62.Output
 }
 
 // NewSource checks cfg; Start begins the APING.
@@ -235,7 +242,7 @@ func (s *Source) receiveCNOS(u lu62.Unit) ([]lu62.Output, error) {
 	switch {
 	case err != nil:
 		s.cnosOpen = s.cnos.Phase() != lu62.SourceFailed || !u.IsUnbindRequest()
-		s.fail(fmt.Errorf("%w: CNOS: %v", ErrAPING, err), 0)
+		s.fail(fmt.Errorf("%w: CNOS: %v", ErrAPING, err), lu62.UnbindSense(u))
 		s.unbindAll()
 		s.checkDone()
 		return s.take(), nil
@@ -254,6 +261,14 @@ func (s *Source) receiveCNOS(u lu62.Unit) ([]lu62.Output, error) {
 
 func (s *Source) receiveUser(u lu62.Unit) {
 	if s.phase == phaseBind {
+		if u.IsUnbindRequest() {
+			// An extended BIND is refused with UNBIND (Peer Protocols
+			// 3.5.11.2): answer it; the session never started.
+			s.emit(sessionUser, nil, lu62.UnbindResponse(u))
+			s.fail(fmt.Errorf("%w: %s refused the session with UNBIND, sense %08x", ErrAPING, s.cfg.PartnerLU, lu62.UnbindSense(u)), lu62.UnbindSense(u))
+			s.unbindAll()
+			return
+		}
 		if !u.IsBindResponse() {
 			return
 		}
@@ -286,6 +301,12 @@ func (s *Source) receiveUser(u lu62.Unit) {
 			s.abort(err)
 			return
 		}
+	}
+	// The positive response to the CEB that asked for confirmation ends
+	// the bracket: BIS may go now.
+	if s.deallocating && s.conv != nil && !u.IsRequest() && !u.IsPacingResponse() && !u.Negative() {
+		s.deallocating = false
+		s.end()
 	}
 }
 
@@ -325,6 +346,11 @@ func (s *Source) fmh5() []byte {
 func (s *Source) event(e lu62.ConversationEvent) error {
 	switch e.Kind {
 	case lu62.EventRecord:
+		// Between an "ERP message forthcoming" and its FMH-7, and the
+		// Error Log GDS after an FMH-7, records are not APINGD's.
+		if s.erp || s.finished || lu62.IsErrorLog(e.Record) {
+			return nil
+		}
 		s.records = append(s.records, e.Record)
 	case lu62.EventConfirm:
 		s.conv.Confirmed(e.Request)
@@ -345,6 +371,11 @@ func (s *Source) event(e lu62.ConversationEvent) error {
 			s.hs.Unbind()
 		}
 	case lu62.EventError, lu62.EventNegative:
+		if lu62.ERPForthcoming(e.Sense) && !s.finished {
+			s.erp = true // the reason follows in an FMH-7
+			return nil
+		}
+		s.erp = false
 		s.fail(fmt.Errorf("%w: %s refused APINGD, sense %08x", ErrAPING, s.cfg.PartnerLU, e.Sense), e.Sense)
 		s.unbindAll()
 	case lu62.EventUnbound:
@@ -366,11 +397,11 @@ func (s *Source) turn(records [][]byte) error {
 		if len(records) != 1 {
 			return fmt.Errorf("%w: %d records for the version response", ErrAPING, len(records))
 		}
-		systemType, err := ParseVersionResponse(records[0])
+		v, err := ParseVersion(records[0])
 		if err != nil {
 			return err
 		}
-		s.result.SystemType, s.result.Allocate = systemType, now.Sub(s.started)
+		s.result.SystemType, s.result.Version, s.result.Allocate = v.SystemType, v.Version, now.Sub(s.started)
 		if s.cfg.EchoBytes == 0 {
 			s.finish()
 			return nil
@@ -392,15 +423,16 @@ func (s *Source) turn(records [][]byte) error {
 	return fmt.Errorf("%w: unexpected turn", ErrAPING)
 }
 
-// finish records success and deallocates: end of bracket with CONFIRM,
-// then BIS; the UNBIND follows the partner's BIS.
+// finish records success and deallocates: end of bracket with CONFIRM.
+// The bracket ends with the partner's positive response; BIS follows it
+// (receiveUser), and the UNBIND the partner's BIS.
 func (s *Source) finish() {
 	s.finished = true
 	if err := s.conv.Flush(lu62.FlushEnd, true); err != nil {
 		s.unbindAll()
 		return
 	}
-	s.end()
+	s.deallocating = true
 }
 
 func (s *Source) end() {
@@ -542,16 +574,42 @@ func VersionRecord(systemType string) []byte {
 	return r
 }
 
-// ParseVersionResponse returns the system type of APINGD's version
-// record. IBM i sends it in ASCII; text that is not printable ASCII is
-// read as EBCDIC.
-func ParseVersionResponse(record []byte) (string, error) {
-	if len(record) < len(versionPrefix)+2 || int(binary.BigEndian.Uint16(record)) != len(record) ||
+// Version is what an APINGD version record says.
+type Version struct {
+	// Version is "major.minor", empty when the record is too short.
+	Version string
+	// SystemType is the partner's system type, empty when absent.
+	SystemType string
+}
+
+// ParseVersion reads APINGD's version record: its length (counting
+// itself), X'12FF', then a format byte (X'01'), the version and release
+// (IBM i X'02' X'2B', APING 2.43; z/OS VTAM X'02' X'21', 2R33), a byte
+// IBM i sets to X'02' and the system type. Only the length and X'12FF'
+// are required: z/OS VTAM answers with the seven-byte record
+// 00 07 12 FF 01 02 21, version but no system type. IBM i sends the
+// system type in ASCII; text that is not printable ASCII is read as
+// EBCDIC.
+func ParseVersion(record []byte) (Version, error) {
+	if len(record) < 4 || int(binary.BigEndian.Uint16(record)) != len(record) ||
 		!bytes.Equal(record[2:4], versionPrefix[:2]) {
-		return "", fmt.Errorf("%w: invalid version response", ErrAPING)
+		return Version{}, fmt.Errorf("%w: invalid version response", ErrAPING)
 	}
-	raw := bytes.TrimRight(record[len(versionPrefix)+2:], "\x00")
-	return systemTypeText(raw), nil
+	var v Version
+	if len(record) >= 7 {
+		v.Version = fmt.Sprintf("%d.%d", record[5], record[6])
+	}
+	if len(record) > len(versionPrefix)+2 {
+		v.SystemType = systemTypeText(bytes.TrimRight(record[len(versionPrefix)+2:], "\x00"))
+	}
+	return v, nil
+}
+
+// ParseVersionResponse returns the system type of APINGD's version
+// record (ParseVersion).
+func ParseVersionResponse(record []byte) (string, error) {
+	v, err := ParseVersion(record)
+	return v.SystemType, err
 }
 
 // systemTypeText decodes a system type to printable text of at most 16

@@ -93,6 +93,22 @@ func (s *Store) RecordNodeAPING(ctx context.Context, n NodeName, ok, reached boo
 	return err
 }
 
+// apingNotApplicable is the APING error text of a name APING does not
+// apply to (NodeStatus.APINGNotApplicable).
+const apingNotApplicable = "not applicable"
+
+// APINGNotApplicable reports a name APING does not apply to: an LU of a
+// native-only node, such as a System/36, which runs no APINGD.
+func (s NodeStatus) APINGNotApplicable() bool {
+	return s.APINGCheckedAt != 0 && !s.APINGOK && s.APINGError == apingNotApplicable
+}
+
+// RecordNodeAPINGNotApplicable records that APING does not apply to n. It
+// keeps when n last answered and the system type it last reported.
+func (s *Store) RecordNodeAPINGNotApplicable(ctx context.Context, n NodeName) error {
+	return s.RecordNodeAPING(ctx, n, false, false, "", 0, apingNotApplicable)
+}
+
 // NodeStatus returns the stored state of one name; a name never probed
 // gives the zero value.
 func (s *Store) NodeStatus(ctx context.Context, n NodeName) (NodeStatus, error) {

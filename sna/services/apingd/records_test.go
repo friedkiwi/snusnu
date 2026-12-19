@@ -74,3 +74,19 @@ func TestAPINGVersionRecordOfAnotherRelease(t *testing.T) {
 		t.Fatalf("other release: %x, %v", got, err)
 	}
 }
+
+// VTAM's largest packet, 32763 bytes (SC31-8779 DISPLAY APING, SIZE
+// 1-32763), makes a 32767-byte record with its length and X'12FF'.
+func TestLargestAPINGRecord(t *testing.T) {
+	record := make([]byte, 32767)
+	record[0], record[1], record[2], record[3] = 0x7f, 0xff, 0x12, 0xff
+	if err := ValidRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := ParseMappedRecords(append(append([]byte(nil), record...), record...)); err != nil || len(records) != 2 {
+		t.Fatalf("two largest records: %d %v", len(records), err)
+	}
+	if err := ValidRecord(append(record, 0)); !errors.Is(err, ErrRecord) {
+		t.Fatalf("32768-byte record: %v", err)
+	}
+}

@@ -1,6 +1,6 @@
 {{define "content"}}
 <h1>Global directory</h1>
-<p>Live Control Point (CP) and Logical Unit (LU) exports from all connected routers in the network. LU types are declared by the publisher's capabilities; Unknown means the publisher did not declare any. Status comes from the concentrator's probes: an LLC TEST to each control point every few minutes, and an hourly APING to each LU 6.2, which also reports the system type.</p>
+<p>Live Control Point (CP) and Logical Unit (LU) exports from all connected routers in the network. LU types are declared by the publisher's capabilities; Unknown means the publisher did not declare any. Status comes from the concentrator's probes: an LLC TEST to each control point every few minutes, and an hourly APING to each LU 6.2, which also reports the system type. An LU <em>seen behind</em> a network node was found through that network node; it stays listed for 7 days after it was last seen.</p>
 <div class="mb-3" id="directory-tools" hidden>
   <label class="visually-hidden" for="directory-filter">Filter the directory</label>
   <input class="form-control" type="search" id="directory-filter" placeholder="Filter by name, status, system type, LU type, router, owner, description or guest sign-on" aria-controls="directory-table">
@@ -26,6 +26,7 @@
           <a href="/directory/{{.Kind}}/{{.NetID}}/{{.Name}}"><code>{{.NetID}}.{{.Name}}</code></a>
           {{if .Description}}<div class="small text-muted text-truncate" style="max-width:22rem" title="{{.Description}}">{{.Description}}</div>{{end}}
           {{if .Guest.UserProfile}}<span class="badge text-bg-success">guest sign-on</span>{{end}}
+          {{with .Behind}}<div class="small text-muted">Seen behind <code>{{.NetworkNode}}</code>{{if .OwningCP}}, owner <code>{{.OwningCP}}</code>{{end}}{{if .LastSeenAt}}, last seen {{date .LastSeenAt}}{{end}}</div>{{end}}
         </td>
         <td>
           {{with nodeState . $.ServiceOwnerID}}

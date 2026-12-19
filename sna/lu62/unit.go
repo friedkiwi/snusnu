@@ -124,13 +124,24 @@ func (u Unit) IsUnbindResponse() bool {
 // Negative reports a negative response.
 func (u Unit) Negative() bool { return u.RH[0]&0x80 != 0 && u.RH[1]&0x10 != 0 }
 
-// IsPacingResponse reports an isolated pacing response or message: RH
-// 83 01 00 (a response with no response type, only the pacing
-// indicator, which no other response is) with the empty fixed-pacing RU
-// or an adaptive-pacing IPM's three bytes: its type, reset flag and next
-// window, which vary by release and buffers and are not matched.
+// IsPacingResponse reports an isolated pacing response or message. The
+// sender codes its RH X'830100'; the receiver identifies one by (RRI, DR1I,
+// DR2I, PI) = (1, 0, 0, 1), ignoring the other bits (GA27-3136-20 5.4.1).
+// The RU is empty (IPR) or an adaptive-pacing IPM's three bytes: its type,
+// reset flag and next window (5.4.2).
 func (u Unit) IsPacingResponse() bool {
-	return u.RH == [3]byte{0x83, 1, 0} && (len(u.RU) == 0 || len(u.RU) == 3)
+	return isIPRHeader(u.RH) && (len(u.RU) == 0 || len(u.RU) == 3)
+}
+
+// isIPRHeader reports the RH of an isolated pacing response or message.
+func isIPRHeader(rh [3]byte) bool {
+	return rh[0]&rhResponse != 0 && rh[1]&(rhDR1|rhDR2|rhPI) == rhPI
+}
+
+// ChangesDirection reports a request that passes the turn: change
+// direction, without an end of bracket.
+func (u Unit) ChangesDirection() bool {
+	return u.IsRequest() && u.RH[2]&rhCDI != 0 && u.RH[2]&(rhCEBI|rhEBI) == 0
 }
 
 // Clone returns a copy of u with its own RU.

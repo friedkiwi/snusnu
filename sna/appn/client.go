@@ -166,9 +166,14 @@ func toEBCDICBlanks(b []byte) []byte {
 // Reply is a network node server's reply to an end node's search.
 type Reply struct {
 	// Found is true for a positive reply; Sense holds the sense data of a
-	// negative one.
-	Found bool
-	Sense uint32
+	// negative one. Located is true when the reply carries a Found
+	// Resource; one that also carries sense data in Extended Sense Data
+	// (X'35') located the target but cannot initiate the session, and is
+	// negative: Found is false, Sense is set and Resources and Route are
+	// as the reply gave them (SC30-3422 2.8.7.12, SV40-0128 2.3.1.1).
+	Found   bool
+	Located bool
+	Sense   uint32
 	// Resources are the Found's X'3C' and X'3D' entries in order: the
 	// target's server, its owning end node if any, and the target.
 	Resources []Resource
@@ -194,10 +199,21 @@ func (r *Reply) OwnerCP() string {
 	return owner
 }
 
-// ParseReply reads the GDS variables of the reply to a search.
+// ParseReply reads the GDS variables of the reply to a search, leaving
+// names as they came.
 func ParseReply(gs []GDS) (*Reply, error) {
+	return ParseReplyFor(gs, "")
+}
+
+// ParseReplyFor reads the reply to a search that a node in network netID
+// sent, qualifying names that omit their network ID: Found's X'3C' and
+// X'3D' entries as ParseSearchFor does, and the route's TG partners from
+// the searching node, where the route starts (GA27-3136-20 9.3.2.62,
+// 9.3.2.63, 9.3.2.72). An empty netID leaves names as they came.
+func ParseReplyFor(gs []GDS, netID string) (*Reply, error) {
 	var r Reply
 	located := false
+	q := hierarchy{receiver: netID}
 	for _, g := range gs {
 		switch g.Key {
 		case KeyLocate:
@@ -226,7 +242,7 @@ func ParseReply(gs []GDS) (*Reply, error) {
 					if err != nil {
 						return nil, err
 					}
-					r.Resources = append(r.Resources, res)
+					r.Resources = append(r.Resources, q.qualify(v.Key, res))
 				}
 			}
 			r.Found = true
@@ -239,6 +255,7 @@ func ParseReply(gs []GDS) (*Reply, error) {
 				if r.Route, err = ParseRoute(rscv.Data); err != nil {
 					return nil, err
 				}
+				qualifyRoute(r.Route, netID)
 				r.RouteVector = rscv.Encode()
 			}
 		}
@@ -246,8 +263,9 @@ func ParseReply(gs []GDS) (*Reply, error) {
 	if !located {
 		return nil, fmt.Errorf("%w: reply without Locate", ErrFormat)
 	}
-	if r.Found && r.Sense != 0 {
-		return nil, fmt.Errorf("%w: Found with sense %08X", ErrFormat, r.Sense)
+	r.Located = r.Found
+	if r.Sense != 0 {
+		r.Found = false
 	}
 	return &r, nil
 }

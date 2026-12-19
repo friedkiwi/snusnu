@@ -95,10 +95,12 @@ func (a *App) StartLocalSNA(ctx context.Context) error {
 	go printers.run(ctx)
 	appnServer := newAPPNService(a.hub)
 	appnServer.printers, printers.appn = printers, appnServer
+	a.appn = appnServer
 	go appnServer.run(ctx)
 	go appnServer.runClients(ctx)
 	svc := newSVCDispatcher(a.hub, printers, appnServer)
 	a.gateway = newTN5250Gateway(a)
+	svc.gateway, appnServer.gateway = a.gateway, a.gateway
 	printerSource := func(route *wire.RouteExport, profile wire.CircuitProfile) bool {
 		return (profile == wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC || profile == wire.CircuitProfile_CIRCUIT_PROFILE_SESSION_V1) &&
 			sourceLUSupports62(route)
@@ -536,7 +538,7 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 				localLU = "SNUSNU.PING"
 			}
 			management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{
-				PartnerLU: c.peer.NetID + "." + c.peer.CP, LocalLU: localLU, Accept: lu62.CNOSLimit("", 8),
+				PartnerLU: c.peer.NetID + "." + c.peer.CP, LocalLU: localLU, Accept: lu62.CNOSAnyMode(8),
 				Form: localManagementForm, Conversation: localAPINGConversation})
 			if err != nil {
 				return err
@@ -557,7 +559,7 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 			log.Printf("local SNA user BIND refused: a session is active (peer=%s.%s)", c.peer.NetID, c.peer.CP)
 			return s.sendInformation(c, nativeSessionOf(data).piu(lu62.NegativeBindResponse(u, 0x08050000)), noAck)
 		}
-		response, err := lu62.CandidateUserResponse(data, c.peer.NetID+"."+c.peer.LU, "SNUSNU.PING", c.management.FQPCID(), 1)
+		response, err := lu62.CandidateUserResponseMode(data, sessionSourceLU(c.peer), "SNUSNU.PING", c.management.FQPCID(), 1, lu62.AnyMode)
 		if err != nil {
 			log.Printf("local SNA user BIND rejected: %v (peer=%s.%s, PLU=%s, SLU=%s, mode=%q)", err, c.peer.NetID, c.peer.LU, bind.PLU, bind.SLU, bind.Mode)
 			return err
@@ -629,7 +631,7 @@ func (s *localSNAService) partnerGatewayBind(c *localSNACircuit, data []byte, u 
 	case c.gatewayIdleAt(data) >= 0 || len(c.gatewayIdle) >= 8:
 		return refuse(0x08050000, "session limit")
 	}
-	response, err := lu62.CandidateUserResponse(data, c.peer.NetID+"."+c.peer.LU, gatewayLocalLU, nil, 1)
+	response, err := lu62.CandidateUserResponse(data, sessionSourceLU(c.peer), gatewayLocalLU, nil, 1)
 	if err != nil {
 		return refuse(0x08350000, err.Error())
 	}

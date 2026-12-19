@@ -398,7 +398,7 @@ func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
 	other[3] = 2 // its own session address
 	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: other}})
 	refusal := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
-	if len(refusal) != 14 || refusal[6] != 0xeb || refusal[7] != 0x90 || !bytes.Equal(refusal[9:], []byte{0x08, 0x06, 0, 0, 0x31}) {
+	if len(refusal) != 14 || refusal[6] != 0xef || refusal[7] != 0x90 || !bytes.Equal(refusal[9:], []byte{0x08, 0x06, 0, 0, 0x31}) {
 		t.Fatalf("second SNASVCMG BIND: %x", refusal)
 	}
 }

@@ -227,6 +227,8 @@ type sessionCarrier struct {
 	targets []*wire.RouteReference
 	// registered collects the registered LU snapshots the router got.
 	registered []*wire.RegisteredLuSnapshot
+	// sightings collects the LU sightings the router got.
+	sightings []*wire.LuSighting
 }
 
 func newSessionCarrier(t *testing.T, a *App, r *testLURouter) *sessionCarrier {
@@ -315,6 +317,8 @@ func (c *sessionCarrier) handle(envelope *wire.WsEnvelope) {
 		c.pending[id] = append(c.pending[id], envelope.GetCircuitEvent().GetSessionEvent())
 	case envelope.GetRegisteredLus() != nil:
 		c.registered = append(c.registered, envelope.GetRegisteredLus())
+	case envelope.GetLuSighting() != nil:
+		c.sightings = append(c.sightings, envelope.GetLuSighting())
 	}
 }
 

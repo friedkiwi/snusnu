@@ -187,15 +187,19 @@ func (g *tn5250Gateway) handle(envelope *wire.WsEnvelope, peer LocalPeer) {
 	default:
 		return
 	}
-	id, ok := uuidString(idBytes)
-	if !ok {
-		return
+	if id, ok := uuidString(idBytes); ok {
+		g.circuitEnvelope(id, envelope)
 	}
+}
+
+// circuitEnvelope passes envelope to the owner of circuit id; false when
+// the gateway has no such circuit.
+func (g *tn5250Gateway) circuitEnvelope(id string, envelope *wire.WsEnvelope) bool {
 	g.mu.Lock()
 	o := g.circuits[id]
 	g.mu.Unlock()
 	if o == nil {
-		return
+		return false
 	}
 	o.mu.Lock()
 	if c := o.k.circuit(id); c != nil {
@@ -203,6 +207,7 @@ func (g *tn5250Gateway) handle(envelope *wire.WsEnvelope, peer LocalPeer) {
 		o.after()
 	}
 	o.mu.Unlock()
+	return true
 }
 
 // gatewayPartner answers one target's own sessions to the gateway LU.
@@ -216,16 +221,65 @@ type gatewayPartner struct {
 // while a pass-through to that LU is running.
 func (g *tn5250Gateway) partnerOpen(open *wire.IncomingOpen, peer LocalPeer) {
 	id, ok := uuidString(open.CircuitId)
-	reject := func(reason wire.OpenFailure) {
-		_ = g.h.decision(g.h.local, &wire.OpenDecision{CircuitId: open.CircuitId, Reason: reason})
+	var gp *gatewayPartner
+	if ok {
+		gp = g.partnerFor(peer)
 	}
-	if !ok || !peer.SNAPeer().Valid() || peer.RouterID == "" {
-		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
+	if gp == nil {
+		_ = g.h.decision(g.h.local, &wire.OpenDecision{CircuitId: open.CircuitId, Reason: wire.OpenFailure_OPEN_FAILURE_FORBIDDEN})
 		return
+	}
+	gp.mu.Lock()
+	gp.k.acceptPartner(open, id)
+	gp.mu.Unlock()
+}
+
+// adoptPartner takes a session to SNUSNU.TN5250 that reached SVC instead
+// (a partner that binds it by its unqualified name on its circuit to SVC):
+// SVC's dispatcher already accepted circuit id, whose first event, the
+// BIND, is envelope. It reports false, leaving the circuit to the caller,
+// when no pass-through to the partner is running.
+func (g *tn5250Gateway) adoptPartner(id string, open *wire.IncomingOpen, peer LocalPeer, envelope *wire.WsEnvelope) bool {
+	gp := g.partnerFor(peer)
+	if gp == nil {
+		return false
+	}
+	gp.mu.Lock()
+	defer gp.mu.Unlock()
+	if gp.k.adoptPartner(open, id) {
+		if c := gp.k.circuit(id); c != nil {
+			gp.k.envelope(c, envelope)
+		}
+	}
+	gp.after()
+	return true
+}
+
+// linkPartner takes a session to SNUSNU.TN5250 that the partner binds on
+// its native link to SVC with the BIND u at key; false when no
+// pass-through to the partner is running.
+func (g *tn5250Gateway) linkPartner(link *nativeLink, key linkKey, u lu62.Unit, peer LocalPeer) bool {
+	gp := g.partnerFor(peer)
+	if gp == nil {
+		return false
+	}
+	gp.mu.Lock()
+	defer gp.mu.Unlock()
+	gp.k.adoptLink(link, key, u)
+	gp.after()
+	return true
+}
+
+// partnerFor returns the machine for peer's own sessions to the gateway
+// LU, making it when a pass-through to peer is running; nil otherwise.
+func (g *tn5250Gateway) partnerFor(peer LocalPeer) *gatewayPartner {
+	if !peer.SNAPeer().Valid() || peer.RouterID == "" {
+		return nil
 	}
 	host := peer.NetID + "." + peer.LU
 	key := peer.RouterID + "/" + host
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	active := false
 	for p := range g.passes {
 		if p.host.RouterID == peer.RouterID && p.host.Name == host {
@@ -237,16 +291,10 @@ func (g *tn5250Gateway) partnerOpen(open *wire.IncomingOpen, peer LocalPeer) {
 		label := "tn5250 partner " + host
 		pt := passthrough.NewPartner(gatewayLocalLU, func(format string, args ...any) { log.Printf(label+": "+format, args...) })
 		gp = &gatewayPartner{gatewayOwner: g.newOwner(pt, label), key: key, partner: pt}
+		gp.k.owner = gp.gatewayOwner
 		g.partners[key] = gp
 	}
-	g.mu.Unlock()
-	if gp == nil {
-		reject(wire.OpenFailure_OPEN_FAILURE_FORBIDDEN)
-		return
-	}
-	gp.mu.Lock()
-	gp.k.acceptPartner(open, id)
-	gp.mu.Unlock()
+	return gp
 }
 
 // gatewayHost is one IBM i LU a user may pass through to.

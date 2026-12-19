@@ -113,6 +113,7 @@ type Source struct {
 	endCode   string
 	endErr    error
 	ended     bool // EventEnded queued
+	erp       bool // sense X'0846' seen: the target's FMH-7 follows
 	events    []Event
 
 	out []lu62.Output
@@ -299,6 +300,14 @@ func (s *Source) receiveCNOS(u lu62.Unit) ([]lu62.Output, error) {
 func (s *Source) receiveUser(u lu62.Unit) error {
 	switch s.phase {
 	case PhaseBind:
+		if u.IsUnbindRequest() {
+			// An extended BIND is refused with UNBIND (Peer Protocols
+			// 3.5.11.2): answer it; the session never started.
+			s.emit(sessionUser, nil, lu62.UnbindResponse(u))
+			s.hs = nil
+			s.fail("", fmt.Errorf("%w: the target refused the session with UNBIND, sense %08x", ErrSource, lu62.UnbindSense(u)))
+			return nil
+		}
 		if !u.IsBindResponse() {
 			return nil
 		}
@@ -358,6 +367,12 @@ func (s *Source) receiveUser(u lu62.Unit) error {
 func (s *Source) conversationEvent(e lu62.ConversationEvent) error {
 	switch e.Kind {
 	case lu62.EventRecord:
+		// After a failure, or between an "ERP message forthcoming" and
+		// its FMH-7, the target's records are not pass-through records;
+		// neither is an Error Log GDS after an FMH-7.
+		if s.ended || s.erp || lu62.IsErrorLog(e.Record) {
+			return nil
+		}
 		return s.record(e.Record)
 	case lu62.EventConfirm:
 		s.conv.Confirmed(e.Request)
@@ -388,6 +403,11 @@ func (s *Source) conversationEvent(e lu62.ConversationEvent) error {
 			}
 		}
 	case lu62.EventError, lu62.EventNegative:
+		if lu62.ERPForthcoming(e.Sense) {
+			s.erp = true // the reason follows in an FMH-7
+			return nil
+		}
+		s.erp = false
 		if s.phase == PhaseStarting {
 			return fmt.Errorf("%w: the target refused pass-through, sense %08x", ErrSource, e.Sense)
 		}

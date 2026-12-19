@@ -1243,9 +1243,12 @@ func (h *routerHub) applyPublishLocked(c *routerSession, snapshot *wire.RouteSna
 	return nil
 }
 
-// publish validates and stores one snapshot. LU exports without a hosting
-// CP are dropped, and unknown LU types are ignored for forward compatibility;
-// both are noted in the router log.
+// publish validates and stores one snapshot. Exports outside the owner's
+// NETID (a CP, an LU or an LU's hosting CP) and LU exports without a
+// hosting CP are dropped, and unknown LU types are ignored for forward
+// compatibility; each is noted in the router log once per snapshot. A
+// router learns names from its LAN and may publish one it cannot own:
+// that drops the route, not the connection.
 func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) error {
 	h.a.debugSNA("route_snapshot router=%s epoch=%x revision=%d routes=%+v", c.router.ID, snapshot.GetEpoch(), snapshot.GetRevision(), snapshot.GetRoutes())
 	c.mu.Lock()
@@ -1284,7 +1287,8 @@ func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) erro
 			x.NetID = v.ControlPoint.Netid
 			x.Name = v.ControlPoint.Name
 			if x.NetID != c.allowedNetID {
-				return protocolError("route NETID is not owned by router user")
+				notes = append(notes, fmt.Sprintf("CP %s.%s ignored: NETID %s is not the owner's NETID %s", x.NetID, x.Name, x.NetID, c.allowedNetID))
+				continue
 			}
 		case *wire.RouteExport_LogicalUnit:
 			unit := v.LogicalUnit
@@ -1295,7 +1299,8 @@ func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) erro
 			x.NetID = unit.Lu.Netid
 			x.Name = unit.Lu.Name
 			if x.NetID != c.allowedNetID {
-				return protocolError("route NETID is not owned by router user")
+				notes = append(notes, fmt.Sprintf("LU %s.%s ignored: NETID %s is not the owner's NETID %s", x.NetID, x.Name, x.NetID, c.allowedNetID))
+				continue
 			}
 			if unit.GetHostingCp() == nil {
 				notes = append(notes, fmt.Sprintf("LU %s.%s ignored: hosting CP required", x.NetID, x.Name))
@@ -1304,7 +1309,8 @@ func (h *routerHub) publish(c *routerSession, snapshot *wire.RouteSnapshot) erro
 			x.HostingCPNetID = unit.GetHostingCp().GetNetid()
 			x.HostingCPName = unit.GetHostingCp().GetName()
 			if x.HostingCPNetID != c.allowedNetID {
-				return protocolError("hosting CP NETID is not owned by router user")
+				notes = append(notes, fmt.Sprintf("LU %s.%s ignored: its hosting CP %s.%s is not in the owner's NETID %s", x.NetID, x.Name, x.HostingCPNetID, x.HostingCPName, c.allowedNetID))
+				continue
 			}
 			seenTypes := map[wire.LuType]bool{}
 			var known []wire.LuType

@@ -196,6 +196,7 @@ Each task takes three optional variables, where `<TASK>` is the task name in upp
 | `revoked-router-credentials` | `@daily` | no |
 | `node-reachability` | `@every 5m` | yes |
 | `node-aping` | `@every 1h` | yes |
+| `network-node-lus` | `@every 1h` | no |
 
 For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints once a day.
 
@@ -208,6 +209,11 @@ For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints 
   - `node-aping` runs APING from `SNUSNU.PING` to each LU 6.2, like `VFYAPPCCNN`, and stores the system type the partner's APINGD reports (for example `OS/400`). It skips the LUs of a CP that did not answer the last reachability probe.
   - A system shows **Up** after a current answer to either, **Down** when its CP stopped answering, and **Unknown** otherwise. Results not refreshed for 30 days are deleted.
   - Not every system runs APINGD. A system that answers but refuses the session or APINGD counts as up, without a system type. A failed APING alone never makes a system down.
+- **LUs behind network nodes.** A router lists an LU it learns from a BIND of a member network node as hosted by the network node's CP. The directory marks such an LU *seen behind* the network node.
+  - `network-node-lus` searches each network node, through `SNUSNU.SVC`'s CP-CP sessions with it, for each LU its router lists behind it: at most 64 per network node, the longest unverified first. A Found sends the router an `LuSighting`, which keeps the LU listed.
+  - A Found counts only when the LU, its owning CP and every hop of the route are in the network node's NETID.
+  - Sightings (Founds, and bound sessions with such an LU) are stored in `lu_sightings` and shown in the directory. Routers withdraw an LU, and the task deletes its row, 7 days after the last sighting.
+  - Users who block, or are blocked by, the owner do not see these LUs.
 - **Revoked router credentials** (`revoked-router-credentials`) deletes router credential rows that were revoked (for example by token rotation) or expired more than `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` days ago. Authentication already ignores those rows, and a router's current credential is never deleted. No page lists past credentials; the grace period only keeps recently replaced rows for diagnosis.
 
 ### Listening, database and runtime

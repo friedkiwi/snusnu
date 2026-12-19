@@ -645,6 +645,9 @@ func (h *routerHub) event(sender *routerSession, event *wire.CircuitEvent) error
 	c.sent[side] += uint64(cost)
 	c.events[side]++
 	c.lastActivityAt = now
+	if result := event.GetSessionEvent().GetBindResult(); result != nil && result.Accepted {
+		h.sessionBound(c)
+	}
 	h.debugCircuitState(id, "event_forwarded", c)
 	peer.mu.Lock()
 	queued := uint64(peer.queued[id])

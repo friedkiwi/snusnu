@@ -392,7 +392,7 @@ func (p *localPrinterProbe) passiveManagementInformation(id string, c *printerPr
 		return err
 	}
 	if bind != nil && bind.Management && c.management == nil {
-		if bind.PLU != c.peer.NetID+"."+c.peer.LU || (bind.SLU != "SNUSNU.PRINTER" && bind.SLU != "SNUSNU.SVC") {
+		if bind.PLU != sessionSourceLU(c.peer) || (bind.SLU != "SNUSNU.PRINTER" && bind.SLU != "SNUSNU.SVC") {
 			return fmt.Errorf("printer probe management BIND identity mismatch: %s to %s", bind.PLU, bind.SLU)
 		}
 		mode, sessions := "", uint16(8)
@@ -449,7 +449,7 @@ func (p *localPrinterProbe) passiveManagementInformation(id string, c *printerPr
 			if _, err := rand.Read(pcid[:]); err != nil {
 				return err
 			}
-			bind, err := lu62.Candidate5494ControllerBind("SNUSNU.SVC", c.peer.NetID+"."+c.peer.LU, "SNUSNU.SVC", 2, 2, 0x86, pcid)
+			bind, err := lu62.Candidate5494ControllerBind("SNUSNU.SVC", sessionSourceLU(c.peer), "SNUSNU.SVC", 2, 2, 0x86, pcid)
 			if err != nil {
 				return err
 			}
@@ -749,7 +749,7 @@ func (p *localPrinterProbe) managementInformation(id string, c *printerProbeCirc
 			if _, err := rand.Read(pcid[:]); err != nil {
 				return err
 			}
-			bind, err := lu62.Candidate5494ControllerBind("SNUSNU.SVC", c.peer.NetID+"."+c.peer.LU, "SNUSNU.SVC", 1, 2, 0x86, pcid)
+			bind, err := lu62.Candidate5494ControllerBind("SNUSNU.SVC", sessionSourceLU(c.peer), "SNUSNU.SVC", 1, 2, 0x86, pcid)
 			if err != nil {
 				return err
 			}
@@ -834,7 +834,7 @@ func (p *localPrinterProbe) managementInformation(id string, c *printerProbeCirc
 			return p.sendInformation(id, turn)
 		}
 		if bind, bindErr := lu62.ParseBind(data); bindErr == nil && bind != nil && bind.Mode == "QRMTWSC" &&
-			bind.PLU == c.peer.NetID+"."+c.peer.LU && bind.SLU == "SNUSNU.SVC" {
+			bind.PLU == sessionSourceLU(c.peer) && bind.SLU == "SNUSNU.SVC" {
 			response, responseErr := lu62.Candidate5494DeviceResponse(data, bind.PLU, bind.SLU, 1)
 			if responseErr != nil {
 				return responseErr

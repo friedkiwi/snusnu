@@ -15,8 +15,11 @@ const managementMaxRU = 0x86
 var snaSvcMode = []byte{0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7}
 
 // CandidateManagementResponse answers a partner's negotiable SNASVCMG
-// BIND to localSLU from remotePLU with a one-stage response (window 7 from
-// this end, receiveWindow, 1 to 7, to it) and RU sizes of at most 512 bytes.
+// BIND to localSLU from remotePLU with a fixed-pacing response (windows
+// negotiated from the BIND, receiveWindow, 1 to 7, the most this end takes)
+// and RU sizes of at most 512 bytes. TH byte 1 is reserved and not checked;
+// bytes 4-5, the expedited BIND's sequence number (OS/400 sends zero, VTAM
+// numbers it), are echoed.
 // The BIND may be extended (IBM i) or nonextended (a back-level LEN node such
 // as a System/36), with names qualified or not; see bindnegotiate.go. A node
 // must implement pacing, CNOS, parallel sessions, and CONFIRM before
@@ -35,11 +38,7 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 		return nil, fmt.Errorf("%w: SLU %s is not %s", ErrManagement, b.SLU, localSLU)
 	case receiveWindow < 1 || receiveWindow > 7:
 		return nil, fmt.Errorf("%w: receive window %d", ErrManagement, receiveWindow)
-	case request[1] != 0:
-		// Bytes 4-5 are the expedited BIND's sequence number: OS/400 sends
-		// zero, VTAM numbers it. secondaryResponse echoes it.
-		return nil, fmt.Errorf("%w: TH % X is not a session's FID2 header", ErrManagement, request[:6])
-	case request[6] != 0x6b || (request[7] != 0x80 && request[7] != 0x85) || request[8] != 0:
+	case !bindRH(request):
 		return nil, fmt.Errorf("%w: RH % X", ErrManagement, request[6:9])
 	case b.ru[24]&0x03 != 0x03:
 		// SNASVCMG carries CNOS, so it is a parallel-session pair (Peer
@@ -52,7 +51,7 @@ func CandidateManagementResponse(request []byte, remotePLU, localSLU string, rec
 	if err != nil {
 		return nil, fmt.Errorf("%w: user data: %w", ErrManagement, err)
 	}
-	return secondaryResponse(b, negotiatedFixed(b.ru, 7, receiveWindow, managementMaxRU, false), user), nil
+	return secondaryResponse(b, negotiatedFixed(b.ru, receiveWindow, managementMaxRU, false), user), nil
 }
 
 // managementResponse is CandidateManagementResponse; keepProfile copies the
@@ -89,8 +88,9 @@ func encodeLUName(name string) ([]byte, error) {
 // bindTrailingVectors checks the control vectors that follow a BIND's
 // FQPCID (X'60'): an optional COS/TPF (X'2C': the transmission priority,
 // then the COS name with its length, one to eight characters), an optional
-// Route Selection (X'2B'), and any other vector, each at most once and
-// within the RU. An APPN guest appends X'2B' when it routes the BIND
+// Route Selection (X'2B'), and any other vector, each within the RU.
+// X'2B', X'2C' and X'60' may appear once; others may repeat (two X'0E'
+// Network Name vectors, for one, are legal). An APPN guest appends X'2B' when it routes the BIND
 // itself; the concentrator ends the route, so the vector is checked for
 // bounds only and not echoed in RSP(BIND). Vectors this end does not use
 // (X'66' and later ones) are skipped. It reports whether X'2C' was present.
@@ -101,7 +101,7 @@ func bindTrailingVectors(tail []byte) (cos bool, ok bool) {
 			return false, false
 		}
 		key, n := tail[0], int(tail[1])
-		if seen[key] {
+		if seen[key] && (key == 0x2b || key == 0x2c || key == 0x60) {
 			return false, false
 		}
 		seen[key] = true

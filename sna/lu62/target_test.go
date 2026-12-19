@@ -215,11 +215,11 @@ func TestTargetCNOSAcceptsQRMTWSCReset(t *testing.T) {
 	if err != nil || !parsed.IsReset() || parsed.Control != [2]byte{2, 0x10} {
 		t.Fatalf("parsed reset: %+v %v", parsed, err)
 	}
-	// Drain bytes are only meaningful in a reset.
-	bad := append([]byte(nil), reset[21:]...)
-	bad[10] = 1
-	if _, err := ParseCNOS(bad); err == nil {
-		t.Fatal("accepted drain indicators with a nonzero limit")
+	// A close's limits are reserved (GA27-3136-20 13.3.2.1): ignored.
+	closing := append([]byte(nil), reset[21:]...)
+	closing[10] = 1
+	if c, err := ParseCNOS(closing); err != nil || !c.IsReset() {
+		t.Fatalf("close with a reserved limit: %+v %v", c, err)
 	}
 }
 

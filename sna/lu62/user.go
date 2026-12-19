@@ -6,52 +6,13 @@ import (
 	"fmt"
 )
 
+// AnyMode, as the mode of a user-session response, accepts a user BIND
+// for any mode name: the response echoes the BIND's (Peer Protocols
+// SC31-6808-02, 3.5.11.2, subfield X'02': "Taken from the BIND, if present
+// there"). SNASVCMG and CPSVCMG BINDs are never user sessions.
+const AnyMode = "*"
+
 var ErrUserBind = errors.New("unsupported user LU 6.2 BIND")
-
-// blankMode is the user data's mode name of a default-mode session.
-var blankMode = []byte{0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40}
-
-// bindUserData checks the structured user data of an LU 6.2 BIND (SNA
-// Formats, BIND user data): a leading X'00', then subfields led by their
-// length. The mode name (X'02') must be mode; the network-qualified PLU
-// name (X'04'), when present, must be plu, and needIdentity requires it
-// and the session instance identifier (X'03'). The random data (X'13'), which V3R2
-// omits, and subfields this end does not use are skipped.
-func bindUserData(user, mode, plu []byte, needIdentity bool) error {
-	if len(user) < 1 || user[0] != 0 {
-		return ErrUserBind
-	}
-	var hasMode, instance, identity bool
-	for cursor := 1; cursor < len(user); {
-		n := int(user[cursor])
-		if n < 1 || cursor+1+n > len(user) {
-			return ErrUserBind
-		}
-		field := user[cursor+1 : cursor+1+n]
-		switch field[0] {
-		case 2:
-			if !bytes.Equal(bytes.TrimRight(field[1:], "\x40"), bytes.TrimRight(mode, "\x40")) || hasMode {
-				return ErrUserBind
-			}
-			hasMode = true
-		case 3:
-			if n < 2 || field[1] != 1 || instance {
-				return ErrUserBind
-			}
-			instance = true
-		case 4:
-			if !bytes.Equal(field[1:], plu) || identity {
-				return ErrUserBind
-			}
-			identity = true
-		}
-		cursor += 1 + n
-	}
-	if !hasMode || needIdentity && (!instance || !identity) {
-		return ErrUserBind
-	}
-	return nil
-}
 
 // RequestFQPCID returns the fully qualified procedure correlation ID from a
 // validated BIND. A session manager must retain this value until UNBIND.
@@ -74,17 +35,29 @@ func RequestFQPCID(request []byte) ([]byte, error) {
 	return append([]byte(nil), v...), nil
 }
 
-// CandidateUserResponse builds a fixed-pacing response for the captured V4R4
-// blank-mode user BIND. It must not be sent before management, pacing, APPC
-// Attach, and all local transport conditions have been negotiated.
+// CandidateUserResponse builds a fixed-pacing response for a blank-mode
+// user BIND. It must not be sent before management, pacing, APPC Attach,
+// and all local transport conditions have been negotiated.
 func CandidateUserResponse(request []byte, expectedPLU, expectedSLU string, managementFQPCID []byte, receiveWindow byte) ([]byte, error) {
-	return candidateUserResponse(request, expectedPLU, expectedSLU, managementFQPCID, receiveWindow, false)
+	return CandidateUserResponseMode(request, expectedPLU, expectedSLU, managementFQPCID, receiveWindow, "")
+}
+
+// CandidateUserResponseMode is CandidateUserResponse for a user BIND in
+// mode: a mode name, "" for the blank mode, or AnyMode.
+func CandidateUserResponseMode(request []byte, expectedPLU, expectedSLU string, managementFQPCID []byte, receiveWindow byte, mode string) ([]byte, error) {
+	return candidateUserResponse(request, expectedPLU, expectedSLU, managementFQPCID, receiveWindow, false, mode)
 }
 
 // CandidateStandaloneUserResponse also accepts the captured V5R4 EE BIND
 // profile after a carrier adapter has established its own control plane. The
 // native FID2 service keeps the older strict candidate profile above.
 func CandidateStandaloneUserResponse(request []byte, expectedPLU, expectedSLU string, receiveWindow byte) ([]byte, error) {
+	return CandidateStandaloneUserResponseMode(request, expectedPLU, expectedSLU, receiveWindow, "")
+}
+
+// CandidateStandaloneUserResponseMode is CandidateStandaloneUserResponse
+// for a user BIND in mode: a mode name, "" for the blank mode, or AnyMode.
+func CandidateStandaloneUserResponseMode(request []byte, expectedPLU, expectedSLU string, receiveWindow byte, mode string) ([]byte, error) {
 	// OS/400 can use SNASVCMG for a session addressed to an application LU.
 	// The carrier adapter must already have authorized that LU and CP pair.
 	bind, err := ParseBind(request)
@@ -95,20 +68,28 @@ func CandidateStandaloneUserResponse(request []byte, expectedPLU, expectedSLU st
 		}
 		return response, nil
 	}
-	return candidateUserResponse(request, expectedPLU, expectedSLU, nil, receiveWindow, true)
+	return candidateUserResponse(request, expectedPLU, expectedSLU, nil, receiveWindow, true, mode)
 }
 
-func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, managementFQPCID []byte, receiveWindow byte, allowV5 bool) ([]byte, error) {
+// bindRH reports the RH of a BIND request: X'6B', then definite response 1
+// with any of the queued-response, pacing and RLWI indicators (OS/400
+// sends X'80' or X'85'; X'81' and X'84' are as valid), then X'00'.
+func bindRH(request []byte) bool {
+	return request[6] == 0x6b && request[7]&^(rhQRI|rhPI|rhRLWI) == rhDR1 && request[8] == 0
+}
+
+func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, managementFQPCID []byte, receiveWindow byte, allowV5 bool, want string) ([]byte, error) {
 	b, why := parseNegotiableBind(request)
 	if why != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUserBind, why)
 	}
-	if b.Management || b.Mode != "" || !sameLU(b.PLU, expectedPLU) || b.SLU != "" && !sameLU(b.SLU, expectedSLU) ||
+	if b.Management || !sameLU(b.PLU, expectedPLU) || b.SLU != "" && !sameLU(b.SLU, expectedSLU) ||
 		receiveWindow < 1 || receiveWindow > 3 {
 		return nil, ErrUserBind
 	}
-	if (request[0] != 0x2d && request[0] != 0x2f) || request[1] != 0 || request[6] != 0x6b ||
-		(request[7] != 0x80 && request[7] != 0x85) || request[8] != 0 || b.DAF == 0 || b.OAF == 0 {
+	// TH byte 1 is reserved, and DAF' and OAF' may be zero: an APPN or LEN
+	// independent LU's local-form session address (GA27-3136-20 4.2.2.1).
+	if (request[0] != 0x2d && request[0] != 0x2f) || !bindRH(request) {
 		return nil, ErrUserBind
 	}
 	// The native FID2 service takes RUs up to 1536 bytes (X'C7'), a
@@ -117,17 +98,18 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	if allowV5 {
 		maxRU = 0x8c
 	}
-	if mode, ok := modeOf(b.user); !ok || mode != "" || !checkUserIdentity(b.user, expectedPLU) {
-		return nil, ErrUserBind
+	mode, ok := modeOf(b.user)
+	if !ok || mode != b.Mode || want != AnyMode && mode != want || !checkUserIdentity(b.user, expectedPLU) {
+		return nil, fmt.Errorf("%w: mode %q", ErrUserBind, mode)
 	}
 	// Each session has its own FQPCID: a user BIND may not reuse the
 	// SNASVCMG session's.
 	if b.extended() && len(managementFQPCID) != 0 && bytes.Equal(b.fqpcid, managementFQPCID) {
 		return nil, ErrUserBind
 	}
-	user, err := responseUserData(b, "", expectedPLU, expectedSLU)
+	user, err := responseUserData(b, mode, expectedPLU, expectedSLU)
 	if err != nil {
 		return nil, ErrUserBind
 	}
-	return secondaryResponse(b, negotiatedFixed(b.ru, 3, receiveWindow, maxRU, false), user), nil
+	return secondaryResponse(b, negotiatedFixed(b.ru, receiveWindow, maxRU, false), user), nil
 }

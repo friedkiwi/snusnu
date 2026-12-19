@@ -100,6 +100,9 @@ func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenan
 		{Name: "node-aping", Title: "Node APING",
 			Description: "Run APING from SNUSNU.PING to each LU 6.2 in the directory and record the system type its APINGD reports. LUs whose control point did not answer the last reachability probe are skipped.",
 			Run:         a.nodeAPINGTask},
+		{Name: "network-node-lus", Title: "LUs behind network nodes",
+			Description: "Search each member network node, through SNUSNU.SVC's CP-CP sessions with it, for the LUs its router lists behind it (at most 64 per network node). A Found keeps the LU listed for 7 more days. Sightings older than 7 days are deleted.",
+			Run:         a.networkNodeLUsTask},
 	} {
 		def.Settings = defaultTaskSettings[def.Name]
 		if configured, ok := settings[def.Name]; ok {

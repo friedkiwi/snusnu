@@ -106,6 +106,11 @@ func normal(u lu62.Unit) (lu62.Unit, bool) {
 	u.RH[1] &^= 0x01 // pacing indicator: the carrier paces
 	if u.IsBindRequest() {
 		u.RH[1] &^= 0x04
+		// IBM i offers full duplex (byte 7 X'33'); the Source offers
+		// half-duplex flip-flop (X'B3'), which it runs (see ProfileAS400).
+		if u.RU[7] == 0x33 {
+			u.RU[7] = 0xb3
+		}
 	}
 	return u, true
 }

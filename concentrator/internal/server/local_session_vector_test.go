@@ -253,7 +253,9 @@ func TestLocalAPINGSessionTransportForm(t *testing.T) {
 
 // A pacing response the concentrator did not ask for, or one event that
 // claims more than were asked for, is a protocol error.
-func TestLocalAPINGSessionRejectsUnaskedPacingResponses(t *testing.T) {
+// A pacing response the session did not ask for is dropped: the circuit
+// stays and the exchange goes on as recorded.
+func TestLocalAPINGSessionToleratesUnaskedPacingResponses(t *testing.T) {
 	for _, normal := range []uint32{1, 2} {
 		vector := loadSessionVector(t, "session_v1_llc_aping.txt")
 		// After the Attach grant, before the concentrator has sent anything.
@@ -262,11 +264,9 @@ func TestLocalAPINGSessionRejectsUnaskedPacingResponses(t *testing.T) {
 			cut = 7 // after the paced version reply: one pacing response owed
 		}
 		steps := append([]sessionVectorStep(nil), vector.steps[:cut]...)
-		vector.steps = append(steps, sessionVectorStep{inbound: true, event: &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: normal}}}})
-		conn := replaySessionVector(t, "unasked credit", vector)
-		if !circuitResetNext(t, conn) {
-			t.Fatalf("credit %d accepted", normal)
-		}
+		steps = append(steps, sessionVectorStep{inbound: true, event: &wire.SessionEvent{Event: &wire.SessionEvent_PacingCredit{PacingCredit: &wire.SessionPacingCredit{Normal: normal}}}})
+		vector.steps = append(steps, vector.steps[cut:]...)
+		replaySessionVector(t, "unasked credit", vector)
 	}
 }
 

@@ -314,6 +314,10 @@ func (s *Store) UpdateProfile(ctx context.Context, userID, username, first, last
 		if _, err = tx.ExecContext(ctx, s.Q("DELETE FROM node_status WHERE owner_id=?"), userID); err != nil {
 			return err
 		}
+		// Sightings name LUs of the old NETID.
+		if _, err = tx.ExecContext(ctx, s.Q("DELETE FROM lu_sightings WHERE owner_id=?"), userID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -363,7 +367,7 @@ func (s *Store) NewSessionWithRemember(ctx context.Context, userID, state string
 
 // migrations returns the schema versions in order; version n is element n-1.
 func migrations() [][]string {
-	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaV19, schemaV20, schemaV21, schemaV22, schemaV23, schemaV24, schemaV25, schemaV26}
+	return [][]string{schema, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6, schemaV7, schemaV8, schemaV9, schemaV10, schemaV11, schemaV12, schemaV13, schemaV14, schemaV15, schemaV16, schemaV17, schemaV18, schemaV19, schemaV20, schemaV21, schemaV22, schemaV23, schemaV24, schemaV25, schemaV26, schemaV27}
 }
 
 // schemaV17 drops the manual planning directory and planned connection

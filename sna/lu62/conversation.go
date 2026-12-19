@@ -89,8 +89,14 @@ type Conversation struct {
 	records [][]byte // buffered for the next chain
 	fmh     []byte   // FMH for the next chain's first RU
 	bbi     bool     // the next chain's first RU begins a bracket
-	bisSent bool
-	bisSeen bool
+	// An outbound chain FlushContinue has begun: chainOpen once its first
+	// RU is sent; carry is its last RU, held for the flush that ends the
+	// chain (carryFMH: it begins with an FMH).
+	chainOpen bool
+	carry     []byte
+	carryFMH  bool
+	bisSent   bool
+	bisSeen   bool
 }
 
 // ConversationForm selects conventions other than the defaults, for
@@ -143,6 +149,7 @@ func (c *Conversation) SetForm(f ConversationForm) { c.form = f }
 func (c *Conversation) Reset() {
 	c.turn, c.active, c.inChain = false, false, false
 	c.partial, c.records, c.fmh = nil, nil, nil
+	c.chainOpen, c.carry, c.carryFMH = false, nil, false
 }
 
 func (c *Conversation) recordLimits() (int, int) {
@@ -210,6 +217,11 @@ const (
 	FlushTurn
 	// FlushEnd ends the chain with a conditional end bracket.
 	FlushEnd
+	// FlushContinue sends the buffered records as RUs of a chain it
+	// leaves open, holding back the last RU; a later Flush with another
+	// mode ends the chain. It lets a long chain go out a window at a time
+	// instead of all at once. Not under ConversationForm.RecordPerRU.
+	FlushContinue
 )
 
 // Flush sends the buffered records as one chain. confirm asks the partner
@@ -228,17 +240,18 @@ func (c *Conversation) FlushUnpaced(mode FlushMode) error {
 }
 
 func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
-	if !c.mayWrite() || c.hs.closed {
+	if !c.mayWrite() || c.hs.closed || mode == FlushContinue && (c.form.RecordPerRU || confirm) {
 		return ErrConversation
 	}
 	records := c.records
 	c.records = nil
 	fmh := c.fmh
 	c.fmh = nil
-	if len(records) == 0 && len(fmh) == 0 {
+	open := c.chainOpen || len(c.carry) != 0
+	if len(records) == 0 && len(fmh) == 0 && !open {
 		var indicator byte
 		switch mode {
-		case FlushKeep:
+		case FlushKeep, FlushContinue:
 			return nil
 		case FlushTurn:
 			indicator = rhCDI
@@ -247,48 +260,80 @@ func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
 			indicator = rhCEBI
 			c.turn, c.active = false, false
 		}
+		response := byte(rhDR1 | rhERI)
+		if confirm {
+			response = rhDR1 | rhDR2
+		}
 		if c.form.NullTurn {
-			c.hs.RequestUnpaced([3]byte{rhFMD | rhBC | rhEC, rhDR1 | rhERI, indicator}, nil)
+			c.hs.RequestUnpaced([3]byte{rhFMD | rhBC | rhEC, response, indicator}, nil)
 		} else {
-			c.hs.Request([3]byte{rhDFC | rhFI | rhBC | rhEC, rhDR1 | rhERI, indicator}, []byte{4, 0, 6, 0, 0})
+			c.hs.Request([3]byte{rhDFC | rhFI | rhBC | rhEC, response, indicator}, []byte{4, 0, 6, 0, 0})
 		}
 		return nil
 	}
-	// Each payload is the data of one or more RUs: all records together,
-	// or one record each under RecordPerRU. The FMH leads the first.
-	var payloads [][]byte
-	if c.form.RecordPerRU && len(records) != 0 {
-		for i, r := range records {
-			if i == 0 {
-				r = append(append([]byte(nil), fmh...), r...)
-			}
-			payloads = append(payloads, r)
-		}
-	} else {
-		payloads = [][]byte{append(append([]byte(nil), fmh...), bytes.Join(records, nil)...)}
+	// Each segment is the data of one or more RUs, the first of which
+	// begins with an FMH when fi is set: the held-back RU of an open
+	// chain, then the records (all together, or one each under
+	// RecordPerRU). An FMH leads the first record; in an open chain it
+	// begins a new RU.
+	type segment struct {
+		data []byte
+		fi   bool
 	}
-	var rus [][]byte
-	for _, p := range payloads {
-		for len(p) != 0 {
+	var segments []segment
+	if len(c.carry) != 0 {
+		segments = append(segments, segment{c.carry, c.carryFMH})
+		c.carry, c.carryFMH = nil, false
+	}
+	switch {
+	case c.form.RecordPerRU && len(records) != 0:
+		for i, r := range records {
+			if i == 0 && len(fmh) != 0 {
+				segments = append(segments, segment{append(append([]byte(nil), fmh...), r...), true})
+				continue
+			}
+			segments = append(segments, segment{r, false})
+		}
+	case len(fmh) != 0:
+		segments = append(segments, segment{append(append([]byte(nil), fmh...), bytes.Join(records, nil)...), true})
+	case len(segments) != 0:
+		segments[0].data = append(segments[0].data, bytes.Join(records, nil)...)
+	default:
+		segments = append(segments, segment{bytes.Join(records, nil), false})
+	}
+	type ruOut struct {
+		data []byte
+		fi   bool
+	}
+	var rus []ruOut
+	for _, sg := range segments {
+		for i, p := 0, sg.data; len(p) != 0; i++ {
 			n := min(len(p), c.hs.MaxSendRU())
-			rus = append(rus, p[:n])
+			rus = append(rus, ruOut{p[:n], i == 0 && sg.fi})
 			p = p[n:]
 		}
 	}
+	if mode == FlushContinue {
+		last := rus[len(rus)-1]
+		c.carry, c.carryFMH = append([]byte(nil), last.data...), last.fi
+		rus = rus[:len(rus)-1]
+	}
 	for i, ru := range rus {
 		rh := [3]byte{rhFMD, rhDR1 | rhERI, 0}
-		if i == 0 {
+		if ru.fi {
+			rh[0] |= rhFI
+		}
+		if !c.chainOpen {
 			rh[0] |= rhBC
-			if len(fmh) != 0 {
-				rh[0] |= rhFI
-			}
+			c.chainOpen = true
 			if c.bbi {
 				rh[2] |= rhBBI
 				c.bbi = false
 			}
 		}
-		if i == len(rus)-1 {
+		if i == len(rus)-1 && mode != FlushContinue {
 			rh[0] |= rhEC
+			c.chainOpen = false
 			switch mode {
 			case FlushTurn:
 				rh[2] |= rhCDI
@@ -300,9 +345,9 @@ func (c *Conversation) flush(mode FlushMode, confirm, unpaced bool) error {
 			}
 		}
 		if unpaced {
-			c.hs.RequestUnpaced(rh, ru)
+			c.hs.RequestUnpaced(rh, ru.data)
 		} else {
-			c.hs.Request(rh, ru)
+			c.hs.Request(rh, ru.data)
 		}
 	}
 	switch mode {
@@ -338,6 +383,23 @@ func (c *Conversation) Confirmed(request Unit) { c.hs.RespondPositive(request) }
 // X'08890000' for a program error).
 func (c *Conversation) SendError(request Unit, sense uint32) {
 	c.hs.RespondNegative(request, sense)
+}
+
+// Reject refuses the conversation the partner is starting (a transaction
+// program it does not run, for one: sense X'10086021', which "is sent only
+// in FMH-7", GA27-3136-20 10.3) with an FMH-7 carrying sense and CEB. A
+// request that asked for a definite response (EventConfirm), when not
+// nil, is first answered with -RSP(X'0846') (ERP message forthcoming),
+// after which this end sends the FMH-7 whether or not it held the turn.
+func (c *Conversation) Reject(request *Unit, sense uint32) error {
+	if c.hs.closed {
+		return ErrConversation
+	}
+	if request != nil {
+		c.hs.RespondNegative(*request, 0x08460000)
+		c.turn = true
+	}
+	return c.DeallocateAbend(sense)
 }
 
 // BIS tells the partner this end will start no more brackets.
@@ -530,6 +592,18 @@ func (c *Conversation) isSignal(u Unit) bool {
 // wantsDefinite reports a request that asks for a definite response.
 func (c *Conversation) wantsDefinite(u Unit) bool {
 	return u.RH[1]&(rhDR1|rhDR2) != 0 && u.RH[1]&rhERI == 0
+}
+
+// ERPForthcoming reports sense X'0846xxxx', "ERP message forthcoming": the
+// negative response (or FMH-7) that carries it only announces the error;
+// the partner's FMH-7 with the real sense follows, possibly with an Error
+// Log GDS variable (X'12E1'). Wait for it instead of failing on this one.
+func ERPForthcoming(sense uint32) bool { return sense>>16 == 0x0846 }
+
+// IsErrorLog reports an Error Log GDS variable (X'12E1'), which follows an
+// FMH-7 and is not application data.
+func IsErrorLog(record []byte) bool {
+	return len(record) >= 4 && record[2] == 0x12 && record[3] == 0xe1
 }
 
 func senseOf(ru []byte) uint32 {

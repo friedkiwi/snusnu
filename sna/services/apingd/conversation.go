@@ -15,7 +15,7 @@ type Conversation struct {
 	systemType string
 	versioned  bool
 	closed     bool
-	packets    uint32
+	packets    uint64
 }
 
 // SystemType is the operating system name the responder reports in its
@@ -49,21 +49,40 @@ func (c *Conversation) Version(request []byte) ([]byte, error) {
 	return response, nil
 }
 
-// Data validates a complete mapped-data RU and optionally echoes its records.
-// The APPC adapter determines whether the current turn requests an echo.
+// Data validates complete records joined in one buffer and optionally
+// echoes them. The APPC adapter determines whether the current turn
+// requests an echo. Record takes them one at a time.
 func (c *Conversation) Data(ru []byte, echo bool) ([][]byte, error) {
 	if c.closed || !c.versioned {
 		return nil, ErrConversation
 	}
 	records, err := ParseMappedRecords(ru)
-	if err != nil || c.packets+uint32(len(records)) > 32767 {
+	if err != nil {
 		return nil, ErrRecord
 	}
-	c.packets += uint32(len(records))
+	c.packets += uint64(len(records))
 	if !echo {
 		return nil, nil
 	}
 	return records, nil
 }
+
+// Record validates and counts one data record after the version
+// exchange. Neither the records of a turn nor those of a conversation are
+// limited in number: VTAM's CONSEC and ITER go to 32763 each, AAS's
+// further.
+func (c *Conversation) Record(record []byte) error {
+	if c.closed || !c.versioned {
+		return ErrConversation
+	}
+	if err := validateRecord(record); err != nil {
+		return err
+	}
+	c.packets++
+	return nil
+}
+
+// Packets is the number of data records taken.
+func (c *Conversation) Packets() uint64 { return c.packets }
 
 func (c *Conversation) Close() { c.closed = true }

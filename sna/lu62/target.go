@@ -106,6 +106,20 @@ func CNOSLimit(mode string, maxSessions uint16) func(CNOS) (CNOS, error) {
 	}
 }
 
+// CNOSAnyMode is CNOSLimit for a target serving every user mode, each with
+// at most maxSessions sessions: a partner may name any mode (z/OS VTAM's
+// D NET,APING binds #INTER unless told otherwise). The service modes
+// SNASVCMG and CPSVCMG, whose limits CNOS does not set, are answered
+// "mode name not recognized".
+func CNOSAnyMode(maxSessions uint16) func(CNOS) (CNOS, error) {
+	return func(c CNOS) (CNOS, error) {
+		if c.Mode == "SNASVCMG" || c.Mode == "CPSVCMG" {
+			return CNOS{}, fmt.Errorf("%w: mode %q", ErrCNOSModeNotRecognized, c.Mode)
+		}
+		return CNOSLimit(c.Mode, maxSessions)(c)
+	}
+}
+
 // NewTargetCNOS answers the partner's SNASVCMG BIND request: it returns the
 // exchange and the positive BIND response to send.
 func NewTargetCNOS(handle Session, bind Unit, p TargetCNOSParams) (*TargetCNOS, Unit, error) {

@@ -2,6 +2,7 @@ package passthrough
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/friedkiwi/snusnu/sna/lu62"
 )
@@ -68,7 +69,7 @@ func fid2(u lu62.Unit) []byte {
 // negativeBind refuses a BIND with sense X'0821' (invalid session
 // parameters) or X'0805' (session limit exceeded).
 func negativeBind(u lu62.Unit, sense uint32) lu62.Unit {
-	return lu62.Unit{Expedited: true, SNF: u.SNF, RH: [3]byte{0xeb, 0x90, 0}, RU: []byte{byte(sense >> 24), byte(sense >> 16), byte(sense >> 8), byte(sense), 0x31}}
+	return lu62.NegativeBindResponse(u, sense)
 }
 
 // Receive takes one unit of a partner-initiated session.
@@ -115,7 +116,7 @@ func (p *Partner) bind(session lu62.Session, u lu62.Unit) {
 		return
 	}
 	b, err := lu62.ParseBind(fid2(u))
-	if err != nil || b == nil || b.SLU != p.localLU {
+	if err != nil || b == nil || !sameLUName(b.SLU, p.localLU) {
 		p.emit(session, negativeBind(u, 0x08210000))
 		return
 	}
@@ -208,3 +209,11 @@ func (p *Partner) OpenFailed(lu62.Session) ([]lu62.Output, error) { return nil, 
 
 // Tick has no timers.
 func (p *Partner) Tick() ([]lu62.Output, error) { return nil, nil }
+
+// sameLUName reports whether name, from a BIND, names want: a back-level
+// partner may omit the network ID, which is then the receiver's own
+// (SC30-3422-04, 2.8.5.12).
+func sameLUName(name, want string) bool {
+	netID, _, ok := strings.Cut(want, ".")
+	return ok && lu62.QualifiedName(name, netID) == want
+}

@@ -71,6 +71,9 @@ func parseNegotiableBind(request []byte) (*negotiableBind, string) {
 		return nil, "BIND has no user data field"
 	}
 	nb.plu, nb.user = fields[0], fields[1]
+	if why := checkUserSubfields(nb.user); why != "" {
+		return nil, why
+	}
 	if len(fields) > 2 {
 		nb.urc = fields[2]
 	}
@@ -95,6 +98,37 @@ func parseNegotiableBind(request []byte) (*negotiableBind, string) {
 		}
 	}
 	return nb, ""
+}
+
+// checkUserSubfields checks the structure of a BIND's user data (SNA
+// Formats GA27-3136-20, chapter 8): empty, or X'00' then subfields led by
+// their lengths, each within the field. The subfields this end reads have
+// their architected lengths: Mode Name (X'02') 1 to 9, Session Instance
+// Identifier (X'03') 2 to 9, Network-Qualified PLU Name (X'04') at least 2.
+// Others are skipped (Peer Protocols SC31-6808-02, 3.5.11.2: "it ignores
+// the subfield").
+func checkUserSubfields(user []byte) string {
+	if len(user) == 0 {
+		return ""
+	}
+	if user[0] != 0 {
+		return fmt.Sprintf("BIND user data is not structured: % X", user)
+	}
+	for cursor := 1; cursor < len(user); {
+		n := int(user[cursor])
+		if n < 1 || cursor+1+n > len(user) {
+			return fmt.Sprintf("BIND user data subfield at byte %d (length %d) is malformed", cursor, n)
+		}
+		key := user[cursor+1]
+		switch {
+		case key == 2 && n > 9,
+			key == 3 && (n < 2 || n > 9),
+			key == 4 && n < 2:
+			return fmt.Sprintf("BIND user data subfield X'%02X' has length %d", key, n)
+		}
+		cursor += 1 + n
+	}
+	return ""
 }
 
 // validLU62Fixed checks the fixed part (bytes 0-26) of a negotiable LU 6.2
@@ -155,17 +189,18 @@ func validLU62Fixed(ru []byte) string {
 
 // negotiatedFixed builds the fixed part of the secondary's RSP(BIND) for
 // a request RU. Fields marked fixed for LU 6.2 are echoed. The secondary
-// sets its own one-stage pacing windows (sendWindow from it, receiveWindow
-// to it), without adaptive pacing, and lowers the RU sizes to maxRU. Unless
-// keepProfile, it declares no security support and no extended security
-// (bytes 22-23), confirm as the synchronization level (Peer Protocols:
-// the SLU may negotiate sync point down to confirm), keeps the request's
-// session-reinitiation, parallel-session and CNOS bits and its
-// limited-resource indicator, and declines compression (byte 25 bits
-// 6-7). Reserved bytes 16-21 are zero (6.5.7 note 2).
-func negotiatedFixed(ru []byte, sendWindow, receiveWindow, maxRU byte, keepProfile bool) []byte {
+// declines adaptive pacing, negotiates the fixed windows from the BIND
+// (negotiatedWindows) with receiveWindow as its own receive window, and
+// lowers the RU sizes to maxRU. Unless keepProfile, it declares no
+// security support and no extended security (bytes 22-23), confirm as the
+// synchronization level (Peer Protocols: the SLU may negotiate sync point
+// down to confirm), keeps the request's session-reinitiation,
+// parallel-session and CNOS bits and its limited-resource indicator, and
+// declines compression (byte 25 bits 6-7). Reserved bytes 16-21 are zero
+// (6.5.7 note 2).
+func negotiatedFixed(ru []byte, receiveWindow, maxRU byte, keepProfile bool) []byte {
 	f := append([]byte(nil), ru[:27]...)
-	f[8], f[9], f[12], f[13] = sendWindow, receiveWindow, 0x80|receiveWindow, sendWindow
+	f[8], f[9], f[12], f[13] = negotiatedWindows(ru, receiveWindow)
 	negotiateRUSizes(f, ru, maxRU)
 	for i := 16; i <= 21; i++ {
 		f[i] = 0
@@ -176,6 +211,37 @@ func negotiatedFixed(ru []byte, sendWindow, receiveWindow, maxRU byte, keepProfi
 		f[25] = ru[25] & 0x40
 	}
 	return f
+}
+
+// negotiatedWindows returns RSP(BIND) bytes 8, 9, 12 and 13 for a BIND RU
+// when the secondary declines adaptive pacing (Peer Protocols
+// SC31-6808-02, 3.5.11.2, TS Usage; GA27-3136-20 6.3.20 bytes 8-13). The
+// staging indicators (byte 8 bit 0, byte 12 bit 0) are copied. The primary
+// receive window (byte 13) is the BIND's; the secondary send window (byte
+// 8) equals it under one-stage pacing (byte 8 bit 0 = 0), else is the
+// BIND's. The secondary receive window (byte 9) is the smaller of the
+// BIND's and own, or own when the BIND's is 0; the primary send window
+// (byte 12) equals it under one-stage pacing (byte 12 bit 0 = 1), else is
+// the BIND's. Byte 9 bit 0 is clear: adaptive pacing declined. The PLU
+// checks these values (X'0835000x'). Windows 8 and 13 of 0 leave the
+// secondary-to-primary direction unpaced.
+func negotiatedWindows(ru []byte, own byte) (b8, b9, b12, b13 byte) {
+	b13 = ru[13] & bindPacingWindow
+	send := ru[8] & bindPacingWindow
+	if ru[8]&0x80 == 0 {
+		send = b13
+	}
+	b8 = ru[8]&0x80 | send
+	b9 = own & bindPacingWindow
+	if w := ru[9] & bindPacingWindow; w != 0 && w < b9 {
+		b9 = w
+	}
+	primary := ru[12] & bindPacingWindow
+	if ru[12]&0x80 != 0 {
+		primary = b9
+	}
+	b12 = ru[12]&0x80 | primary
+	return b8, b9, b12, b13
 }
 
 // responseUserData builds the RSP(BIND) user data: the mode name, the
@@ -201,6 +267,9 @@ func responseUserData(b *negotiableBind, mode string, plu, slu string) ([]byte, 
 	}
 	out = append(out, m...)
 	if instance := userSubfield(b.user, 3); instance != nil {
+		if len(instance) < 3 {
+			return nil, ErrUserBind
+		}
 		switch instance[2] {
 		case 1:
 			out = append(out, 2, 3, 2)
@@ -288,11 +357,14 @@ func checkUserIdentity(user []byte, plu string) bool {
 	return err == nil && sameLU(name, plu)
 }
 
-// modeOf returns the user data's mode name (X'02'), blanks removed.
+// modeOf returns the user data's mode name (X'02'), blanks removed. An
+// absent subfield names the blank mode (GA27-3136-20 8.2.3: "If this
+// subfield is omitted, it is equivalent to specifying the SNA-defined
+// default name").
 func modeOf(user []byte) (string, bool) {
 	field := userSubfield(user, 2)
 	if field == nil {
-		return "", false
+		return "", true
 	}
 	name, err := decodeName(bytes.TrimRight(field[2:], "\x40"), false)
 	return name, err == nil
