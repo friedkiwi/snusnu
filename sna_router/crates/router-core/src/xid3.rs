@@ -234,6 +234,16 @@ impl Xid3 {
         self.fixed[27] & 0x7f
     }
 
+    /// Whether the TG this XID3 describes carries I-frames: not when its
+    /// HPR Capabilities CV X'61' says error recovery is not available for
+    /// NLPs or FID2 packets (byte 2 bits 0-1 B'11', as LDLC-only nodes such
+    /// as EE send; GA27-3136-20 9.3.2.91).
+    pub fn uses_iframes(&self) -> bool {
+        !self.vectors.iter().any(|vector| {
+            vector.key == 0x61 && vector.data.first().is_some_and(|b| b & 0xc0 == 0xc0)
+        })
+    }
+
     pub fn cp_name(&self) -> Result<String, XidError> {
         let mut found = None;
         for vector in &self.vectors {
@@ -296,9 +306,18 @@ impl Xid3 {
         if self.fixed[0] != 0x32 || self.fixed[1] as usize != self.encoded_len()? {
             return Err(XidError::InvalidFormat);
         }
-        self.role()?;
-        if self.max_receive_btu() == 0 || self.max_iframes_before_ack() == 0 {
-            return Err(XidError::InvalidFormat);
+        // A prenegotiation XID3's link fields (role, maximum BTU, receive
+        // window) are not meaningful (GA27-3136-20 3.2, bytes 8-9 bits
+        // 12-13), and the receive window (byte 27) is reserved when the TG
+        // carries no I-frames: an HPR link that offers no error recovery
+        // and no FID2 (CV X'61' byte 2 bits 0-1 B'11'), such as LDLC on EE.
+        if self.exchange_state() != ExchangeState::Prenegotiation {
+            self.role()?;
+            if self.max_receive_btu() == 0
+                || (self.max_iframes_before_ack() == 0 && self.uses_iframes())
+            {
+                return Err(XidError::InvalidFormat);
+            }
         }
         // Older adjacent nodes may omit the CP-name vector. IBM SC30-3422-0
         // requires current senders to supply it but explicitly says a
@@ -480,6 +499,49 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn link_fields_are_checked_only_where_meaningful() {
+        // Prenegotiation: role, maximum BTU and receive window are not
+        // meaningful (GA27-3136-20 3.2).
+        let mut pre = sample().encode().unwrap();
+        pre[19] = 0x60; // reserved role value
+        pre[21..23].fill(0);
+        pre[27] = 0;
+        assert!(Xid3::decode(&pre).is_ok());
+        // Negotiation proceeding over an I-frame link: all three checked.
+        let mut np = sample().encode().unwrap();
+        np[9] = 0x04;
+        assert!(Xid3::decode(&np).is_ok());
+        for (offset, value, error) in [
+            (19, 0x60, XidError::UnsupportedRole),
+            (21, 0, XidError::InvalidFormat),
+            (27, 0, XidError::InvalidFormat),
+        ] {
+            let mut wrong = np.clone();
+            wrong[offset] = value;
+            if offset == 21 {
+                wrong[22] = 0;
+            }
+            assert_eq!(Xid3::decode(&wrong), Err(error), "byte {offset}");
+        }
+        // An LDLC-only HPR link (CV X'61' byte 2 bits 0-1 B'11') carries no
+        // I-frames: its receive window is reserved.
+        let mut ldlc = sample();
+        ldlc.fixed[9] = 0x04;
+        ldlc.fixed[27] = 0;
+        ldlc.vectors.push(ControlVector {
+            key: 0x61,
+            data: vec![0xf8, 0, 2, 0x80, 2],
+        });
+        ldlc.fixed[1] = ldlc.encoded_len().unwrap() as u8;
+        let wire = ldlc.encode().unwrap();
+        assert!(!Xid3::decode(&wire).unwrap().uses_iframes());
+        let mut lan = wire.clone();
+        let cv61 = lan.len() - 5;
+        lan[cv61] = 0xb8; // *ERP: LLC2 error recovery, I-frames used
+        assert_eq!(Xid3::decode(&lan), Err(XidError::InvalidFormat));
     }
 
     #[test]
@@ -676,6 +738,7 @@ mod tests {
     #[test]
     fn reserved_role_is_rejected() {
         let mut wire = sample().encode().unwrap();
+        wire[9] = 0x04; // negotiation proceeding: the role is meaningful
         wire[19] = wire[19] & !0x30 | 0x20;
         assert_eq!(Xid3::decode(&wire), Err(XidError::UnsupportedRole));
     }

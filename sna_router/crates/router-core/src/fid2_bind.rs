@@ -94,19 +94,22 @@ fn parse_bind_ru(ru: &[u8]) -> Result<BindIdentity, BindError> {
     if ru.len() < 28 {
         return Err(BindError::Truncated);
     }
-    if ru.len() > 256 {
+    // A BIND RU is at most 256 bytes with the X'0E', X'2C', X'2D' and X'60'
+    // control vectors, and up to 512 with others (GA27-3136-20 6.3.20).
+    if ru.len() > 512 {
         return Err(BindError::UnsupportedBind);
     }
     // LU 6.2 requires FM profile 19, TS profile 7, and PS type 6 level 2.
     if ru[2] != 0x13 || ru[3] != 0x07 || ru[14] != 0x06 || ru[15] != 0x02 {
         return Err(BindError::UnsupportedBind);
     }
-    // Cryptographic option fields make the following field offsets variable.
-    // This parser intentionally handles only the no-cryptography layout.
-    if ru[26] != 0 {
-        return Err(BindError::UnsupportedBind);
+    // Byte 26 bits 4-7 give the length of the cryptography options that
+    // follow it (X'0' or X'9'); the PLU name comes after them. Whether
+    // cryptography is acceptable is for the session's negotiator.
+    let mut offset = crate::bind_profile::fixed_part_len(ru).ok_or(BindError::InvalidStructure)?;
+    if ru.len() <= offset {
+        return Err(BindError::Truncated);
     }
-    let mut offset = 27;
     let plu_len = usize::from(ru[offset]);
     if !(1..=17).contains(&plu_len) {
         return Err(BindError::InvalidStructure);
@@ -392,5 +395,31 @@ mod tests {
             classify_bind(&invalid_plu),
             Err(BindError::InvalidStructure)
         );
+    }
+
+    #[test]
+    fn accepts_long_binds_and_skips_cryptography_options() {
+        let mode = [9, 2, 0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
+        let piu = bind_with_mode(&mode);
+        let expected = classify_bind(&piu).unwrap().unwrap();
+        // Control vectors beyond X'0E', X'2C', X'2D' and X'60' may take a
+        // BIND RU past 256 bytes, up to 512.
+        let mut long = piu.clone();
+        long[9 + 7] |= 0x02;
+        while long.len() - 9 < 500 {
+            long.extend_from_slice(&[0x77, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!(classify_bind(&long).unwrap().unwrap(), expected);
+        long.resize(9 + 513, 0);
+        assert_eq!(classify_bind(&long), Err(BindError::UnsupportedBind));
+        // Session-level cryptography options (byte 26 length X'9') move the
+        // PLU name to byte 36.
+        let mut crypto = piu[..9 + 26].to_vec();
+        crypto.push(0x19);
+        crypto.extend_from_slice(&[0; 9]);
+        crypto.extend_from_slice(&piu[9 + 27..]);
+        assert_eq!(classify_bind(&crypto).unwrap().unwrap(), expected);
+        crypto[9 + 26] = 0x13;
+        assert_eq!(classify_bind(&crypto), Err(BindError::InvalidStructure));
     }
 }

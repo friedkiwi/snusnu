@@ -10,8 +10,9 @@ use std::io;
 
 use router_core::{
     bind_profile::{
-        bind_rh1_matches, bind_tail, control_vectors, fixed_bind_matches, negotiate_ru_sizes,
-        session_instance_copy_matches, user_data_matches,
+        bind_rh1_matches, bind_tail, control_vectors, lu62_fixed_valid,
+        negotiate_lu62_response_fixed, session_instance_copy_matches, user_data_matches,
+        ResponsePacing,
     },
     fid2_bind::{classify_bind, BindClass},
 };
@@ -22,10 +23,6 @@ use crate::{
     mptn_connect::{Connect, Direction},
 };
 
-const V5_MANAGEMENT_FIXED: [u8; 27] = [
-    0x31, 0x00, 0x13, 0x07, 0xb0, 0xb0, 0x51, 0x33, 0x07, 0x87, 0x86, 0x86, 0x87, 0x07, 0x06, 0x02,
-    0, 0, 0, 0, 0, 0, 0, 0x94, 0x43, 0, 0,
-];
 const SNASVCMG: [u8; 8] = [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
 /// Largest RU an SNASVCMG session takes (512 bytes).
 const MANAGEMENT_MAX_RU: u8 = 0x86;
@@ -166,13 +163,16 @@ pub fn classify_reverse_management_connect_discover_cp(
         ));
     }
     let data = request.connection_data();
-    // The LU 6.2 identity of the V5R4 profile is kept; its negotiable fixed
-    // fields and the RH pacing bits may vary.
+    // The values LU 6.2 fixes are checked, not the captured V5R4 bytes:
+    // negotiable fields and the RH pacing bits may vary. SNASVCMG needs
+    // parallel sessions and CNOS (byte 24); cryptography is not offered.
     if data.len() < 5 + 28
         || data[..3] != [0, 0, 0x6b]
         || !bind_rh1_matches(data[3], 0x80)
         || data[4] != 0
-        || !fixed_bind_matches(&data[5..], &V5_MANAGEMENT_FIXED)
+        || !lu62_fixed_valid(&data[5..])
+        || data[5 + 24] & 0x03 != 0x03
+        || data[5 + 26] != 0
     {
         return Err(invalid(
             "reverse management BIND fixed profile is unsupported",
@@ -274,16 +274,11 @@ pub fn candidate_positive_management_response(
         return Err(invalid("unsupported reverse management Connect option"));
     }
 
-    let mut fixed = V5_MANAGEMENT_FIXED;
-    fixed[8] = 7; // primary receive
-    fixed[9] = 1; // primary send
-    fixed[12] = 0x81; // secondary receive, one-stage pacing
-    fixed[13] = 7; // secondary send
-    fixed[23] = 0; // no conversation security or password substitution
-    fixed[24] = 0x23; // CONFIRM, not SYNCPT
-    negotiate_ru_sizes(
-        &mut fixed,
+    // Fixed one-stage pacing with a one-request receive window; no
+    // security; CONFIRM, not SYNCPT (SC31-6808 3.5.11.2).
+    let fixed = negotiate_lu62_response_fixed(
         &request.connection_data()[5..],
+        ResponsePacing::Fixed { receive_window: 1 },
         MANAGEMENT_MAX_RU,
     );
 
@@ -666,8 +661,18 @@ mod tests {
         assert!(classify(request).is_err());
 
         let mut request = captured_shape();
-        bind_data_mut(&mut request)[30] = 0x60; // undefined byte 25 value
+        bind_data_mut(&mut request)[5 + 24] = 0x03; // no synchronization level
         assert!(classify(request).is_err());
+
+        let mut request = captured_shape();
+        bind_data_mut(&mut request)[5 + 24] = 0x20; // no parallel sessions or CNOS
+        assert!(classify(request).is_err());
+
+        // Byte 25 bit 1 is the limited-resource indicator and bit 2 a
+        // same-TG hint; neither restricts the profile.
+        let mut request = captured_shape();
+        bind_data_mut(&mut request)[5 + 25] = 0x60;
+        assert!(classify(request).is_ok());
 
         let mut request = captured_shape();
         bind_data_mut(&mut request)[5 + 14] = 7; // not PS profile 6.2

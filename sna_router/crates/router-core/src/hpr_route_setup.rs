@@ -192,7 +192,27 @@ impl RouteSetupGds<'_> {
         let mut cursor = 4;
         while cursor < route.len() {
             let length = usize::from(route[cursor]);
-            if length < 2 || length > route.len() - cursor || route[cursor + 1] != 0x46 {
+            if length < 2 || length > route.len() - cursor {
+                return Err(RouteSetupError::InvalidVector);
+            }
+            // An RSCV Descriptor (X'80') may follow the last TG descriptor
+            // when the RSCV does not describe the whole session path (an
+            // extended border node, branch network node or T5 node on it).
+            // It is not a hop: the maximum hop count does not include it
+            // (GA27-3136-20 9.3.2.46). Route characteristics, then the
+            // origin CP name with its length (0 or 3-17).
+            if route[cursor + 1] == 0x80 {
+                let name_length = route.get(cursor + 3).map(|&n| usize::from(n));
+                if hops.is_empty()
+                    || cursor + length != route.len()
+                    || !name_length
+                        .is_some_and(|n| (n == 0 || (3..=17).contains(&n)) && length == 4 + n)
+                {
+                    return Err(RouteSetupError::InvalidVector);
+                }
+                break;
+            }
+            if route[cursor + 1] != 0x46 {
                 return Err(RouteSetupError::InvalidVector);
             }
             let descriptor = &route[cursor..cursor + length];
@@ -303,6 +323,50 @@ mod tests {
         assert_eq!(request.pcid, reply.pcid);
         assert_eq!(request.vectors.len(), 5);
         assert_eq!(reply.vectors.len(), 8);
+    }
+
+    /// The request with an RSCV Descriptor (X'80') appended to its Route
+    /// Selection CV after the last TG descriptor.
+    fn request_with_rscv_descriptor(descriptor: &[u8]) -> Vec<u8> {
+        let mut wire = unhex(REQUEST);
+        let rscv = wire
+            .windows(4)
+            .position(|bytes| bytes == [0x16, 0x2b, 1, 1])
+            .unwrap();
+        let end = rscv + usize::from(wire[rscv]);
+        wire.splice(end..end, descriptor.iter().copied());
+        wire[rscv] += descriptor.len() as u8;
+        let total = u16::from_be_bytes([wire[0], wire[1]]) + descriptor.len() as u16;
+        wire[..2].copy_from_slice(&total.to_be_bytes());
+        wire
+    }
+
+    #[test]
+    fn route_accepts_an_rscv_descriptor_after_the_last_tg() {
+        // No origin CP name, then one naming NETA.CPA.
+        let named = [
+            &[0x0c, 0x80, 0x20, 8][..],
+            &[0xd5, 0xc5, 0xe3, 0xc1, 0x4b, 0xc3, 0xd7, 0xc1],
+        ]
+        .concat();
+        for descriptor in [&[4, 0x80, 0x80, 0][..], &named] {
+            let wire = request_with_rscv_descriptor(descriptor);
+            let gds = RouteSetupGds::parse(&wire).unwrap();
+            let (max, current, hops) = gds.route_hops().unwrap();
+            assert_eq!((max, current, hops.len()), (1, 1, 1));
+            assert_eq!(gds.final_hop_cp().as_deref(), Some("SOLNET.SNAB"));
+        }
+        // A wrong name length or a TG descriptor after it is refused.
+        let wire = request_with_rscv_descriptor(&[5, 0x80, 0, 2, 0xc1]);
+        assert!(RouteSetupGds::parse(&wire).unwrap().route_hops().is_err());
+        let unrouted = unhex(REQUEST);
+        let rscv = unrouted
+            .windows(4)
+            .position(|b| b == [0x16, 0x2b, 1, 1])
+            .unwrap();
+        let hop = unrouted[rscv + 4..rscv + 22].to_vec();
+        let wire = request_with_rscv_descriptor(&[&[4, 0x80, 0, 0][..], &hop].concat());
+        assert!(RouteSetupGds::parse(&wire).unwrap().route_hops().is_err());
     }
 
     #[test]

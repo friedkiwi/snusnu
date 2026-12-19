@@ -44,6 +44,10 @@ pub struct HprXidEvidence {
     /// Fixed XID byte 12, kept opaque because activation-completion semantics
     /// require full peer negotiation, not an equality test on this byte.
     pub negotiation_byte: u8,
+    /// Fixed byte 15 bit 0: the sender supports parallel TGs with this
+    /// adjacent node, which makes TG number 0 invalid (SC30-3422 2.9.5.9.2
+    /// rule 1).
+    pub parallel_tgs: bool,
 }
 
 impl HprXidEvidence {
@@ -90,6 +94,7 @@ impl HprXidEvidence {
             has_tg_descriptor: tg_descriptor,
             hpr_capability_prefix,
             negotiation_byte: bytes[12],
+            parallel_tgs: bytes[15] & 0x80 != 0,
         })
     }
 }

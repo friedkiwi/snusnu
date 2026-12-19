@@ -16,6 +16,40 @@ const CV61: u8 = 0x61;
 const SAP_SUBFIELD: u8 = 0x80;
 const TOWER_SUBFIELD: u8 = 0x81;
 
+/// CV X'61' byte 2 indicators an EE link requires (RFC 2353 2.6.1; GA27-3136-20
+/// 9.3.2.91): RTP tower (bit 2), Control Flows Over RTP tower (bit 3) and
+/// LDLC (bit 4). The error recovery mode (bits 0-1; V5R4 and VTAM send
+/// X'11', not available for FID2) and the reserved bits 5-7 and byte 3 are
+/// not checked.
+pub const EE_REQUIRED_CV61_FLAGS: u8 = 0x38;
+
+/// The fields of an HPR Capabilities CV X'61', from its data (the bytes
+/// after the two-byte key and length; GA27-3136-20 9.3.2.91, SV40-1018
+/// A.1.10).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cv61Fields<'a> {
+    /// Byte 2: error recovery mode and tower indicators.
+    pub flags: u8,
+    /// Bytes 5-j: the sender's ANR label for the link, 1-8 bytes.
+    pub link_label: &'a [u8],
+    /// Bytes j+1-n: subfields in LT form (length including itself, key).
+    pub subfields: &'a [u8],
+}
+
+/// Split CV X'61' data into byte 2, the ANR label (its length is byte 4, 1
+/// to 8) and the subfields after it. Byte 3 is reserved and ignored.
+pub fn split_cv61(data: &[u8]) -> Option<Cv61Fields<'_>> {
+    let label_len = usize::from(*data.get(2)?);
+    if !(1..=8).contains(&label_len) {
+        return None;
+    }
+    Some(Cv61Fields {
+        flags: data[0],
+        link_label: data.get(3..3 + label_len)?,
+        subfields: &data[3 + label_len..],
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootstrapError {
     InvalidXid(XidError),
@@ -74,18 +108,15 @@ impl ControlAdvertisement {
         let data = cv61.ok_or(BootstrapError::MissingCapabilities)?;
         // EE uses LDLC with no FID2 and requires all three HPR towers:
         // RTP (1401), Control Flows Over RTP (1402), and LDLC (2006).
-        if data.len() < 4 || data[0] != 0xf8 || data[1] != 0 {
+        let fields = split_cv61(data).ok_or(BootstrapError::InvalidCapabilities)?;
+        if fields.flags & EE_REQUIRED_CV61_FLAGS != EE_REQUIRED_CV61_FLAGS {
             return Err(BootstrapError::InvalidCapabilities);
         }
-        let label_len = usize::from(data[2]);
-        if !(1..=8).contains(&label_len) || data.len() < 3 + label_len {
-            return Err(BootstrapError::InvalidCapabilities);
-        }
-        let link_label = data[3..3 + label_len].to_vec();
+        let link_label = fields.link_label.to_vec();
         if !valid_anr_label(&link_label) {
             return Err(BootstrapError::InvalidCapabilities);
         }
-        let mut cursor = 3 + label_len;
+        let mut cursor = data.len() - fields.subfields.len();
         let mut sap = None;
         let mut tower = None;
         while cursor < data.len() {
@@ -308,6 +339,20 @@ mod tests {
             ControlAdvertisement::from_xid3(&without_capability),
             Err(BootstrapError::InvalidCapabilities)
         );
+        // Error recovery mode, reserved bits 5-7 and reserved byte 3 do
+        // not matter; RTP, Control Flows Over RTP and LDLC do.
+        let mut reserved = local.clone();
+        reserved[cv61] = 0x78 | 0x07;
+        reserved[cv61 + 1] = 0x5a;
+        assert!(ControlAdvertisement::from_xid3(&reserved).is_ok());
+        for missing in [0x20, 0x08] {
+            let mut lacking = local.clone();
+            lacking[cv61] &= !missing;
+            assert_eq!(
+                ControlAdvertisement::from_xid3(&lacking),
+                Err(BootstrapError::InvalidCapabilities)
+            );
+        }
         let mut invalid_link_label = local.clone();
         invalid_link_label[29 + 14 + 2 + 3] = 0x7f;
         assert_eq!(

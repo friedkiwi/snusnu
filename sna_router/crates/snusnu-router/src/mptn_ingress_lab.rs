@@ -297,6 +297,7 @@ mod tests {
         let cnos = CnosGds {
             service: Service::Request,
             modifier: 0,
+            action: router_core::cnos::CnosAction::SetLimits,
             session_limit: 8,
             source_winners: 4,
             target_winners: 4,

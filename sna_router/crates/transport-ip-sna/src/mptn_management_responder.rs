@@ -120,6 +120,7 @@ impl ManagementResponder {
         let cnos_policy = CnosGds {
             service: Service::Request,
             modifier: 0,
+            action: router_core::cnos::CnosAction::SetLimits,
             session_limit,
             source_winners: session_limit / 2,
             target_winners: session_limit / 2,

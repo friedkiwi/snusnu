@@ -225,7 +225,7 @@ impl UserBindOffer {
         // Clear security and SYNCPT claims: this candidate supports only
         // fixed pacing and CONFIRM-level APPC. The RU sizes are the
         // request's, lowered to the native limit; byte 25 echoes the
-        // request's adaptive pacing offer.
+        // request's limited-resource indicator.
         fixed[8] = 3;
         fixed[9] = local_receive_window;
         fixed[12] = 0x80 | local_receive_window;

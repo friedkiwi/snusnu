@@ -6,13 +6,15 @@
 //! active here is not an RTP connection or an admitted LU route.
 
 use router_core::{
-    hpr_control_bootstrap::{ControlAdvertisement, HprControlBootstrap},
+    hpr_control_bootstrap::{
+        split_cv61, ControlAdvertisement, HprControlBootstrap, EE_REQUIRED_CV61_FLAGS,
+    },
     hpr_cv61::{ArbMode, ControlFlowsTower},
     hpr_ip_activation::{HprIpActivation, Observation, Phase},
     hpr_lan::{HprMedium, DEFAULT_BASE_SAP},
     hpr_setmode::XidDone,
     hpr_xid_evidence::HprXidEvidence,
-    hpr_xid_leg::{local_ee_tg_descriptor, Side},
+    hpr_xid_leg::{cp_name_collates_above, local_ee_tg_descriptor, Side},
     packet_log::hex_dump,
     session::QualifiedName,
     xid3::{ControlVector, ExchangeState, Role, Xid3},
@@ -138,6 +140,13 @@ impl LocalEeXids {
         Ok(result)
     }
 
+    /// The TG number both XID3s carry.
+    #[cfg(test)]
+    pub(crate) fn tg_number(&self) -> u8 {
+        debug_assert_eq!(self.prenegotiation[16], self.negotiation[16]);
+        self.negotiation[16]
+    }
+
     /// Accept only a consistent, locally secondary EE profile. Constructing
     /// this does not authorize starting it: the caller must implement every
     /// capability advertised in CV61 before binding the endpoint.
@@ -184,6 +193,10 @@ pub(crate) struct EeLdlcEndpoint {
     end_node_image_allowed: bool,
     /// SVC is presented as an end node on this link; kept for its life.
     end_node_image: bool,
+    /// The last XID3 information fields received and sent, for the
+    /// diagnosis of a peer that ends the link during the exchange.
+    last_peer_xid: Vec<u8>,
+    last_local_xid: Vec<u8>,
 }
 
 type XidResolver = Box<dyn Fn(&Xid3) -> io::Result<LocalEeXids> + Send + Sync>;
@@ -234,6 +247,8 @@ impl EeLdlcEndpoint {
             retries: 0,
             end_node_image_allowed: false,
             end_node_image: false,
+            last_peer_xid: Vec::new(),
+            last_local_xid: Vec::new(),
         })
     }
 
@@ -283,6 +298,32 @@ impl EeLdlcEndpoint {
         self.activation.phase()
     }
 
+    /// TG number negotiation as the node that proposed a number
+    /// (SC30-3422 2.9.5.9.2): a peer's 0 accepts ours (rule 4); a different
+    /// nonzero number from a peer with the higher CP name replaces ours in
+    /// both our XID3s (rule 7). OS/400 proposes its number in the first
+    /// prenegotiation XID3, which ours already echoes.
+    fn adopt_peer_tg_number(&mut self, peer: &[u8], peer_cp: &QualifiedName) -> io::Result<()> {
+        let Some(xids) = self.xids.as_mut() else {
+            return Ok(());
+        };
+        let proposed = peer[16];
+        let local_cp = Xid3::decode(&xids.negotiation)
+            .and_then(|xid| xid.cp_name())
+            .map_err(|_| invalid("invalid local EE negotiation XID"))?;
+        if proposed == 0
+            || proposed == xids.negotiation[16]
+            || !cp_name_collates_above(&peer_cp.to_string(), &local_cp)
+        {
+            return Ok(());
+        }
+        set_tg_number(&mut xids.prenegotiation, proposed)?;
+        set_tg_number(&mut xids.negotiation, proposed)?;
+        tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip, peer_cp=%peer_cp,
+            tg=proposed, "EE TG number taken from the peer with the higher CP name");
+        Ok(())
+    }
+
     pub(crate) fn generation(&self) -> ConnectionGeneration {
         ConnectionGeneration::new(self.generation).expect("EE generation starts nonzero")
     }
@@ -298,7 +339,7 @@ impl EeLdlcEndpoint {
         (self.phase() == Phase::Active)
             .then(|| self.activation.agreement())
             .flatten()
-            .map(|agreement| agreement.local.tg_number)
+            .map(|agreement| agreement.tg_number)
     }
 
     /// Return validated CP and Route Setup bootstrap labels only after the
@@ -384,7 +425,12 @@ impl EeLdlcEndpoint {
             hex=%hex_dump(&packet.payload), "EE datagram received");
         match self.process(packet, now) {
             Ok(result) => Ok(result),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // The peer's XID3 goes unanswered and it will time out.
+                warn_limited!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                    error=%error, "EE XID3 not answered: local EE profile not ready");
+                Ok(None)
+            }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 warn_limited!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
                     error=%error, "invalid EE control or link state discarded");
@@ -440,9 +486,27 @@ impl EeLdlcEndpoint {
                 generation=self.generation, "EE DISC for a link already down answered");
             return Ok(None);
         }
+        let phase = self.phase();
         self.down();
-        tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
-            generation=self.generation, "EE peer disconnected link");
+        if phase == Phase::Active {
+            tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                generation=self.generation, "EE peer disconnected link");
+        } else {
+            // The peer refused the XID exchange or link activation. Its
+            // reason (sense data) is in its own log, or in a CV X'22' it
+            // sent first (logged above when present).
+            tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                generation=self.generation, ?phase,
+                peer_exchange=?xid_exchange(&self.last_peer_xid),
+                local_exchange=?xid_exchange(&self.last_local_xid),
+                peer_tg=self.last_peer_xid.get(16).copied(),
+                local_tg=self.last_local_xid.get(16).copied(),
+                "EE peer disconnected link before activation");
+            tracing::debug!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                peer_xid=%hex_dump(&self.last_peer_xid),
+                local_xid=%hex_dump(&self.last_local_xid),
+                "EE XID3s before the peer's DISC");
+        }
         Ok(None)
     }
 
@@ -460,20 +524,42 @@ impl EeLdlcEndpoint {
         // This router never sends an XID command, so an XID response is
         // discarded (SV40-1018 figure 6-15). OS/400 sends a null one after
         // its DISC when its EE controller is varied off.
+        let information = packet.payload.get(3..).unwrap_or_default();
+        if let Some(error) = xid_negotiation_error(information) {
+            tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                generation=self.generation, %error, tg=information.get(16).copied(),
+                "EE peer reports an XID3 negotiation error (CV X'22')");
+            tracing::debug!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                peer_xid=%hex_dump(information), local_xid=%hex_dump(&self.last_local_xid),
+                "EE XID3 with CV X'22' and the XID3 it answers");
+        }
         if packet.port == CONTROL_PORT
             && packet.dsap == DEFAULT_BASE_SAP
             && packet.ssap == DEFAULT_BASE_SAP | 1
         {
-            tracing::debug!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
-                generation=self.generation, "EE XID response discarded");
+            if information.is_empty() {
+                tracing::debug!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                    generation=self.generation, "EE XID response discarded");
+            } else {
+                tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
+                    generation=self.generation, exchange=?xid_exchange(information),
+                    "EE XID3 response discarded: this router sends no XID commands");
+            }
             return Ok(None);
         }
         self.base_command(&packet)?;
-        let information = &packet.payload[3..];
+        if !information.is_empty() {
+            self.last_peer_xid = information.to_vec();
+        }
         let response = if information.is_empty() {
             &[][..]
         } else {
-            let xid = Xid3::decode(information).map_err(|_| invalid("invalid remote EE XID3"))?;
+            let xid = Xid3::decode(information).map_err(|error| {
+                tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip, ?error,
+                    "remote EE XID3 does not decode; not answered");
+                tracing::debug!(peer_xid=%hex_dump(information), "undecodable EE XID3");
+                invalid("invalid remote EE XID3")
+            })?;
             if self.xids.is_none() {
                 if xid.exchange_state() != ExchangeState::Prenegotiation {
                     return Err(invalid("EE negotiation XID before peer identity"));
@@ -482,7 +568,14 @@ impl EeLdlcEndpoint {
                     .resolve_xids
                     .as_ref()
                     .ok_or_else(|| invalid("EE local profile unavailable"))?;
-                self.xids = Some(resolver(&xid)?);
+                let xids = resolver(&xid).inspect_err(|error| {
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip, %error,
+                            peer_cp=?xid.cp_name().ok(), tg=information.get(16).copied(),
+                            "no local EE XID3 profile for this peer; not answered");
+                    }
+                })?;
+                self.xids = Some(xids);
             }
             self.choose_image(&xid)?;
             let profile = self
@@ -502,6 +595,15 @@ impl EeLdlcEndpoint {
                     return Err(invalid("unexpected EE peer CP or NETID"));
                 }
             }
+            if xid.exchange_state() == ExchangeState::NegotiationProceeding
+                && self.phase() != Phase::Active
+            {
+                self.adopt_peer_tg_number(information, &observed)?;
+            }
+            let profile = self
+                .xids
+                .as_ref()
+                .ok_or_else(|| invalid("EE local profile unavailable"))?;
             match xid.exchange_state() {
                 // An OS/400 network node repeats its prenegotiation XID3,
                 // now with the network node bits, until the end node it
@@ -517,7 +619,11 @@ impl EeLdlcEndpoint {
             }
         };
         if !information.is_empty() && information[9] & 0x0c == 0x04 {
-            validate_tower(information)?;
+            validate_tower(information).inspect_err(|error| {
+                tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip, %error,
+                    "remote EE negotiation XID3 refused: HPR capabilities (CV X'61'); not answered");
+                tracing::debug!(peer_xid=%hex_dump(information), "refused EE XID3");
+            })?;
         }
         let was_active = self.phase() == Phase::Active;
         let previous = self.activation.clone();
@@ -529,7 +635,8 @@ impl EeLdlcEndpoint {
                     cp=?Xid3::decode(information).ok().and_then(|xid| xid.cp_name().ok()),
                     tg=information.get(16).copied(),
                     node_id=?information.get(2..6), ?error,
-                    "remote EE XID rejected");
+                    "remote EE XID rejected; not answered");
+                tracing::debug!(peer_xid=%hex_dump(information), "rejected EE XID3");
                 invalid("remote EE XID rejected")
             })?;
         if let Err(error) = self.send_control(
@@ -541,10 +648,17 @@ impl EeLdlcEndpoint {
             self.activation = previous;
             return Err(error);
         }
-        let local_observation = self
-            .activation
-            .observe_xid(Side::Local, response)
-            .map_err(|_| invalid("local EE XID profile rejected"))?;
+        if !response.is_empty() {
+            self.last_local_xid = response.to_vec();
+        }
+        let local_observation =
+            self.activation
+                .observe_xid(Side::Local, response)
+                .map_err(|error| {
+                    tracing::warn!(local_ip=%self.local_ip, peer_ip=%self.peer_ip, ?error,
+                    tg=response.get(16).copied(), "local EE XID3 refused by the XID tracker");
+                    invalid("local EE XID profile rejected")
+                })?;
         if information.is_empty() || information[9] & 0x0c == 0x08 {
             self.peer_np = None;
             if was_active {
@@ -565,7 +679,7 @@ impl EeLdlcEndpoint {
                 .ok_or_else(|| invalid("EE XID agreement disappeared"))?;
             tracing::info!(local_ip=%self.local_ip, peer_ip=%self.peer_ip,
                 local_cp=%agreement.local.cp_name, peer_cp=%agreement.remote.cp_name,
-                tg=agreement.local.tg_number, max_btu=agreement.max_btu,
+                tg=agreement.tg_number, max_btu=agreement.max_btu,
                 generation=self.generation, "EE XID3 agreement reached");
         }
         Ok(None)
@@ -729,6 +843,68 @@ impl EeLdlcEndpoint {
     }
 }
 
+/// The exchange state of an XID3 information field, for logs.
+fn xid_exchange(xid: &[u8]) -> Option<ExchangeState> {
+    if xid.is_empty() {
+        return None;
+    }
+    Xid3::decode(xid).ok().map(|xid| xid.exchange_state())
+}
+
+/// The XID Negotiation Error CV X'22' of an XID3 (GA27-3136-20 9.3.2.36):
+/// the offset of the byte and bit in error in the XID3 we sent, and the
+/// optional sense data, formatted for a log.
+fn xid_negotiation_error(xid: &[u8]) -> Option<String> {
+    if xid.first() != Some(&0x32) {
+        return None;
+    }
+    let mut offset = 29;
+    while offset + 2 <= xid.len() {
+        let length = usize::from(xid[offset + 1]);
+        let data = xid.get(offset + 2..offset + 2 + length)?;
+        if xid[offset] == 0x22 && data.len() >= 3 {
+            let byte = u16::from_be_bytes([data[0], data[1]]);
+            let sense = data
+                .get(3..7)
+                .map(|sense| {
+                    format!(
+                        " sense={:08X}",
+                        u32::from_be_bytes(sense.try_into().unwrap())
+                    )
+                })
+                .unwrap_or_default();
+            return Some(format!("byte={byte} bit={}{sense}", data[2]));
+        }
+        offset += 2 + length;
+    }
+    None
+}
+
+/// Put `tg` in an XID3's fixed TG number field and its CV46 TG Identifier.
+fn set_tg_number(xid: &mut [u8], tg: u8) -> io::Result<()> {
+    *xid.get_mut(16).ok_or_else(|| invalid("short EE XID3"))? = tg;
+    let mut offset = 29;
+    while offset + 2 <= xid.len() {
+        let length = usize::from(xid[offset + 1]);
+        let end = (offset + 2 + length).min(xid.len());
+        if xid[offset] == 0x46 {
+            let mut sub = offset + 2;
+            while sub + 2 < end {
+                let sub_len = usize::from(xid[sub]);
+                if sub_len < 3 {
+                    break;
+                }
+                if xid[sub + 1] == 0x80 {
+                    xid[sub + 2] = tg;
+                }
+                sub += sub_len;
+            }
+        }
+        offset += 2 + length;
+    }
+    Ok(())
+}
+
 /// CV61 on EE must contain one control-flows tower. XID3 syntax alone does
 /// not validate it, and a missing X'81' causes peer rejection (sense 10160027).
 fn validate_tower(xid: &[u8]) -> io::Result<()> {
@@ -736,14 +912,24 @@ fn validate_tower(xid: &[u8]) -> io::Result<()> {
     let mut seen = false;
     while offset < xid.len() {
         let key = xid[offset];
-        let length = usize::from(xid[offset + 1]);
+        let Some(&length) = xid.get(offset + 1) else {
+            return Err(invalid("truncated XID3 control vector"));
+        };
+        let length = usize::from(length);
         if key == 0x61 {
-            if seen || length < 5 || xid[offset + 2] != 0xf8 {
+            // Byte 4 gives the ANR label length (1-8); the subfields follow
+            // the label. Only the RTP, Control Flows Over RTP and LDLC
+            // indicators are required (RFC 2353; GA27-3136-20 9.3.2.91).
+            let fields = xid
+                .get(offset + 2..offset + 2 + length)
+                .and_then(split_cv61)
+                .filter(|fields| fields.flags & EE_REQUIRED_CV61_FLAGS == EE_REQUIRED_CV61_FLAGS);
+            let Some(fields) = fields.filter(|_| !seen) else {
                 return Err(invalid("invalid or duplicate EE CV61"));
-            }
+            };
             seen = true;
-            let data = &xid[offset + 2..offset + 2 + length];
-            let mut sub = 5;
+            let data = fields.subfields;
+            let mut sub = 0;
             let mut tower = false;
             while sub < data.len() {
                 if sub + 2 > data.len() {
@@ -798,6 +984,49 @@ mod tests {
         tower.path_switch_time_ms = 0;
         tower.arb_mode = ArbMode::Base;
         tower
+    }
+
+    #[test]
+    fn formats_a_peer_xid_negotiation_error() {
+        let mut xid = vec![0; 29];
+        xid[0] = 0x32;
+        xid.extend_from_slice(&[0x22, 7, 0, 16, 0, 0x10, 0x16, 0x00, 0x0f]);
+        xid[1] = xid.len() as u8;
+        assert_eq!(
+            xid_negotiation_error(&xid).as_deref(),
+            Some("byte=16 bit=0 sense=1016000F")
+        );
+        assert_eq!(xid_negotiation_error(&xid[..29]), None);
+    }
+
+    fn xid_with_cv61(cv61: &[u8]) -> Vec<u8> {
+        let mut xid = vec![0; 29];
+        xid[0] = 0x32;
+        xid.extend_from_slice(&[0x61, cv61.len() as u8]);
+        xid.extend_from_slice(cv61);
+        xid[1] = xid.len() as u8;
+        xid
+    }
+
+    #[test]
+    fn ee_tower_check_reads_label_length_and_required_bits_only() {
+        let encoded = tower().encode().unwrap();
+        // V5R4: two-byte label, X'F8'.
+        let mut v5r4 = vec![0xf8, 0, 2, 0x80, 2, 3, 0x80, 4];
+        v5r4.extend_from_slice(&encoded);
+        assert!(validate_tower(&xid_with_cv61(&v5r4)).is_ok());
+        // A four-byte label, a reserved bit set in byte 2 and byte 3 nonzero.
+        let mut other = vec![0x3c, 0x5a, 4, 0x81, 1, 2, 3];
+        other.extend_from_slice(&encoded);
+        assert!(validate_tower(&xid_with_cv61(&other)).is_ok());
+        // Without LDLC, or with no label, the CV is refused.
+        let mut no_ldlc = v5r4.clone();
+        no_ldlc[0] = 0xf0;
+        assert!(validate_tower(&xid_with_cv61(&no_ldlc)).is_err());
+        let mut no_label = vec![0xf8, 0, 0];
+        no_label.extend_from_slice(&encoded);
+        assert!(validate_tower(&xid_with_cv61(&no_label)).is_err());
+        assert!(validate_tower(&xid_with_cv61(&[0xf8, 0, 2, 0x80, 2])).is_err());
     }
 
     #[test]
@@ -1309,6 +1538,43 @@ pub(crate) mod test_support {
                     "control bootstrap with the end node image"
                 );
             }
+        }
+    }
+
+    /// TG number negotiation (SC30-3422 2.9.5.9.2): a peer with the higher
+    /// CP name that proposes another nonzero number in its negotiation XID3
+    /// has it adopted in both of the router's XID3s (rule 7); a lower peer
+    /// does not, and the router's number is the TG.
+    #[test]
+    fn higher_cp_peer_sets_the_tg_number() {
+        let pid = std::process::id();
+        let local: QualifiedName = "SNUSNU.SVC".parse().unwrap();
+        for (octet, peer, expected) in [(0x64u8, "SOLNET.NN", 9u8), (0x66, "NETA.CPA", 1)] {
+            let peer: QualifiedName = peer.parse().unwrap();
+            let local_ip = IpAddr::from([127, octet, (pid >> 8) as u8, pid as u8]);
+            let peer_ip = IpAddr::from([127, octet + 1, (pid >> 8) as u8, pid as u8]);
+            let xids = LocalEeXids::build(
+                &local,
+                &peer,
+                [0xff, 0xf1, 0x23, 0x45],
+                1,
+                [0x80, 2],
+                &router_tower(),
+                true,
+            )
+            .unwrap();
+            let mut router = EeLdlcEndpoint::bind(local_ip, peer_ip, xids).unwrap();
+            let mut pre = peer_xid_for(&peer, false);
+            pre[16] = 0; // as a non-OS/400 node: no number before negotiation
+            let mut np = peer_xid_for(&peer, true);
+            set_tg_number(&mut np, 9).unwrap();
+            activate_secondary(&mut router, &pre, &np, Instant::now());
+            let xids = router.xids.as_ref().unwrap();
+            assert_eq!(xids.tg_number(), expected, "peer {peer}");
+            if expected == 9 {
+                assert!(xids.negotiation.windows(5).any(|w| w == [5, 0x80, 9, 0, 0]));
+            }
+            assert_eq!(router.tg_number(), Some(expected), "peer {peer}");
         }
     }
 

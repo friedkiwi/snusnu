@@ -155,10 +155,12 @@ pub fn validate_positive_response(
     // (bytes 0-3) and PS profile (bytes 14-15). The FM usage, pacing, RU
     // sizes and security fields are the responder's to negotiate (the 5494
     // controller response changes byte 6, pacing and security); byte 25
-    // may set or clear adaptive pacing; byte 26 (cryptography) is zero.
+    // may set or clear the limited-resource indicator (bit 1) but must not
+    // select compression (bits 6-7), which was not offered; byte 26
+    // (cryptography) is zero.
     if request.fixed[..4] != response.fixed[..4]
         || request.fixed[14..16] != response.fixed[14..16]
-        || !matches!(response.fixed[25], 0 | 0x40)
+        || response.fixed[25] & 0x03 != 0
     {
         return Err(BindNegotiationError::Unsupported);
     }
@@ -205,8 +207,13 @@ mod tests {
         let request = hex(EE_REQUEST);
         let response = hex(EE_RESPONSE);
         assert_eq!(validate_positive_response(&request, &response), Ok(()));
+        // Byte 25 bit 1 is the limited-resource indicator, which the SLU
+        // may set; other bits but compression (6-7) do not matter.
+        let mut flagged = response.clone();
+        flagged[5 + 25] = 0x60;
+        assert_eq!(validate_positive_response(&request, &flagged), Ok(()));
         let mut unsupported = response.clone();
-        unsupported[5 + 25] = 0x60;
+        unsupported[5 + 25] = 0x41; // compression selected, never offered
         assert_eq!(
             validate_positive_response(&request, &unsupported),
             Err(BindNegotiationError::Unsupported)

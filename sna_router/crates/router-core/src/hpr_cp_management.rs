@@ -7,6 +7,9 @@
 //! subsequent management traffic until it is understood and implemented.
 
 use crate::{
+    bind_profile::{
+        lu62_fixed_valid, negotiate_lu62_response_fixed, ResponsePacing, BIND_ADAPTIVE_PACING,
+    },
     fid2_bind::BindClass,
     fid2_session_control::request_fqpcid,
     hpr_control_bootstrap::HprControlBootstrap,
@@ -19,7 +22,8 @@ use std::{error::Error, fmt};
 const ASSIGNOR: u64 = 1 << 63;
 const RESERVED: u64 = 1 << 62;
 const CPSVCMG: [u8; 7] = [0xc3, 0xd7, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
-const MAX_BIND: usize = 256;
+/// GA27-3136-20 6.3.20: a BIND RU is at most 512 bytes.
+const MAX_BIND: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpManagementError {
@@ -239,15 +243,11 @@ impl CpManagementResponder {
         if ru.len() > MAX_BIND || ru.len() < 31 || ru[1] != 0 || ru[26] != 0 {
             return Err(CpManagementError::UnsupportedBind);
         }
-        // Require the captured LU 6.2 management profile and one-stage
-        // windows before offering adaptive pacing. The request's fixed fields
-        // beyond the pacing/security bits are copied only for this profile.
-        if ru[..8] != [0x31, 0, 0x13, 0x07, 0xb0, 0xb0, 0x51, 0x33]
-            || ru[8..16] != [7, 0x87, 0x86, 0x86, 0x87, 7, 6, 2]
-            || ru[16..23] != [0; 7]
-            || ru[24] != 0x43
-            || ru[25] & !0x40 != 0
-        {
+        // Require the values LU 6.2 fixes and an adaptive pacing offer
+        // (byte 9 bit 0); this responder answers only with adaptive pacing.
+        // The V5R4 CP sends bytes 6-7 X'5133' and byte 24 X'43'; other
+        // partners choose their own send/receive mode and sync level.
+        if !lu62_fixed_valid(ru) || ru[9] & BIND_ADAPTIVE_PACING == 0 {
             return Err(CpManagementError::UnsupportedBind);
         }
         let fqpcid = request_fqpcid(ru).map_err(|_| CpManagementError::UnsupportedBind)?;
@@ -255,13 +255,13 @@ impl CpManagementResponder {
         // One CP-CP session per RTP connection. The generation prevents a
         // restarted link from reusing an address on an active generation.
         let assigned_sa = ASSIGNOR | (self.scope.generation.get() & !(ASSIGNOR | RESERVED));
-        let mut response_ru = ru[..27].to_vec();
-        response_ru[8] = 0;
-        response_ru[9] = 0x80;
-        response_ru[12] = 0x80;
-        response_ru[13] = 0;
+        // Adaptive pacing, staging copied, the request's RU sizes, reserved
+        // bits cleared (SC31-6808 3.5.11.2).
+        let mut response_ru =
+            negotiate_lu62_response_fixed(ru, ResponsePacing::Adaptive, 0xff).to_vec();
         // The V5R4 CP's positive reciprocal BIND response echoes its request
         // security and limited-resource flags, so use the same profile here.
+        response_ru[23] = ru[23];
         // The V5R4 CP PLU BIND requests syncpoint support (X'43'). Sending
         // X'23' here causes its UNBIND type X'06' with sense X'08350018':
         // invalid BIND negotiation at this byte. Retain the CP session's

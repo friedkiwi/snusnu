@@ -658,20 +658,18 @@ mod tests {
         );
         assert_eq!(offer.fqpcid()[..2], [0x60, 0x14]);
         assert_eq!(offer.peer_cp(), "SOLNET.SNAA");
-        // V5R4 HPR/IP sets adaptive pacing (byte 25 X'40'); other values
-        // stay refused, as does an RH with bits other than PI/RLWI.
-        let mut adaptive = data.clone();
-        adaptive[5 + 25] = 0x40;
-        assert!(IngressSession::new(policy())
-            .unwrap()
-            .receive(&connect(adaptive).encode().unwrap())
-            .is_ok());
-        let mut other = data.clone();
-        other[5 + 25] = 0x60;
-        assert!(IngressSession::new(policy())
-            .unwrap()
-            .receive(&connect(other).encode().unwrap())
-            .is_err());
+        // V5R4 HPR/IP sets byte 25 X'40', the limited-resource indicator;
+        // bit 2 (X'20', a same-TG hint for a network node server) and the
+        // reserved bits do not matter either (GA27-3136-20 6.3.20). An RH
+        // with bits other than PI/RLWI stays refused.
+        for byte25 in [0x40, 0x60, 0x1c] {
+            let mut flagged = data.clone();
+            flagged[5 + 25] = byte25;
+            assert!(IngressSession::new(policy())
+                .unwrap()
+                .receive(&connect(flagged).encode().unwrap())
+                .is_ok());
+        }
         let mut rh = data;
         rh[3] = 0x90;
         assert!(IngressSession::new(policy())

@@ -8,28 +8,22 @@
 
 use crate::{
     bind_profile::{
-        bind_fqpcid, bind_rh1_matches, bind_tail, control_vectors, fixed_bind_matches,
-        negotiate_ru_sizes, user_data_matches, user_data_mode,
+        bind_fqpcid, bind_rh1_matches, bind_tail, control_vectors, lu62_fixed_valid,
+        negotiate_lu62_response_fixed, user_data_matches, user_data_mode, user_session_instance,
+        ResponsePacing, BIND_ADAPTIVE_PACING,
     },
     fid2_bind::{classify_bind, BindClass, BindError},
 };
 use std::{error::Error, fmt};
 
-const V4R4_MANAGEMENT_REQUEST_FIXED: [u8; 27] = [
-    0x31, 0x00, 0x13, 0x07, 0xb0, 0xb0, 0x51, 0x33, 0x07, 0x87, 0x86, 0x86, 0x87, 0x07, 0x06, 0x02,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x94, 0x43, 0x40, 0x00,
-];
-// IBM SC31-6808-0 §4-24/25: when both halves support adaptive pacing the
-// negotiated send/receive windows become zero. Preserve the staging and
-// adaptive-pacing indicators; all remaining supported fixed fields agree.
-const V4R4_MANAGEMENT_RESPONSE_FIXED: [u8; 27] = [
-    0x31, 0x00, 0x13, 0x07, 0xb0, 0xb0, 0x51, 0x33, 0x00, 0x80, 0x86, 0x86, 0x80, 0x00, 0x06, 0x02,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, 0x00,
-];
 const SNASVCMG: [u8; 8] = [0xe2, 0xd5, 0xc1, 0xe2, 0xe5, 0xc3, 0xd4, 0xc7];
 /// Largest RU an SNASVCMG session takes here (512 bytes): what V4R4 and
 /// V5R4 offer, and plenty for CNOS.
 const MANAGEMENT_MAX_RU: u8 = 0x86;
+/// A BIND or RSP(BIND) RU is at most 512 bytes: 256 with the X'0E', X'2C',
+/// X'2D' and X'60' control vectors, more with others such as X'2B'
+/// (GA27-3136-20 6.3.20, note).
+const MAX_BIND_RU: usize = 512;
 
 /// Session-level pacing selected by the local SLU for +RSP(BIND).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +45,22 @@ pub enum SessionControlError {
     WrongResponse,
     WrongSession,
     UnsupportedResponse,
+    /// The BIND offers session-level cryptography, which this SLU does not
+    /// support (SC31-6808 3.5.11.2: the BIND is rejected).
+    UnsupportedCryptography,
+}
+
+impl SessionControlError {
+    /// Sense data for the negative response or extended UNBIND that refuses
+    /// the BIND: X'0835xxxx' names the offending byte of the BIND RU
+    /// (SC31-6808 Figure 5-10), X'0835001A' cryptography.
+    pub fn sense(&self) -> u32 {
+        match self {
+            Self::UnsupportedCryptography => 0x0835_001a,
+            Self::WrongLuPair => 0x0806_0000,
+            _ => 0x0835_0000,
+        }
+    }
 }
 
 impl fmt::Display for SessionControlError {
@@ -131,7 +141,7 @@ impl ManagementBind {
         if piu.len() < 9 + 28 {
             return Err(SessionControlError::TruncatedResponse);
         }
-        if piu.len() > 9 + 256
+        if piu.len() > 9 + MAX_BIND_RU
             || piu[0] >> 4 != 2
             || ((piu[0] >> 2) & 3) != 3
             || piu[0] & 0x02 != self.odai
@@ -161,13 +171,16 @@ impl ManagementBind {
         Ok(())
     }
 
-    /// Construct one positive RSP(BIND) for the observed V4R4 SNASVCMG
-    /// profile. This is intentionally narrower than generic LU 6.2 BIND
-    /// negotiation: other fixed parameter sets and cryptography are
-    /// rejected; the negotiable fixed fields (`bind_profile`) may vary.
-    /// Unrecognized user subfields (such as X'13', which V3R2 omits) and
-    /// control vectors are ignored and not echoed. The caller must implement
-    /// the selected adaptive IPM or fixed IPR pacing, CNOS, parallel-session
+    /// Construct one positive RSP(BIND) for an SNASVCMG BIND from OS/400,
+    /// VTAM or another LU 6.2 partner. The fixed part is checked for the
+    /// values LU 6.2 fixes and negotiated by the secondary's rules
+    /// (`bind_profile::negotiate_lu62_response_fixed`, SC31-6808 3.5.11.2);
+    /// SNASVCMG requires parallel sessions and CNOS (byte 24), and
+    /// cryptography is refused. Unrecognized user subfields (such as X'13',
+    /// which V3R2 omits) and control vectors are ignored and not echoed.
+    /// The FID2 sequence number is echoed: OS/400 sends zero on the
+    /// expedited BIND, VTAM numbers it. The caller must implement the
+    /// selected adaptive IPM or fixed IPR pacing, CNOS, parallel-session
     /// behavior, and CONFIRM before transmitting. Unlike the captured OS/400
     /// response, byte 23 is zero because this peer provides no conversation
     /// security or password substitution; byte 24 negotiates CONFIRM rather
@@ -183,8 +196,8 @@ impl ManagementBind {
         // GA27-3136-12 RH byte 1: X'80' requests DR1; V4R4 additionally
         // sets the pacing and larger-window indicators (X'84', X'85') on
         // the same management BIND profile. The response does not echo PI.
+        // Bytes 4-5 are the sequence number field, echoed below.
         if request_piu[1] != 0
-            || request_piu[4..6] != [0, 0]
             || request_piu[6] != 0x6b
             || !bind_rh1_matches(request_piu[7], 0x80)
             || request_piu[8] != 0
@@ -192,17 +205,41 @@ impl ManagementBind {
             return Err(SessionControlError::UnsupportedRequest);
         }
         let ru = &request_piu[9..];
-        if !fixed_bind_matches(ru, &V4R4_MANAGEMENT_REQUEST_FIXED)
-            || (pacing == ManagementPacing::Adaptive && ru[25] != 0x40)
+        // SNASVCMG carries CNOS, so the LU pair supports parallel sessions
+        // (SC31-6808 4.9.3); byte 24 bits 6 and 7.
+        if !lu62_fixed_valid(ru)
+            || ru[24] & 0x03 != 0x03
+            || (pacing == ManagementPacing::Adaptive && ru[9] & BIND_ADAPTIVE_PACING == 0)
         {
             return Err(SessionControlError::UnsupportedRequest);
+        }
+        if ru[26] != 0 {
+            return Err(SessionControlError::UnsupportedCryptography);
         }
         validate_v4r4_request_tail(ru, &self.plu, &self.fqpcid)?;
         let slu = encode_lu_name(&self.slu)?;
         let mut user = vec![0x00, 0x09, 0x02];
         user.extend_from_slice(&SNASVCMG);
-        // X'03': both sides use the FQPCID as the session-instance ID.
-        user.extend_from_slice(&[0x02, 0x03, 0x02]);
+        let tail = bind_tail(ru).ok_or(SessionControlError::UnsupportedRequest)?;
+        match user_session_instance(tail.user) {
+            // X'03' format X'01': both sides use the FQPCID as the
+            // session-instance ID (format X'02').
+            Some([3, 1, ..]) => user.extend_from_slice(&[0x02, 0x03, 0x02]),
+            // Format X'00' (VTAM): echo the PLU's string with format X'F0'
+            // when the PLU name is greater than the SLU name, else X'00'
+            // (GA27-3136-20 8.2.4; SC31-6808 3.5.11.2).
+            Some([3, 0, instance @ ..]) => {
+                let format = if encode_lu_name(&self.plu)? > slu {
+                    0xf0
+                } else {
+                    0
+                };
+                user.push(2 + instance.len() as u8);
+                user.extend_from_slice(&[3, format]);
+                user.extend_from_slice(instance);
+            }
+            _ => return Err(SessionControlError::UnsupportedRequest),
+        }
         user.push((1 + slu.len()) as u8);
         user.push(0x05);
         user.extend_from_slice(&slu);
@@ -211,32 +248,29 @@ impl ManagementBind {
             0,
             self.request_oaf,
             self.request_daf,
-            0,
-            0,
+            request_piu[4],
+            request_piu[5],
             0xeb,
             0x80,
             0,
         ];
-        let mut fixed = V4R4_MANAGEMENT_RESPONSE_FIXED;
-        if let ManagementPacing::FixedOneStage {
-            local_receive_window,
-        } = pacing
-        {
-            if !(1..=7).contains(&local_receive_window) {
-                return Err(SessionControlError::UnsupportedResponse);
+        let pacing = match pacing {
+            ManagementPacing::Adaptive => ResponsePacing::Adaptive,
+            // GA27-3136-20 6.3.20 permits the SLU to clear the adaptive bit.
+            // SC31-6808 3.5.11.2: with one-stage pacing, secondary send is
+            // taken from primary receive; secondary receive is bounded by
+            // the local installation limit; primary send equals that
+            // negotiated secondary receive; primary receive is the BIND's.
+            ManagementPacing::FixedOneStage {
+                local_receive_window,
+            } if (1..=7).contains(&local_receive_window) => ResponsePacing::Fixed {
+                receive_window: local_receive_window,
+            },
+            ManagementPacing::FixedOneStage { .. } => {
+                return Err(SessionControlError::UnsupportedResponse)
             }
-            // GA27-3136-19 §6-29 permits the SLU to clear the adaptive bit.
-            // SC31-6808-0 §4-25: with one-stage pacing, secondary send is
-            // taken from primary receive (7); secondary receive is bounded
-            // by the local installation limit; primary send equals that
-            // negotiated secondary receive; primary receive stays 7.
-            fixed[8] = 7;
-            fixed[9] = local_receive_window;
-            fixed[12] = 0x80 | local_receive_window;
-            fixed[13] = 7;
-            fixed[25] = ru[25]; // echo the adaptive pacing offer
-        }
-        negotiate_ru_sizes(&mut fixed, ru, MANAGEMENT_MAX_RU);
+        };
+        let fixed = negotiate_lu62_response_fixed(ru, pacing, MANAGEMENT_MAX_RU);
         response.extend_from_slice(&fixed);
         response.extend_from_slice(&[0, user.len() as u8]); // No outer PLU name.
         response.extend_from_slice(&user);
@@ -404,11 +438,21 @@ mod tests {
         );
 
         let mut unsupported = request.clone();
-        unsupported[9 + 25] = 0; // No adaptive pacing in request.
+        unsupported[9 + 9] &= !0x80; // No adaptive pacing in request.
         assert_eq!(
             bind.build_v4r4_positive_response(&unsupported, ManagementPacing::Adaptive),
             Err(SessionControlError::UnsupportedRequest)
         );
+        // Byte 25 X'40' is the limited-resource indicator, not adaptive
+        // pacing: clearing it still allows adaptive pacing, and the
+        // response echoes the cleared indicator.
+        let mut unlimited = request.clone();
+        unlimited[9 + 25] = 0;
+        let response = bind
+            .build_v4r4_positive_response(&unlimited, ManagementPacing::Adaptive)
+            .unwrap();
+        assert_eq!(response[9 + 9], 0x80);
+        assert_eq!(response[9 + 25], 0);
         unsupported = request.clone();
         unsupported[7] = 0x90; // RH bits other than PI/RLWI stay checked.
         assert_eq!(
@@ -478,6 +522,70 @@ mod tests {
         assert!(moved
             .build_v4r4_positive_response(&reordered, pacing)
             .is_ok());
+    }
+
+    #[test]
+    fn builds_response_for_vtam_management_bind() {
+        // Sanitized VTAM SNASVCMG BIND (the Go test vector
+        // TestManagementResponseAcceptsVTAMBindSequenceNumber): SNF X'0056',
+        // byte 6 X'50', byte 7 X'B3' (HDX-FF), byte 9 X'80' (adaptive, no
+        // window), byte 24 X'23' (CONFIRM), byte 25 X'00', X'03' format X'00',
+        // and an X'2B' route after the COS.
+        let request =
+            crate::bind_profile::tests::hex(crate::bind_profile::tests::VTAM_MANAGEMENT_BIND_PIU);
+        assert_eq!(request[4..6], [0x00, 0x56]);
+        let bind = ManagementBind::from_request(&request, "NETA.HOSTAP", "SNUSNU.PING").unwrap();
+        let response = bind
+            .build_v4r4_positive_response(&request, ManagementPacing::Adaptive)
+            .unwrap();
+        assert_eq!(&response[..9], &[0x2d, 0, 2, 1, 0x00, 0x56, 0xeb, 0x80, 0]);
+        let fixed = &response[9..9 + 27];
+        assert_eq!([fixed[6], fixed[7]], [0x50, 0xb3]);
+        assert_eq!(fixed[8..14], [0, 0x80, 0x85, 0x85, 0x80, 0]);
+        assert_eq!(
+            [fixed[22], fixed[23], fixed[24], fixed[25], fixed[26]],
+            [0, 0, 0x23, 0, 0]
+        );
+        // PLU NETA.HOSTAP sorts below SNUSNU.PING: format X'00', string echoed.
+        let tail = bind_tail(&response[9..]).unwrap();
+        assert_eq!(
+            user_session_instance(tail.user),
+            Some(&[3, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77][..])
+        );
+        assert_eq!(bind.correlate_positive_response(&response), Ok(()));
+        let fixed_pacing = bind
+            .build_v4r4_positive_response(
+                &request,
+                ManagementPacing::FixedOneStage {
+                    local_receive_window: 7,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fixed_pacing[9 + 8..9 + 14],
+            [0x3f, 7, 0x85, 0x85, 0x87, 0x3f]
+        );
+
+        // Session-level cryptography is refused with its own sense data.
+        let mut crypto = request[..9 + 26].to_vec();
+        crypto.push(0x19);
+        crypto.extend_from_slice(&[0; 9]);
+        crypto.extend_from_slice(&request[9 + 27..]);
+        let crypto_bind =
+            ManagementBind::from_request(&crypto, "NETA.HOSTAP", "SNUSNU.PING").unwrap();
+        let refused = crypto_bind
+            .build_v4r4_positive_response(&crypto, ManagementPacing::Adaptive)
+            .unwrap_err();
+        assert_eq!(refused, SessionControlError::UnsupportedCryptography);
+        assert_eq!(refused.sense(), 0x0835_001a);
+
+        // SNASVCMG without parallel sessions or CNOS is refused.
+        let mut single = request.clone();
+        single[9 + 24] = 0x20;
+        assert_eq!(
+            bind.build_v4r4_positive_response(&single, ManagementPacing::Adaptive),
+            Err(SessionControlError::UnsupportedRequest)
+        );
     }
 
     fn management_request() -> Vec<u8> {

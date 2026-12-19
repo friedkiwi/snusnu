@@ -37,10 +37,30 @@ impl Service {
     }
 }
 
+/// CNOS action, byte 6 with its byte 7 and byte 15 qualifiers
+/// (GA27-3136-20 13.3.2.1).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CnosAction {
+    /// X'00': set the (LU,mode) session limits in bytes 9-14.
+    #[default]
+    SetLimits,
+    /// X'02': close: the limits drop to zero. VTAM and Communications
+    /// Server send it when the partner's sessions are being deactivated.
+    Close {
+        /// Byte 7 bit 3: the source LU drains before deactivating.
+        source_drain: bool,
+        /// Byte 7 bit 7: the target LU drains before deactivating.
+        target_drain: bool,
+        /// Byte 15 bit 7: all modes, not the one named.
+        all_modes: bool,
+    },
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CnosGds {
     pub service: Service,
     pub modifier: u8,
+    pub action: CnosAction,
     pub session_limit: u16,
     pub source_winners: u16,
     pub target_winners: u16,
@@ -71,32 +91,47 @@ impl Error for CnosError {}
 impl CnosGds {
     /// Parse one complete X'1210' GDS variable, excluding FMH-5 and PIU
     /// framing. The caller must bound the containing LU6.2 conversation.
+    /// Reserved bits (bytes 4 bits 0-3, 7, 8 bits 0-6, 15 bits 0-6) are
+    /// ignored; bytes 9-14 are reserved, and returned as zero, for close.
     pub fn decode(bytes: &[u8]) -> Result<Self, CnosError> {
         if bytes.len() < 17 {
             return Err(CnosError::Truncated);
         }
+        let all_modes = bytes[15] & 0x01 != 0;
+        let action = match bytes[6] {
+            0 if !all_modes => CnosAction::SetLimits,
+            2 => CnosAction::Close {
+                source_drain: bytes[7] & 0x10 != 0,
+                target_drain: bytes[7] & 0x01 != 0,
+                all_modes,
+            },
+            _ => return Err(CnosError::InvalidStructure),
+        };
+        // The mode name length is reserved when all modes are affected.
+        let mode_length = if all_modes { 0 } else { bytes[16] };
         if bytes.len() > MAX_GDS_BYTES
             || usize::from(u16::from_be_bytes([bytes[0], bytes[1]])) != bytes.len()
             || bytes[2..4] != GDS_ID
-            || bytes[6] != 0 // Set limits only; close has different semantics.
-            || bytes[7] != 0
-            || bytes[8] & !1 != 0
-            || bytes[15] != 0
-            || bytes[16] > 8
-            || bytes.len() != 17 + usize::from(bytes[16])
+            || mode_length > 8
+            || bytes.len() != 17 + usize::from(mode_length)
         {
             return Err(CnosError::InvalidStructure);
         }
-        let service = Service::from_wire(bytes[4])?;
+        let service = Service::from_wire(bytes[4] & 0x0f)?;
         let modifier = bytes[5];
         if (service == Service::Request && modifier != 0)
             || (service != Service::Request && !matches!(modifier, 0 | 1 | 2 | 4 | 5))
         {
             return Err(CnosError::InvalidStructure);
         }
-        let session_limit = u16::from_be_bytes([bytes[9], bytes[10]]);
-        let source_winners = u16::from_be_bytes([bytes[11], bytes[12]]);
-        let target_winners = u16::from_be_bytes([bytes[13], bytes[14]]);
+        let (session_limit, source_winners, target_winners) = match action {
+            CnosAction::SetLimits => (
+                u16::from_be_bytes([bytes[9], bytes[10]]),
+                u16::from_be_bytes([bytes[11], bytes[12]]),
+                u16::from_be_bytes([bytes[13], bytes[14]]),
+            ),
+            CnosAction::Close { .. } => (0, 0, 0),
+        };
         if session_limit & 0x8000 != 0
             || source_winners & 0x8000 != 0
             || target_winners & 0x8000 != 0
@@ -109,11 +144,12 @@ impl CnosGds {
         Ok(Self {
             service,
             modifier,
+            action,
             session_limit,
             source_winners,
             target_winners,
             mode,
-            mode_field_length: bytes[16],
+            mode_field_length: mode_length,
         })
     }
 
@@ -131,17 +167,32 @@ impl CnosGds {
         {
             return Err(CnosError::InvalidStructure);
         }
+        let (action, drain, all_modes) = match self.action {
+            CnosAction::SetLimits => (0, 0, false),
+            CnosAction::Close {
+                source_drain,
+                target_drain,
+                all_modes,
+            } => (
+                2,
+                u8::from(source_drain) << 4 | u8::from(target_drain),
+                all_modes,
+            ),
+        };
+        if all_modes && (self.mode_field_length != 0 || !self.mode.is_empty()) {
+            return Err(CnosError::InvalidStructure);
+        }
         let mut mode = encode_mode(&self.mode)?;
         mode.resize(usize::from(self.mode_field_length), 0x40);
         let len = 17 + mode.len();
         let mut bytes = Vec::with_capacity(len);
         bytes.extend_from_slice(&(len as u16).to_be_bytes());
         bytes.extend_from_slice(&GDS_ID);
-        bytes.extend_from_slice(&[self.service.wire(), self.modifier, 0, 0, 0]);
+        bytes.extend_from_slice(&[self.service.wire(), self.modifier, action, drain, 0]);
         bytes.extend_from_slice(&self.session_limit.to_be_bytes());
         bytes.extend_from_slice(&self.source_winners.to_be_bytes());
         bytes.extend_from_slice(&self.target_winners.to_be_bytes());
-        bytes.extend_from_slice(&[0, mode.len() as u8]);
+        bytes.extend_from_slice(&[u8::from(all_modes), mode.len() as u8]);
         bytes.extend_from_slice(&mode);
         Ok(bytes)
     }
@@ -224,11 +275,27 @@ impl CnosResponder {
     }
 
     pub fn accept_request(&mut self, bytes: &[u8]) -> Result<Vec<u8>, CnosError> {
-        if self.state != ExchangeState::AwaitingRequest {
-            return Err(CnosError::UnexpectedState);
-        }
         let request = CnosGds::decode(bytes)?;
         if request.service != Service::Request {
+            return Err(CnosError::UnexpectedState);
+        }
+        // Close sets the limits to zero: accept it for this mode, or all
+        // modes, echoing the drain flags, in any state. A later set may
+        // raise the limits again.
+        if let CnosAction::Close { all_modes, .. } = request.action {
+            if !all_modes && request.mode != self.expected_mode {
+                return Err(CnosError::PolicyDenied);
+            }
+            let reply = CnosGds {
+                service: Service::AcceptedPending,
+                modifier: 0,
+                ..request
+            };
+            let encoded = reply.encode()?;
+            self.state = ExchangeState::AwaitingRequest;
+            return Ok(encoded);
+        }
+        if self.state != ExchangeState::AwaitingRequest {
             return Err(CnosError::UnexpectedState);
         }
         if request.mode != self.expected_mode
@@ -309,6 +376,7 @@ mod tests {
         let request = CnosGds {
             service: Service::Request,
             modifier: 0,
+            action: CnosAction::SetLimits,
             session_limit: 57,
             source_winners: 1,
             target_winners: 56,
@@ -334,7 +402,13 @@ mod tests {
             Err(CnosError::InvalidStructure)
         );
         malformed = REQUEST;
-        malformed[6] = 2;
+        malformed[6] = 1; // reserved action
+        assert_eq!(
+            CnosGds::decode(&malformed),
+            Err(CnosError::InvalidStructure)
+        );
+        malformed = REQUEST;
+        malformed[15] = 1; // all modes is only valid with close
         assert_eq!(
             CnosGds::decode(&malformed),
             Err(CnosError::InvalidStructure)
@@ -345,5 +419,47 @@ mod tests {
             Err(CnosError::PolicyDenied)
         );
         assert_eq!(responder.state(), ExchangeState::AwaitingRequest);
+    }
+
+    #[test]
+    fn accepts_close_with_drain_flags() {
+        // Close the default mode, target drains; bytes 9-14 reserved.
+        let mut close = REQUEST;
+        close[6] = 2;
+        close[7] = 0x01;
+        close[9..15].fill(0xee);
+        let request = CnosGds::decode(&close).unwrap();
+        assert_eq!(
+            request.action,
+            CnosAction::Close {
+                source_drain: false,
+                target_drain: true,
+                all_modes: false
+            }
+        );
+        assert_eq!(request.session_limit, 0);
+        let mut responder = CnosResponder::new(String::new(), 8).unwrap();
+        responder.accept_request(&REQUEST).unwrap();
+        responder.mark_completed().unwrap();
+        let reply = CnosGds::decode(&responder.accept_request(&close).unwrap()).unwrap();
+        assert_eq!(reply.service, Service::AcceptedPending);
+        assert_eq!(reply.action, request.action);
+        assert_eq!(responder.state(), ExchangeState::AwaitingRequest);
+        // Close of all modes: no mode name, byte 16 reserved.
+        let all = [
+            0, 17, 0x12, 0x10, 0x02, 0, 2, 0x11, 0, 0, 0, 0, 0, 0, 0, 1, 0x55,
+        ];
+        let request = CnosGds::decode(&all).unwrap();
+        assert_eq!(
+            request.action,
+            CnosAction::Close {
+                source_drain: true,
+                target_drain: true,
+                all_modes: true
+            }
+        );
+        let encoded = request.encode().unwrap();
+        assert_eq!(encoded[..16], all[..16]);
+        assert_eq!(CnosGds::decode(&encoded), Ok(request));
     }
 }

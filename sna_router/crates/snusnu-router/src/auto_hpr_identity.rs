@@ -12,6 +12,7 @@ use crate::{
 };
 use router_core::{
     hpr_cv61::{ArbMode, ControlFlowsTower},
+    hpr_xid_leg::suggested_tg_number,
     session::QualifiedName,
     xid3::Xid3,
 };
@@ -207,9 +208,20 @@ fn build_local_xids(
     peer_xid: &Xid3,
     network_node: bool,
 ) -> io::Result<LocalEeXids> {
-    let tg_number = peer_xid
-        .encode()
-        .map_err(|_| invalid("invalid EE peer XID"))?[16];
+    // OS/400 proposes its TG number in the prenegotiation XID3's fixed
+    // field; another node may put it in CV46 or nowhere, the field not
+    // being meaningful before negotiation (GA27-3136-20 3.2). Propose TG 1
+    // then: a valid number with or without parallel TGs. A peer with the
+    // higher CP name may still replace it (SC30-3422 2.9.5.9.2 rule 7;
+    // `EeLdlcEndpoint` adopts it).
+    let tg_number = match suggested_tg_number(
+        &peer_xid
+            .encode()
+            .map_err(|_| invalid("invalid EE peer XID"))?,
+    ) {
+        0 => 1,
+        number => number,
+    };
     let (node_id, tower) = local_profile_for_peer(node_id, tower, peer_xid.node_id());
     LocalEeXids::build(
         local_cp,
@@ -362,6 +374,26 @@ mod tests {
         assert!(identity
             .build_xids(&peer_xid("SOLNET.SNAB", [0xff, 0xf0, 0, 2]), true)
             .is_ok());
+    }
+
+    #[test]
+    fn local_tg_number_follows_the_peer_proposal_or_defaults_to_one() {
+        let identity = identity();
+        // OS/400: the proposal is in the prenegotiation fixed field.
+        let mut os400 = peer_xid("SOLNET.SNAB", [0xff, 0xf0, 0, 2])
+            .encode()
+            .unwrap();
+        os400[16] = 3;
+        let xids = identity
+            .build_xids(&Xid3::decode(&os400).unwrap(), true)
+            .unwrap();
+        assert_eq!(xids.tg_number(), 3);
+        // A node that leaves the field 0 before negotiation gets TG 1.
+        os400[16] = 0;
+        let xids = identity
+            .build_xids(&Xid3::decode(&os400).unwrap(), true)
+            .unwrap();
+        assert_eq!(xids.tg_number(), 1);
     }
 
     #[test]

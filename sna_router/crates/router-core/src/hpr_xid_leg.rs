@@ -58,11 +58,12 @@ pub enum LegError {
     Incomplete,
 }
 
+/// Prenegotiation identity. Its TG number field is not meaningful
+/// (GA27-3136-20 3.2, XID3 bytes 8-9 bits 12-13), so it is not kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Prenegotiation {
     cp_name: String,
     node_id: [u8; 4],
-    tg_number: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,6 +71,65 @@ pub struct LegAgreement {
     pub local: HprXidEvidence,
     pub remote: HprXidEvidence,
     pub max_btu: u16,
+    /// The TG number both sides' latest negotiation-proceeding XID3s
+    /// settle on (`negotiated_tg_number`).
+    pub tg_number: u8,
+}
+
+/// The TG number two negotiation-proceeding XID3s settle on (SC30-3422
+/// 2.9.5.9.2): equal numbers; a 0 accepts the partner's number (rule 4);
+/// two 0s give 0 when either side lacks parallel TG support (rule 6) and
+/// are not yet settled otherwise (rule 5: the higher CP picks one in a
+/// later XID3); two different nonzero numbers give the one sent by the
+/// node with the higher network-qualified CP name in EBCDIC collating
+/// order (rule 7).
+pub fn negotiated_tg_number(
+    local: &HprXidEvidence,
+    remote: &HprXidEvidence,
+) -> Result<u8, LegError> {
+    match (local.tg_number, remote.tg_number) {
+        (0, 0) if local.parallel_tgs && remote.parallel_tgs => Err(LegError::Incomplete),
+        (0, number) | (number, 0) => Ok(number),
+        (a, b) if a == b => Ok(a),
+        (a, b) => Ok(if cp_name_collates_above(&local.cp_name, &remote.cp_name) {
+            a
+        } else {
+            b
+        }),
+    }
+}
+
+/// Whether network-qualified CP name `a` is higher than `b` in the
+/// collating sequence of their EBCDIC encoding, as TG number and role
+/// negotiation compare them. EBCDIC sorts letters below digits.
+pub fn cp_name_collates_above(a: &str, b: &str) -> bool {
+    fn ebcdic(name: &str) -> Vec<u8> {
+        name.bytes()
+            .map(|byte| match byte {
+                b'A'..=b'I' => 0xc1 + (byte - b'A'),
+                b'J'..=b'R' => 0xd1 + (byte - b'J'),
+                b'S'..=b'Z' => 0xe2 + (byte - b'S'),
+                b'0'..=b'9' => 0xf0 + (byte - b'0'),
+                b'.' => 0x4b,
+                b'@' => 0x7c,
+                b'#' => 0x7b,
+                b'$' => 0x5b,
+                other => other,
+            })
+            .collect()
+    }
+    ebcdic(a) > ebcdic(b)
+}
+
+/// The TG number a peer's prenegotiation XID3 suggests for this TG, or 0:
+/// the fixed TG number field when nonzero (OS/400 puts its proposal there
+/// and 0 in CV46), else a CV46 TG Identifier. Neither is binding before
+/// negotiation proceeds.
+pub fn suggested_tg_number(bytes: &[u8]) -> u8 {
+    match bytes.get(16) {
+        Some(&number) if number != 0 => number,
+        _ => tg_identifier(bytes).ok().flatten().unwrap_or(0),
+    }
 }
 
 /// One LAN or EE leg, never a bridge between the two.
@@ -100,7 +160,6 @@ impl HprXidLeg {
         if xid.exchange_state() != ExchangeState::Prenegotiation {
             return Err(LegError::WrongExchangeState);
         }
-        let tg_number = bytes[16];
         let identifier = tg_identifier(bytes)?;
         if self.medium == HprMedium::EnterpriseExtender
             && side == self.initiator
@@ -108,16 +167,13 @@ impl HprXidLeg {
         {
             return Err(LegError::MissingTgIdentifier);
         }
-        // OS/400 sends zero in the prenegotiation CV46 while its fixed TG
-        // field already contains the proposed number. The CV46 number is
-        // assigned during negotiation and must then agree with that field.
-        if identifier.is_some_and(|number| number != 0 && number != tg_number) {
-            return Err(LegError::TgMismatch);
-        }
+        // The prenegotiation TG number field is not meaningful (GA27-3136-20
+        // 3.2): OS/400 puts its proposal there and 0 in CV46, other nodes
+        // 0 in the field. Neither is compared; the number is negotiated in
+        // the negotiation-proceeding XID3s.
         let pre = Prenegotiation {
             cp_name: xid.cp_name().map_err(LegError::InvalidXid)?,
             node_id: xid.node_id(),
-            tg_number,
         };
         let (slot, np) = match side {
             Side::Local => (&mut self.local_pre, &mut self.local_np),
@@ -153,9 +209,9 @@ impl HprXidLeg {
         {
             return Err(LegError::IdentityChanged);
         }
-        if evidence.tg_number != pre.tg_number {
-            return Err(LegError::TgMismatch);
-        }
+        // The TG number may change between negotiation-proceeding XID3s
+        // (SC30-3422 2.9.5.9.2 rules 4-7); `xid_agreement` settles it. A
+        // CV46 TG Identifier must agree with the fixed field.
         if tg_identifier(bytes)?.is_some_and(|number| number != evidence.tg_number) {
             return Err(LegError::TgMismatch);
         }
@@ -173,9 +229,7 @@ impl HprXidLeg {
         if local.cp_name == remote.cp_name {
             return Err(LegError::SameCp);
         }
-        if local.tg_number != remote.tg_number {
-            return Err(LegError::TgMismatch);
-        }
+        let tg_number = negotiated_tg_number(local, remote)?;
         if !matches!(
             (local.role, remote.role),
             (Role::Primary, Role::Secondary) | (Role::Secondary, Role::Primary)
@@ -201,6 +255,7 @@ impl HprXidLeg {
             local: local.clone(),
             remote: remote.clone(),
             max_btu: local.max_receive_btu.min(remote.max_receive_btu),
+            tg_number,
         })
     }
 }
@@ -342,12 +397,61 @@ mod tests {
             leg.observe_prenegotiation(Side::Local, &no_tg),
             Err(LegError::MissingTgIdentifier)
         );
-        let mut mismatch = fixture(medium, Side::Local, false, false);
-        mismatch[16] = 2;
+        // The prenegotiation TG number field is not meaningful: a value
+        // differing from CV46, or changing between retries, is accepted.
+        for number in [2, 0, 7] {
+            let mut retry = fixture(medium, Side::Local, false, false);
+            retry[16] = number;
+            assert_eq!(leg.observe_prenegotiation(Side::Local, &retry), Ok(()));
+        }
         assert_eq!(
-            leg.observe_prenegotiation(Side::Local, &mismatch),
-            Err(LegError::TgMismatch)
+            suggested_tg_number(&fixture(medium, Side::Local, false, false)),
+            1
         );
+    }
+
+    fn np_with_tg(side: Side, tg: u8, parallel: bool) -> Vec<u8> {
+        let mut xid = fixture(HprMedium::EnterpriseExtender, side, true, true);
+        xid[16] = tg;
+        if parallel {
+            xid[15] |= 0x80;
+        }
+        let descriptor = xid
+            .windows(7)
+            .position(|bytes| bytes == [0x46, 5, 5, 0x80, 1, 0, 0])
+            .unwrap();
+        xid[descriptor + 4] = tg;
+        xid
+    }
+
+    #[test]
+    fn negotiates_tg_numbers_by_appn_rules() {
+        // Local CP SOLNET.SNAA is below remote SOLNET.SNAB.
+        let medium = HprMedium::EnterpriseExtender;
+        let agree = |local: u8, remote: u8, parallel: bool| {
+            let mut leg = HprXidLeg::new(medium, Side::Remote);
+            for side in [Side::Local, Side::Remote] {
+                let mut pre = fixture(medium, side, false, false);
+                pre[16] = 0; // as VTAM: no number before negotiation
+                leg.observe_prenegotiation(side, &pre).unwrap();
+            }
+            let mut local_np = np_with_tg(Side::Local, local, parallel);
+            local_np[19] = 0x10;
+            leg.observe_negotiation(Side::Local, &local_np).unwrap();
+            leg.observe_negotiation(Side::Remote, &np_with_tg(Side::Remote, remote, parallel))
+                .unwrap();
+            leg.xid_agreement().map(|agreement| agreement.tg_number)
+        };
+        assert_eq!(agree(5, 5, true), Ok(5));
+        assert_eq!(agree(0, 21, true), Ok(21)); // rule 4
+        assert_eq!(agree(9, 0, true), Ok(9));
+        assert_eq!(agree(0, 0, false), Ok(0)); // rule 6
+        assert_eq!(agree(0, 0, true), Err(LegError::Incomplete)); // rule 5
+        assert_eq!(agree(5, 6, true), Ok(6)); // rule 7: the higher CP's
+        assert!(cp_name_collates_above("NETA.CPB", "NETA.CPA"));
+        // EBCDIC: digits collate above letters.
+        assert!(cp_name_collates_above("NETA.CP1", "NETA.CPZ"));
+        assert!(cp_name_collates_above("NET1.A", "NETZ.A"));
     }
 
     #[test]

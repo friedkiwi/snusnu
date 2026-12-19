@@ -6,7 +6,7 @@
 //! It stops at management UNBIND and does not initiate a user BIND.
 
 use crate::{
-    bind_profile::{decode_ru_size, is_isolated_pacing},
+    bind_profile::{decode_ru_size, is_isolated_pacing, lu62_fixed_valid},
     cnos::{CnosGds, Service},
     fid2_session_control::ManagementBind,
 };
@@ -77,22 +77,25 @@ pub struct NativeManagementInitiator {
 }
 
 /// Whether `fixed`, the fixed part of the peer's RSP(BIND), answers
-/// `REQUEST_FIXED`. Pacing windows (bytes 8, 9, 12, 13) and security
-/// (byte 23) are the responder's own; its RU sizes must not exceed the
-/// offer; byte 24 may lower the synchronization level (V4R4 answers X'43',
-/// V5R4 X'23'); byte 25 may clear adaptive pacing.
+/// `REQUEST_FIXED` under the PLU's checks of SC31-6808 Figure 5-10: the
+/// values LU 6.2 fixes (`bind_profile::lu62_fixed_valid`), with either
+/// send/receive mode (OS/400 echoes X'33', the SLU rule says HDX-FF); the
+/// contention winner as offered; RU sizes not above the offer; a sync
+/// level not above the offer (V4R4 answers X'43', V5R4 and VTAM X'23');
+/// parallel sessions and CNOS kept; no cryptography. Pacing windows
+/// (bytes 8, 9, 12, 13) are checked by session pacing; security (byte 23),
+/// BIND queuing, whole BIUs, the limited-resource indicator (byte 25) and
+/// reserved bits are the responder's own.
 fn response_fixed_matches(fixed: &[u8]) -> bool {
     fixed.len() == 27
-        && (0..27).all(|i| match i {
-            8 | 9 | 12 | 13 | 23 => true,
-            10 | 11 => {
-                let size = decode_ru_size(fixed[i]);
-                size >= 8 && size <= decode_ru_size(REQUEST_FIXED[i])
-            }
-            24 => fixed[i] & !0x60 == REQUEST_FIXED[i] & !0x60 && fixed[i] & 0x60 != 0,
-            25 => matches!(fixed[i], 0 | 0x40),
-            _ => fixed[i] == REQUEST_FIXED[i],
-        })
+        && lu62_fixed_valid(fixed)
+        && fixed[7] & 0x10 == REQUEST_FIXED[7] & 0x10
+        && [10, 11]
+            .into_iter()
+            .all(|i| decode_ru_size(fixed[i]) <= decode_ru_size(REQUEST_FIXED[i]))
+        && fixed[24] & 0x60 <= REQUEST_FIXED[24] & 0x60
+        && fixed[24] & 0x03 == REQUEST_FIXED[24] & 0x03
+        && fixed[26] == 0
 }
 
 fn name(value: &str) -> Result<Vec<u8>, InitiatorError> {
@@ -151,6 +154,7 @@ impl NativeManagementInitiator {
         let cnos = CnosGds {
             service: Service::Request,
             modifier: 0,
+            action: crate::cnos::CnosAction::SetLimits,
             session_limit,
             source_winners: session_limit / 2,
             target_winners: session_limit / 2,
@@ -446,6 +450,34 @@ impl NativeManagementInitiator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_rsp_bind_fixed_parts_by_lu62_rules() {
+        // V4R4-style echo of the request.
+        let mut os400 = REQUEST_FIXED;
+        os400[8..14].copy_from_slice(&[0, 0x80, 0x86, 0x86, 0x80, 0]);
+        assert!(response_fixed_matches(&os400));
+        // A VTAM-style response: HDX-FF (byte 7 X'B3'), no BIND queuing
+        // bit (byte 6 X'50'), CONFIRM, no limited resource, 256-byte RUs.
+        let mut vtam = os400;
+        vtam[6] = 0x50;
+        vtam[7] = 0xb3;
+        vtam[10] = 0x85;
+        vtam[23] = 0;
+        vtam[24] = 0x23;
+        vtam[25] = 0;
+        assert!(response_fixed_matches(&vtam));
+        // Refused: larger RUs, swapped contention winner, no CNOS, a sync
+        // level above the offer, cryptography.
+        for (byte, value) in [(10, 0x87), (7, 0xa3), (24, 0x22), (26, 0x19)] {
+            let mut wrong = vtam;
+            wrong[byte] = value;
+            assert!(!response_fixed_matches(&wrong), "byte {byte}");
+        }
+        let mut syncpt = vtam;
+        syncpt[24] = 0x63;
+        assert!(!response_fixed_matches(&syncpt));
+    }
 
     fn hex(value: &str) -> Vec<u8> {
         value

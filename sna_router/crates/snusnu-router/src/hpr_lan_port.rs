@@ -485,7 +485,7 @@ mod tests {
         let mut bytes = vec![0; 29];
         bytes[0] = 0x32;
         bytes[9] = 0x04;
-        bytes.extend_from_slice(&[0x61, 5, 0x80, 0, 3, 0x80, sap]);
+        bytes.extend_from_slice(&[0x61, 7, 0x80, 0, 1, 0x81, 3, 0x80, sap]);
         bytes[1] = bytes.len() as u8;
         bytes
     }

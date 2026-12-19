@@ -112,21 +112,13 @@ pub fn advertised_hpr_sap(xid: &[u8], medium: HprMedium) -> Result<u8, Negotiati
         cursor = end;
     }
     let data = capabilities.ok_or(NegotiationError::MissingHprCapabilities)?;
-    // The original IBM HPR architecture has a two-byte CV61 fixed prefix.
-    // Observed V5R4 EE and LAN XID3s have a five-byte prefix beginning
-    // with 02 80 at offset two. Its final byte differs by medium (EE 02,
-    // LAN 04), so it must not be treated as part of the SAP subfield.
-    // Select only that explicit observed extension; guessing a subfield
-    // boundary could accept a false SAP from arbitrary capability bytes.
-    if data.len() < 2 {
-        return Err(NegotiationError::InvalidCapabilities);
-    }
-    let prefix = if data.len() >= 5 && data[2..4] == [0x02, 0x80] {
-        5
-    } else {
-        2
-    };
-    let sap = parse_sap_subfields(&data[prefix..])?;
+    // Byte 2 indicators, reserved byte 3, then the ANR label with its
+    // length (1-8) in byte 4, and the LT subfields after it (GA27-3136-20
+    // 9.3.2.91). V5R4 sends a two-byte label beginning X'80'; VTAM and
+    // Communications Server may use other lengths.
+    let fields = crate::hpr_control_bootstrap::split_cv61(data)
+        .ok_or(NegotiationError::InvalidCapabilities)?;
+    let sap = parse_sap_subfields(fields.subfields)?;
     match (sap, medium) {
         (Some(sap), _) => Ok(sap),
         (None, HprMedium::Lan) => Ok(DEFAULT_HPR_SAP),
@@ -480,7 +472,7 @@ mod tests {
             .observe_sent(&captured, HprMedium::EnterpriseExtender)
             .unwrap();
         assert_eq!(state.saps(), Err(NegotiationError::Incomplete));
-        let remote = xid3_with_capabilities(&[0x80, 0x00, 0x03, 0x80, 0xca]);
+        let remote = xid3_with_capabilities(&[0x80, 0x00, 0x01, 0x81, 0x03, 0x80, 0xca]);
         state.observe_received(&remote, HprMedium::Lan).unwrap();
         assert_eq!(state.saps().unwrap().local_hpr, 4);
         assert_eq!(state.saps().unwrap().remote_hpr, 0xca);
@@ -499,7 +491,7 @@ mod tests {
 
     #[test]
     fn cv61_requires_complete_unique_sap_and_correct_exchange_phase() {
-        let absent = xid3_with_capabilities(&[0x80, 0x00]);
+        let absent = xid3_with_capabilities(&[0x80, 0x00, 0x01, 0x81]);
         assert_eq!(advertised_hpr_sap(&absent, HprMedium::Lan), Ok(0xc8));
         assert_eq!(
             advertised_hpr_sap(&absent, HprMedium::EnterpriseExtender),
@@ -510,12 +502,13 @@ mod tests {
             advertised_hpr_sap(&malformed, HprMedium::EnterpriseExtender),
             Err(NegotiationError::InvalidCapabilities)
         );
-        let repeated_sap = xid3_with_capabilities(&[0x80, 0, 3, 0x80, 0xc8, 3, 0x80, 0xca]);
+        let repeated_sap =
+            xid3_with_capabilities(&[0x80, 0, 1, 0x81, 3, 0x80, 0xc8, 3, 0x80, 0xca]);
         assert_eq!(
             advertised_hpr_sap(&repeated_sap, HprMedium::Lan),
             Err(NegotiationError::DuplicateSap)
         );
-        let odd_sap = xid3_with_capabilities(&[0x80, 0, 3, 0x80, 0xc9]);
+        let odd_sap = xid3_with_capabilities(&[0x80, 0, 1, 0x81, 3, 0x80, 0xc9]);
         assert_eq!(
             advertised_hpr_sap(&odd_sap, HprMedium::Lan),
             Err(NegotiationError::InvalidSap)
@@ -532,6 +525,32 @@ mod tests {
             advertised_hpr_sap(&wrong_length, HprMedium::Lan),
             Err(NegotiationError::InvalidXid3)
         );
+        // The label length (byte 4) must be 1-8 and the label present.
+        for label in [
+            &[0x80, 0][..],
+            &[0x80, 0, 0],
+            &[0x80, 0, 9, 0x80],
+            &[0x80, 0, 2, 0x80],
+        ] {
+            assert_eq!(
+                advertised_hpr_sap(&xid3_with_capabilities(label), HprMedium::Lan),
+                Err(NegotiationError::InvalidCapabilities)
+            );
+        }
+        // Labels of other lengths (GA27-3136-20 9.3.2.91: 1 to 8 bytes) put
+        // the subfields after them.
+        for label_len in [1u8, 4, 8] {
+            let mut data = vec![0xf8, 0, label_len];
+            data.extend(std::iter::repeat_n(0x80, usize::from(label_len)));
+            data.extend_from_slice(&[3, 0x80, 0x04]);
+            assert_eq!(
+                advertised_hpr_sap(
+                    &xid3_with_capabilities(&data),
+                    HprMedium::EnterpriseExtender
+                ),
+                Ok(4)
+            );
+        }
         let mut duplicate = absent.clone();
         duplicate.extend_from_slice(&[HPR_CAPABILITIES_KEY, 2, 0x80, 0]);
         duplicate[1] = duplicate.len() as u8;
