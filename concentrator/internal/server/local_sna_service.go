@@ -549,7 +549,11 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 		if lu62.QualifiedName(bind.SLU, "SNUSNU") == gatewayLocalLU {
 			return s.partnerGatewayBind(c, data, u)
 		}
-		if !c.managementUnbindable() {
+		// While SNASVCMG and CNOS run on this circuit, the user BIND waits
+		// for them. With no SNASVCMG on the circuit at all, the partner
+		// kept its CNOS session limits across a link outage and binds the
+		// user session directly, as SSP does after a line drop: accept it.
+		if c.management != nil && !c.managementUnbindable() {
 			return errLocalEarly
 		}
 		// The partner may bind the user session again after it ended:
@@ -559,7 +563,11 @@ func (s *localSNAService) dispatch(c *localSNACircuit, data []byte) error {
 			log.Printf("local SNA user BIND refused: a session is active (peer=%s.%s)", c.peer.NetID, c.peer.CP)
 			return s.sendInformation(c, nativeSessionOf(data).piu(lu62.NegativeBindResponse(u, 0x08050000)), noAck)
 		}
-		response, err := lu62.CandidateUserResponseMode(data, sessionSourceLU(c.peer), "SNUSNU.PING", c.management.FQPCID(), 1, lu62.AnyMode)
+		var managementFQPCID []byte
+		if c.management != nil {
+			managementFQPCID = c.management.FQPCID()
+		}
+		response, err := lu62.CandidateUserResponseMode(data, sessionSourceLU(c.peer), "SNUSNU.PING", managementFQPCID, 1, lu62.AnyMode)
 		if err != nil {
 			log.Printf("local SNA user BIND rejected: %v (peer=%s.%s, PLU=%s, SLU=%s, mode=%q)", err, c.peer.NetID, c.peer.LU, bind.PLU, bind.SLU, bind.Mode)
 			return err

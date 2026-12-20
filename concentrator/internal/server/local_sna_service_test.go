@@ -13,6 +13,7 @@ import (
 	"github.com/friedkiwi/snusnu/sna/lu62"
 	"github.com/friedkiwi/snusnu/sna/piu"
 	"github.com/friedkiwi/snusnu/sna/xid3"
+	"github.com/gorilla/websocket"
 )
 
 func managementBindForLocalService() []byte {
@@ -322,12 +323,13 @@ func TestLocalSNAAdapterActivatesStampedPeer(t *testing.T) {
 	}
 }
 
-// A back-level LEN node on an NRM (SDLC) link, as System/36 SSP is: its
-// XID3 has no CP name, exchange state 00 and ABM off, and its SNASVCMG BIND
-// is non-extended with names that carry no network ID (GA27-3136-20 6.3.20,
-// SC30-3422-04 2.9.5.7.1). The vectors are built field by field.
-func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
-	conn, result := openLocalTestCircuit(t, localTestRouter{email: "len-peer@example.com", router: "LEN peer", netid: "PEERNET", cp: "CP", lu: "CP", profile: wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC}, "local SNA open rejected: %+v")
+// lenLinkUp opens a native circuit from a back-level LEN node on an NRM
+// (SDLC) link, as System/36 SSP is, and brings its link up: its XID3 has no
+// CP name, exchange state 00 and ABM off. The vectors are built field by
+// field.
+func lenLinkUp(t *testing.T, email string) (*websocket.Conn, *wire.OpenResult, func(*wire.CircuitEvent)) {
+	t.Helper()
+	conn, result := openLocalTestCircuit(t, localTestRouter{email: email, router: "LEN peer", netid: "PEERNET", cp: "CP", lu: "CP", profile: wire.CircuitProfile_CIRCUIT_PROFILE_NATIVE_DLC}, "local SNA open rejected: %+v")
 	sendEvent := func(e *wire.CircuitEvent) {
 		e.CircuitId = result.CircuitId
 		sendTestEnvelope(t, conn, &wire.WsEnvelope_CircuitEvent{CircuitEvent: e})
@@ -353,32 +355,48 @@ func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
 		t.Fatalf("reply to an NRM primary: ABM %v role %v", reply.ABM(), reply.Role())
 	}
 	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_LinkReady{LinkReady: &wire.LinkReady{}}})
+	return conn, result, sendEvent
+}
 
-	ebcdic := func(s string) []byte {
-		out := bytes.Repeat([]byte{0x40}, 8)
-		for i, c := range []byte(s) {
-			switch {
-			case c >= 'A' && c <= 'I':
-				out[i] = 0xc1 + c - 'A'
-			case c >= 'J' && c <= 'R':
-				out[i] = 0xd1 + c - 'J'
-			case c >= 'S' && c <= 'Z':
-				out[i] = 0xe2 + c - 'S'
-			case c >= '0' && c <= '9':
-				out[i] = 0xf0 + c - '0'
-			}
+// ebcdic8 is s in EBCDIC, padded with blanks to 8 bytes (letters and digits).
+func ebcdic8(s string) []byte {
+	out := bytes.Repeat([]byte{0x40}, 8)
+	for i, c := range []byte(s) {
+		switch {
+		case c >= 'A' && c <= 'I':
+			out[i] = 0xc1 + c - 'A'
+		case c >= 'J' && c <= 'R':
+			out[i] = 0xd1 + c - 'J'
+		case c >= 'S' && c <= 'Z':
+			out[i] = 0xe2 + c - 'S'
+		case c >= '0' && c <= '9':
+			out[i] = 0xf0 + c - '0'
 		}
-		return out
 	}
+	return out
+}
+
+// backLevelBind is SSP's non-extended BIND from LU CP to PING in mode
+// (8 characters, blank padded), on session address 01/oaf.
+func backLevelBind(mode string, oaf byte) []byte {
 	ru := []byte{0x31, 0, 0x13, 0x07, 0xb0, 0xb0, 0x50, 0xb1, 0x07, 0x00, 0x85, 0x8b, 0x80, 0x07, 0x06, 0x02,
 		0, 0, 0, 0, 0, 0, 0, 0x08, 0x23, 0, 0}
-	ru = append(append(ru, 8), ebcdic("CP")...)
-	user := append([]byte{0, 9, 2}, ebcdic("SNASVCMG")...)
+	ru = append(append(ru, 8), ebcdic8("CP")...)
+	user := append([]byte{0, 9, 2}, ebcdic8(mode)...)
 	user = append(user, 5, 3, 0, 3, 0xf2, 0x10)
-	user = append(append(user, 9, 4), ebcdic("CP")...)
+	user = append(append(user, 9, 4), ebcdic8("CP")...)
 	ru = append(append(ru, byte(len(user))), user...)
-	ru = append(append(ru, 0, 8), ebcdic("PING")...)
-	bind := append([]byte{0x2d, 0, 1, 1, 0, 0, 0x6b, 0x80, 0}, ru...)
+	ru = append(append(ru, 0, 8), ebcdic8("PING")...)
+	return append([]byte{0x2d, 0, 1, oaf, 0, 0, 0x6b, 0x80, 0}, ru...)
+}
+
+// A back-level LEN node on an NRM (SDLC) link, as System/36 SSP is: its
+// SNASVCMG BIND is non-extended with names that carry no network ID
+// (GA27-3136-20 6.3.20, SC30-3422-04 2.9.5.7.1).
+func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
+	conn, result, sendEvent := lenLinkUp(t, "len-peer@example.com")
+	ebcdic := ebcdic8
+	bind := backLevelBind("SNASVCMG", 1)
 	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: bind}})
 	response := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
 	if len(response) < 10 || response[6] != 0xeb || response[9] != 0x31 {
@@ -400,5 +418,17 @@ func TestLocalSNAAcceptsBackLevelLENNode(t *testing.T) {
 	refusal := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
 	if len(refusal) != 14 || refusal[6] != 0xef || refusal[7] != 0x90 || !bytes.Equal(refusal[9:], []byte{0x08, 0x06, 0, 0, 0x31}) {
 		t.Fatalf("second SNASVCMG BIND: %x", refusal)
+	}
+}
+
+// After a line drop SSP keeps its CNOS session limits and, on the new link,
+// binds its blank-mode session to PING at once, with no SNASVCMG first. The
+// BIND is answered (accepted), not held for a SNASVCMG that never comes.
+func TestLocalSNAAcceptsUserBindWithoutSNASVCMGAfterLineDrop(t *testing.T) {
+	conn, _, sendEvent := lenLinkUp(t, "len-redial@example.com")
+	sendEvent(&wire.CircuitEvent{Event: &wire.CircuitEvent_SnaInformation{SnaInformation: backLevelBind("", 1)}})
+	response := expectTestBody(t, conn, "event").GetCircuitEvent().GetSnaInformation()
+	if len(response) < 10 || response[6] != 0xeb || response[9] != 0x31 {
+		t.Fatalf("blank-mode BIND without SNASVCMG: %x", response)
 	}
 }
