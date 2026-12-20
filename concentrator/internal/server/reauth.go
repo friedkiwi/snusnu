@@ -70,7 +70,7 @@ func (a *App) reauthenticate(w http.ResponseWriter, r *http.Request, u store.Use
 	}
 	password := r.FormValue("current_password")
 	if password == "" {
-		http.Error(w, "confirm this change with your current password", http.StatusForbidden)
+		http.Error(w, "confirm this change with your account password", http.StatusForbidden)
 		return false
 	}
 	if u.PasswordHash == "" {
@@ -82,7 +82,7 @@ func (a *App) reauthenticate(w http.ResponseWriter, r *http.Request, u store.Use
 		return false
 	}
 	if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) != nil {
-		http.Error(w, "current password is incorrect", http.StatusForbidden)
+		http.Error(w, "account password is incorrect", http.StatusForbidden)
 		return false
 	}
 	a.refundAttempt(r.Context(), reauthKey(u.ID))

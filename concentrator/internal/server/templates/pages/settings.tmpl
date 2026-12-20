@@ -44,13 +44,13 @@
       <p>Enabled</p>
       <form method="post" action="/settings/totp/remove">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
-        {{- if not .RecentAuth}}<label>Current password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label> {{end -}}
+        {{- if not .RecentAuth}}<label>Account password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label> {{end -}}
         <label>Current code<input class="form-control" name="code" required></label><button class="btn btn-outline-danger mt-2">Remove TOTP</button>
       </form>
     {{else}}
       <form method="post" action="/settings/totp/begin">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
-        {{- if not .RecentAuth}}<label>Current password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label> {{end -}}
+        {{- if not .RecentAuth}}<label>Account password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label> {{end -}}
         <button class="btn btn-outline-primary">Set up TOTP</button>
       </form>
     {{end}}
@@ -64,7 +64,7 @@
     {{- range .Keys}}
       <form method="post" action="/settings/passkey/remove" class="mb-2">
         <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.}}"><code>{{.}}</code>
-        {{if not $.RecentAuth}}<input class="form-control form-control-sm d-inline-block w-auto" type="password" name="current_password" placeholder="Current password" aria-label="Current password" autocomplete="current-password" required> {{end -}}
+        {{if not $.RecentAuth}}<input class="form-control form-control-sm d-inline-block w-auto" type="password" name="current_password" placeholder="Account password" aria-label="Account password" autocomplete="current-password" required> {{end -}}
         <button class="btn btn-outline-danger btn-sm">Remove</button>
       </form>
     {{else}}
@@ -81,7 +81,7 @@
     {{if .User.Username}}
       <form method="post" action="/settings/telnet-password" class="mb-2">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
-        {{- if not .RecentAuth}}<label>Current password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label> {{end -}}
+        {{- if not .RecentAuth}}<label>Account password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label><div class="form-text">The password you sign in to this website with, not your Telnet password.</div> {{end -}}
         <label>New Telnet password<input class="form-control" type="password" name="telnet_password" minlength="8" maxlength="20" pattern="[A-Za-z0-9]{8,20}" autocomplete="new-password" required></label>
         <label>Repeat Telnet password<input class="form-control" type="password" name="telnet_password_confirm" minlength="8" maxlength="20" pattern="[A-Za-z0-9]{8,20}" autocomplete="new-password" required></label>
         <div class="form-text">
@@ -95,7 +95,7 @@
     {{if .TelnetSetAt}}
       <form method="post" action="/settings/telnet-password/remove">
         <input type="hidden" name="csrf" value="{{.CSRF}}">
-        {{- if not .RecentAuth}}<label>Current password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label> {{end -}}
+        {{- if not .RecentAuth}}<label>Account password<input class="form-control" type="password" name="current_password" autocomplete="current-password" required></label><div class="form-text">The password you sign in to this website with, not your Telnet password.</div> {{end -}}
         <button class="btn btn-outline-danger mt-2">Remove Telnet password</button>
       </form>
     {{end}}
