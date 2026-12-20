@@ -23,11 +23,12 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/snusnu-router --config /etc/snusnu-router.toml
+StateDirectory=snusnu-router
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target</code></pre>
-  <p>Save it as <code>/etc/systemd/system/snusnu-router.service</code>, then run <code>sudo systemctl enable --now snusnu-router</code>.</p>
+  <p>Save it as <code>/etc/systemd/system/snusnu-router.service</code>, then run <code>sudo systemctl enable --now snusnu-router</code>. <code>StateDirectory=</code> keeps the router's state files in <code>/var/lib/snusnu-router</code> (sna_router 0.4.7 or later).</p>
   <p><strong>Updating.</strong> My gateways marks a router that runs an old release with an orange <em>Out of date</em> pill. Download the new binary from the gateway page, then:</p>
   <pre class="bg-light border rounded p-2"><code>sudo install -m 755 snusnu-router /usr/local/bin/
 sudo systemctl restart snusnu-router</code></pre>

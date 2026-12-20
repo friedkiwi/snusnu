@@ -58,7 +58,7 @@ What the page does:
 - It shows locally observed LLC and MPTN peers, connection and circuit state, and the routes and managed MACs received from the configured concentrator.
 - It does not enable or deny peers; that policy belongs to whichever concentrator is in use.
 - The HTML, CSS and JavaScript are embedded in the router binary. The read-only status JSON is at `/api/status` and uses the same password session as the page.
-- The local peer cache is stored beside the router config; for `router.toml` it is `router.peers.toml`. Cached entries show as `stale` until the peer is observed again. Received upstream routes are never cached.
+- The local peer cache is `peers.toml` in the [state directory](#state-directory). Cached entries show as `stale` until the peer is observed again. Received upstream routes are never cached.
 
 The page answers only requests whose `Host` header names this router: the listen address (any IP address when listening on `0.0.0.0` or `::`), a loopback address, `localhost` or a `*.localhost` name, or a name in `allowed_hosts`. Other requests, including those without a `Host` header, get `421 Misdirected Request`. This stops DNS-rebinding pages from reading the status API. Add the name you use in the browser when it is not an IP address:
 
@@ -74,6 +74,23 @@ Limits and warnings:
 - Each request must be read and answered within 10 seconds in total.
 - After 10 failed sign-ins within one minute, from any client, further sign-in attempts get `429 Too Many Requests` until the minute has passed.
 - At startup the router logs a warning when the page listens on a non-loopback address without a password, and when the configuration file is readable by its group or by other users. The file holds the concentrator token and the page password, so give it mode `600`.
+
+## State directory
+
+The router writes two state files: `peers.toml` (the local peer cache, mode 0600) and `guests.json` (on-demand guests). Keep them out of `/etc`:
+
+```toml
+[state]
+dir = "/var/lib/snusnu-router"
+```
+
+The first of these sets the directory:
+
+1. `--state-dir DIR` on the command line.
+2. `[state] dir`.
+3. `STATE_DIRECTORY`, set by systemd's `StateDirectory=` (its first entry).
+
+With none of them, the files sit beside the config file: for `router.toml`, `router.peers.toml` and `router.guests.json`. The router creates the directory (mode 0700) when missing.
 
 ## Concentrator
 
@@ -335,11 +352,11 @@ In automatic mode with a concentrator, an `[[llc]]` guest is dialled once when t
 ```toml
 [on_demand]
 expiry_days = 7                                   # 0: withdraw on link drop
-state_file = "/var/lib/snusnu-router/guests.json"
 ```
 
 - `expiry_days`: days since the last successful contact with the guest before it is withdrawn. `0` withdraws it on link drop. Default: 7.
-- `state_file`: where the state is kept. Default: beside the router config; for `router.toml` it is `router.guests.json`. The directory is created when missing.
+- The state is kept in `guests.json` in the [state directory](#state-directory).
+- `state_file` (deprecated) overrides that path. The directory is created when missing.
 
 When the file cannot be read or written, the router logs a warning and keeps the state in memory only.
 

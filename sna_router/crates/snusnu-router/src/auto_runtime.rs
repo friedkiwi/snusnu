@@ -5714,6 +5714,63 @@ mod session_profile_tests {
         );
     }
 
+    /// `[state] dir` holds both state files; `[on_demand] state_file` still
+    /// overrides the guests file. `--state-dir` beats `[state]`, which
+    /// beats systemd's STATE_DIRECTORY (first entry), and the directory is
+    /// created private.
+    #[test]
+    fn state_files_follow_the_state_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut config: RouterConfig =
+            toml::from_str("[state]\ndir = '/var/lib/snusnu-router'\n").unwrap();
+        config.path = Some("/etc/snusnu-router.toml".into());
+        assert_eq!(
+            config.peer_cache_file(),
+            Some("/var/lib/snusnu-router/peers.toml".into())
+        );
+        assert_eq!(
+            config.on_demand_state_file(),
+            Some("/var/lib/snusnu-router/guests.json".into())
+        );
+        let mut beside: RouterConfig = toml::from_str("").unwrap();
+        beside.path = Some("/etc/snusnu-router.toml".into());
+        assert_eq!(
+            beside.peer_cache_file(),
+            Some("/etc/snusnu-router.peers.toml".into())
+        );
+        let overridden: RouterConfig = toml::from_str(
+            "[state]\ndir = '/var/lib/r'\n[on_demand]\nstate_file = '/srv/g.json'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.on_demand_state_file(),
+            Some("/srv/g.json".into())
+        );
+
+        let base = std::env::temp_dir().join(format!("snusnu-state-{}", std::process::id()));
+        let (flag, table, systemd) = (base.join("flag"), base.join("table"), base.join("systemd"));
+        let systemd_env = Some(format!("{}:/other", systemd.display()));
+        let mut config: RouterConfig =
+            toml::from_str(&format!("[state]\ndir = '{}'\n", table.display())).unwrap();
+        config
+            .resolve_state_dir(Some(flag.clone()), systemd_env.clone())
+            .unwrap();
+        assert_eq!(config.state.dir.as_deref(), Some(flag.as_path()));
+        let mut config: RouterConfig =
+            toml::from_str(&format!("[state]\ndir = '{}'\n", table.display())).unwrap();
+        config.resolve_state_dir(None, systemd_env.clone()).unwrap();
+        assert_eq!(config.state.dir.as_deref(), Some(table.as_path()));
+        let mut config: RouterConfig = toml::from_str("").unwrap();
+        config.resolve_state_dir(None, systemd_env).unwrap();
+        assert_eq!(config.state.dir.as_deref(), Some(systemd.as_path()));
+        let mode = std::fs::metadata(&systemd).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let mut config: RouterConfig = toml::from_str("").unwrap();
+        config.resolve_state_dir(None, None).unwrap();
+        assert_eq!(config.state.dir, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn llc_route_survives_one_association_closing_and_withdraws_on_last() {
         let attachment = PortId::new("llc-a");

@@ -234,13 +234,21 @@ fn run() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if first.as_deref() == Some("--config") {
         let path = args.next().ok_or_else(usage_error)?;
-        if args.next().is_some() {
-            return Err(usage_error());
+        let state_dir = match (args.next().as_deref(), args.next(), args.next()) {
+            (None, _, _) => None,
+            (Some("--state-dir"), Some(dir), None) => Some(std::path::PathBuf::from(dir)),
+            _ => return Err(usage_error()),
+        };
+        let mut config = config::load(std::path::Path::new(&path))?;
+        config.resolve_state_dir(state_dir, env::var("STATE_DIRECTORY").ok())?;
+        if config.on_demand.state_file.is_some() {
+            tracing::warn!("[on_demand] state_file is deprecated; use [state] dir");
         }
-        let config = config::load(std::path::Path::new(&path))?;
         NETWORK_NODE_GUESTS.store(config.appn.network_node_guests, Ordering::Relaxed);
         install_signals();
-        let cache_path = std::path::Path::new(&path).with_extension("peers.toml");
+        let cache_path = config
+            .peer_cache_file()
+            .unwrap_or_else(|| std::path::Path::new(&path).with_extension("peers.toml"));
         let status = local_status::LocalStatus::with_cache(&cache_path).unwrap_or_else(|error| {
             tracing::warn!(path = %cache_path.display(), error = %error, "local peer cache unavailable");
             local_status::LocalStatus::new()
@@ -515,11 +523,13 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: snusnu-router --config FILE
+const USAGE: &str = "usage: snusnu-router --config FILE [--state-dir DIR]
        snusnu-router --version
        snusnu-router --help
 
-Runs the router described by the TOML configuration FILE.
+Runs the router described by the TOML configuration FILE. The router
+writes its state files to DIR, to [state] dir, to systemd's
+STATE_DIRECTORY, or else beside FILE.
 See sna_router/README.md for the configuration format.";
 
 /// Diagnostic and lab entry points, listed only by --help-lab.
@@ -542,7 +552,7 @@ fn informational(args: &[String]) -> Option<String> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: snusnu-router --config FILE (see --help)",
+        "usage: snusnu-router --config FILE [--state-dir DIR] (see --help)",
     )
 }
 

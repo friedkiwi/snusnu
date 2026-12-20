@@ -30,8 +30,18 @@ pub(crate) struct RouterConfig {
     pub(crate) on_demand: OnDemandConfig,
     pub(crate) learned_lus: LearnedLusConfig,
     pub(crate) appn: AppnConfig,
+    pub(crate) state: StateConfig,
     /// The file this configuration was loaded from.
     pub(crate) path: Option<std::path::PathBuf>,
+}
+
+/// `[state]`: where the router keeps the files it writes (`peers.toml`,
+/// `guests.json`). `--state-dir` and systemd's `STATE_DIRECTORY` also set
+/// it; with none of them the files sit beside the config file.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StateConfig {
+    pub(crate) dir: Option<std::path::PathBuf>,
 }
 
 /// `[on_demand]`: automatic-mode LLC guests stay advertised after their
@@ -43,7 +53,9 @@ pub(crate) struct OnDemandConfig {
     /// 0 withdraws it when its link drops.
     #[serde(default = "default_on_demand_days")]
     pub(crate) expiry_days: u64,
-    /// State file; defaults to the config file name with `.guests.json`.
+    /// Guests file, overriding `[state] dir` (deprecated: use `[state]`).
+    /// Defaults to `guests.json` in the state directory, or the config file
+    /// name with `.guests.json`.
     #[serde(default)]
     pub(crate) state_file: Option<std::path::PathBuf>,
 }
@@ -106,11 +118,54 @@ impl RouterConfig {
     }
 
     pub(crate) fn on_demand_state_file(&self) -> Option<std::path::PathBuf> {
-        self.on_demand.state_file.clone().or_else(|| {
-            self.path
-                .as_ref()
-                .map(|path| path.with_extension("guests.json"))
-        })
+        self.on_demand
+            .state_file
+            .clone()
+            .or_else(|| self.state_file("guests.json"))
+    }
+
+    /// The local peer cache: `peers.toml` in the state directory, or the
+    /// config file name with `.peers.toml`.
+    pub(crate) fn peer_cache_file(&self) -> Option<std::path::PathBuf> {
+        self.state_file("peers.toml")
+    }
+
+    fn state_file(&self, name: &str) -> Option<std::path::PathBuf> {
+        match &self.state.dir {
+            Some(dir) => Some(dir.join(name)),
+            None => self.path.as_ref().map(|path| path.with_extension(name)),
+        }
+    }
+
+    /// Settle the state directory: `flag` (`--state-dir`) first, then
+    /// `[state] dir`, then `state_directory` (systemd's `STATE_DIRECTORY`,
+    /// whose first entry is used). The directory is created, private to
+    /// the router's user, when missing.
+    pub(crate) fn resolve_state_dir(
+        &mut self,
+        flag: Option<std::path::PathBuf>,
+        state_directory: Option<String>,
+    ) -> io::Result<()> {
+        let systemd = state_directory
+            .as_deref()
+            .and_then(|value| value.split(':').next())
+            .filter(|first| !first.is_empty())
+            .map(std::path::PathBuf::from);
+        self.state.dir = flag.or_else(|| self.state.dir.take()).or(systemd);
+        if let Some(dir) = &self.state.dir {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("state directory {}: {error}", dir.display()),
+                    )
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -136,6 +191,8 @@ struct RawRouterConfig {
     learned_lus: LearnedLusConfig,
     #[serde(default)]
     appn: AppnConfig,
+    #[serde(default)]
+    state: StateConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +257,7 @@ impl<'de> Deserialize<'de> for RouterConfig {
             remote: raw.remote,
             on_demand: raw.on_demand,
             learned_lus: raw.learned_lus,
+            state: raw.state,
             appn: raw.appn,
             path: None,
         })
