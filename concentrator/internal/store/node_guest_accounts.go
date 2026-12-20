@@ -11,7 +11,8 @@ import (
 // schemaV26 adds an owner's optional guest sign-on for a system: a user
 // profile and password other participants may use to sign on, shown on the
 // system's directory page. Like a description it belongs to the owner's
-// control point. It is a table of its own, so older binaries ignore it.
+// directory entry (cp_name holds the entry's name, see schemaV22). It is a
+// table of its own, so older binaries ignore it.
 var schemaV26 = []string{
 	`CREATE TABLE node_guest_accounts (owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, netid TEXT NOT NULL, cp_name TEXT NOT NULL, user_profile TEXT NOT NULL, password TEXT NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY(owner_id,netid,cp_name))`,
 }
@@ -71,13 +72,13 @@ func isOS400Name(s string) bool {
 	return true
 }
 
-// SetGuestAccount stores an owner's guest sign-on for a control point; an
+// SetGuestAccount stores an owner's guest sign-on for an entry; an
 // empty user profile removes it. The account must already be normalized.
 func (s *Store) SetGuestAccount(ctx context.Context, key NodeKey, account GuestAccount) error {
 	if account.UserProfile == "" {
-		_, err := s.Exec(ctx, "DELETE FROM node_guest_accounts WHERE owner_id=? AND netid=? AND cp_name=?", key.OwnerID, key.NetID, key.CPName)
+		_, err := s.Exec(ctx, "DELETE FROM node_guest_accounts WHERE owner_id=? AND netid=? AND cp_name=?", key.OwnerID, key.NetID, key.Name)
 		return err
 	}
-	_, err := s.Exec(ctx, "INSERT INTO node_guest_accounts(owner_id,netid,cp_name,user_profile,password,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id,netid,cp_name) DO UPDATE SET user_profile=excluded.user_profile,password=excluded.password,updated_at=excluded.updated_at", key.OwnerID, key.NetID, key.CPName, account.UserProfile, account.Password, Now())
+	_, err := s.Exec(ctx, "INSERT INTO node_guest_accounts(owner_id,netid,cp_name,user_profile,password,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id,netid,cp_name) DO UPDATE SET user_profile=excluded.user_profile,password=excluded.password,updated_at=excluded.updated_at", key.OwnerID, key.NetID, key.Name, account.UserProfile, account.Password, Now())
 	return err
 }

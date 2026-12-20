@@ -23,7 +23,7 @@ type directoryNodeView struct {
 	Ping     bool // SNUSNU.PING answers VFYAPPCCNN
 	Printer  bool // the 5494 controller LU
 	// CanDescribe is set when the viewer owns the node and may describe
-	// its CP.
+	// it and publish a guest sign-on for it.
 	CanDescribe      bool
 	DescriptionMax   int
 	GuestPasswordMax int
@@ -82,14 +82,14 @@ func (a *App) directoryNode(w http.ResponseWriter, r *http.Request, u store.User
 	v.Location = v.Node.Name
 	v.Ping = v.Node.NetID == "SNUSNU" && v.Node.Name == "PING"
 	v.Printer = v.Node.NetID == "SNUSNU" && (v.Node.Name == "SVC" || v.Node.Name == "PRINTER") && kind == "LU"
-	v.CanDescribe = v.CPName != "" && v.Node.OwnerID == u.ID && v.Node.OwnerID != serviceOwnerID
+	v.CanDescribe = v.Node.OwnerID == u.ID && v.Node.OwnerID != serviceOwnerID
 	v.DescriptionMax = store.NodeDescriptionMax
 	v.GuestPasswordMax = store.GuestPasswordMax
 	a.render(w, "directory_node", map[string]any{"User": u, "CSRF": s.CSRF, "V": v, "ServiceOwnerID": serviceOwnerID})
 }
 
-// directoryDescribe stores the owner's description of one of their CPs. The
-// owner must have a router advertising that CP, or an LU it hosts, now.
+// directoryDescribe stores the owner's description of one of their
+// entries. The owner must have a router advertising it now.
 func (a *App) directoryDescribe(w http.ResponseWriter, r *http.Request, u store.User, s store.Session) {
 	key, ok := a.ownedNodeKey(w, r, u)
 	if !ok {
@@ -127,21 +127,17 @@ func (a *App) directoryGuest(w http.ResponseWriter, r *http.Request, u store.Use
 	redirectToNode(w, r, key)
 }
 
-// ownedNodeKey reads the form's CP and checks that one of the viewer's
-// routers advertises it, or an LU it hosts, now.
+// ownedNodeKey reads the form's entry (netid, name) and checks that one of
+// the viewer's routers advertises it now, as a CP or an LU.
 func (a *App) ownedNodeKey(w http.ResponseWriter, r *http.Request, u store.User) (store.NodeKey, bool) {
-	key := store.NodeKey{OwnerID: u.ID, NetID: strings.ToUpper(r.FormValue("netid")), CPName: strings.ToUpper(r.FormValue("cp"))}
+	key := store.NodeKey{OwnerID: u.ID, NetID: strings.ToUpper(r.FormValue("netid")), Name: strings.ToUpper(r.FormValue("name"))}
 	exports, err := a.DB.ListExports(r.Context(), u.ID)
 	if err != nil {
 		dbError(w, err)
 		return key, false
 	}
 	for _, e := range exports {
-		cpNetID, cpName := e.NetID, e.Name
-		if e.Kind == "LU" {
-			cpNetID, cpName = e.HostingCPNetID, e.HostingCPName
-		}
-		if key.CPName != "" && cpNetID == key.NetID && cpName == key.CPName {
+		if key.Name != "" && e.NetID == key.NetID && e.Name == key.Name {
 			return key, true
 		}
 	}
@@ -150,11 +146,11 @@ func (a *App) ownedNodeKey(w http.ResponseWriter, r *http.Request, u store.User)
 }
 
 // redirectToNode returns to the directory page the form came from, or to
-// the CP's own page.
+// the directory.
 func redirectToNode(w http.ResponseWriter, r *http.Request, key store.NodeKey) {
 	back := r.FormValue("back")
 	if !strings.HasPrefix(back, "/directory/") || strings.HasPrefix(back, "//") || strings.ContainsAny(back, "\\\r\n") {
-		back = "/directory/CP/" + key.NetID + "/" + key.CPName
+		back = "/directory"
 	}
 	http.Redirect(w, r, back, 303)
 }

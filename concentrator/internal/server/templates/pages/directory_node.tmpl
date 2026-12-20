@@ -94,10 +94,10 @@
     {{if .CanDescribe}}
       <form method="post" action="/directory/describe" class="mt-3">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="netid" value="{{.CPNetID}}">
-        <input type="hidden" name="cp" value="{{.CPName}}">
+        <input type="hidden" name="netid" value="{{.Node.NetID}}">
+        <input type="hidden" name="name" value="{{.Node.Name}}">
         <input type="hidden" name="back" value="/directory/{{.Node.Kind}}/{{.Node.NetID}}/{{.Node.Name}}">
-        <label class="form-label" for="node-description">Describe <code>{{.CPNetID}}.{{.CPName}}</code> for other participants: machine type/model (MT/M), OS release, what software runs on it</label>
+        <label class="form-label" for="node-description">Describe <code>{{.Node.NetID}}.{{.Node.Name}}</code> for other participants: machine type/model (MT/M), OS release, what software runs on it</label>
         <textarea class="form-control" id="node-description" name="description" rows="4" maxlength="{{.DescriptionMax}}">{{.Node.Description}}</textarea>
         <div class="form-text">{{.DescriptionMax}} characters maximum; description will be shown publically in the directory. To remove the description, select and delete all text in this box.</div>
         <button class="btn btn-outline-primary mt-2">Save description</button>
@@ -105,7 +105,7 @@
     {{end}}
     {{if .Node.Guest.UserProfile}}
       <h2 class="h4 mt-4">Guest sign-on</h2>
-      <p>The owner invites participants to sign on to <code>{{.CPNetID}}.{{.CPName}}</code> with:</p>
+      <p>The owner invites participants to sign on to <code>{{.Node.NetID}}.{{.Node.Name}}</code> with:</p>
       <dl class="row">
         <dt class="col-sm-3">User</dt><dd class="col-sm-9"><code>{{.Node.Guest.UserProfile}}</code></dd>
         <dt class="col-sm-3">Password</dt><dd class="col-sm-9">{{if .Node.Guest.Password}}<code>{{.Node.Guest.Password}}</code>{{else}}none{{end}}</dd>
@@ -114,10 +114,10 @@
     {{if .CanDescribe}}
       <form method="post" action="/directory/guest" class="mt-3">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
-        <input type="hidden" name="netid" value="{{.CPNetID}}">
-        <input type="hidden" name="cp" value="{{.CPName}}">
+        <input type="hidden" name="netid" value="{{.Node.NetID}}">
+        <input type="hidden" name="name" value="{{.Node.Name}}">
         <input type="hidden" name="back" value="/directory/{{.Node.Kind}}/{{.Node.NetID}}/{{.Node.Name}}">
-        <p class="mb-2">Optional guest sign-on for <code>{{.CPNetID}}.{{.CPName}}</code>, so visitors need not ask you for an account. Every signed-in participant can read it: use a profile made for guests only, with limited authority.</p>
+        <p class="mb-2">Optional guest sign-on for <code>{{.Node.NetID}}.{{.Node.Name}}</code>, so visitors need not ask you for an account. Every signed-in participant can read it: use a profile made for guests only, with limited authority.</p>
         <div class="row g-2">
           <div class="col-sm-4">
             <label class="form-label" for="guest-user">User profile</label>

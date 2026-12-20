@@ -11,8 +11,9 @@ import (
 
 // TestDirectoryGuestSignOn checks that an owner can publish a guest sign-on
 // for a system their router advertises (#11), that participants see it on
-// the CP's and its LUs' pages and as a badge in the directory, that others
-// cannot set it, and that an empty user profile removes it.
+// that entry's page and as a badge in the directory, not on a differently
+// named LU behind it (#26), that others cannot set it, and that an empty
+// user profile removes it.
 func TestDirectoryGuestSignOn(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
@@ -44,7 +45,7 @@ func TestDirectoryGuestSignOn(t *testing.T) {
 		t.Fatal("another user sees the guest form, or a guest sign-on before one is set")
 	}
 
-	form := url.Values{"netid": {"solnet"}, "cp": {"snab"}, "back": {"/directory/LU/SOLNET/PAYROLL"}, "guest_user": {" guest "}, "guest_password": {"<visit>"}}
+	form := url.Values{"netid": {"solnet"}, "name": {"snab"}, "back": {"/directory/LU/SOLNET/PAYROLL"}, "guest_user": {" guest "}, "guest_password": {"<visit>"}}
 	form.Set("csrf", otherSession.CSRF)
 	if w := postForm(a, "/directory/guest", form, otherCookie); w.Code != 403 {
 		t.Fatalf("other user's guest sign-on: %d %s", w.Code, w.Body.String())
@@ -54,14 +55,15 @@ func TestDirectoryGuestSignOn(t *testing.T) {
 		t.Fatalf("guest sign-on: %d %q %s", w.Code, w.Header().Get("Location"), w.Body.String())
 	}
 
-	for _, path := range []string{"/directory/CP/SOLNET/SNAB", "/directory/LU/SOLNET/PAYROLL"} {
-		page := joinTags(uiGet(t, a, path, otherCookie).Body.String())
-		if !strings.Contains(page, "Guest sign-on</h2>") || !strings.Contains(page, "<code>GUEST</code>") || !strings.Contains(page, "<code>&lt;visit&gt;</code>") {
-			t.Fatalf("%s should show the escaped guest sign-on: %s", path, page)
-		}
+	page := joinTags(uiGet(t, a, "/directory/CP/SOLNET/SNAB", otherCookie).Body.String())
+	if !strings.Contains(page, "Guest sign-on</h2>") || !strings.Contains(page, "<code>GUEST</code>") || !strings.Contains(page, "<code>&lt;visit&gt;</code>") {
+		t.Fatalf("the CP should show the escaped guest sign-on: %s", page)
 	}
-	if dir := uiGet(t, a, "/directory", otherCookie).Body.String(); strings.Count(dir, "guest sign-on</span>") != 2 {
-		t.Fatalf("directory should badge the CP and its LU: %s", dir)
+	if page := uiGet(t, a, "/directory/LU/SOLNET/PAYROLL", otherCookie).Body.String(); strings.Contains(page, "Guest sign-on</h2>") {
+		t.Fatal("LU PAYROLL shows its hosting CP's guest sign-on")
+	}
+	if dir := uiGet(t, a, "/directory", otherCookie).Body.String(); strings.Count(dir, "guest sign-on</span>") != 1 {
+		t.Fatalf("directory should badge the CP only: %s", dir)
 	}
 
 	for _, bad := range []url.Values{
@@ -72,14 +74,14 @@ func TestDirectoryGuestSignOn(t *testing.T) {
 		{"guest_user": {"GUEST"}, "guest_password": {strings.Repeat("x", store.GuestPasswordMax+1)}},
 	} {
 		bad.Set("netid", "SOLNET")
-		bad.Set("cp", "SNAB")
+		bad.Set("name", "SNAB")
 		bad.Set("csrf", ownerSession.CSRF)
 		if w := postForm(a, "/directory/guest", bad, ownerCookie); w.Code != 400 {
 			t.Fatalf("invalid guest sign-on %v: %d", bad, w.Code)
 		}
 	}
 
-	clear := url.Values{"netid": {"SOLNET"}, "cp": {"SNAB"}, "guest_user": {""}, "guest_password": {""}, "csrf": {ownerSession.CSRF}}
+	clear := url.Values{"netid": {"SOLNET"}, "name": {"SNAB"}, "guest_user": {""}, "guest_password": {""}, "csrf": {ownerSession.CSRF}}
 	if w := postForm(a, "/directory/guest", clear, ownerCookie); w.Code != 303 {
 		t.Fatalf("clear guest sign-on: %d", w.Code)
 	}

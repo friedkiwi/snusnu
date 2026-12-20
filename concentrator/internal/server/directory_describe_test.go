@@ -9,9 +9,9 @@ import (
 	"github.com/friedkiwi/snusnu/concentrator/internal/store"
 )
 
-// TestDirectoryDescription checks that an owner can describe a system their
-// router advertises, that the directory and its LUs show it, and that others
-// cannot change it.
+// TestDirectoryDescription checks that an owner can describe an entry their
+// router advertises, that the directory shows it on that entry and on an LU
+// of the same name only (#26), and that others cannot change it.
 func TestDirectoryDescription(t *testing.T) {
 	a := testApp(t)
 	ctx := context.Background()
@@ -31,6 +31,7 @@ func TestDirectoryDescription(t *testing.T) {
 	if err = a.DB.ReplaceRouterSnapshot(ctx, router.ID, epoch, 1, []store.RouteExport{
 		{ID: 1, Generation: 1, Kind: "CP", NetID: "SOLNET", Name: "SNAB"},
 		{ID: 2, Generation: 1, Kind: "LU", NetID: "SOLNET", Name: "PAYROLL", HostingCPNetID: "SOLNET", HostingCPName: "SNAB", LUTypes: []string{"LU 6.2", "LU 2"}},
+		{ID: 3, Generation: 1, Kind: "LU", NetID: "SOLNET", Name: "SNAB", HostingCPNetID: "SOLNET", HostingCPName: "SNAB", LUTypes: []string{"LU 6.2"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +44,7 @@ func TestDirectoryDescription(t *testing.T) {
 		t.Fatal("another user sees the description form")
 	}
 
-	form := url.Values{"netid": {"solnet"}, "cp": {"snab"}, "back": {"/directory/LU/SOLNET/PAYROLL"}, "description": {"  9406-170 at V5R4\r\n<b>payroll</b> test box  "}}
+	form := url.Values{"netid": {"solnet"}, "name": {"payroll"}, "back": {"/directory/LU/SOLNET/PAYROLL"}, "description": {"  9406-170 at V5R4\r\n<b>payroll</b> test box  "}}
 	form.Set("csrf", otherSession.CSRF)
 	if w := postForm(a, "/directory/describe", form, otherCookie); w.Code != 403 {
 		t.Fatalf("other user's description: %d %s", w.Code, w.Body.String())
@@ -57,13 +58,26 @@ func TestDirectoryDescription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text := got[store.NodeKey{OwnerID: owner, NetID: "SOLNET", CPName: "SNAB"}]; text != "9406-170 at V5R4\n<b>payroll</b> test box" {
-		t.Fatalf("stored description %q", text)
+	if text := got[store.NodeKey{OwnerID: owner, NetID: "SOLNET", Name: "PAYROLL"}]; text != "9406-170 at V5R4\n<b>payroll</b> test box" || len(got) != 1 {
+		t.Fatalf("stored descriptions %q", got)
 	}
 
 	dir := joinTags(uiGet(t, a, "/directory", otherCookie).Body.String())
-	if strings.Count(dir, "&lt;b&gt;payroll&lt;/b&gt; test box") < 2 || strings.Contains(dir, "<b>payroll</b>") {
-		t.Fatalf("directory should show the escaped description for the CP and its LU: %s", dir)
+	if strings.Count(dir, "&lt;b&gt;payroll&lt;/b&gt; test box") != 2 || strings.Contains(dir, "<b>payroll</b>") {
+		t.Fatalf("directory should show the escaped description on the LU only (text and title): %s", dir)
+	}
+
+	// The CP's description shows on the CP and on its LU of the same name,
+	// not on PAYROLL. The directory prints each in the text and its title.
+	cp := url.Values{"netid": {"SOLNET"}, "name": {"SNAB"}, "description": {"cp-only-text"}, "csrf": {ownerSession.CSRF}}
+	if w := postForm(a, "/directory/describe", cp, ownerCookie); w.Code != 303 {
+		t.Fatalf("describe CP: %d %s", w.Code, w.Body.String())
+	}
+	if dir = uiGet(t, a, "/directory", otherCookie).Body.String(); strings.Count(dir, "cp-only-text") != 4 {
+		t.Fatalf("CP description should show on the CP and LU SNAB only: %s", dir)
+	}
+	if page := uiGet(t, a, "/directory/LU/SOLNET/PAYROLL", otherCookie).Body.String(); strings.Contains(page, "cp-only-text") {
+		t.Fatal("LU PAYROLL shows its hosting CP's description")
 	}
 	if !strings.Contains(dir, "LU 6.2, LU 2") {
 		t.Fatalf("LU types are not listed as \"LU 6.2, LU 2\": %s", dir)
@@ -72,14 +86,14 @@ func TestDirectoryDescription(t *testing.T) {
 		t.Fatal("directory lacks its filter and sort script")
 	}
 
-	tooLong := url.Values{"netid": {"SOLNET"}, "cp": {"SNAB"}, "description": {strings.Repeat("é", store.NodeDescriptionMax+1)}, "csrf": {ownerSession.CSRF}}
+	tooLong := url.Values{"netid": {"SOLNET"}, "name": {"SNAB"}, "description": {strings.Repeat("é", store.NodeDescriptionMax+1)}, "csrf": {ownerSession.CSRF}}
 	if w := postForm(a, "/directory/describe", tooLong, ownerCookie); w.Code != 400 {
 		t.Fatalf("over-long description: %d", w.Code)
 	}
-	if w := postForm(a, "/directory/describe", url.Values{"netid": {"SOLNET"}, "cp": {"SNAB"}, "back": {"//evil.example/"}, "description": {""}, "csrf": {ownerSession.CSRF}}, ownerCookie); w.Code != 303 || w.Header().Get("Location") != "/directory/CP/SOLNET/SNAB" {
+	if w := postForm(a, "/directory/describe", url.Values{"netid": {"SOLNET"}, "name": {"SNAB"}, "back": {"//evil.example/"}, "description": {""}, "csrf": {ownerSession.CSRF}}, ownerCookie); w.Code != 303 || w.Header().Get("Location") != "/directory" {
 		t.Fatalf("clear with foreign back link: %d %q", w.Code, w.Header().Get("Location"))
 	}
-	if got, _ = a.DB.NodeDescriptions(ctx); len(got) != 0 {
-		t.Fatalf("empty description should remove it: %v", got)
+	if got, _ = a.DB.NodeDescriptions(ctx); len(got) != 1 {
+		t.Fatalf("empty description should remove the CP's only: %v", got)
 	}
 }
