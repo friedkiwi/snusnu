@@ -173,6 +173,9 @@ func TestCPSVRMGRBind(t *testing.T) {
 	if !bytes.Contains(vrsp.RU, []byte{0x09, 0x03, 0x02, 0xcb, 0x93, 0x7f, 0xe4, 0x15, 0x4a, 0x5c}) {
 		t.Fatalf("instance not echoed: %x", vrsp.RU)
 	}
+	if vrsp.RU[23] != 0x12 {
+		t.Fatalf("security support %02x", vrsp.RU[23])
+	}
 	if _, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, in, rsp); err != nil {
 		t.Fatal(err)
 	}

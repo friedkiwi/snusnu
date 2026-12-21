@@ -203,6 +203,13 @@ func CPModeResponse(bind Unit, localCP, mode string) (Unit, error) {
 	user = append(user, byte(1+len(slu)), 5)
 	user = append(user, slu...)
 	out := cpSessionFixed(ru)
+	if mode != "CPSVCMG" {
+		// The SLU's security support (byte 23): conversation-level
+		// security and already-verified accepted on incoming FMH-5s
+		// (GA27-3136-20 6.3.20). VTAM ends a CPSVRMGR session whose
+		// RSP(BIND) accepts no access security with UNBIND X'080F6051'.
+		out[23] = 0x12
+	}
 	out = append(out, 0, byte(len(user)))
 	out = append(out, user...)
 	out = append(out, 0, 0)
