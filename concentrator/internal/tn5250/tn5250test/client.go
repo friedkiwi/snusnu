@@ -159,7 +159,13 @@ type Field struct {
 
 // Send presses aid with the cursor at 1,1 and the given modified fields.
 func (c *Client) Send(aid tn5250.AID, fields ...Field) error {
-	data := []byte{1, 1, byte(aid)}
+	return c.SendAt(1, 1, aid, fields...)
+}
+
+// SendAt presses aid with the cursor at row, col and the given modified
+// fields.
+func (c *Client) SendAt(row, col int, aid tn5250.AID, fields ...Field) error {
+	data := []byte{byte(row), byte(col), byte(aid)}
 	for _, f := range fields {
 		data = append(data, 0x11, byte(f.Row), byte(f.Col))
 		data = append(data, tn5250.EncodeString(f.Text)...)

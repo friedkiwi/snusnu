@@ -22,9 +22,13 @@ const (
 	orderSF  = 0x1D
 
 	// WTD control characters: CC1 leaves the keyboard alone, CC2 sets the
-	// blinking cursor and unlocks the keyboard.
-	wtdCC1 = 0x00
-	wtdCC2 = 0x18
+	// blinking cursor, unlocks the keyboard and sets the Message Waiting
+	// indicator off. The gateway has no messages of its own: an indicator a
+	// host lit during a pass-through must not stay lit on the gateway's
+	// panels, where nothing can show the host's messages.
+	wtdCC2MessageOff = 0x02
+	wtdCC1           = 0x00
+	wtdCC2           = 0x18 | wtdCC2MessageOff
 )
 
 // Attr is a 5250 display attribute byte (X'20' to X'3F').
@@ -39,10 +43,14 @@ const (
 	AttrHighUnder  Attr = 0x26
 	AttrNonDisplay Attr = 0x27
 	AttrRed        Attr = 0x28
-	AttrTurquoise  Attr = 0x30
-	AttrYellow     Attr = 0x32
-	AttrPink       Attr = 0x38
-	AttrBlue       Attr = 0x3A
+	// X'30' and X'32' are turquoise and yellow with column separators: the
+	// 5250 colour set has no plain turquoise or yellow, so these are not
+	// for ordinary text.
+	AttrTurquoiseColSep Attr = 0x30
+	AttrTurquoiseUnder  Attr = 0x34
+	AttrYellowColSep    Attr = 0x32
+	AttrPink            Attr = 0x38
+	AttrBlue            Attr = 0x3A
 )
 
 // Field format word bits.
@@ -73,6 +81,7 @@ type Field struct {
 	NonDisplay bool   // for passwords
 	Monocase   bool   // keyboard shifts letters to upper case
 	Highlight  bool
+	Reverse    bool // reverse image, for a field in error
 }
 
 // Screen is a simple server-built 5250 panel.
@@ -83,14 +92,40 @@ type Screen struct {
 	Message    string // shown on the last row
 	// CursorRow and CursorCol place the cursor; zero means the first field.
 	CursorRow, CursorCol int
+	// Mono is a display without colour (a 3486, a 3196): its attribute
+	// bytes are sent without colour, see MonoAttr.
+	Mono bool
 }
 
 // NewScreen returns an empty screen for t.
 func NewScreen(t Terminal) *Screen {
 	if t.Wide {
-		return &Screen{Rows: 27, Cols: 132}
+		return &Screen{Rows: 27, Cols: 132, Mono: !t.Colour}
 	}
-	return &Screen{Rows: 24, Cols: 80}
+	return &Screen{Rows: 24, Cols: 80, Mono: !t.Colour}
+}
+
+// MonoAttr is attr as a display without colour should get it. There the
+// bits that pick a colour mean column separators (X'10'), blink (X'08') and
+// high intensity (X'02'), so a colour byte sent as is shows blue text as
+// blinking with column separators. As a host does for a display without
+// colour, the colour is dropped: red and yellow become high intensity,
+// turquoise, pink and blue normal; reverse image and underline are kept,
+// and nondisplay stays nondisplay.
+func MonoAttr(attr Attr) Attr {
+	if attr < 0x28 || attr > 0x3F {
+		return attr
+	}
+	if attr&0x07 == 0x07 {
+		return AttrNonDisplay
+	}
+	keep := attr & 0x05 // reverse image, underline
+	switch {
+	case attr < 0x30, // red
+		attr < 0x38 && attr&0x02 != 0: // yellow
+		return AttrHigh | keep
+	}
+	return AttrNormal | keep // turquoise, pink, blue
 }
 
 // AddText adds protected text.
@@ -181,6 +216,9 @@ func (s *Screen) appendText(b []byte, row, col int, text string, attr Attr) []by
 	if attr == 0 {
 		attr = AttrNormal
 	}
+	if s.Mono {
+		attr = MonoAttr(attr)
+	}
 	data := EncodeString(Sanitize(text))
 	if max := s.Cols - col + 1; len(data) > max {
 		data = data[:max]
@@ -206,6 +244,8 @@ func (s *Screen) appendField(b []byte, f Field) []byte {
 	switch {
 	case f.NonDisplay:
 		attr = AttrNonDisplay
+	case f.Reverse:
+		attr = AttrReverse | AttrUnderline
 	case f.Highlight:
 		attr = AttrHighUnder
 	}
