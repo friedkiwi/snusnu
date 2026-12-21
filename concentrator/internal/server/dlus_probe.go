@@ -270,7 +270,15 @@ func (p *dlusProbe) bound(u lu62.Unit) error {
 	if err != nil {
 		return err
 	}
-	if err := p.outConv.Attach(appn.Attach(dlur.TPReceiveEncap, false)); err != nil {
+	var instance [6]byte
+	var correlator [8]byte
+	_, _ = rand.Read(instance[:])
+	_, _ = rand.Read(correlator[:])
+	fmh, err := dlur.Attach(appnServerCP, instance, 1, correlator)
+	if err != nil {
+		return err
+	}
+	if err := p.outConv.Attach(fmh); err != nil {
 		return err
 	}
 	if err := p.outConv.Send(gds); err != nil {

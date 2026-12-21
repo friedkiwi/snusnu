@@ -80,3 +80,15 @@ func TestParseRejects(t *testing.T) {
 		}
 	}
 }
+
+func TestAttach(t *testing.T) {
+	f, err := Attach("SNUSNU.SVC", [6]byte{1, 2, 3, 4, 5, 6}, 1, [8]byte{9, 9, 9, 9, 9, 9, 9, 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := hex.DecodeString("2c0502ff0003d0000004" + "22f0f0f6" + "00" +
+		"130a" + "e2d5e4e2d5e44be2e5c3" + "010203040506" + "0001" + "08" + "0909090909090909")
+	if !bytes.Equal(f, want) {
+		t.Fatalf("FMH-5\n got %x\nwant %x", f, want)
+	}
+}

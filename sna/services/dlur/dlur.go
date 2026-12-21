@@ -334,3 +334,26 @@ func RequestActivation(nodeID uint32, puName string, endNode bool, pcid [8]byte,
 		Vector{Key: CVFQPCID, Data: fq})
 	return e, nil
 }
+
+// Attach is the FMH-5 a DLUR sends with each X'1500' variable, as
+// SG24-5204 B.1.7 shows one: a basic conversation without
+// synchronization or access security, to TP X'22F0F0F6', with the
+// logical-unit-of-work identifier of the DLUR's CP (its instance and
+// sequence number) and a conversation correlator (GA27-3136-20 11.1.5).
+func Attach(dlurCP string, instance [6]byte, sequence uint16, correlator [8]byte) ([]byte, error) {
+	cp, err := appn.EncodeName(dlurCP)
+	if err != nil || len(cp) > 17 {
+		return nil, fmt.Errorf("%w: DLUR CP name %q", ErrFormat, dlurCP)
+	}
+	f := []byte{0, 0x05, 0x02, 0xff, 0x00, 0x03, 0xd0, 0x00, 0x00, byte(len(TPReceiveEncap))}
+	f = append(f, TPReceiveEncap...)
+	f = append(f, 0) // no access security
+	f = append(f, byte(1+len(cp)+8), byte(len(cp)))
+	f = append(f, cp...)
+	f = append(f, instance[:]...)
+	f = append(f, byte(sequence>>8), byte(sequence))
+	f = append(f, 8)
+	f = append(f, correlator[:]...)
+	f[0] = byte(len(f))
+	return f, nil
+}
