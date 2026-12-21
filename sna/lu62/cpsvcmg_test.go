@@ -131,3 +131,36 @@ func TestReplaceRSCV(t *testing.T) {
 		t.Fatalf("append: %v", err)
 	}
 }
+
+// A DLUR's CPSVRMGR BIND, and the answer to a DLUS's: the CPSVCMG fixed
+// part with sync level CONFIRM, mode CPSVRMGR and COS SNASVCMG.
+func TestCPSVRMGRBind(t *testing.T) {
+	bind, _, err := BuildBind(BindParams{Profile: ProfileCPSVRMGR, PLU: "SNUSNU.SVC", SLU: "POCNET.VTAM", Mode: "CPSVRMGR",
+		Instance: &[7]byte{1, 2, 3, 4, 5, 0, 0}, PCID: [8]byte{1, 2, 3, 4, 5, 6, 7, 8}, COS: "SNASVCMG", TPF: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bind.RU[24] != 0x23 || !bytes.Equal(bind.RU[:24], profileCPSVCMGFixed[:24]) {
+		t.Fatalf("fixed part %x", bind.RU[:27])
+	}
+	b, err := ParseBind(envelopeUnit(bind))
+	if err != nil || b.Mode != "CPSVRMGR" || b.PLU != "SNUSNU.SVC" || b.SLU != "POCNET.VTAM" {
+		t.Fatalf("parsed %+v %v", b, err)
+	}
+	// The DLUS's own BIND to the DLUR, answered in mode CPSVRMGR only.
+	in, _, err := BuildBind(BindParams{Profile: ProfileCPSVRMGR, PLU: "POCNET.VTAM", SLU: "SNUSNU.SVC", Mode: "CPSVRMGR",
+		PCID: [8]byte{8, 7, 6, 5, 4, 3, 2, 1}, COS: "SNASVCMG", TPF: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CPSessionResponse(in, "SNUSNU.SVC"); err == nil {
+		t.Fatal("CPSVRMGR BIND answered as CPSVCMG")
+	}
+	rsp, err := CPModeResponse(in, "SNUSNU.SVC", "CPSVRMGR")
+	if err != nil || !rsp.IsBindResponse() || rsp.Negative() {
+		t.Fatalf("response %s %v", rsp, err)
+	}
+	if _, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, in, rsp); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -103,6 +103,9 @@ func newMaintenanceManager(a *App, settings map[string]TaskSettings) (*maintenan
 		{Name: "network-node-lus", Title: "LUs behind network nodes",
 			Description: "Search each member network node, through SNUSNU.SVC's CP-CP sessions with it, for the LUs its router lists behind it (at most 64 per network node). A Found keeps the LU listed for 7 more days. Sightings older than 7 days are deleted.",
 			Run:         a.networkNodeLUsTask},
+		{Name: "dlus-probe", Title: "DLUS probe",
+			Description: "Open a CPSVRMGR pipe from SNUSNU.SVC to the VTAM that SNUSNU_DLUS_PROBE_CP names, send one REQACTPU for an internal PU (SNUSNU_DLUS_PROBE_NODE_ID, default 05DE0001; SNUSNU_DLUS_PROBE_PU names it) and report the answers. The pipe ends within a minute; ACTPU and ACTLU are not answered.",
+			Run:         a.dlusProbeTask},
 	} {
 		def.Settings = defaultTaskSettings[def.Name]
 		if configured, ok := settings[def.Name]; ok {

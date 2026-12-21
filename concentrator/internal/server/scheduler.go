@@ -31,6 +31,8 @@ var defaultTaskSettings = map[string]TaskSettings{
 	"node-reachability":    {Schedule: "@every 5m", Enabled: true, RunAtStart: true},
 	"node-aping":           {Schedule: "@every 1h", Enabled: true, RunAtStart: true},
 	"network-node-lus":     {Schedule: "@every 1h", Enabled: true},
+	// dlus-probe runs only from the operations page unless enabled.
+	"dlus-probe": {Schedule: "@daily"},
 	// revoked-router-credentials keeps rows for SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS.
 	"revoked-router-credentials": {Schedule: "@daily", Enabled: true},
 }

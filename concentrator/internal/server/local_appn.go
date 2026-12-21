@@ -13,6 +13,7 @@ import (
 	wire "github.com/friedkiwi/snusnu/concentrator/internal/wire/routesv1"
 	"github.com/friedkiwi/snusnu/sna/appn"
 	"github.com/friedkiwi/snusnu/sna/lu62"
+	"github.com/friedkiwi/snusnu/sna/services/dlur"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -173,6 +174,8 @@ func (d *svcDispatcher) dispatch(id string, p svcPending, envelope *wire.WsEnvel
 	switch {
 	case b.Mode == "CPSVCMG" && b.SLU == appnServerCP:
 		d.appn.cpSession(id, p, envelope, b)
+	case b.Mode == dlur.PipeMode && b.SLU == appnServerCP:
+		d.appn.dlurPipe(id, p, envelope, b)
 	case slu == printerControllerLU || slu == printerServiceLU:
 		d.printers.adoptSession(p.open, p.source)
 		d.printers.handle(envelope, p.source)
@@ -399,6 +402,20 @@ func (s *appnService) cpSession(id string, p svcPending, envelope *wire.WsEnvelo
 	o, reason := s.newCPServer(p.source, p.open.SourceRoute, b)
 	if o == nil {
 		s.hub.resetCircuit(id, reason)
+		return
+	}
+	s.adopt(o, id, p, envelope)
+}
+
+// dlurPipe hands a DLUS's CPSVRMGR session to SVC's DLUR pipe with it;
+// without one the session is refused.
+func (s *appnService) dlurPipe(id string, p svcPending, envelope *wire.WsEnvelope, b *lu62.Bind) {
+	s.mu.Lock()
+	o := s.servers[dlurKey(p.source.OwnerID, b.PLU)]
+	s.mu.Unlock()
+	if o == nil {
+		log.Printf("APPN: CPSVRMGR BIND from %s refused: SVC runs no DLUR pipe with it", b.PLU)
+		s.hub.resetCircuit(id, wire.ResetReason_RESET_REASON_PROTOCOL)
 		return
 	}
 	s.adopt(o, id, p, envelope)

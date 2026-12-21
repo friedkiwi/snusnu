@@ -36,6 +36,11 @@ const (
 	// network node sends its end node: pacing window 7, 768-byte RUs, no
 	// parallel sessions.
 	ProfileCPSVCMG
+	// ProfileCPSVRMGR is the fixed part of a DLUR's CPSVRMGR BIND to its
+	// DLUS: the CPSVCMG profile with sync level CONFIRM (byte 24 X'23'),
+	// as a DLUR offers it (SG24-5204 B.1.6). VTAM negotiates the offered
+	// full duplex down to half-duplex flip-flop.
+	ProfileCPSVRMGR
 )
 
 // BindParams describes a source (primary) LU 6.2 BIND. Names are network
@@ -104,6 +109,9 @@ func BuildBind(p BindParams) (Unit, []byte, error) {
 		ru = append(ru, profile5494Fixed...)
 	case ProfileCPSVCMG:
 		ru = append(ru, profileCPSVCMGFixed...)
+	case ProfileCPSVRMGR:
+		ru = append(ru, profileCPSVCMGFixed...)
+		ru[24] = 0x23
 	case ProfileAS400:
 		ru = append(ru, profileAS400Fixed...)
 		w := p.Window

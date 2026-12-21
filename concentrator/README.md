@@ -197,6 +197,7 @@ Each task takes three optional variables, where `<TASK>` is the task name in upp
 | `node-reachability` | `@every 5m` | yes |
 | `node-aping` | `@every 1h` | yes |
 | `network-node-lus` | `@every 1h` | no |
+| `dlus-probe` | `@daily`, disabled | no |
 
 For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints once a day.
 
@@ -214,6 +215,10 @@ For example, `SNUSNU_TASK_PURGE_EXPIRED_PRINTS_SCHEDULE="@daily"` purges prints 
   - A Found counts only when the LU, its owning CP and every hop of the route are in the network node's NETID.
   - Sightings (Founds, and bound sessions with such an LU) are stored in `lu_sightings` and shown in the directory. Routers withdraw an LU, and the task deletes its row, 7 days after the last sighting.
   - Users who block, or are blocked by, the owner do not see these LUs.
+- **DLUS probe** (`dlus-probe`) asks a VTAM whether it serves `SNUSNU.SVC` as a dependent LU requester. It is disabled: run it with **Run now**.
+  - `SNUSNU_DLUS_PROBE_CP` names the VTAM's CP (`NETID.CP`). It must be an LU 6.2 route of a connected router.
+  - `SNUSNU_DLUS_PROBE_NODE_ID` is the internal PU's IDBLK and IDNUM as eight hex digits (default `05DE0001`). `SNUSNU_DLUS_PROBE_PU` optionally names the PU.
+  - `SNUSNU.SVC` binds a CPSVRMGR session to the VTAM, accepts the VTAM's own, sends one REQACTPU and reports the BIND results, senses and answers. ACTPU and ACTLU are not answered; the pipe ends within a minute.
 - **Revoked router credentials** (`revoked-router-credentials`) deletes router credential rows that were revoked (for example by token rotation) or expired more than `SNUSNU_ROUTER_CREDENTIAL_GRACE_DAYS` days ago. Authentication already ignores those rows, and a router's current credential is never deleted. No page lists past credentials; the grace period only keeps recently replaced rows for diagnosis.
 
 ### Listening, database and runtime

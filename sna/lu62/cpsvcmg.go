@@ -165,8 +165,14 @@ func RSCVEndsHere(bind Unit) (bool, error) {
 // pacing, SVC's linkPacing) cannot see IPM window sizes; with fixed
 // windows it paces exactly as the session does.
 func CPSessionResponse(bind Unit, localCP string) (Unit, error) {
+	return CPModeResponse(bind, localCP, "CPSVCMG")
+}
+
+// CPModeResponse is CPSessionResponse for a session between control points
+// in mode (CPSVCMG, or CPSVRMGR for a DLUR/DLUS pipe).
+func CPModeResponse(bind Unit, localCP, mode string) (Unit, error) {
 	b, err := ParseBind(envelopeUnit(bind))
-	if err != nil || b == nil || b.Mode != "CPSVCMG" || b.SLU != localCP || !strings.Contains(b.PLU, ".") {
+	if err != nil || b == nil || b.Mode != mode || b.SLU != localCP || !strings.Contains(b.PLU, ".") {
 		return Unit{}, ErrCPSession
 	}
 	ru := bind.RU
@@ -181,9 +187,9 @@ func CPSessionResponse(bind Unit, localCP string) (Unit, error) {
 	if err != nil {
 		return Unit{}, ErrCPSession
 	}
-	mode, _ := encodeModeField("CPSVCMG", ProfileCPSVCMG)
+	modeField, _ := encodeModeField(mode, ProfileCPSVCMG)
 	user := []byte{0}
-	user = append(user, mode...)
+	user = append(user, modeField...)
 	user = append(user, 2, 3, 2, byte(1+len(slu)), 5)
 	user = append(user, slu...)
 	out := cpSessionFixed(ru)
