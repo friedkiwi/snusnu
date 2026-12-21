@@ -129,7 +129,14 @@ func ToClient(record []byte) (ClientRecord, error) {
 	if h.kind != TypeData {
 		return ClientRecord{}, fmt.Errorf("%w: record type %04x", ErrRecord, h.kind)
 	}
-	return ClientRecord{Flags: h.flags1 & rfcFlags, Opcode: h.opcode, Data: append([]byte(nil), h.data...)}, nil
+	data := append([]byte(nil), h.data...)
+	if h.opcode == OpSaveScreen && len(data) == 0 {
+		// A System/38 asks for the screen with the opcode alone. A
+		// TN5250 client answers only the Save command (ESC X'02'), so
+		// it is supplied; the client's reply goes back as Save Screen.
+		data = []byte{0x04, 0x02}
+	}
+	return ClientRecord{Flags: h.flags1 & rfcFlags, Opcode: h.opcode, Data: data}, nil
 }
 
 // sysreqLine is the System Request line IBM i sends with SRQ when the
