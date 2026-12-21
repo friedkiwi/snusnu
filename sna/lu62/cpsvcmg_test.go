@@ -160,6 +160,19 @@ func TestCPSVRMGRBind(t *testing.T) {
 	if err != nil || !rsp.IsBindResponse() || rsp.Negative() {
 		t.Fatalf("response %s %v", rsp, err)
 	}
+	// VTAM's own CPSVRMGR BIND (OS/390 V2R10, POCNET.LRRR), captured: the
+	// response echoes its session instance as VTAM does (format X'02').
+	vtam, _ := hex.DecodeString("31001307b0b050b33f879797873f060200000000000000002300000b" +
+		"d7d6c3d5c5e34bd3d9d9d922000902c3d7e2e5d9d4c7d9090301cb937fe4154a5c0c04d7d6c3d5c5e34bd3d9d9d9" +
+		"000ae2d5e4e2d5e44be2e5c36014e7cb937fe4154a5c0bd7d6c3d5c5e34bd3d9d9d92c0a0708e2d5c1e2e5c3d4c7")
+	vb := Unit{Expedited: true, RH: [3]byte{0x6b, 0x80, 0}, RU: vtam}
+	vrsp, err := CPModeResponse(vb, "SNUSNU.SVC", "CPSVRMGR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(vrsp.RU, []byte{0x09, 0x03, 0x02, 0xcb, 0x93, 0x7f, 0xe4, 0x15, 0x4a, 0x5c}) {
+		t.Fatalf("instance not echoed: %x", vrsp.RU)
+	}
 	if _, err := NewHalfSession(Session{Initiator: PartnerInitiated, Number: 1}, false, in, rsp); err != nil {
 		t.Fatal(err)
 	}
