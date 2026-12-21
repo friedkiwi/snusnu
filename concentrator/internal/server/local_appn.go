@@ -1045,6 +1045,10 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnavailable)}}
 	}
 	sp.a = session
+	if slu := sp.svc.resolveSLU(sp.origin, sp.slu); slu != sp.slu {
+		log.Printf("%s: SLU %s taken as %s", sp.label, sp.slu, slu)
+		sp.slu = slu
+	}
 	if why, local := svcLocalRefusal(sp.slu); local {
 		log.Printf("%s: refused: %s", sp.label, why)
 		return []lu62.Output{{Session: session, Unit: lu62.NegativeBindResponse(u, senseResourceUnknown)}}
@@ -1070,17 +1074,118 @@ func (sp *appnSplice) bind(session lu62.Session, u lu62.Unit) []lu62.Output {
 	return sp.forward(u, dest, via, ok)
 }
 
+// svcOwnLU reports whether an unqualified name is one of the
+// concentrator's own LUs: SVC, its printer and APING LUs, the TN5250
+// gateway, and any other local service. Only these are taken to be in
+// SNUSNU when a BIND names them without a NETID.
+func (s *appnService) svcOwnLU(name string) bool {
+	switch name {
+	case "SVC", "PRINTER", "PING", gatewayServiceLU:
+		return true
+	}
+	return s != nil && s.hub != nil && s.hub.localServices != nil && s.hub.localServices.routeIDFor(name) != 0
+}
+
+// resolveSLU network-qualifies the SLU name of a BIND an origin sends
+// through SVC. A node at the current level of SNA always qualifies it; a
+// LEN or back-level node may omit the NETID (GA27-3136-20 6.3.20, Network
+// Services Secondary LU Name Field), and then names an LU as its own node
+// would: with its own network ID (SC30-3422-04 1.1.4.1). The rule for
+// names in Locates, that an omitted NETID is the receiver's, does not
+// apply to a BIND. An unqualified name is therefore, in order:
+//
+//   - one of the concentrator's own LUs, in SNUSNU;
+//   - an LU in the origin's NETID that the origin's owner may reach;
+//   - the one LU of that name, in any NETID, that the origin's owner may
+//     reach, so a LEN node configured with a partner's bare name still
+//     reaches a member in another network;
+//   - otherwise an LU in the origin's NETID, which the directory then
+//     does not know.
+//
+// A bare SNUSNU and qualified names are returned as they came.
+func (s *appnService) resolveSLU(origin LocalPeer, slu string) string {
+	if slu == "" || slu == appnServerNetID || strings.Contains(slu, ".") {
+		return slu
+	}
+	if s.svcOwnLU(slu) {
+		return appnServerNetID + "." + slu
+	}
+	if origin.NetID != "" {
+		if _, ok := s.lookup(origin.OwnerID, origin.NetID+"."+slu); ok {
+			return origin.NetID + "." + slu
+		}
+	}
+	if name, ok := s.uniqueByName(origin.OwnerID, slu); ok {
+		return name
+	}
+	if origin.NetID != "" {
+		return origin.NetID + "." + slu
+	}
+	return slu
+}
+
+// uniqueByName finds the network-qualified name of the one LU 6.2 named
+// name that userID may reach, as lookup would find it: published by a
+// router in its owner's NETID, or registered by an end node on a native
+// link to SVC. Two or more such LUs in different NETIDs find none.
+func (s *appnService) uniqueByName(userID, name string) (string, bool) {
+	found := map[string]bool{}
+	for _, rs := range s.hub.sessions() {
+		if rs.local || rs.closed.Load() || !s.hub.current(rs) || !s.hub.actorAllowed(userID, rs) {
+			continue
+		}
+		rs.mu.Lock()
+		if rs.snapshot != nil {
+			for _, route := range rs.snapshot.Routes {
+				unit := route.GetLogicalUnit()
+				if unit.GetLu() == nil || unit.GetHostingCp() == nil || unit.Lu.Name != name ||
+					!sourceLUValid(rs, route) || !sourceLUSupports62(route) {
+					continue
+				}
+				found[unit.Lu.Netid+"."+unit.Lu.Name] = true
+			}
+		}
+		rs.mu.Unlock()
+	}
+	var registered []string
+	s.regMu.Lock()
+	for _, reg := range s.registrations {
+		for lu := range reg.lus {
+			if _, n, ok := strings.Cut(lu, "."); ok && n == name {
+				registered = append(registered, lu)
+			}
+		}
+	}
+	s.regMu.Unlock()
+	for _, lu := range registered {
+		if _, ok := s.registeredOnLink(userID, lu); ok {
+			found[lu] = true
+		}
+	}
+	if len(found) != 1 {
+		return "", false
+	}
+	for lu := range found {
+		return lu, true
+	}
+	return "", false
+}
+
 // svcLocalRefusal reports an SLU that names one of the concentrator's own
-// LUs, qualified or not (an unqualified name is in SNUSNU, the receiver's
-// network: GA27-3136-20 6.3.141), and why SVC refuses to splice a session
-// to it: SVC's dispatcher hands the sessions those LUs take to them before
-// any splice. A bare SNUSNU is the network ID configured as the partner's
-// remote location name.
+// LUs, and why SVC refuses to splice a session to it: SVC's dispatcher
+// hands the sessions those LUs take to them before any splice. An
+// unqualified name is SNUSNU's only when it is one of SVC's own LUs
+// (resolveSLU qualifies the rest). A bare SNUSNU is the network ID
+// configured as the partner's remote location name: no LU has that name
+// in any network SVC knows, so it is refused with a hint.
 func svcLocalRefusal(slu string) (string, bool) {
 	if slu == appnServerNetID {
 		return "the BIND names the network ID SNUSNU as its LU; configure the remote location as SNUSNU.SVC", true
 	}
-	name, local := strings.CutPrefix(lu62.QualifiedName(slu, appnServerNetID), appnServerNetID+".")
+	if !strings.Contains(slu, ".") && (*appnService)(nil).svcOwnLU(slu) {
+		slu = appnServerNetID + "." + slu
+	}
+	name, local := strings.CutPrefix(slu, appnServerNetID+".")
 	switch {
 	case !local:
 		return "", false

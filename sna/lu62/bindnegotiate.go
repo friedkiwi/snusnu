@@ -268,16 +268,16 @@ func responseUserData(b *negotiableBind, mode string, plu, slu string) ([]byte, 
 	out = append(out, m...)
 	if instance := userSubfield(b.user, 3); instance != nil {
 		if len(instance) < 3 {
-			return nil, ErrUserBind
+			return nil, fmt.Errorf("%w: session instance subfield % X too short", ErrUserBind, instance)
 		}
-		switch instance[2] {
-		case 1:
+		switch {
+		case instance[2] == 1:
 			out = append(out, 2, 3, 2)
-		case 0:
+		case instance[2] == 0:
 			pluName, err1 := encodeLUName(plu)
 			sluName, err2 := encodeLUName(slu)
 			if err1 != nil || err2 != nil {
-				return nil, ErrUserBind
+				return nil, fmt.Errorf("%w: PLU %q or SLU %q is not network-qualified", ErrUserBind, plu, slu)
 			}
 			format := byte(0)
 			if bytes.Compare(pluName, sluName) > 0 { // EBCDIC order
@@ -286,7 +286,7 @@ func responseUserData(b *negotiableBind, mode string, plu, slu string) ([]byte, 
 			out = append(out, instance[0], 3, format)
 			out = append(out, instance[3:]...)
 		default:
-			return nil, ErrUserBind
+			return nil, fmt.Errorf("%w: session instance format X'%02X'", ErrUserBind, instance[2])
 		}
 	}
 	if b.extended() {

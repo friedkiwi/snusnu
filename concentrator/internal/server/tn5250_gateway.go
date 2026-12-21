@@ -289,7 +289,7 @@ func (g *tn5250Gateway) partnerFor(peer LocalPeer) *gatewayPartner {
 	gp := g.partners[key]
 	if active && gp == nil && len(g.partners) < maxGatewayConns {
 		label := "tn5250 partner " + host
-		pt := passthrough.NewPartner(gatewayLocalLU, func(format string, args ...any) { log.Printf(label+": "+format, args...) })
+		pt := passthrough.NewPartner(gatewayLocalLU, peer.NetID, func(format string, args ...any) { log.Printf(label+": "+format, args...) })
 		gp = &gatewayPartner{gatewayOwner: g.newOwner(pt, label), key: key, partner: pt}
 		gp.k.owner = gp.gatewayOwner
 		g.partners[key] = gp

@@ -392,7 +392,9 @@ func (p *localPrinterProbe) passiveManagementInformation(id string, c *printerPr
 		return err
 	}
 	if bind != nil && bind.Management && c.management == nil {
-		if bind.PLU != sessionSourceLU(c.peer) || (bind.SLU != "SNUSNU.PRINTER" && bind.SLU != "SNUSNU.SVC") {
+		// Names without a network ID are the sender's (PLU) and ours (SLU).
+		plu, slu := lu62.QualifiedName(bind.PLU, c.peer.NetID), lu62.QualifiedName(bind.SLU, appnServerNetID)
+		if plu != sessionSourceLU(c.peer) || (slu != "SNUSNU.PRINTER" && slu != "SNUSNU.SVC") {
 			return fmt.Errorf("printer probe management BIND identity mismatch: %s to %s", bind.PLU, bind.SLU)
 		}
 		mode, sessions := "", uint16(8)
@@ -403,7 +405,7 @@ func (p *localPrinterProbe) passiveManagementInformation(id string, c *printerPr
 		if err != nil {
 			return err
 		}
-		management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{PartnerLU: bind.PLU, LocalLU: bind.SLU,
+		management, response, err := lu62.NewTargetCNOS(localManagementHandle, u, lu62.TargetCNOSParams{PartnerLU: plu, LocalLU: slu,
 			Accept: lu62.CNOSLimit(mode, sessions), Form: localManagementForm, Conversation: localAPINGConversation})
 		if err != nil {
 			return err
@@ -834,8 +836,9 @@ func (p *localPrinterProbe) managementInformation(id string, c *printerProbeCirc
 			return p.sendInformation(id, turn)
 		}
 		if bind, bindErr := lu62.ParseBind(data); bindErr == nil && bind != nil && bind.Mode == "QRMTWSC" &&
-			bind.PLU == sessionSourceLU(c.peer) && bind.SLU == "SNUSNU.SVC" {
-			response, responseErr := lu62.Candidate5494DeviceResponse(data, bind.PLU, bind.SLU, 1)
+			lu62.QualifiedName(bind.PLU, c.peer.NetID) == sessionSourceLU(c.peer) &&
+			lu62.QualifiedName(bind.SLU, appnServerNetID) == "SNUSNU.SVC" {
+			response, responseErr := lu62.Candidate5494DeviceResponse(data, sessionSourceLU(c.peer), "SNUSNU.SVC", 1)
 			if responseErr != nil {
 				return responseErr
 			}

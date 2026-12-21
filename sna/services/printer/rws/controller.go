@@ -511,10 +511,12 @@ func (c *SessionController) hostManagement(s Session, u Unit) error {
 		if err != nil {
 			return err
 		}
-		if bind.PLU != c.cfg.HostLU || !c.acceptsManagementLU(bind.SLU) {
+		// A back-level host names itself without its network ID, which
+		// is the host's own (SC30-3422-04 2.8.5.12).
+		if !sameLUName(bind.PLU, c.cfg.HostLU) || !c.acceptsManagementLU(bind.SLU) {
 			return fmt.Errorf("%w: management BIND from %s to %s", ErrProtocol, bind.PLU, bind.SLU)
 		}
-		management, response, err := lu62.NewTargetCNOS(s, u, lu62.TargetCNOSParams{PartnerLU: bind.PLU, LocalLU: bind.SLU,
+		management, response, err := lu62.NewTargetCNOS(s, u, lu62.TargetCNOSParams{PartnerLU: c.cfg.HostLU, LocalLU: bind.SLU,
 			Accept: lu62.CNOSLimit("QRMTWSC", 57), Form: hostManagementForm, Conversation: hostManagementConversation})
 		if err != nil {
 			return err

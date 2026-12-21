@@ -24,6 +24,7 @@ const maxPartnerSessions = 16
 // implements lu62.Machine for partner-initiated sessions.
 type Partner struct {
 	localLU  string
+	netID    string // the target's network: names its unqualified PLU names
 	sessions map[uint32]*partnerSession
 	out      []lu62.Output
 	logf     func(format string, args ...any)
@@ -35,12 +36,15 @@ type partnerSession struct {
 	cnos *lu62.TargetCNOS // on SNASVCMG sessions
 }
 
-// NewPartner answers sessions bound to localLU.
-func NewPartner(localLU string, logf func(format string, args ...any)) *Partner {
+// NewPartner answers sessions bound to localLU by a target in network
+// netID. A back-level target names itself without a network ID; its PLU
+// name is then in netID, the network of the node that sent the BIND
+// (SC30-3422-04, 2.8.5.12).
+func NewPartner(localLU, netID string, logf func(format string, args ...any)) *Partner {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return &Partner{localLU: localLU, sessions: make(map[uint32]*partnerSession), logf: logf}
+	return &Partner{localLU: localLU, netID: netID, sessions: make(map[uint32]*partnerSession), logf: logf}
 }
 
 // Sessions reports the bound sessions.
@@ -120,11 +124,12 @@ func (p *Partner) bind(session lu62.Session, u lu62.Unit) {
 		p.emit(session, negativeBind(u, 0x08210000))
 		return
 	}
+	plu := lu62.QualifiedName(b.PLU, p.netID)
 	if b.Mode == "SNASVCMG" {
-		cnos, rsp, err := lu62.NewTargetCNOS(session, u, lu62.TargetCNOSParams{PartnerLU: b.PLU, LocalLU: p.localLU,
+		cnos, rsp, err := lu62.NewTargetCNOS(session, u, lu62.TargetCNOSParams{PartnerLU: plu, LocalLU: p.localLU,
 			ReceiveWindow: partnerReceiveWindow, KeepProfile: true, Accept: partnerLimits})
 		if err != nil {
-			p.logf("pass-through partner BIND from %s mode %q refused: %v", b.PLU, b.Mode, err)
+			p.logf("pass-through partner BIND from %s mode %q refused: %v", plu, b.Mode, err)
 			p.emit(session, negativeBind(u, 0x08210000))
 			return
 		}
@@ -132,9 +137,9 @@ func (p *Partner) bind(session lu62.Session, u lu62.Unit) {
 		p.emit(session, rsp)
 		return
 	}
-	response, err := lu62.CandidateStandaloneUserResponse(fid2(u), b.PLU, p.localLU, partnerReceiveWindow)
+	response, err := lu62.CandidateStandaloneUserResponse(fid2(u), plu, p.localLU, partnerReceiveWindow)
 	if err != nil || len(response) < 9 {
-		p.logf("pass-through partner BIND from %s mode %q refused: %v", b.PLU, b.Mode, err)
+		p.logf("pass-through partner BIND from %s mode %q refused: %v", plu, b.Mode, err)
 		p.emit(session, negativeBind(u, 0x08210000))
 		return
 	}

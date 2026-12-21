@@ -83,14 +83,21 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 	if why != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUserBind, why)
 	}
-	if b.Management || !sameLU(b.PLU, expectedPLU) || b.SLU != "" && !sameLU(b.SLU, expectedSLU) ||
-		receiveWindow < 1 || receiveWindow > 3 {
-		return nil, ErrUserBind
-	}
+	switch {
+	case b.Management:
+		return nil, fmt.Errorf("%w: mode %q is a management mode", ErrUserBind, b.Mode)
+	case !sameLU(b.PLU, expectedPLU):
+		return nil, fmt.Errorf("%w: PLU %s is not the partner %s", ErrUserBind, b.PLU, expectedPLU)
+	case b.SLU != "" && !sameLU(b.SLU, expectedSLU):
+		return nil, fmt.Errorf("%w: SLU %s is not %s", ErrUserBind, b.SLU, expectedSLU)
+	case receiveWindow < 1 || receiveWindow > 3:
+		return nil, fmt.Errorf("%w: receive window %d", ErrUserBind, receiveWindow)
 	// TH byte 1 is reserved, and DAF' and OAF' may be zero: an APPN or LEN
 	// independent LU's local-form session address (GA27-3136-20 4.2.2.1).
-	if (request[0] != 0x2d && request[0] != 0x2f) || !bindRH(request) {
-		return nil, ErrUserBind
+	case request[0] != 0x2d && request[0] != 0x2f:
+		return nil, fmt.Errorf("%w: TH byte 0 X'%02X'", ErrUserBind, request[0])
+	case !bindRH(request):
+		return nil, fmt.Errorf("%w: RH % X", ErrUserBind, request[6:9])
 	}
 	// The native FID2 service takes RUs up to 1536 bytes (X'C7'), a
 	// carrier's standalone service up to 32768 (X'8C').
@@ -99,17 +106,19 @@ func candidateUserResponse(request []byte, expectedPLU, expectedSLU string, mana
 		maxRU = 0x8c
 	}
 	mode, ok := modeOf(b.user)
-	if !ok || mode != b.Mode || want != AnyMode && mode != want || !checkUserIdentity(b.user, expectedPLU) {
+	switch {
+	case !ok || mode != b.Mode || want != AnyMode && mode != want:
 		return nil, fmt.Errorf("%w: mode %q", ErrUserBind, mode)
-	}
+	case !checkUserIdentity(b.user, expectedPLU):
+		return nil, fmt.Errorf("%w: user data X'04' does not name the PLU %s", ErrUserBind, expectedPLU)
 	// Each session has its own FQPCID: a user BIND may not reuse the
 	// SNASVCMG session's.
-	if b.extended() && len(managementFQPCID) != 0 && bytes.Equal(b.fqpcid, managementFQPCID) {
-		return nil, ErrUserBind
+	case b.extended() && len(managementFQPCID) != 0 && bytes.Equal(b.fqpcid, managementFQPCID):
+		return nil, fmt.Errorf("%w: FQPCID is the SNASVCMG session's", ErrUserBind)
 	}
 	user, err := responseUserData(b, mode, expectedPLU, expectedSLU)
 	if err != nil {
-		return nil, ErrUserBind
+		return nil, fmt.Errorf("%w: user data: %w", ErrUserBind, err)
 	}
 	return secondaryResponse(b, negotiatedFixed(b.ru, receiveWindow, maxRU, false), user), nil
 }

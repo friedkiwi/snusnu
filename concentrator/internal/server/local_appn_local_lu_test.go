@@ -65,7 +65,10 @@ func TestSVCLocalRefusal(t *testing.T) {
 		{"PING", true, "SNUSNU.PING"},
 		{"SNUSNU.TN5250", true, "pass-through"},
 		{"TN5250", true, "pass-through"},
-		{"OTHER", true, "SNUSNU.OTHER"},
+		{"SNUSNU.OTHER", true, "SNUSNU.OTHER"},
+		// An unqualified name that is not one of SVC's LUs is not
+		// SNUSNU's: resolveSLU qualifies it from the origin.
+		{"OTHER", false, ""},
 	} {
 		why, local := svcLocalRefusal(tc.slu)
 		if local != tc.local || !bytes.Contains([]byte(why), []byte(tc.want)) {
@@ -80,6 +83,58 @@ func TestLinkAPPNBindUnqualifiedController(t *testing.T) {
 	for slu, want := range map[string]bool{"SVC": false, "SNUSNU.SVC": false, "PRINTER": false, "SNUSNU.PRINTER": false, "TN5250": true, "NETA.LUA": true} {
 		if got := linkAPPNBind(&lu62.Bind{SLU: slu, Mode: "QRMTWSC"}); got != want {
 			t.Errorf("%s: %v", slu, got)
+		}
+	}
+}
+
+// A LEN origin's BIND for a member's LU by its bare name reaches that LU
+// in the member's network, not SNUSNU: the name is unique among the LUs
+// the origin's owner may reach.
+func TestSVCSplicesUnqualifiedSLUToUniqueMember(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	ra := connectTestLURouter(t, a, url, "NETA", "CPA", "LUA")
+	rb := connectTestLURouter(t, a, url, "NETB", "CPB", "LUB")
+	ca, cb := newSessionCarrier(t, a, ra), newSessionCarrier(t, a, rb)
+	ca.open(3, "SVC")
+	cb.pendingOpens = append(cb.pendingOpens, 1)
+	ca.send(3, sessionEventFor(svcBind(t, "NETA.LUA", "LUB"), true, true))
+	awaitOpen(cb, 1)
+	if forward := unitFromEvent(t, cb.nextOn(1)); !forward.IsBindRequest() {
+		t.Fatalf("forwarded %v, want the BIND", forward)
+	}
+}
+
+// The same bare name in two members' networks is ambiguous: the BIND is
+// refused as for an LU not in the directory.
+func TestSVCRefusesAmbiguousUnqualifiedSLU(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	ra := connectTestLURouter(t, a, url, "NETA", "CPA", "LUA")
+	connectTestLURouter(t, a, url, "NETB", "CPB", "LUX")
+	connectTestLURouter(t, a, url, "NETC", "CPC", "LUX")
+	ca := newSessionCarrier(t, a, ra)
+	ca.open(3, "SVC")
+	ca.send(3, sessionEventFor(svcBind(t, "NETA.LUA", "LUX"), true, true))
+	got := unitFromEvent(t, ca.nextOn(3))
+	if !got.IsBindResponse() || !got.Negative() || !bytes.Equal(got.RU[:4], []byte{0x08, 0x06, 0, 0}) {
+		t.Fatalf("BIND for an ambiguous LU answered %v", got)
+	}
+}
+
+func TestResolveSLU(t *testing.T) {
+	a, url, _ := startSessionPrinter(t)
+	connectTestLURouter(t, a, url, "NETB", "CPB", "LUB")
+	connectTestLURouter(t, a, url, "NETC", "CPC", "LUX")
+	connectTestLURouter(t, a, url, "NETD", "CPD", "LUX")
+	origin := LocalPeer{NetID: "NETA", CP: "CPA", LU: "LUA"}
+	for slu, want := range map[string]string{
+		"SVC": "SNUSNU.SVC", "PING": "SNUSNU.PING", "PRINTER": "SNUSNU.PRINTER", "TN5250": "SNUSNU.TN5250",
+		"SNUSNU": "SNUSNU", "NETB.LUB": "NETB.LUB",
+		"LUB":  "NETB.LUB", // unique across members
+		"LUX":  "NETA.LUX", // ambiguous: the origin's network
+		"NONE": "NETA.NONE",
+	} {
+		if got := a.appn.resolveSLU(origin, slu); got != want {
+			t.Errorf("%s: %s, want %s", slu, got, want)
 		}
 	}
 }
