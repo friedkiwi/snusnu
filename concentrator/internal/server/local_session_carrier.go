@@ -298,6 +298,12 @@ func (k *circuitCarrier) deliverUnit(c *carrierCircuit, unit lu62.Unit, rejected
 			return nil
 		}
 	}
+	if !c.bindSeen && unbindResponse && c.link != nil {
+		// A late answer to the UNBIND that ended the previous session at
+		// these native link addresses: it is not this session's.
+		k.debugf("session %s: dropped an UNBIND response before its BIND exchange", c.session)
+		return nil
+	}
 	if !c.bindSeen && !unit.IsBindRequest() && !unit.IsBindResponse() {
 		return fmt.Errorf("session %s unit before its BIND", c.session)
 	}
@@ -323,11 +329,15 @@ func (k *circuitCarrier) deliverUnit(c *carrierCircuit, unit lu62.Unit, rejected
 	case unit.IsUnbindRequest() && !answered && !k.relay:
 		return fmt.Errorf("UNBIND not answered")
 	case rejected || unbindResponse:
+		// The session is over before the machine hears of it: should the
+		// machine fail, the carrier's teardown must not end it again with
+		// an UNBIND, whose answer would reach the next session at the
+		// same native link addresses.
+		c.done = true
+		k.close(c)
 		if rejected {
 			k.deliver(k.machine.SessionEnded(c.session))
 		}
-		c.done = true
-		k.close(c)
 	}
 	return nil
 }

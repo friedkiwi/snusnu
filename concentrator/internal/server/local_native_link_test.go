@@ -251,6 +251,22 @@ func TestAPPNServerOnNativeLink(t *testing.T) {
 	if rsp := unitFromEvent(t, cc.nextOn(2)); !rsp.IsBindResponse() || !rsp.Negative() {
 		t.Fatalf("relayed refusal %v", rsp)
 	}
+
+	// The refusal ended the session: SVC sends no UNBIND for it, and ENC's
+	// retry takes the same addresses with its BIND as their next unit.
+	cc.open(3, "SVC")
+	cc.send(3, sessionEventFor(reverse, true, true))
+	if got := l.next(revKey); !got.IsBindRequest() {
+		t.Fatalf("after the refusal, SVC sent %v, not the retried BIND", got)
+	}
+	// A late UNBIND response at these addresses, as for an UNBIND that
+	// ended the previous session there, is not the new session's: it is
+	// dropped, and the BIND response still reaches ENC.
+	l.send(revKey, lu62.Unit{Expedited: true, RH: [3]byte{0xeb, 0x80, 0}, RU: []byte{0x32}})
+	l.send(revKey, lu62.NegativeBindResponse(got, 0x08050000))
+	if rsp := unitFromEvent(t, cc.nextOn(3)); !rsp.IsBindResponse() || !rsp.Negative() || !bytes.HasPrefix(rsp.RU, []byte{0x08, 0x05, 0, 0}) {
+		t.Fatalf("relayed refusal of the retry %v", rsp)
+	}
 }
 
 // Losing the native circuit ends the end node's CP server with it.
