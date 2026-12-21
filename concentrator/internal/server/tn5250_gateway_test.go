@@ -15,8 +15,21 @@ import (
 	"github.com/friedkiwi/snusnu/sna/services/passthrough"
 )
 
-// gatewayTestUser adds a verified user with a username and Telnet password.
+// gatewayTestUser adds a verified user with a username and Telnet password,
+// whose first gateway panel is Work with SNA Networks (the flat list is
+// the default: gatewayTestUserFlat).
 func gatewayTestUser(t *testing.T, a *App, username, netid, password string) string {
+	t.Helper()
+	id := gatewayTestUserFlat(t, a, username, netid, password)
+	if err := a.DB.SetTN5250View(context.Background(), id, store.TN5250ViewNetworks); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// gatewayTestUserFlat is gatewayTestUser with the default first panel,
+// the flat list of every location.
+func gatewayTestUserFlat(t *testing.T, a *App, username, netid, password string) string {
 	t.Helper()
 	ctx := context.Background()
 	id := store.RandomUUID()
@@ -133,12 +146,12 @@ func TestGatewaySignOnAndHostList(t *testing.T) {
 	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "VIEWER"}, tn5250test.Field{Row: 7, Col: 35, Text: "gateway1"}); err != nil {
 		t.Fatal(err)
 	}
-	list, err := c.WaitText("Start Pass-Through", 5*time.Second)
+	list, err := c.WaitText("Work with SNA Networks", 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(list, "SOLNET.SYSA") || !strings.Contains(list, "OTHNET.SYSB") {
-		t.Fatalf("host list: %q", list)
+	if !strings.Contains(list, "SOLNET") || !strings.Contains(list, "OTHNET") {
+		t.Fatalf("network list: %q", list)
 	}
 
 	// A block between the viewer and SYSA's owner hides SYSA on refresh.
@@ -146,19 +159,19 @@ func TestGatewaySignOnAndHostList(t *testing.T) {
 	if err := c.Send(tn5250.AIDF1 + 4); err != nil { // F5
 		t.Fatal(err)
 	}
-	list, err = c.WaitText("Start Pass-Through", 5*time.Second)
+	list, err = c.WaitText("Work with SNA Networks", 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(list, "SOLNET.SYSA") || !strings.Contains(list, "OTHNET.SYSB") {
-		t.Fatalf("host list after block: %q", list)
+	if strings.Contains(list, "SOLNET") || !strings.Contains(list, "OTHNET") {
+		t.Fatalf("network list after block: %q", list)
 	}
 	// Typing a blocked location by name is refused like an unknown one.
-	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 19, Col: 30, Text: "SOLNET.SYSA"}); err != nil {
+	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 21, Col: 7, Text: "SOLNET.SYSA"}); err != nil {
 		t.Fatal(err)
 	}
-	if text, err := c.WaitText("Start Pass-Through", 5*time.Second); err != nil || strings.Contains(text, "passed through") {
-		t.Fatalf("blocked location: %q %v", text, err)
+	if _, err := c.WaitText("Location SOLNET.SYSA is not reachable.", 5*time.Second); err != nil {
+		t.Fatalf("blocked location: %v", err)
 	}
 }
 
@@ -189,12 +202,12 @@ func TestGatewayLogoutReturnsToSignOn(t *testing.T) {
 	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "viewer"}, tn5250test.Field{Row: 7, Col: 35, Text: "GATEWAY1"}); err != nil {
 		t.Fatal(err)
 	}
-	list, err := c.WaitText("Start Pass-Through", 5*time.Second)
+	list, err := c.WaitText("Work with SNA Networks", 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(list, "F12=Logout") || strings.Contains(list, "F3=") {
-		t.Fatalf("host list keys: %q", list)
+	if !strings.Contains(list, "F12=Logout") || !strings.Contains(list, "F3=Exit") {
+		t.Fatalf("network list keys: %q", list)
 	}
 	if err := c.Send(tn5250.AIDF12); err != nil {
 		t.Fatal(err)
@@ -206,7 +219,7 @@ func TestGatewayLogoutReturnsToSignOn(t *testing.T) {
 	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "viewer"}, tn5250test.Field{Row: 7, Col: 35, Text: "GATEWAY1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.WaitText("Start Pass-Through", 5*time.Second); err != nil {
+	if _, err := c.WaitText("Work with SNA Networks", 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -269,12 +282,12 @@ func TestGatewayFailureWindowRetriesAndCancels(t *testing.T) {
 	if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 6, Col: 35, Text: "viewer"}, tn5250test.Field{Row: 7, Col: 35, Text: "GATEWAY1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.WaitText("Start Pass-Through", 5*time.Second); err != nil {
+	if _, err := c.WaitText("Work with SNA Networks", 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	// Twice: the list works again after F12.
 	for i := 0; i < 2; i++ {
-		if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 19, Col: 30, Text: "1"}); err != nil {
+		if err := c.Send(tn5250.AIDEnter, tn5250test.Field{Row: 21, Col: 7, Text: "SOLNET.SYSA"}); err != nil {
 			t.Fatal(err)
 		}
 		text, err := c.WaitText("Pass-Through Failed", 5*time.Second)
@@ -297,7 +310,7 @@ func TestGatewayFailureWindowRetriesAndCancels(t *testing.T) {
 		if err := c.Send(tn5250.AIDF12); err != nil {
 			t.Fatal(err)
 		}
-		text, err = c.WaitText("Start Pass-Through", 5*time.Second)
+		text, err = c.WaitText("Work with SNA Networks", 5*time.Second)
 		if err != nil || strings.Contains(text, "Pass-Through Failed") {
 			t.Fatalf("after F12: %q %v", text, err)
 		}

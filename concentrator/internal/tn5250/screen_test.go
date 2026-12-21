@@ -23,7 +23,7 @@ func TestScreenGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := mustHex(t, strings.Join([]string{
-		"0440", "04110018", "010700000018000000",
+		"0440", "0411001a", "010700000018000000", // CC2 1a: unlock, blink, Message Waiting off
 		"110124" + "22" + "e289879540d695" + "20", // "Sign On" at 1,37
 		"110609" + "20" + "e4a28599" + "20",       // "User" at 6,10
 		"110709" + "20" + "d781a2a2a6969984" + "20",
@@ -45,7 +45,7 @@ func TestScreenWide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(got, mustHex(t, "042000041100180107000000"+"1b")) {
+	if !bytes.HasPrefix(got, mustHex(t, "0420000411001a0107000000"+"1b")) {
 		t.Fatalf("got %x", got)
 	}
 	// Column 1 text has no leading attribute; cursor defaults to 1,1.
@@ -137,5 +137,40 @@ func TestWindowDrawsBorderAndTitle(t *testing.T) {
 	row, col, width := w.Inside()
 	if row != 5 || col != 12 || width != 36 {
 		t.Fatalf("Inside %d %d %d", row, col, width)
+	}
+}
+
+// A display without colour gets no colour bits: on it they mean column
+// separators, blink and high intensity.
+func TestMonoAttr(t *testing.T) {
+	for _, c := range []struct{ in, want Attr }{
+		{AttrNormal, AttrNormal}, {AttrHigh, AttrHigh}, {AttrReverse | AttrUnderline, 0x25},
+		{AttrBlue, AttrNormal}, {AttrBlue | AttrUnderline, AttrUnderline}, {0x3B, AttrReverse},
+		{AttrRed, AttrHigh}, {0x29, 0x23}, {0x2C, AttrHighUnder},
+		{AttrYellowColSep, AttrHigh}, {AttrTurquoiseColSep, AttrNormal}, {AttrPink, AttrNormal},
+		{0x2F, AttrNonDisplay}, {0x3F, AttrNonDisplay},
+	} {
+		if got := MonoAttr(c.in); got != c.want {
+			t.Errorf("MonoAttr(%#x) = %#x, want %#x", byte(c.in), byte(got), byte(c.want))
+		}
+	}
+}
+
+func TestMonoScreenSendsNoColour(t *testing.T) {
+	mono, _ := LookupTerminalType("IBM-3486-BA")
+	colour, _ := LookupTerminalType("IBM-3179-2")
+	for _, c := range []struct {
+		t    Terminal
+		want byte
+	}{{mono, 0x20}, {colour, 0x3A}} {
+		s := NewScreen(c.t)
+		s.AddText(23, 2, "F3=Exit", AttrBlue)
+		got, err := s.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(got, []byte{orderSBA, 23, 1, c.want}) {
+			t.Fatalf("%s: want attribute %#x in %x", c.t.TerminalType, c.want, got)
+		}
 	}
 }

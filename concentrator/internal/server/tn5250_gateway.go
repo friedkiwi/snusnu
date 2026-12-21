@@ -79,6 +79,7 @@ type tn5250Gateway struct {
 	circuits map[string]*gatewayOwner
 	opens    map[uint64]*gatewayOwner
 	cnos     map[string]time.Time
+	apingAt  map[string]time.Time // last on-demand APING, by location and by "user:"+id
 	lns      []net.Listener
 	ports    [2]int // listening ports, plain and TLS; 0 when off (under mu)
 	wg       sync.WaitGroup
@@ -89,7 +90,8 @@ type tn5250Gateway struct {
 func newTN5250Gateway(a *App) *tn5250Gateway {
 	return &tn5250Gateway{a: a, h: a.hub, idle: defaultGatewayIdle, conns: make(map[*gatewayConn]struct{}), perIP: make(map[netip.Addr]int),
 		passes: make(map[*gatewayPass]struct{}), partners: make(map[string]*gatewayPartner),
-		circuits: make(map[string]*gatewayOwner), opens: make(map[uint64]*gatewayOwner), cnos: make(map[string]time.Time)}
+		circuits: make(map[string]*gatewayOwner), opens: make(map[uint64]*gatewayOwner), cnos: make(map[string]time.Time),
+		apingAt: make(map[string]time.Time)}
 }
 
 // gatewayOwner is one LU 6.2 machine and its circuits; mu serializes it.
@@ -304,6 +306,8 @@ type gatewayHost struct {
 	RouterName string
 	OwnerID    string
 	Ref        *wire.RouteReference
+	CP         string // the hosting control point's name (same NETID)
+	session    *routerSession
 	// Node, for a native-only route (a System/36), is its LEN node: the
 	// gateway reaches it on the node's own native circuit to PING.
 	Node *LocalPeer
@@ -325,7 +329,8 @@ func (g *tn5250Gateway) hosts(userID string) []gatewayHost {
 					continue
 				}
 				host := gatewayHost{Name: unit.Lu.Netid + "." + unit.Lu.Name, RouterID: s.router.ID, RouterName: s.router.DisplayName, OwnerID: s.router.OwnerID,
-					Ref: &wire.RouteReference{RouterId: uuidBytes(s.router.ID), Epoch: uuidBytes(s.epoch), RouteId: route.Id, RouteGeneration: route.Generation}}
+					Ref: &wire.RouteReference{RouterId: uuidBytes(s.router.ID), Epoch: uuidBytes(s.epoch), RouteId: route.Id, RouteGeneration: route.Generation},
+					CP:  unit.HostingCp.Name, session: s}
 				if route.GetNativeOnly() {
 					// A native-only route (a System/36 on SIM/36) takes no
 					// SessionV1 circuit: the gateway's sessions ride the
@@ -674,7 +679,7 @@ func (c *gatewayConn) signOn(ctx context.Context) bool {
 		s.AddText(7, 7, "Telnet password . . . . .", tn5250.AttrNormal)
 		s.AddField(tn5250.Field{Name: "password", Row: 7, Col: 35, Len: 20, NonDisplay: true})
 		s.AddText(10, 2, "Set your Telnet password on the Account security page:", tn5250.AttrNormal)
-		s.AddText(11, 4, c.originHost()+"/settings", tn5250.AttrTurquoise)
+		s.AddText(11, 4, c.originHost()+"/settings", tn5250.AttrHigh)
 		if !c.secure {
 			s.AddText(s.Rows-4, 2, "This connection is not encrypted. Your password and screens can be read", tn5250.AttrRed)
 			advice := "on the network."
@@ -727,126 +732,12 @@ func (c *gatewayConn) signOn(ctx context.Context) bool {
 	return false
 }
 
-// menu shows the host list and runs pass-throughs. It returns true when the
-// user logs out with F12, and false when the connection ends.
-func (c *gatewayConn) menu(ctx context.Context) bool {
-	page, message := 0, ""
-	for ctx.Err() == nil {
-		hosts := c.g.hosts(c.user.ID)
-		pages := max(1, (len(hosts)+gatewayHostsPerPage-1)/gatewayHostsPerPage)
-		page = min(page, pages-1)
-		s := c.hostList(hosts, page)
-		s.Message = message
-		message = ""
-		if c.tc.ShowScreen(s) != nil {
-			return false
-		}
-		in, ok := c.next(ctx, gatewayMenuIdle)
-		if !ok {
-			return false
-		}
-		switch in.AID {
-		case tn5250.AIDF12:
-			return true
-		case tn5250.AIDF1 + 4:
-			continue
-		case tn5250.AIDPageDown:
-			if page < pages-1 {
-				page++
-			} else {
-				message = "Already at the bottom of the list."
-			}
-			continue
-		case tn5250.AIDPageUp:
-			if page > 0 {
-				page--
-			} else {
-				message = "Already at the top of the list."
-			}
-			continue
-		case tn5250.AIDEnter:
-		default:
-			continue
-		}
-		choice := strings.ToUpper(strings.TrimSpace(s.Values(in)["target"]))
-		if choice == "" {
-			message = "Type a number or a location."
-			continue
-		}
-		host, problem := pickHost(hosts, choice)
-		if host == nil {
-			message = problem
-			continue
-		}
-		for {
-			out := c.passThrough(ctx, *host)
-			if c.readErr != nil || ctx.Err() != nil {
-				return false
-			}
-			if c.logout {
-				c.logout = false
-				return true
-			}
-			if !out.failed {
-				message = out.message
-				break
-			}
-			retry, ok := c.passFailed(ctx, hosts, page, host.Name, out.message)
-			if !ok {
-				return false
-			}
-			if !retry {
-				break
-			}
-		}
-	}
-	return false
-}
-
-// hostList builds the Start Pass-Through display for one page of hosts.
-func (c *gatewayConn) hostList(hosts []gatewayHost, page int) *tn5250.Screen {
-	pages := max(1, (len(hosts)+gatewayHostsPerPage-1)/gatewayHostsPerPage)
-	s := tn5250.NewScreen(c.tc.Terminal())
-	{
-		s.AddTitle(1, "Start Pass-Through")
-		s.AddText(3, 2, "Type a number or an IBM i location (NETID.LU), press Enter.", tn5250.AttrNormal)
-		s.AddText(5, 3, "Opt  Location           Router", tn5250.AttrHigh)
-		for i := 0; i < gatewayHostsPerPage; i++ {
-			n := page*gatewayHostsPerPage + i
-			if n >= len(hosts) {
-				break
-			}
-			router := hosts[n].RouterName
-			if len(router) > 40 {
-				router = router[:40]
-			}
-			s.AddText(6+i, 3, fmt.Sprintf("%3d  %-17s  %s", n+1, hosts[n].Name, tn5250.Sanitize(router)), tn5250.AttrNormal)
-		}
-		if len(hosts) == 0 {
-			s.AddText(6, 3, "No IBM i is reachable now.", tn5250.AttrNormal)
-		}
-		s.AddText(19, 2, "Selection or location  . .", tn5250.AttrNormal)
-		s.AddField(tn5250.Field{Name: "target", Row: 19, Col: 30, Len: gatewayMaxHostNameSize, Monocase: true, Highlight: true})
-		more := "Bottom"
-		if page < pages-1 {
-			more = "More..."
-		}
-		s.AddText(18, s.Cols-10, more, tn5250.AttrNormal)
-		s.AddText(s.Rows-1, 2, "F5=Refresh   F12=Logout", tn5250.AttrBlue)
-	}
-	return s
-}
-
-// pickHost finds the host a selection names: its number on the list, its
-// location, or a unique LU name. problem says why none matched.
+// pickHost finds the host a selection names: its location (NETID.LU), or
+// a unique LU name. problem says why none matched.
 func pickHost(hosts []gatewayHost, choice string) (*gatewayHost, string) {
 	message := ""
 	var host *gatewayHost
-	if n, err := strconv.Atoi(choice); err == nil {
-		if n >= 1 && n <= len(hosts) {
-			host = &hosts[n-1]
-		}
-	} else {
+	{
 		for i := range hosts {
 			if hosts[i].Name == choice || strings.HasSuffix(hosts[i].Name, "."+choice) {
 				if host != nil && host.Name != hosts[i].Name {
@@ -869,11 +760,10 @@ func pickHost(hosts []gatewayHost, choice string) (*gatewayHost, string) {
 	return host, ""
 }
 
-// passFailed shows why a pass-through to host failed in a window over the
-// host list. retry is true for Enter, false for F12; ok is false when the
-// client is gone.
-func (c *gatewayConn) passFailed(ctx context.Context, hosts []gatewayHost, page int, host, reason string) (retry, ok bool) {
-	s := c.hostList(hosts, page)
+// passFailed shows why a pass-through to host failed in a window over s,
+// the panel it was started from. retry is true for Enter, false for F12;
+// ok is false when the client is gone.
+func (c *gatewayConn) passFailed(ctx context.Context, s *tn5250.Screen, host, reason string) (retry, ok bool) {
 	width := min(70, s.Cols-10)
 	w := tn5250.Window{Col: (s.Cols - width) / 2, Width: width, Title: "Pass-Through Failed"}
 	row, col, inside := w.Inside()
@@ -921,6 +811,34 @@ type gatewayPass struct {
 	userID string
 	events chan passthrough.Event // nil once the client stopped listening
 	lost   atomic.Bool            // the client could not keep up
+	// For Work with My Pass-Through Sessions.
+	conn      *gatewayConn
+	device    string
+	started   time.Time
+	lastInput atomic.Int64  // unix seconds
+	end       chan struct{} // closed by stop
+	endOnce   sync.Once
+}
+
+// stop asks the pass's bridge to end it, as if the user had ended it.
+func (p *gatewayPass) stop() {
+	if p.end != nil {
+		p.endOnce.Do(func() { close(p.end) })
+	}
+}
+
+// stopping is true once stop has been asked: the pass is on its way out, and
+// the lists no longer show it while its bridge unbinds the session.
+func (p *gatewayPass) stopping() bool {
+	if p.end == nil {
+		return false
+	}
+	select {
+	case <-p.end:
+		return true
+	default:
+		return false
+	}
 }
 
 func (g *tn5250Gateway) userPasses(userID string) int {
@@ -958,7 +876,7 @@ func (c *gatewayConn) passThrough(ctx context.Context, host gatewayHost) passOut
 	g.mu.Lock()
 	if g.userPasses(c.user.ID) >= maxGatewayPassPerUser {
 		g.mu.Unlock()
-		return passOutcome{fmt.Sprintf("you already have %d pass-throughs running.", maxGatewayPassPerUser), true}
+		return passOutcome{fmt.Sprintf("you already have %d pass-throughs running. End one with F14 on Work with SNA Networks.", maxGatewayPassPerUser), true}
 	}
 	skip := time.Since(g.cnos[g.cnosKey(host)]) < gatewayCNOSValid
 	g.mu.Unlock()
@@ -990,7 +908,8 @@ func (c *gatewayConn) startPass(host gatewayHost, device string, term tn5250.Ter
 		return nil, errors.New("this display type is not supported")
 	}
 	p := &gatewayPass{gatewayOwner: g.newOwner(src, label), src: src, host: host, userID: c.user.ID,
-		events: make(chan passthrough.Event, gatewayEventQueue)}
+		events: make(chan passthrough.Event, gatewayEventQueue), conn: c, device: device, started: time.Now(), end: make(chan struct{})}
+	p.lastInput.Store(time.Now().Unix())
 	routeID := g.h.localServices.routeIDFor(gatewayServiceLU)
 	p.k.openCircuit = func(lu62.Output) (uint64, error) {
 		return g.h.localServices.openAs(routeID, host.Ref, c.user.ID, printerSessionAllowance)
@@ -1122,6 +1041,7 @@ func (c *gatewayConn) bridge(ctx context.Context, p *gatewayPass) (passOutcome, 
 				}
 			}
 			idle.Reset(g.idle)
+			p.lastInput.Store(time.Now().Unix())
 			if r.Flags1&tn5250.FlagSRQ == 0 || !started {
 				toTarget(r)
 				continue
@@ -1141,6 +1061,11 @@ func (c *gatewayConn) bridge(ctx context.Context, p *gatewayPass) (passOutcome, 
 				closeSource()
 				return passOutcome{}, started
 			}
+		case <-p.end:
+			closeSource()
+			log.Printf("tn5250: user %s pass-through to %s ended from another session", p.userID, p.host.Name)
+			_ = c.tc.ShowError("Pass-through ended from another session.")
+			return passOutcome{message: "Pass-through to " + p.host.Name + " was ended from another session."}, started
 		case <-idle.C:
 			closeSource()
 			_ = c.tc.ShowError("Pass-through ended: no input for " + g.idle.String() + ".")
